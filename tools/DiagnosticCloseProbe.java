@@ -4,6 +4,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketException;
 import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -66,32 +67,37 @@ public class DiagnosticCloseProbe {
             long closeStart = System.nanoTime();
             server.close();
             long closeReturn = System.nanoTime();
-            String immediateResult;
             long probeStart = System.nanoTime();
-            try {
-                immediate.connect(new InetSocketAddress(address, port), 1000);
-                immediateResult = "CONNECTED local=" + immediate.getLocalSocketAddress()
-                        + " remote=" + immediate.getRemoteSocketAddress();
-            } catch (ConnectException e) {
-                immediateResult = "REFUSED: " + e;
-            }
+            String immediateResult = connectResult(immediate, new InetSocketAddress(address, port));
             long probeEnd = System.nanoTime();
             if (!exited.await(3, TimeUnit.SECONDS)) throw new AssertionError("accept did not exit");
-            String afterResult;
-            try {
-                afterExit.connect(new InetSocketAddress(address, port), 1000);
-                afterResult = "CONNECTED local=" + afterExit.getLocalSocketAddress()
-                        + " remote=" + afterExit.getRemoteSocketAddress();
-            } catch (ConnectException e) {
-                afterResult = "REFUSED: " + e;
-            }
+            String afterResult = connectResult(afterExit, new InetSocketAddress(address, port));
             System.out.printf("trial=%d listener=%s:%d source=%s afterExitSource=%s closeStart=%d closeReturn=%d "
                             + "probeStart=%d probeEnd=%d acceptExit=%d immediate=%s afterExit=%s "
                             + "acceptResult=%s inNativeIoBeforeClose=%s acceptStackBeforeClose=%s%n",
                     trial, address.getHostAddress(), port, immediateSource, afterExitSource,
                     closeStart, closeReturn, probeStart, probeEnd, exitAt.get(), immediateResult,
                     afterResult, acceptResult.get(), inNativeIo, stack);
-            if (!afterResult.startsWith("REFUSED:")) throw new AssertionError("connected after accept exited");
+            assertRejectedAfterExit(afterResult);
         }
+    }
+
+    static String connectResult(Socket socket, InetSocketAddress target) throws IOException {
+        try {
+            socket.connect(target, 1000);
+            return "CONNECTED local=" + socket.getLocalSocketAddress()
+                    + " remote=" + socket.getRemoteSocketAddress();
+        } catch (ConnectException e) {
+            if (e.getMessage() == null || !e.getMessage().startsWith("Connection refused")) throw e;
+            return "REFUSED: " + e;
+        } catch (SocketException e) {
+            if (!"Connection reset by peer (connect failed)".equals(e.getMessage())) throw e;
+            return "RESET: " + e;
+        }
+    }
+
+    static void assertRejectedAfterExit(String result) {
+        if (!result.startsWith("REFUSED:") && !result.startsWith("RESET:"))
+            throw new AssertionError("unexpected connection outcome after accept exited: " + result);
     }
 }

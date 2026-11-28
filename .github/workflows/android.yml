@@ -23,7 +23,11 @@ jobs:
       # Trials without a native accept are inconclusive; this does not establish a root cause.
       - name: Probe loopback listener close
         timeout-minutes: 2
-        run: java tools/DiagnosticCloseProbe.java 100 0
+        run: |
+          mkdir -p build/diagnostic-probe-tests
+          javac -d build/diagnostic-probe-tests tools/DiagnosticCloseProbe.java tools/DiagnosticCloseProbeTest.java
+          java -cp build/diagnostic-probe-tests DiagnosticCloseProbeTest
+          java tools/DiagnosticCloseProbe.java 100 0
       - uses: android-actions/setup-android@v3
         with:
           packages: platform-tools
