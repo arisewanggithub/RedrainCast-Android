@@ -290,4 +290,78 @@ class DiagnosticListenerRuntimeTest {
             disable()
         }
     }
+
+    @Test fun staleUnpublishedCleanupFailureDoesNotNotifyNewGeneration() {
+        val binding = CountDownLatch(1)
+        val releaseBinding = CountDownLatch(1)
+        val cleanup = CountDownLatch(1)
+        val releaseCleanup = CountDownLatch(1)
+        val notifications = AtomicInteger()
+        val observer = AtomicReference<AutoCloseable>()
+        try {
+            DiagnosticAccess.setEnabled(context, true) {
+                binding.countDown()
+                check(releaseBinding.await(5, TimeUnit.SECONDS))
+                DiagnosticIdentity(InetAddress.getLoopbackAddress(), cleanup = {
+                    cleanup.countDown()
+                    check(releaseCleanup.await(5, TimeUnit.SECONDS))
+                    throw IllegalStateException("Synthetic cleanup failure")
+                })
+            }
+            assertTrue(binding.await(3, TimeUnit.SECONDS))
+            DiagnosticAccess.setEnabled(context, false)
+            releaseBinding.countDown()
+            assertTrue(cleanup.await(3, TimeUnit.SECONDS))
+            DiagnosticAccess.setEnabled(context, true) { DiagnosticIdentity(InetAddress.getLoopbackAddress()) }
+            observer.set(DiagnosticAccess.onDisabled(DiagnosticAccess.consentGeneration) {
+                notifications.incrementAndGet()
+            })
+            releaseCleanup.countDown()
+            drainControlWorker()
+            assertTrue(DiagnosticAccess.enabled)
+            assertNotNull(DiagnosticAccess.discovery)
+            assertEquals(0, notifications.get())
+        } finally {
+            releaseBinding.countDown()
+            releaseCleanup.countDown()
+            observer.get()?.close()
+            disable()
+        }
+    }
+
+    @Test fun startupFailureDoesNotNotifyObserverForNewGeneration() {
+        val binding = CountDownLatch(1)
+        val releaseBinding = CountDownLatch(1)
+        val reenabled = CountDownLatch(1)
+        val notifications = AtomicInteger()
+        var oldObserver: AutoCloseable? = null
+        var newObserver: AutoCloseable? = null
+        try {
+            DiagnosticAccess.setEnabled(context, true) {
+                binding.countDown()
+                check(releaseBinding.await(5, TimeUnit.SECONDS))
+                throw java.io.IOException("Synthetic startup failure")
+            }
+            assertTrue(binding.await(3, TimeUnit.SECONDS))
+            val generation = DiagnosticAccess.consentGeneration
+            oldObserver = DiagnosticAccess.onDisabled(generation) {
+                DiagnosticAccess.setEnabled(context, true) { DiagnosticIdentity(InetAddress.getLoopbackAddress()) }
+                reenabled.countDown()
+            }
+            newObserver = DiagnosticAccess.onDisabled(generation + 1) { notifications.incrementAndGet() }
+            assertEquals(1, notifications.get())
+            notifications.set(0)
+            releaseBinding.countDown()
+            assertTrue(reenabled.await(3, TimeUnit.SECONDS))
+            drainControlWorker()
+            assertTrue(DiagnosticAccess.enabled)
+            assertNotNull(DiagnosticAccess.discovery)
+            assertEquals(0, notifications.get())
+        } finally {
+            releaseBinding.countDown()
+            oldObserver?.close()
+            newObserver?.close()
+            disable()
+        }
+    }
 }

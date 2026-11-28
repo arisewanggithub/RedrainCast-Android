@@ -304,11 +304,13 @@ object DiagnosticAccess {
     internal val arms = DiagnosticArmRegistry(RemoteDiagnostics.recorder)
     private val worker = Executors.newSingleThreadExecutor()
     internal fun dispatch(action: () -> Unit) { worker.execute(action) }
-    private val disableObservers = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+    private class DisableObserver(val generation: Long, val callback: () -> Unit)
+    private val disableObservers = java.util.concurrent.CopyOnWriteArrayList<DisableObserver>()
     fun onDisabled(generation: Long, observer: () -> Unit): AutoCloseable {
-        disableObservers.add(observer)
+        val registration = DisableObserver(generation, observer)
+        disableObservers.add(registration)
         if (!enabled || generation != epoch) observer()
-        return AutoCloseable { disableObservers.remove(observer) }
+        return AutoCloseable { disableObservers.remove(registration) }
     }
     @Volatile private var listener: DiagnosticListener? = null
     @Volatile var enabled = false
@@ -337,7 +339,7 @@ object DiagnosticAccess {
         val granted = LocalNetworkPermission.granted(context)
         val next = allow && granted
         var revokedListener: DiagnosticListener? = null
-        var observers = emptyList<() -> Unit>()
+        var observers = emptyList<DisableObserver>()
         val generation = synchronized(this) {
             if (expectedGeneration != null && expectedGeneration != epoch) return
             if (next == enabled) {
@@ -367,7 +369,7 @@ object DiagnosticAccess {
                 if (generation == epoch && !enabled) state = "Unavailable: diagnostic network cleanup incomplete"
             }
         }
-        if (!next) observers.filter { it in disableObservers }.forEach { it() }
+        if (!next) observers.filter { it in disableObservers }.forEach { it.callback() }
         val application = context.applicationContext
         worker.execute {
             if (generation != epoch) return@execute
@@ -381,7 +383,7 @@ object DiagnosticAccess {
                         true
                     } else false
                 }
-                if (failed) disableObservers.forEach { it() }
+                if (failed) disableObservers.filter { it.generation == generation }.forEach { it.callback() }
                 return@execute
             }
             if (enabled && next && generation == epoch) {
@@ -407,7 +409,7 @@ object DiagnosticAccess {
                             true
                         } else false
                     }
-                    if (failed) disableObservers.forEach { it() }
+                    if (failed) disableObservers.filter { it.generation == generation }.forEach { it.callback() }
                 }
             }
         }
