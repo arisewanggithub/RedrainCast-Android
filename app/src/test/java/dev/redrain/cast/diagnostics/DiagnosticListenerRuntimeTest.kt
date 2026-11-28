@@ -13,12 +13,15 @@ import org.robolectric.annotation.ConscryptMode
 import org.robolectric.util.ReflectionHelpers
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
@@ -229,6 +232,62 @@ class DiagnosticListenerRuntimeTest {
                 release.countDown()
                 disable()
             }
+        }
+    }
+
+    @Test fun staleDisableDoesNotCloseNewListenerOrNotifyNewObserver() {
+        enable()
+        val old = ReflectionHelpers.getField<DiagnosticListener>(DiagnosticAccess, "listener")
+        old.close()
+        val entered = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        val releaseAccept = CountDownLatch(1)
+        val accepting = object : ServerSocket() {
+            override fun accept(): Socket {
+                entered.countDown()
+                check(releaseAccept.await(5, TimeUnit.SECONDS))
+                throw SocketException("Synthetic accept exit")
+            }
+            override fun close() { super.close(); closed.countDown() }
+        }
+        val deferred = DiagnosticListener(DiagnosticRecorder(), DiagnosticIdentity(InetAddress.getLoopbackAddress()),
+            listenerFactory = { accepting }, shutdownTimeoutMs = 3000)
+        ReflectionHelpers.setField(DiagnosticAccess, "listener", deferred)
+        val oldObserverEntered = CountDownLatch(1)
+        val releaseObserver = CountDownLatch(1)
+        val oldObserver = DiagnosticAccess.onDisabled(DiagnosticAccess.consentGeneration) {
+            oldObserverEntered.countDown()
+            check(releaseObserver.await(5, TimeUnit.SECONDS))
+        }
+        val newNotifications = AtomicInteger()
+        val newObserver = AtomicReference<AutoCloseable>()
+        val caller = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            val disabled = caller.submit { DiagnosticAccess.setEnabled(context, false) }
+            assertTrue(closed.await(3, TimeUnit.SECONDS))
+            DiagnosticAccess.setEnabled(context, true) { DiagnosticIdentity(InetAddress.getLoopbackAddress()) }
+            newObserver.set(DiagnosticAccess.onDisabled(DiagnosticAccess.consentGeneration) {
+                newNotifications.incrementAndGet()
+            })
+            releaseAccept.countDown()
+            assertTrue(oldObserverEntered.await(3, TimeUnit.SECONDS))
+            drainControlWorker()
+            assertTrue(DiagnosticAccess.enabled)
+            assertNotNull(DiagnosticAccess.discovery)
+            releaseObserver.countDown()
+            disabled.get(3, TimeUnit.SECONDS)
+            drainControlWorker()
+            assertTrue(DiagnosticAccess.enabled)
+            assertNotNull(DiagnosticAccess.discovery)
+            assertEquals(0, newNotifications.get())
+        } finally {
+            releaseAccept.countDown()
+            releaseObserver.countDown()
+            oldObserver.close()
+            newObserver.get()?.close()
+            caller.shutdownNow()
+            disable()
         }
     }
 }

@@ -143,6 +143,26 @@ internal fun Socket.assertConnectionRefused(address: InetAddress, destinationPor
 
 class DiagnosticListenerTest {
     private var sequence = 0
+    private class DeferredAcceptServer : ServerSocket() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        override fun close() {
+            super.close()
+            closed.countDown()
+        }
+        override fun accept(): Socket {
+            entered.countDown()
+            try {
+                if (!release.await(5, TimeUnit.SECONDS)) throw java.io.IOException("Accept not released")
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw java.io.IOException("Accept interrupted", e)
+            }
+            throw java.net.SocketException("Synthetic accept exit")
+        }
+    }
+
     private fun listener(recorder: DiagnosticRecorder, disconnected: () -> Unit = {}) =
         DiagnosticListener(recorder, DiagnosticIdentity(InetAddress.getLoopbackAddress()), disconnected)
     private fun client(server: DiagnosticListener) =
@@ -429,6 +449,177 @@ class DiagnosticListenerTest {
 
     @Test fun concurrentCloseWaitsForAllNetworkResourcesToClose() {
         concurrentShutdownWaitsForNetworkCleanup(close = true)
+    }
+
+    @Test fun concurrentRevokersWaitForAcceptOwnershipWithoutHoldingAdmissionLock() {
+        val accepting = DeferredAcceptServer()
+        val server = DiagnosticListener(DiagnosticRecorder(), DiagnosticIdentity(InetAddress.getLoopbackAddress()),
+            listenerFactory = { accepting }, shutdownTimeoutMs = 3000)
+        val callers = Executors.newFixedThreadPool(2)
+        val started = CountDownLatch(2)
+        try {
+            assertTrue(accepting.entered.await(3, TimeUnit.SECONDS))
+            val first = callers.submit { started.countDown(); server.revokeNetwork() }
+            val second = callers.submit { started.countDown(); server.close() }
+            assertTrue(started.await(3, TimeUnit.SECONDS))
+            assertTrue(accepting.closed.await(3, TimeUnit.SECONDS))
+            assertThrows(java.util.concurrent.TimeoutException::class.java) { first.get(200, TimeUnit.MILLISECONDS) }
+            assertThrows(java.util.concurrent.TimeoutException::class.java) { second.get(200, TimeUnit.MILLISECONDS) }
+            Socket().use { socket ->
+                server.admit(socket)
+                assertTrue(socket.isClosed)
+            }
+            accepting.release.countDown()
+            first.get(3, TimeUnit.SECONDS)
+            second.get(3, TimeUnit.SECONDS)
+        } finally {
+            accepting.release.countDown()
+            callers.shutdownNow()
+            server.close()
+        }
+    }
+
+    @Test fun revocationClosesSocketBetweenAcceptAndAdmission() {
+        val transport = Socket()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val accepting = object : ServerSocket() {
+            override fun accept(): Socket {
+                entered.countDown()
+                check(release.await(3, TimeUnit.SECONDS))
+                return transport
+            }
+        }
+        val server = DiagnosticListener(DiagnosticRecorder(), DiagnosticIdentity(InetAddress.getLoopbackAddress()),
+            listenerFactory = { accepting }, shutdownTimeoutMs = 3000)
+        val lockField = DiagnosticListener::class.java.getDeclaredField("acceptLock").apply { isAccessible = true }
+        val pendingField = DiagnosticListener::class.java.getDeclaredField("pendingAdmission").apply { isAccessible = true }
+        val lock = checkNotNull(lockField.get(server))
+        val pending = pendingField.get(server) as Set<*>
+        try {
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            synchronized(server) {
+                release.countDown()
+                synchronized(lock) {
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+                    while (!pending.contains(transport)) {
+                        val remaining = deadline - System.nanoTime()
+                        check(remaining > 0) { "Accepted socket was not tracked" }
+                        TimeUnit.NANOSECONDS.timedWait(lock, remaining)
+                    }
+                }
+                server.initiateNetworkRevocation()
+                assertTrue(transport.isClosed)
+            }
+            server.awaitNetworkRevocation()
+        } finally {
+            release.countDown()
+            server.close()
+        }
+    }
+
+    @Test fun acceptFailureReleasesOwnershipBeforeRevocationCallback() {
+        val accepting = DeferredAcceptServer()
+        val called = CountDownLatch(1)
+        val owner = AtomicReference<DiagnosticListener>()
+        val server = DiagnosticListener(DiagnosticRecorder(), DiagnosticIdentity(InetAddress.getLoopbackAddress()),
+            accessRevoked = { owner.get().revokeNetwork(); called.countDown() },
+            listenerFactory = { accepting })
+        owner.set(server)
+        try {
+            assertTrue(accepting.entered.await(3, TimeUnit.SECONDS))
+            accepting.release.countDown()
+            assertTrue(called.await(3, TimeUnit.SECONDS))
+            assertNull(server.discovery)
+        } finally {
+            accepting.release.countDown()
+            server.close()
+        }
+    }
+
+    @Test fun acceptShutdownTimeoutIsReportedAndCanCompleteLater() {
+        val accepting = DeferredAcceptServer()
+        val server = DiagnosticListener(DiagnosticRecorder(), DiagnosticIdentity(InetAddress.getLoopbackAddress()),
+            listenerFactory = { accepting }, shutdownTimeoutMs = 500)
+        try {
+            assertTrue(accepting.entered.await(3, TimeUnit.SECONDS))
+            val failure = assertThrows(IllegalStateException::class.java) { server.revokeNetwork() }
+            assertTrue(failure.message.orEmpty().contains("timed out"))
+            assertNull(server.discovery)
+            accepting.release.countDown()
+            server.revokeNetwork()
+        } finally {
+            accepting.release.countDown()
+            server.close()
+        }
+    }
+
+    @Test fun concurrentExecutorRevokersPreserveInterruptsUntilAcceptExits() {
+        val accepting = DeferredAcceptServer()
+        val server = DiagnosticListener(DiagnosticRecorder(), DiagnosticIdentity(InetAddress.getLoopbackAddress()),
+            listenerFactory = { accepting }, shutdownTimeoutMs = 3000)
+        val workersField = DiagnosticListener::class.java.getDeclaredField("workers").apply { isAccessible = true }
+        val timerField = DiagnosticListener::class.java.getDeclaredField("timer").apply { isAccessible = true }
+        val workers = workersField.get(server) as ExecutorService
+        val timer = timerField.get(server) as ExecutorService
+        val calling = CountDownLatch(2)
+        val timerThread = AtomicReference<Thread>()
+        try {
+            assertTrue(accepting.entered.await(3, TimeUnit.SECONDS))
+            val workerResult = workers.submit<Boolean> {
+                Thread.currentThread().interrupt()
+                calling.countDown()
+                server.revokeNetwork()
+                Thread.currentThread().isInterrupted
+            }
+            val timerResult = timer.submit<Boolean> {
+                timerThread.set(Thread.currentThread())
+                calling.countDown()
+                server.revokeNetwork()
+                Thread.currentThread().isInterrupted
+            }
+            assertTrue(calling.await(3, TimeUnit.SECONDS))
+            assertTrue(accepting.closed.await(3, TimeUnit.SECONDS))
+            assertThrows(java.util.concurrent.TimeoutException::class.java) {
+                workerResult.get(200, TimeUnit.MILLISECONDS)
+            }
+            assertThrows(java.util.concurrent.TimeoutException::class.java) {
+                timerResult.get(200, TimeUnit.MILLISECONDS)
+            }
+            assertEquals(Thread.State.TIMED_WAITING, timerThread.get().state)
+            timerThread.get().interrupt()
+            assertThrows(java.util.concurrent.TimeoutException::class.java) {
+                timerResult.get(200, TimeUnit.MILLISECONDS)
+            }
+            accepting.release.countDown()
+            assertTrue(workerResult.get(3, TimeUnit.SECONDS))
+            assertTrue(timerResult.get(3, TimeUnit.SECONDS))
+        } finally {
+            accepting.release.countDown()
+            server.close()
+        }
+    }
+
+    @Test fun interruptedRevocationStillTimesOutAndRestoresInterrupt() {
+        val accepting = DeferredAcceptServer()
+        val server = DiagnosticListener(DiagnosticRecorder(), DiagnosticIdentity(InetAddress.getLoopbackAddress()),
+            listenerFactory = { accepting }, shutdownTimeoutMs = 500)
+        val caller = Executors.newSingleThreadExecutor()
+        try {
+            assertTrue(accepting.entered.await(3, TimeUnit.SECONDS))
+            val result = caller.submit<Boolean> {
+                Thread.currentThread().interrupt()
+                val failure = assertThrows(IllegalStateException::class.java) { server.revokeNetwork() }
+                failure.message.orEmpty().contains("timed out") && Thread.currentThread().isInterrupted
+            }
+            assertTrue(result.get(3, TimeUnit.SECONDS))
+            accepting.release.countDown()
+            server.revokeNetwork()
+        } finally {
+            accepting.release.countDown()
+            caller.shutdownNow()
+            server.close()
+        }
     }
 
     @Test fun revocationWaitsForSocketAdmissionAndClosesIt() {
