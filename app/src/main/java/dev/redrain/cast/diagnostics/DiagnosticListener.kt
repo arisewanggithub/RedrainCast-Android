@@ -22,7 +22,9 @@ internal class DiagnosticListener(
     private val accessRevoked: () -> Unit = {},
     private val discoveryPort: Int? = null,
     armRegistry: DiagnosticArmRegistry? = null,
-    private val protocolClock: () -> Long = System::nanoTime
+    private val protocolClock: () -> Long = System::nanoTime,
+    private val listenerFactory: () -> ServerSocket = { ServerSocket() },
+    private val shutdownTimeoutMs: Long = 1000
 ) : AutoCloseable {
     constructor(context: Context, recorder: DiagnosticRecorder,
         identity: DiagnosticIdentity = DiagnosticIdentity.android(context), accessRevoked: () -> Unit) :
@@ -40,6 +42,13 @@ internal class DiagnosticListener(
     private val workers = Executors.newFixedThreadPool(3)
     private val timer = Executors.newScheduledThreadPool(2)
     private val listeners = mutableListOf<ServerSocket>()
+    private val acceptLock = Object()
+    private var activeAccepts = 0
+    // A socket can leave accept before it acquires the admission lock.
+    private val pendingAdmission = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Socket, Boolean>())
+    private val acceptCloseFailure = AtomicReference<java.io.IOException?>()
+    private var cleanupComplete = false
+    private var executorsStopped = false
     private val endpointResponders = mutableMapOf<InetAddress, DiagnosticEndpointResponder>()
     internal val endpointDiscoveryPort: Int? get() =
         endpointResponders.values.firstOrNull()?.localPort?.takeIf { it > 0 }
@@ -63,7 +72,7 @@ internal class DiagnosticListener(
         try {
             require(identity.endpoints.isNotEmpty())
             for (binding in identity.endpoints) {
-                val listener = ServerSocket()
+                val listener = listenerFactory()
                 listeners.add(listener)
                 listener.bind(InetSocketAddress(binding.address, listeners.first().localPort.coerceAtLeast(0)), 3)
                 if (discoveryPort != null) {
@@ -98,30 +107,68 @@ internal class DiagnosticListener(
     }
 
     private fun accept(listener: ServerSocket) {
-        while (!closed.get()) {
-            val transport = try { listener.accept() } catch (_: java.io.IOException) {
-                val failed = !closed.get()
-                revokeNetwork()
-                if (failed) accessRevoked()
+        while (true) {
+            val started = synchronized(acceptLock) {
+                if (closed.get()) false else { activeAccepts++; true }
+            }
+            if (!started) return
+            var transport: Socket? = null
+            var failed = false
+            try {
+                transport = listener.accept()
+            } catch (_: java.io.IOException) {
+                failed = !closed.get()
+            } finally {
+                synchronized(acceptLock) {
+                    transport?.let {
+                        if (closed.get()) {
+                            try { it.close() } catch (e: java.io.IOException) {
+                                acceptCloseFailure.compareAndSet(null, e)
+                            }
+                        } else pendingAdmission.add(it)
+                    }
+                    activeAccepts--
+                    acceptLock.notifyAll()
+                }
+            }
+            if (failed) {
+                try { revokeNetwork() } catch (e: IllegalStateException) {
+                    android.util.Log.e("RemoteDiagnostics", "Diagnostic listener cleanup incomplete", e)
+                } finally { accessRevoked() }
                 return
             }
-            if (closed.get()) {
-                try { transport.close() } catch (_: java.io.IOException) {}
-                continue
-            }
-            if (pending.incrementAndGet() > 2) {
-                pending.decrementAndGet()
-                try { transport.close() } catch (_: java.io.IOException) {}
-                continue
-            }
-            val socket = transport
-            sockets[socket] = Peer(transport)
-            try { workers.execute { serve(socket) } }
-            catch (_: java.util.concurrent.RejectedExecutionException) {
-                pending.decrementAndGet(); sockets.remove(socket); transport.close()
+            transport?.let {
+                try { admit(it) } finally { synchronized(acceptLock) { pendingAdmission.remove(it) } }
             }
         }
     }
+
+    internal fun admit(transport: Socket) {
+        val admitted = synchronized(this) {
+            if (closed.get()) false
+            else if (pending.incrementAndGet() > 2) {
+                pending.decrementAndGet()
+                false
+            } else {
+                sockets[transport] = Peer(transport)
+                true
+            }
+        }
+        if (!admitted) {
+            try { transport.close() } catch (_: java.io.IOException) {}
+            return
+        }
+        try { workers.execute { serve(transport) } }
+        catch (_: java.util.concurrent.RejectedExecutionException) {
+            pending.decrementAndGet()
+            closePeer(transport)
+        }
+    }
+    private fun closePeer(socket: Socket) {
+        try { socket.close() } catch (_: java.io.IOException) {}
+        finally { synchronized(this) { sockets.remove(socket) } }
+    }
+
     private fun deadline(socket: Socket, ms: Long, reason: String? = null,
                          protocol: DiagnosticProtocol? = null): ScheduledFuture<*> {
         val ownership = protocol?.ownership()
@@ -175,25 +222,75 @@ internal class DiagnosticListener(
         } finally {
             watchdog?.cancel(false)
             if (!pendingReleased) pending.decrementAndGet()
-            if (acquired) {
-                if (!closed.get()) protocol?.disconnected(protocol?.ownership(),
-                    sockets[socket]?.reason?.get() ?: "client_disconnected")
-                connected.set(false)
-                collectorClosed()
+            try {
+                if (acquired) {
+                    if (!closed.get()) protocol?.disconnected(protocol?.ownership(),
+                        sockets[socket]?.reason?.get() ?: "client_disconnected")
+                    connected.set(false)
+                    collectorClosed()
+                }
+            } finally {
+                closePeer(socket)
             }
-            try { sockets.remove(socket)?.transport?.close() } catch (_: java.io.IOException) {}
-            try { socket.close() } catch (_: java.io.IOException) {}
         }
     }
 
-    /** Every caller returns only after network cleanup, not merely after the closed gate is set. */
-    @Synchronized fun revokeNetwork() {
-        if (!closed.compareAndSet(false, true)) return
-        registry.revoke()
-        endpointResponders.values.forEach { it.close() }
-        listeners.forEach { try { it.close() } catch (_: java.io.IOException) {} }
-        sockets.values.forEach { try { it.transport.close() } catch (_: java.io.IOException) {} }
-        workers.shutdownNow(); timer.shutdownNow()
+    @Synchronized internal fun initiateNetworkRevocation() {
+        if (closed.compareAndSet(false, true)) {
+            registry.revoke()
+            endpointResponders.values.forEach { it.close() }
+            listeners.forEach { try { it.close() } catch (_: java.io.IOException) {} }
+            sockets.values.forEach { try { it.transport.close() } catch (_: java.io.IOException) {} }
+            sockets.clear()
+            synchronized(acceptLock) {
+                pendingAdmission.forEach {
+                    try { it.close() } catch (e: java.io.IOException) {
+                        acceptCloseFailure.compareAndSet(null, e)
+                    }
+                }
+            }
+            cleanupComplete = true
+        }
+        check(cleanupComplete) { "Diagnostic network cleanup incomplete" }
+    }
+
+    /** A successful return includes accept exit; timeout is reported and interrupts are preserved. */
+    internal fun awaitNetworkRevocation() {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(shutdownTimeoutMs)
+        var interrupted = false
+        try {
+            synchronized(acceptLock) {
+                while (activeAccepts > 0) {
+                    val remaining = deadline - System.nanoTime()
+                    if (remaining <= 0) throw IllegalStateException("Diagnostic accept shutdown timed out")
+                    try {
+                        TimeUnit.NANOSECONDS.timedWait(acceptLock, remaining)
+                    } catch (_: InterruptedException) {
+                        interrupted = true
+                    }
+                }
+            }
+            acceptCloseFailure.get()?.let {
+                throw IllegalStateException("Diagnostic accepted socket cleanup failed", it)
+            }
+        } finally {
+            try {
+                synchronized(this) {
+                    if (!executorsStopped) {
+                        // Stop after waiting: the caller may itself be a timer or worker thread.
+                        workers.shutdownNow(); timer.shutdownNow()
+                        executorsStopped = true
+                    }
+                }
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt()
+            }
+        }
+    }
+
+    fun revokeNetwork() {
+        initiateNetworkRevocation()
+        awaitNetworkRevocation()
     }
 
     override fun close() {
@@ -207,11 +304,13 @@ object DiagnosticAccess {
     internal val arms = DiagnosticArmRegistry(RemoteDiagnostics.recorder)
     private val worker = Executors.newSingleThreadExecutor()
     internal fun dispatch(action: () -> Unit) { worker.execute(action) }
-    private val disableObservers = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+    private class DisableObserver(val generation: Long, val callback: () -> Unit)
+    private val disableObservers = java.util.concurrent.CopyOnWriteArrayList<DisableObserver>()
     fun onDisabled(generation: Long, observer: () -> Unit): AutoCloseable {
-        disableObservers.add(observer)
+        val registration = DisableObserver(generation, observer)
+        disableObservers.add(registration)
         if (!enabled || generation != epoch) observer()
-        return AutoCloseable { disableObservers.remove(observer) }
+        return AutoCloseable { disableObservers.remove(registration) }
     }
     @Volatile private var listener: DiagnosticListener? = null
     @Volatile var enabled = false
@@ -239,6 +338,8 @@ object DiagnosticAccess {
         identity: () -> DiagnosticIdentity) {
         val granted = LocalNetworkPermission.granted(context)
         val next = allow && granted
+        var revokedListener: DiagnosticListener? = null
+        var observers = emptyList<DisableObserver>()
         val generation = synchronized(this) {
             if (expectedGeneration != null && expectedGeneration != epoch) return
             if (next == enabled) {
@@ -250,28 +351,56 @@ object DiagnosticAccess {
             if (!next) {
                 // Gates close synchronously. Socket/key cleanup is independent of the UI/media lanes.
                 arms.revoke()
-                listener?.revokeNetwork()
-                state = "Disabled"
+                revokedListener = listener
+                revokedListener?.initiateNetworkRevocation()
+                observers = disableObservers.toList()
+                state = "Disabling diagnostic listeners…"
             } else state = "Starting diagnostic listeners…"
             epoch
         }
-        if (!next) disableObservers.forEach { it() }
+        try {
+            revokedListener?.awaitNetworkRevocation()
+            if (!next) synchronized(this) {
+                if (generation == epoch && !enabled) state = "Disabled"
+            }
+        } catch (e: IllegalStateException) {
+            android.util.Log.e("RemoteDiagnostics", "Diagnostic listener cleanup incomplete", e)
+            synchronized(this) {
+                if (generation == epoch && !enabled) state = "Unavailable: diagnostic network cleanup incomplete"
+            }
+        }
+        if (!next) observers.filter { it in disableObservers }.forEach { it.callback() }
         val application = context.applicationContext
         worker.execute {
-            listener?.close(); listener = null
+            if (generation != epoch) return@execute
+            try {
+                listener?.close(); listener = null
+            } catch (e: IllegalStateException) {
+                android.util.Log.e("RemoteDiagnostics", "Diagnostic listener cleanup incomplete", e)
+                val failed = synchronized(this) {
+                    if (generation == epoch) {
+                        enabled = false; state = "Unavailable: diagnostic network cleanup incomplete"
+                        true
+                    } else false
+                }
+                if (failed) disableObservers.filter { it.generation == generation }.forEach { it.callback() }
+                return@execute
+            }
             if (enabled && next && generation == epoch) {
                 try {
                     val created = DiagnosticListener(application, RemoteDiagnostics.recorder, identity(), accessRevoked = {
                         setEnabled(application, false, generation) { DiagnosticIdentity.android(application) }
                     })
-                    synchronized(this) {
+                    val published = synchronized(this) {
                         if (enabled && generation == epoch) {
                             RemoteDiagnostics.recorder.grantConsent()
                             listener = created; state = "Enabled"
                             android.util.Log.i("RemoteDiagnostics",
                                 "event=DIAGNOSTIC_LISTENER_STARTED endpoint=${created.endpoint} version=2 access=lan role=local")
-                        } else created.close()
+                            true
+                        } else false
                     }
+                    if (!published) created.close()
                 } catch (e: Exception) {
                     android.util.Log.e("RemoteDiagnostics", "Could not enable diagnostic listener", e)
                     val failed = synchronized(this) {
@@ -280,7 +409,7 @@ object DiagnosticAccess {
                             true
                         } else false
                     }
-                    if (failed) disableObservers.forEach { it() }
+                    if (failed) disableObservers.filter { it.generation == generation }.forEach { it.callback() }
                 }
             }
         }

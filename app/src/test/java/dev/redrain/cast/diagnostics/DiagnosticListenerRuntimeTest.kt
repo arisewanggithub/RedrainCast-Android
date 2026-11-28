@@ -13,12 +13,15 @@ import org.robolectric.annotation.ConscryptMode
 import org.robolectric.util.ReflectionHelpers
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
@@ -137,10 +140,12 @@ class DiagnosticListenerRuntimeTest {
         val owner = java.util.concurrent.atomic.AtomicReference<DiagnosticListener>()
         val identity = DiagnosticIdentity(first, isValid = valid::get, endpoints = listOf(
             DiagnosticIdentity.Endpoint(first, false), DiagnosticIdentity.Endpoint(second, true)))
+        val before = diagnosticAcceptThreads()
         DiagnosticListener(DiagnosticRecorder(), identity, collectorClosed = { disconnected.countDown() }, accessRevoked = {
             owner.get()?.revokeNetwork()
             revoked.countDown()
         }).use { server ->
+            val diagnostics = ShutdownDiagnostics(server, before)
             owner.set(server)
             val port = checkNotNull(server.discoveryFor(first)).port
             assertEquals(port, checkNotNull(server.discoveryFor(second)).port)
@@ -154,8 +159,8 @@ class DiagnosticListenerRuntimeTest {
                 assertNull(server.discoveryFor(first))
                 assertNull(server.discoveryFor(second))
                 assertTrue(revoked.await(3, TimeUnit.SECONDS))
-                firstProbe.assertConnectionRefused(first, port)
-                secondProbe.assertConnectionRefused(second, port)
+                firstProbe.assertConnectionRefused(first, port, diagnostics)
+                secondProbe.assertConnectionRefused(second, port, diagnostics)
             } }
         }
     }
@@ -227,6 +232,136 @@ class DiagnosticListenerRuntimeTest {
                 release.countDown()
                 disable()
             }
+        }
+    }
+
+    @Test fun staleDisableDoesNotCloseNewListenerOrNotifyNewObserver() {
+        enable()
+        val old = ReflectionHelpers.getField<DiagnosticListener>(DiagnosticAccess, "listener")
+        old.close()
+        val entered = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        val releaseAccept = CountDownLatch(1)
+        val accepting = object : ServerSocket() {
+            override fun accept(): Socket {
+                entered.countDown()
+                check(releaseAccept.await(5, TimeUnit.SECONDS))
+                throw SocketException("Synthetic accept exit")
+            }
+            override fun close() { super.close(); closed.countDown() }
+        }
+        val deferred = DiagnosticListener(DiagnosticRecorder(), DiagnosticIdentity(InetAddress.getLoopbackAddress()),
+            listenerFactory = { accepting }, shutdownTimeoutMs = 3000)
+        ReflectionHelpers.setField(DiagnosticAccess, "listener", deferred)
+        val oldObserverEntered = CountDownLatch(1)
+        val releaseObserver = CountDownLatch(1)
+        val oldObserver = DiagnosticAccess.onDisabled(DiagnosticAccess.consentGeneration) {
+            oldObserverEntered.countDown()
+            check(releaseObserver.await(5, TimeUnit.SECONDS))
+        }
+        val newNotifications = AtomicInteger()
+        val newObserver = AtomicReference<AutoCloseable>()
+        val caller = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            val disabled = caller.submit { DiagnosticAccess.setEnabled(context, false) }
+            assertTrue(closed.await(3, TimeUnit.SECONDS))
+            DiagnosticAccess.setEnabled(context, true) { DiagnosticIdentity(InetAddress.getLoopbackAddress()) }
+            newObserver.set(DiagnosticAccess.onDisabled(DiagnosticAccess.consentGeneration) {
+                newNotifications.incrementAndGet()
+            })
+            releaseAccept.countDown()
+            assertTrue(oldObserverEntered.await(3, TimeUnit.SECONDS))
+            drainControlWorker()
+            assertTrue(DiagnosticAccess.enabled)
+            assertNotNull(DiagnosticAccess.discovery)
+            releaseObserver.countDown()
+            disabled.get(3, TimeUnit.SECONDS)
+            drainControlWorker()
+            assertTrue(DiagnosticAccess.enabled)
+            assertNotNull(DiagnosticAccess.discovery)
+            assertEquals(0, newNotifications.get())
+        } finally {
+            releaseAccept.countDown()
+            releaseObserver.countDown()
+            oldObserver.close()
+            newObserver.get()?.close()
+            caller.shutdownNow()
+            disable()
+        }
+    }
+
+    @Test fun staleUnpublishedCleanupFailureDoesNotNotifyNewGeneration() {
+        val binding = CountDownLatch(1)
+        val releaseBinding = CountDownLatch(1)
+        val cleanup = CountDownLatch(1)
+        val releaseCleanup = CountDownLatch(1)
+        val notifications = AtomicInteger()
+        val observer = AtomicReference<AutoCloseable>()
+        try {
+            DiagnosticAccess.setEnabled(context, true) {
+                binding.countDown()
+                check(releaseBinding.await(5, TimeUnit.SECONDS))
+                DiagnosticIdentity(InetAddress.getLoopbackAddress(), cleanup = {
+                    cleanup.countDown()
+                    check(releaseCleanup.await(5, TimeUnit.SECONDS))
+                    throw IllegalStateException("Synthetic cleanup failure")
+                })
+            }
+            assertTrue(binding.await(3, TimeUnit.SECONDS))
+            DiagnosticAccess.setEnabled(context, false)
+            releaseBinding.countDown()
+            assertTrue(cleanup.await(3, TimeUnit.SECONDS))
+            DiagnosticAccess.setEnabled(context, true) { DiagnosticIdentity(InetAddress.getLoopbackAddress()) }
+            observer.set(DiagnosticAccess.onDisabled(DiagnosticAccess.consentGeneration) {
+                notifications.incrementAndGet()
+            })
+            releaseCleanup.countDown()
+            drainControlWorker()
+            assertTrue(DiagnosticAccess.enabled)
+            assertNotNull(DiagnosticAccess.discovery)
+            assertEquals(0, notifications.get())
+        } finally {
+            releaseBinding.countDown()
+            releaseCleanup.countDown()
+            observer.get()?.close()
+            disable()
+        }
+    }
+
+    @Test fun startupFailureDoesNotNotifyObserverForNewGeneration() {
+        val binding = CountDownLatch(1)
+        val releaseBinding = CountDownLatch(1)
+        val reenabled = CountDownLatch(1)
+        val notifications = AtomicInteger()
+        var oldObserver: AutoCloseable? = null
+        var newObserver: AutoCloseable? = null
+        try {
+            DiagnosticAccess.setEnabled(context, true) {
+                binding.countDown()
+                check(releaseBinding.await(5, TimeUnit.SECONDS))
+                throw java.io.IOException("Synthetic startup failure")
+            }
+            assertTrue(binding.await(3, TimeUnit.SECONDS))
+            val generation = DiagnosticAccess.consentGeneration
+            oldObserver = DiagnosticAccess.onDisabled(generation) {
+                DiagnosticAccess.setEnabled(context, true) { DiagnosticIdentity(InetAddress.getLoopbackAddress()) }
+                reenabled.countDown()
+            }
+            newObserver = DiagnosticAccess.onDisabled(generation + 1) { notifications.incrementAndGet() }
+            assertEquals(1, notifications.get())
+            notifications.set(0)
+            releaseBinding.countDown()
+            assertTrue(reenabled.await(3, TimeUnit.SECONDS))
+            drainControlWorker()
+            assertTrue(DiagnosticAccess.enabled)
+            assertNotNull(DiagnosticAccess.discovery)
+            assertEquals(0, notifications.get())
+        } finally {
+            releaseBinding.countDown()
+            oldObserver?.close()
+            newObserver?.close()
+            disable()
         }
     }
 }
