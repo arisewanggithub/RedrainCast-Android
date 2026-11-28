@@ -6,10 +6,16 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.mockito.Mockito
 import java.net.InetAddress
+import java.net.ServerSocket
 import java.net.Socket
 import java.net.InetSocketAddress
 import java.io.File
+import java.io.IOException
+import java.io.UncheckedIOException
+import java.nio.file.DirectoryIteratorException
+import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -20,10 +26,118 @@ internal fun Socket.reserveDistinctSource(address: InetAddress, destinationPort:
     assertNotEquals("Shutdown probe must have a distinct source port", destinationPort, localPort)
 }
 
-internal fun Socket.assertConnectionRefused(address: InetAddress, destinationPort: Int) {
+internal fun diagnosticAcceptThreads(): Set<Thread> =
+    Thread.getAllStackTraces().keys.filter { it.name == "remote-diagnostics-accept" }.toSet()
+
+internal class ShutdownDiagnostics(server: DiagnosticListener, previousThreads: Set<Thread>) {
+    private val listeners = (DiagnosticListener::class.java.getDeclaredField("listeners")
+        .apply { isAccessible = true }.get(server) as List<*>).filterIsInstance<ServerSocket>()
+        .map { it to it.localSocketAddress.toString() }
+    // These are candidates created during construction; concurrent listeners can also appear.
+    private val acceptThreads = diagnosticAcceptThreads() - previousThreads
+
+    fun snapshot(destinationPort: Int, sourcePort: Int): String {
+        val listenerStates = listeners.map { (listener, bound) ->
+            "$bound:closed=${listener.isClosed},bound=${listener.isBound}"
+        }
+        val threadStates = acceptThreads.map { thread ->
+            val frames = try {
+                thread.stackTrace.filter {
+                    it.className.startsWith("sun.nio.ch.") ||
+                        it.className == DiagnosticListener::class.java.name
+                }.take(8).map { "${it.className.substringAfterLast('.')}.${it.methodName}" }.toString()
+            } catch (_: SecurityException) { "unavailable(SecurityException)" }
+            "id=${thread.threadId()},alive=${thread.isAlive},state=${thread.state},frames=$frames"
+        }
+        return "listeners=$listenerStates acceptCandidates=$threadStates " +
+            "linuxSockets=${linuxSocketSnapshot(destinationPort, sourcePort)}"
+    }
+}
+
+private fun linuxSocketEntry(line: String, table: String, destinationPort: Int,
+    sourcePort: Int): Pair<String, String>? {
+    val columns = line.trim().split(Regex("\\s+"))
+    if (columns.size < 10) return null
+    val local = columns[1].substringAfterLast(':').toIntOrNull(16)
+    val remote = columns[2].substringAfterLast(':').toIntOrNull(16)
+    val role = when {
+        local == destinationPort -> "destination"
+        local == sourcePort && remote == destinationPort -> "probe"
+        else -> return null
+    }
+    val inode = columns[9]
+    return "$table:$role:state=${columns[3]}:inode=$inode" to inode
+}
+
+private fun linuxSocketSnapshot(destinationPort: Int, sourcePort: Int): String {
+    val entries = mutableListOf<String>()
+    val inodes = mutableSetOf<String>()
+    for (table in listOf("tcp", "tcp6")) {
+        try {
+            File("/proc/net/$table").bufferedReader().useLines { lines ->
+                lines.drop(1).take(16384).forEach { line ->
+                    if (entries.size >= 16) return@forEach
+                    val (summary, inode) = linuxSocketEntry(line, table, destinationPort, sourcePort)
+                        ?: return@forEach
+                    inodes.add(inode)
+                    entries.add(summary)
+                }
+            }
+        } catch (e: IOException) {
+            entries.add("$table:unavailable(${e.javaClass.simpleName})")
+        } catch (e: UncheckedIOException) {
+            entries.add("$table:unavailable(${e.javaClass.simpleName})")
+        } catch (e: SecurityException) {
+            entries.add("$table:unavailable(${e.javaClass.simpleName})")
+        }
+    }
+    val selfFds = mutableListOf<String>()
+    var checked = 0
+    var fdUnavailable: String? = null
+    if (inodes.isNotEmpty()) {
+        try {
+            Files.newDirectoryStream(File("/proc/self/fd").toPath()).use { descriptors ->
+                for (descriptor in descriptors) {
+                    if (checked++ >= 8192 || selfFds.size >= 16) break
+                    val target = try {
+                        Files.readSymbolicLink(descriptor).toString()
+                    } catch (e: IOException) {
+                        fdUnavailable = e.javaClass.simpleName
+                        continue
+                    } catch (e: SecurityException) {
+                        fdUnavailable = e.javaClass.simpleName
+                        continue
+                    }
+                    val inode = target.removePrefix("socket:[").removeSuffix("]")
+                    if (target.startsWith("socket:[") && inode in inodes)
+                        selfFds.add("fd=${descriptor.fileName}:inode=$inode")
+                }
+            }
+        } catch (e: IOException) {
+            fdUnavailable = e.javaClass.simpleName
+        } catch (e: DirectoryIteratorException) {
+            fdUnavailable = e.javaClass.simpleName
+        } catch (e: SecurityException) {
+            fdUnavailable = e.javaClass.simpleName
+        }
+    }
+    val matches = if (selfFds.isEmpty()) "missing-or-unknown" else selfFds.toString()
+    val unavailable = fdUnavailable ?: if (inodes.isEmpty()) "not-scanned(no-matching-inodes)" else "none"
+    return "entries=$entries selfFdMatches=$matches selfFdUnavailable=$unavailable " +
+        "scannedFds=$checked limits=rows:16384,fds:8192,entries:16"
+}
+
+internal fun Socket.assertConnectionRefused(address: InetAddress, destinationPort: Int,
+    diagnostics: ShutdownDiagnostics? = null) {
     assertThrows(java.net.ConnectException::class.java) {
+        val sourcePort = localPort
         connect(InetSocketAddress(address, destinationPort), 1000)
-        fail("Unexpected TCP connection: local=$localSocketAddress remote=$remoteSocketAddress")
+        val snapshot = if (diagnostics == null) "" else try {
+            diagnostics.snapshot(destinationPort, sourcePort)
+        } catch (e: SecurityException) {
+            "diagnosticsUnavailable=${e.javaClass.simpleName}"
+        }
+        fail("Unexpected TCP connection: local=$localSocketAddress remote=$remoteSocketAddress $snapshot")
     }
 }
 
@@ -47,6 +161,40 @@ class DiagnosticListenerTest {
         .put("senderFlags", JSONArray(listOf("session"))).put("receiverFlags", JSONArray(listOf("session")))
         .put("durationMs", 10000).put("samplePeriodMs", 1000))
         .getJSONObject("result").getString("pairId")
+
+    @Test fun unexpectedConnectionIncludesShutdownDiagnostics() {
+        val before = diagnosticAcceptThreads()
+        listener(DiagnosticRecorder()).use { server ->
+            val diagnostics = ShutdownDiagnostics(server, before)
+            val port = checkNotNull(server.discovery).port
+            Socket().use { probe ->
+                val address = InetAddress.getLoopbackAddress()
+                probe.reserveDistinctSource(address, port)
+                val failure = assertThrows(AssertionError::class.java) {
+                    probe.assertConnectionRefused(address, port, diagnostics)
+                }
+                val detail = failure.cause?.message.orEmpty()
+                assertTrue(detail, detail.contains("listeners="))
+                assertTrue(detail, detail.contains("closed=false"))
+                assertTrue(detail, detail.contains("acceptCandidates="))
+                assertTrue(detail, detail.contains("alive=true"))
+                assertTrue(detail, detail.contains("linuxSockets="))
+                assertTrue(detail, detail.contains("selfFdMatches="))
+            }
+        }
+    }
+
+    @Test fun linuxSocketDiagnosticFiltersAndRedactsProcRows() {
+        val listen = "0: 0100007F:A0BD 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 42"
+        val peer = "1: 0100007F:C0AD 0100007F:A0BD 01 00000000:00000000 00:00000000 00000000 1000 0 43"
+        val unrelated = "2: 0100007F:FFFF 0100007F:EEEE 01 00000000:00000000 00:00000000 00000000 1000 0 44"
+        assertEquals("tcp:destination:state=0A:inode=42" to "42",
+            linuxSocketEntry(listen, "tcp", 41149, 49325))
+        assertEquals("tcp:probe:state=01:inode=43" to "43",
+            linuxSocketEntry(peer, "tcp", 41149, 49325))
+        assertNull(linuxSocketEntry(unrelated, "tcp", 41149, 49325))
+        assertNull(linuxSocketEntry("malformed", "tcp", 41149, 49325))
+    }
 
     @Test fun duplicateAndRateLimitErrorsAreBudgetedOnWireAndReleaseCollector() {
         val closed = CountDownLatch(1)
@@ -283,6 +431,76 @@ class DiagnosticListenerTest {
         concurrentShutdownWaitsForNetworkCleanup(close = true)
     }
 
+    @Test fun revocationWaitsForSocketAdmissionAndClosesIt() {
+        val registering = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val calling = CountDownLatch(1)
+        val socket = object : Socket() {
+            override fun hashCode(): Int {
+                registering.countDown()
+                check(release.await(5, TimeUnit.SECONDS)) { "Admission was not released" }
+                return System.identityHashCode(this)
+            }
+        }
+        val server = listener(DiagnosticRecorder())
+        val callers = Executors.newFixedThreadPool(2)
+        try {
+            val admission = callers.submit { server.admit(socket) }
+            assertTrue(registering.await(3, TimeUnit.SECONDS))
+            val revocation = callers.submit {
+                calling.countDown()
+                server.revokeNetwork()
+            }
+            assertTrue(calling.await(3, TimeUnit.SECONDS))
+            assertThrows(java.util.concurrent.TimeoutException::class.java) {
+                revocation.get(200, TimeUnit.MILLISECONDS)
+            }
+            release.countDown()
+            admission.get(3, TimeUnit.SECONDS)
+            revocation.get(3, TimeUnit.SECONDS)
+            assertTrue(socket.isClosed)
+            Socket().use {
+                server.admit(it)
+                assertTrue(it.isClosed)
+            }
+        } finally {
+            release.countDown()
+            callers.shutdownNow()
+            server.close()
+        }
+    }
+
+    @Test fun revocationClosesSocketWhenQueuedWorkerIsDiscarded() {
+        val running = CountDownLatch(3)
+        val release = CountDownLatch(1)
+        val server = listener(DiagnosticRecorder())
+        val field = DiagnosticListener::class.java.getDeclaredField("workers").apply { isAccessible = true }
+        val workers = field.get(server) as ExecutorService
+        try {
+            repeat(3) {
+                workers.execute {
+                    running.countDown()
+                    try { release.await(5, TimeUnit.SECONDS) } catch (_: InterruptedException) {}
+                }
+            }
+            assertTrue(running.await(3, TimeUnit.SECONDS))
+            ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { accepting ->
+                Socket(InetAddress.getLoopbackAddress(), accepting.localPort).use { client ->
+                    client.soTimeout = 3000
+                    accepting.accept().use { accepted ->
+                        server.admit(accepted)
+                        server.revokeNetwork()
+                        assertTrue(accepted.isClosed)
+                        assertEquals(-1, client.inputStream.read())
+                    }
+                }
+            }
+        } finally {
+            release.countDown()
+            server.close()
+        }
+    }
+
     private fun concurrentShutdownWaitsForNetworkCleanup(close: Boolean) {
         val revoking = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -296,8 +514,10 @@ class DiagnosticListenerTest {
         val second = InetAddress.getByName("127.0.0.2")
         val identity = DiagnosticIdentity(first, endpoints = listOf(
             DiagnosticIdentity.Endpoint(first, false), DiagnosticIdentity.Endpoint(second, true)))
+        val before = diagnosticAcceptThreads()
         val server = DiagnosticListener(DiagnosticRecorder(), identity,
             discoveryPort = 0, armRegistry = registry)
+        val diagnostics = ShutdownDiagnostics(server, before)
         val callers = Executors.newFixedThreadPool(2)
         try {
             val port = checkNotNull(server.discovery).port
@@ -322,8 +542,8 @@ class DiagnosticListenerTest {
                     concurrent.get(3, TimeUnit.SECONDS)
                     owner.get(3, TimeUnit.SECONDS)
                     assertEquals(-1, collector.inputStream.read())
-                    firstProbe.assertConnectionRefused(first, port)
-                    secondProbe.assertConnectionRefused(second, port)
+                    firstProbe.assertConnectionRefused(first, port, diagnostics)
+                    secondProbe.assertConnectionRefused(second, port, diagnostics)
                     assertNull(server.endpointDiscoveryPort)
                     Mockito.verify(registry, Mockito.times(1)).revoke()
                     server.revokeNetwork()

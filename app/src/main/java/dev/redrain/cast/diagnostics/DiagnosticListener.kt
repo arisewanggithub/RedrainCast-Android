@@ -105,23 +105,36 @@ internal class DiagnosticListener(
                 if (failed) accessRevoked()
                 return
             }
-            if (closed.get()) {
-                try { transport.close() } catch (_: java.io.IOException) {}
-                continue
-            }
-            if (pending.incrementAndGet() > 2) {
-                pending.decrementAndGet()
-                try { transport.close() } catch (_: java.io.IOException) {}
-                continue
-            }
-            val socket = transport
-            sockets[socket] = Peer(transport)
-            try { workers.execute { serve(socket) } }
-            catch (_: java.util.concurrent.RejectedExecutionException) {
-                pending.decrementAndGet(); sockets.remove(socket); transport.close()
-            }
+            admit(transport)
         }
     }
+
+    internal fun admit(transport: Socket) {
+        val admitted = synchronized(this) {
+            if (closed.get()) false
+            else if (pending.incrementAndGet() > 2) {
+                pending.decrementAndGet()
+                false
+            } else {
+                sockets[transport] = Peer(transport)
+                true
+            }
+        }
+        if (!admitted) {
+            try { transport.close() } catch (_: java.io.IOException) {}
+            return
+        }
+        try { workers.execute { serve(transport) } }
+        catch (_: java.util.concurrent.RejectedExecutionException) {
+            pending.decrementAndGet()
+            closePeer(transport)
+        }
+    }
+    private fun closePeer(socket: Socket) {
+        try { socket.close() } catch (_: java.io.IOException) {}
+        finally { synchronized(this) { sockets.remove(socket) } }
+    }
+
     private fun deadline(socket: Socket, ms: Long, reason: String? = null,
                          protocol: DiagnosticProtocol? = null): ScheduledFuture<*> {
         val ownership = protocol?.ownership()
@@ -175,14 +188,16 @@ internal class DiagnosticListener(
         } finally {
             watchdog?.cancel(false)
             if (!pendingReleased) pending.decrementAndGet()
-            if (acquired) {
-                if (!closed.get()) protocol?.disconnected(protocol?.ownership(),
-                    sockets[socket]?.reason?.get() ?: "client_disconnected")
-                connected.set(false)
-                collectorClosed()
+            try {
+                if (acquired) {
+                    if (!closed.get()) protocol?.disconnected(protocol?.ownership(),
+                        sockets[socket]?.reason?.get() ?: "client_disconnected")
+                    connected.set(false)
+                    collectorClosed()
+                }
+            } finally {
+                closePeer(socket)
             }
-            try { sockets.remove(socket)?.transport?.close() } catch (_: java.io.IOException) {}
-            try { socket.close() } catch (_: java.io.IOException) {}
         }
     }
 
@@ -193,6 +208,7 @@ internal class DiagnosticListener(
         endpointResponders.values.forEach { it.close() }
         listeners.forEach { try { it.close() } catch (_: java.io.IOException) {} }
         sockets.values.forEach { try { it.transport.close() } catch (_: java.io.IOException) {} }
+        sockets.clear()
         workers.shutdownNow(); timer.shutdownNow()
     }
 

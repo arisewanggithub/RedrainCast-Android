@@ -137,10 +137,12 @@ class DiagnosticListenerRuntimeTest {
         val owner = java.util.concurrent.atomic.AtomicReference<DiagnosticListener>()
         val identity = DiagnosticIdentity(first, isValid = valid::get, endpoints = listOf(
             DiagnosticIdentity.Endpoint(first, false), DiagnosticIdentity.Endpoint(second, true)))
+        val before = diagnosticAcceptThreads()
         DiagnosticListener(DiagnosticRecorder(), identity, collectorClosed = { disconnected.countDown() }, accessRevoked = {
             owner.get()?.revokeNetwork()
             revoked.countDown()
         }).use { server ->
+            val diagnostics = ShutdownDiagnostics(server, before)
             owner.set(server)
             val port = checkNotNull(server.discoveryFor(first)).port
             assertEquals(port, checkNotNull(server.discoveryFor(second)).port)
@@ -154,8 +156,8 @@ class DiagnosticListenerRuntimeTest {
                 assertNull(server.discoveryFor(first))
                 assertNull(server.discoveryFor(second))
                 assertTrue(revoked.await(3, TimeUnit.SECONDS))
-                firstProbe.assertConnectionRefused(first, port)
-                secondProbe.assertConnectionRefused(second, port)
+                firstProbe.assertConnectionRefused(first, port, diagnostics)
+                secondProbe.assertConnectionRefused(second, port, diagnostics)
             } }
         }
     }
