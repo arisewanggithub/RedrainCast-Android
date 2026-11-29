@@ -15,8 +15,16 @@ class HdrVideoTest {
         val result = dev.screencopy.sender.Settings().request()
         result.getJSONObject("video").put("codec", "h265")
         color?.let { result.put("videoColor", it) }
-        return result
+        ReceiverOptionProtocol.apply(result,
+            ReceiverOptions(videoQueueLimitMs = 250, audioQueueLimitMs = 250),
+            videoEnabled = true, audioEnabled = true)
+        return VideoClockProtocol.apply(result, negotiated = true, video = true, audio = true)
     }
+
+    private fun parseRequest(json: JSONObject, hdrNegotiated: Boolean = false,
+        receiveCapabilities: ReceiveCapabilities = ReceiveCapabilities()): Request =
+        Request.parse(json, negotiated = ReceiverOptionProtocol.IMPLEMENTED, hdrNegotiated = hdrNegotiated,
+            receiveCapabilities = receiveCapabilities, videoClockNegotiated = true)
 
     private fun sizedEnvelope(json: JSONObject, size: Int): String {
         val compact = json.toString()
@@ -37,12 +45,12 @@ class HdrVideoTest {
         val json = rawMessage(Type.SESSION_REQUEST, request(null), "videoColor", envelope)
         assertEquals(164, json.obj("videoColor").toString().toByteArray(Charsets.UTF_8).size)
         assertEquals("PROTOCOL", assertThrows(ProtocolException::class.java) {
-            Request.parse(json, hdrNegotiated = true, receiveCapabilities = caps)
+            parseRequest(json, hdrNegotiated = true, receiveCapabilities = caps)
         }.code)
     }
 
     @Test fun videoColorOriginalUtf8EnvelopeBoundsSurviveRequestAndConfigParsing() {
-        val selected = Request.parse(request(), hdrNegotiated = true, receiveCapabilities = caps)
+        val selected = parseRequest(request(), hdrNegotiated = true, receiveCapabilities = caps)
         val config = JSONObject().put("codec", "h265").put("width", 3840).put("height", 2160)
             .put("csd", JSONArray().put(Base64.getEncoder().encodeToString(configuration())))
         for (unicode in listOf(false, true)) {
@@ -59,7 +67,7 @@ class HdrVideoTest {
                 assertTrue(requestJson.obj("videoColor").toString().toByteArray(Charsets.UTF_8).size < 2048)
                 if (size == 2048) {
                     assertEquals(selected.videoColor, HdrVideoColor.parse(requestJson.obj("videoColor")))
-                    assertEquals(selected.videoColor, Request.parse(requestJson,
+                    assertEquals(selected.videoColor, parseRequest(requestJson,
                         hdrNegotiated = true, receiveCapabilities = caps).videoColor)
                     assertEquals(selected.videoColor, Configuration.video(configJson, selected).videoColor)
                 } else {
@@ -67,7 +75,7 @@ class HdrVideoTest {
                         HdrVideoColor.parse(requestJson.obj("videoColor"))
                     }.code)
                     assertEquals("PROTOCOL", assertThrows(ProtocolException::class.java) {
-                        Request.parse(requestJson, hdrNegotiated = true, receiveCapabilities = caps)
+                        parseRequest(requestJson, hdrNegotiated = true, receiveCapabilities = caps)
                     }.code)
                     assertEquals("PROTOCOL", assertThrows(ProtocolException::class.java) {
                         Configuration.video(configJson, selected)
@@ -111,11 +119,11 @@ class HdrVideoTest {
                     value.descriptor()
                 }.code)
                 assertEquals("PROTOCOL", assertThrows(ProtocolException::class.java) {
-                    Request.parse(request(color), hdrNegotiated = true, receiveCapabilities = caps)
+                    parseRequest(request(color), hdrNegotiated = true, receiveCapabilities = caps)
                 }.code)
             } else {
                 assertEquals(value, HdrStaticMetadata.parse(value.json()))
-                assertEquals(value, Request.parse(request(color),
+                assertEquals(value, parseRequest(request(color),
                     hdrNegotiated = true, receiveCapabilities = caps).videoColor?.staticMetadata)
                 val descriptor = value.descriptor()
                 assertEquals(content, descriptor.getShort(21).toInt() and 65535)
@@ -138,7 +146,7 @@ class HdrVideoTest {
             color.json().keys().asSequence().toSet())
         assertEquals(capabilities, ReceiveCapabilities.parse(capabilities.json()))
         assertEquals(color, HdrVideoColor.parse(color.json()))
-        val selected = Request.parse(request(fixture.obj("videoColor")),
+        val selected = parseRequest(request(fixture.obj("videoColor")),
             hdrNegotiated = true, receiveCapabilities = capabilities)
         assertEquals(color, selected.videoColor)
         val config = JSONObject().put("codec", "h265").put("width", 3840).put("height", 2160)
@@ -160,7 +168,7 @@ class HdrVideoTest {
             val invalid = metadata().json().put("masteringPrimaries", primaries(1))
             assertThrows(ProtocolException::class.java) { HdrStaticMetadata.parse(invalid) }
             assertThrows(ProtocolException::class.java) {
-                Request.parse(request(HdrVideoColor().json().put("staticMetadata", invalid)),
+                parseRequest(request(HdrVideoColor().json().put("staticMetadata", invalid)),
                     hdrNegotiated = true, receiveCapabilities = caps)
             }
         }
@@ -168,15 +176,15 @@ class HdrVideoTest {
 
     @Test fun exactHdrTupleRequiresExplicitNegotiationAndUsableOutput() {
         val json = request()
-        assertEquals(HdrVideoColor(metadata()), Request.parse(json, hdrNegotiated = true, receiveCapabilities = caps).videoColor)
-        assertThrows(ProtocolException::class.java) { Request.parse(json, receiveCapabilities = caps) }
+        assertEquals(HdrVideoColor(metadata()), parseRequest(json, hdrNegotiated = true, receiveCapabilities = caps).videoColor)
+        assertThrows(ProtocolException::class.java) { parseRequest(json, receiveCapabilities = caps) }
         listOf(ReceiveCapabilities(true, false), ReceiveCapabilities(true, null), ReceiveCapabilities(false, true)).forEach {
-            assertThrows(ProtocolException::class.java) { Request.parse(json, hdrNegotiated = true, receiveCapabilities = it) }
+            assertThrows(ProtocolException::class.java) { parseRequest(json, hdrNegotiated = true, receiveCapabilities = it) }
         }
-        assertNotNull(Request.parse(json, hdrNegotiated = true, receiveCapabilities = ReceiveCapabilities(true, null, true)).videoColor)
-        assertNull(Request.parse(request(null)).videoColor)
+        assertNotNull(parseRequest(json, hdrNegotiated = true, receiveCapabilities = ReceiveCapabilities(true, null, true)).videoColor)
+        assertNull(parseRequest(request(null)).videoColor)
         json.getJSONObject("video").put("codec", "h264")
-        assertThrows(ProtocolException::class.java) { Request.parse(json, hdrNegotiated = true, receiveCapabilities = caps) }
+        assertThrows(ProtocolException::class.java) { parseRequest(json, hdrNegotiated = true, receiveCapabilities = caps) }
     }
 
     @Test fun strictTupleAndMetadataTypesBoundsAndUnknownAdditions() {
@@ -216,7 +224,7 @@ class HdrVideoTest {
         assertEquals(65535, boundary.descriptor().getShort(19).toInt() and 65535)
         assertEquals(boundary, HdrStaticMetadata.parse(boundary.json()))
         assertEquals(HdrVideoColor(boundary), HdrVideoColor.parse(HdrVideoColor(boundary).json()))
-        assertEquals(HdrVideoColor(boundary), Request.parse(request(HdrVideoColor(boundary).json()),
+        assertEquals(HdrVideoColor(boundary), parseRequest(request(HdrVideoColor(boundary).json()),
             hdrNegotiated = true, receiveCapabilities = caps).videoColor)
         val overflow = metadata().copy(minMasteringTenThousandths = 65536)
         assertEquals("UNSUPPORTED_CONFIG", assertThrows(ProtocolException::class.java) {
@@ -229,7 +237,7 @@ class HdrVideoTest {
             overflow.descriptor()
         }.code)
         assertEquals("UNSUPPORTED_CONFIG", assertThrows(ProtocolException::class.java) {
-            Request.parse(request(HdrVideoColor(overflow).json()), hdrNegotiated = true, receiveCapabilities = caps)
+            parseRequest(request(HdrVideoColor(overflow).json()), hdrNegotiated = true, receiveCapabilities = caps)
         }.code)
         val maximumLimited = metadata().copy(maxMasteringNits = 1, minMasteringTenThousandths = 10000)
         assertEquals(maximumLimited, HdrStaticMetadata.parse(maximumLimited.json()))
@@ -359,7 +367,7 @@ class HdrVideoTest {
             }
             assertEquals("HDR light-level SEI differs from negotiated metadata", error.message)
         }
-        val selected = Request.parse(request(HdrVideoColor(expected).json()), hdrNegotiated = true, receiveCapabilities = caps)
+        val selected = parseRequest(request(HdrVideoColor(expected).json()), hdrNegotiated = true, receiveCapabilities = caps)
         val wireChange = expected.copy(masteringPrimaries = expected.masteringPrimaries.mapIndexed { index, value -> if (index == 4) value - 1 else value })
         val config = JSONObject().put("codec", "h265").put("width", 3840).put("height", 2400)
             .put("csd", JSONArray().put(Base64.getEncoder().encodeToString(nvidiaConfiguration())))
@@ -424,7 +432,7 @@ class HdrVideoTest {
     }
 
     @Test fun eachConfigMustRepeatExactlyTheAcceptedColorIncludingMetadata() {
-        val requested = Request.parse(request(), hdrNegotiated = true, receiveCapabilities = caps)
+        val requested = parseRequest(request(), hdrNegotiated = true, receiveCapabilities = caps)
         val config = JSONObject().put("codec", "h265").put("width", 3840).put("height", 2160)
             .put("csd", JSONArray().put(Base64.getEncoder().encodeToString(configuration())))
             .put("videoColor", HdrVideoColor(metadata()).json())
@@ -434,7 +442,7 @@ class HdrVideoTest {
         config.put("videoColor", HdrVideoColor().json())
         assertThrows(ProtocolException::class.java) { Configuration.video(config, requested) }
         config.put("videoColor", HdrVideoColor(metadata()).json())
-        assertThrows(ProtocolException::class.java) { Configuration.video(config, Request.parse(request(null))) }
+        assertThrows(ProtocolException::class.java) { Configuration.video(config, parseRequest(request(null))) }
     }
 
     companion object {

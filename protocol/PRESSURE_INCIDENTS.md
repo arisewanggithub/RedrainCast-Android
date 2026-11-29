@@ -317,11 +317,11 @@ Flags are bits 1 audio expected, 2 audio started, 4 resuming audio, 8 recovering
 audio. Output clock source uses the existing `audioClockSources` dictionary.
 Unknown values are -1 except signed `delayUs`, whose unknown marker is signed
 int64 minimum. Unknown delay is not an enormous real clock difference.
-`releasedVideoPtsUs` is the latest decoder render-enabled release known to the
-clock, not a frame-rendered callback or physical-display observation.
-For audio-led initial startup, either video timestamp may be unavailable when
-audio is ready or playing; it is not evidence that audio is waiting for video.
-Older captures can reflect the former first-video gate.
+`releasedVideoPtsUs` is retained for compatibility and is null in current
+independent-clock builds; it is not a frame-rendered callback or
+physical-display observation. These fields do not represent an audio/video
+startup gate. Older captures may contain values from the former coupled-clock
+behavior.
 
 The clock snapshots while the wait is blocked, at most once per second unless
 decision, clock mode or mapping revision changes, and emits an exit decision.

@@ -101,7 +101,6 @@ class VirtualDiscardAudioOutputTest {
         val now = AtomicLong(1_000_000_000)
         val clock = PlaybackClock(now::get) { now.addAndGet(it * 1_000_000) }.apply {
             audioExpected = true
-            anchorVideo(1_000_000)
             beginAudioRecovery()
         }
         val output = VirtualDiscardAudioOutput(48000, 2, now::get)

@@ -34,7 +34,7 @@ class AudioWriteProgressPipelineTest {
         val clock = PlaybackClock(now::get) {
             entered.release()
             check(proceed.tryAcquire(3, TimeUnit.SECONDS))
-        }.apply { anchorVideo(1_000_000); beginAudioRecovery() }
+        }.apply { beginAudioRecovery() }
         val output = object : AudioOutput {
             override val underrunCount = 0
             override fun play() {}
@@ -58,7 +58,6 @@ class AudioWriteProgressPipelineTest {
             assertNull(player.tryOffer(AccessUnit(4_000_000, ByteArray(960 * 4))))
             assertTrue(entered.tryAcquire(3, TimeUnit.SECONDS))
             TelemetryRegistry.freezeReceiver(505, 1)
-            clock.videoPresented(2_000_000, now.get())
             proceed.release()
             assertTrue(entered.tryAcquire(3, TimeUnit.SECONDS))
             proceed.release()
@@ -338,7 +337,6 @@ class AudioWriteProgressPipelineTest {
             clock.audioWritten(40_000)
             clock.beginAudioRecovery()
             clock.detachAudio()
-            clock.videoPresented(1_990_000)
             fixture.player.recoveryCutoffUs = 1_000_000
             val submitted = AtomicLong(-1)
             fixture.player.onFirstSubmitted = submitted::set
@@ -563,7 +561,7 @@ class AudioWriteProgressPipelineTest {
         val clock = PlaybackClock(now::get) {
             if (waitTick == null) now.addAndGet(it * 1_000_000) else waitTick(now, it)
         }
-            .apply { audioExpected = true; anchorVideo(1_000_000) }
+            .apply { audioExpected = true }
         val player = testAudioPlayer(format, clock,
             { code, detail -> errors.add("$code: $detail") }, { output }, threadCpuNs = threadCpuNs)
         fun start() {

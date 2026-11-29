@@ -492,12 +492,21 @@ class OrderlyStopReceiverTest {
         Wire.write(peer.outputStream, Message.json(Type.HELLO,
             JSONObject().put("role", "sender").put("name", "Fixture").put("versions", JSONArray().put(3)).apply {
                 if (v2) put("streamRecovery", true).put("streamRecoveryVersion", StreamRecoveryProtocol.VERSION)
+                put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())
+                if (withAudio) put("videoClockVersion", VideoClockProtocol.VERSION)
             }))
         assertEquals(Type.HELLO, Wire.read(peer.inputStream).type)
-        send(peer, Type.SESSION_REQUEST, dev.screencopy.sender.Settings().apply {
+        val settings = dev.screencopy.sender.Settings().apply {
             audio = withAudio
             if (withAudio) { videoCodec = "h265"; audioCodec = "opus" }
-        }.request())
+        }
+        val request = settings.request()
+        ReceiverOptionProtocol.apply(request, ReceiverOptions(
+            videoQueueLimitMs = settings.videoQueueLimitMs,
+            audioQueueLimitMs = settings.audioQueueLimitMs.takeIf { withAudio }),
+            videoEnabled = true, audioEnabled = withAudio)
+        if (withAudio) VideoClockProtocol.apply(request, true, true, true)
+        send(peer, Type.SESSION_REQUEST, request)
         return Wire.read(peer.inputStream).also { assertEquals(Type.SESSION_ACCEPT, it.type) }
     }
 

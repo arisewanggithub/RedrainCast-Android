@@ -226,14 +226,11 @@ object SharingSettings {
         }
         val videoControls = column()
         videoGroup.addView(videoControls, spacing())
-        val syncVideoToAudio = CheckBox(activity).apply {
-            tag = "syncVideoToAudio"
-            setText(R.string.rc_sync_video_to_audio)
-            isChecked = current.syncVideoToAudio
-            minimumHeight = dp(48)
-            videoControls.addView(this, spacing())
-        }
-        label(videoControls, R.string.rc_sync_video_to_audio_hint)
+        val queueLimitValues = listOf(250, 500, 750, 1000).map(Int::toString)
+        val queueLimitLabels = listOf("250 ms", "500 ms", "750 ms", "1 s")
+        val videoQueueLimit = choice(videoGroup, R.string.rc_video_queue_limit, queueLimitValues,
+            queueLimitLabels, current.videoQueueLimitMs.toString(), "videoQueueLimitMs")
+        label(videoGroup, R.string.rc_input_queue_limit_hint)
         val supportedVideo = listOf("h264", "h265", "av1").filter { encoders.names(it).isNotEmpty() }
         val savedVideoSupported = current.videoCodec in supportedVideo
         val videoCodecs = supportedVideo
@@ -304,6 +301,9 @@ object SharingSettings {
         }
         val audioControls = column()
         audioGroup.addView(audioControls, spacing())
+        val audioQueueLimit = choice(audioGroup, R.string.rc_audio_queue_limit, queueLimitValues,
+            queueLimitLabels, current.audioQueueLimitMs.toString(), "audioQueueLimitMs")
+        label(audioGroup, R.string.rc_input_queue_limit_hint)
 
         val advanced = column().apply { visibility = View.GONE }
         lateinit var toggle: Button
@@ -511,9 +511,10 @@ object SharingSettings {
             val videoOn = videoEnabled.isChecked
             val audioOn = audio.isChecked
             videoControls.visibility = if (videoOn) View.VISIBLE else View.GONE
-            syncVideoToAudio.isEnabled = videoOn && audioOn
+            videoGroup.findViewWithTag<Button>("videoQueueLimitMs").isEnabled = videoOn
             videoAdvanced.visibility = if (videoOn) View.VISIBLE else View.GONE
             audioControls.visibility = if (audioOn) View.VISIBLE else View.GONE
+            audioGroup.findViewWithTag<Button>("audioQueueLimitMs").isEnabled = audioOn
             videoEnabled.isEnabled = audioOn
             audio.isEnabled = videoOn
             videoDisabledHint.visibility = if (videoOn && !audioOn) View.VISIBLE else View.GONE
@@ -727,7 +728,8 @@ object SharingSettings {
                     next = Settings.from(current.saved(), validate = false).apply {
                         showPlaybackStatistics = playbackStatistics.isChecked
                         this.video = videoEnabled.isChecked
-                        this.syncVideoToAudio = syncVideoToAudio.isChecked
+                        this.videoQueueLimitMs = videoQueueLimit.value!!.toInt()
+                        this.audioQueueLimitMs = audioQueueLimit.value!!.toInt()
                         this.fullscreen = fullscreen.isChecked && (!legacyNoCrop || fullscreenTouched)
                         if (this.video) {
                             this.videoCodec = videoCodec.value

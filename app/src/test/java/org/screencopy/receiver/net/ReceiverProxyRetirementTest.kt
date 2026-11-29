@@ -38,6 +38,12 @@ import java.util.concurrent.atomic.AtomicReference
 
 class ReceiverProxyRetirementTest {
     private val session = 77L
+    private fun request(link: ReceiverLink) = Settings().apply { audio = false }.let { settings ->
+        settings.request().also {
+            link.selectReceiverOptions(it, settings, playbackStats = false)
+            link.selectVideoClock(it, settings)
+        }
+    }
 
     @Test(timeout = 15_000) fun audioAdmissionMarkerPassesStalledSourceSequence() {
         val source = DiagnosticRecorder()
@@ -65,7 +71,7 @@ class ReceiverProxyRetirementTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = request(link)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     val accepted = link.receive()
@@ -142,7 +148,7 @@ class ReceiverProxyRetirementTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = request(link)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     val accepted = link.receive()
@@ -191,7 +197,7 @@ class ReceiverProxyRetirementTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = request(link)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     val accepted = link.receive()
@@ -258,7 +264,7 @@ class ReceiverProxyRetirementTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = request(link)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     val accepted = link.receive()
@@ -349,7 +355,7 @@ class ReceiverProxyRetirementTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = request(link)
                     if (fatal) link.selectSessionTelemetry(request)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
@@ -421,7 +427,7 @@ class ReceiverProxyRetirementTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = request(link)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     val accepted = link.receive()
@@ -522,7 +528,7 @@ class ReceiverProxyRetirementTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = request(link)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     val accepted = link.receive()
@@ -605,7 +611,7 @@ class ReceiverProxyRetirementTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = request(link)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     val accepted = link.receive()
@@ -670,7 +676,7 @@ class ReceiverProxyRetirementTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = request(link)
                     link.selectSessionTelemetry(request)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
@@ -753,7 +759,7 @@ class ReceiverProxyRetirementTest {
             assertTrue(timerBlocked.await(3, TimeUnit.SECONDS))
             ReceiverLink(ReceiverTarget("127.0.0.1", server.listeningPort)).use { link ->
                 link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                val request = Settings().apply { audio = false }.request()
+                val request = request(link)
                 link.selectDiagnosticProxy(request, claim)
                 link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                 assertEquals(Wire.SESSION_ACCEPT, link.receive().type)
@@ -849,7 +855,7 @@ class ReceiverProxyRetirementTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = request(link)
                     if (telemetry) link.selectSessionTelemetry(request)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))

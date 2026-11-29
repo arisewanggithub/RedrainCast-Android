@@ -16,29 +16,6 @@ import java.net.ServerSocket
 import java.io.IOException
 
 class SenderAudioSelectionTest {
-    @Test(timeout = 15_000) fun independentDualTrackIsRejectedBeforeRequestOrCapture() {
-        val requests = CopyOnWriteArrayList<Request>()
-        ReceiverServer.forProtocolTests("Receiver", validateRequest = requests::add).use { receiver ->
-            receiver.start()
-            Mockito.mockConstruction(ProjectionCapture::class.java).use { captures ->
-                Mockito.mockStatic(android.util.Log::class.java).use {
-                    val settings = Settings().apply { syncVideoToAudio = false }
-                    val statuses = mutableListOf<String>()
-                    val sender = SenderSession(Mockito.mock(Context::class.java), settings,
-                        ReceiverTarget("127.0.0.1", receiver.listeningPort), statuses::add, {}, {})
-                    sender.projectionOwner = Mockito.mock(ProjectionOwner::class.java)
-                    settings.syncVideoToAudio = true
-                    sender.run()
-                    assertTrue(statuses.toString(), statuses.any {
-                        it.startsWith("Error:") && it.contains("Independent video/audio casting")
-                    })
-                    assertTrue(requests.isEmpty())
-                    assertTrue(captures.constructed().isEmpty())
-                }
-            }
-        }
-    }
-
     @Test(timeout = 10_000) fun olderReceiverWithoutAudioOnlyAckGetsExplicitUpdateOrEnableVideoError() {
         ServerSocket(0).use { legacy ->
             val peer = CompletableFuture.runAsync {
@@ -69,9 +46,12 @@ class SenderAudioSelectionTest {
             ReceiverLink(ReceiverTarget("127.0.0.1", receiver.listeningPort)).use { link ->
                 link.connect()
                 val settings = Settings().apply { audio = false }
-                link.send(Wire.control(Wire.SESSION_REQUEST, 17, settings.request()))
+                val request = settings.request()
+                link.selectReceiverOptions(request, settings, playbackStats = false)
+                link.send(Wire.control(Wire.SESSION_REQUEST, 17, request))
                 val accepted = link.receive()
-                assertEquals(listOf(1), Request.parse(settings.request()).tracks)
+                assertEquals(listOf(1), Request.parse(request,
+                    negotiated = org.screencopy.receiver.protocol.ReceiverOptionProtocol.IMPLEMENTED).tracks)
                 link.attach(17, accepted, false)
                 link.send(Wire.config(17, 2, 1, CodecConfig.audio("raw", byteArrayOf())))
                 var response = link.receive()

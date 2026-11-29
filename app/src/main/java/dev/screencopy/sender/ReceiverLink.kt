@@ -43,6 +43,8 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
         private set
     var receiverOptions = ReceiverOptionCapabilities()
         private set
+    internal var selectedReceiverOptions: org.screencopy.receiver.protocol.ReceiverOptions? = null
+        private set
     internal var sessionTelemetry = false
         private set
     val connectedHost: String get() = checkNotNull(sockets[0].inetAddress?.hostAddress)
@@ -208,7 +210,7 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
 
     internal fun requireVideoClock(settings: Settings) {
         try {
-            VideoClockProtocol.requireSelection(videoClock, settings.video, settings.audio, settings.syncVideoToAudio)
+            VideoClockProtocol.requireSelection(videoClock, settings.video, settings.audio)
         } catch (error: org.screencopy.receiver.protocol.ProtocolException) {
             throw IOException("${error.code}: ${error.message}", error)
         }
@@ -216,7 +218,25 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
 
     internal fun selectVideoClock(request: JSONObject, settings: Settings) {
         requireVideoClock(settings)
-        VideoClockProtocol.apply(request, videoClock, settings.video, settings.audio, settings.syncVideoToAudio)
+        VideoClockProtocol.apply(request, videoClock, settings.video, settings.audio)
+    }
+
+    internal fun requireQueueLimits(settings: Settings) {
+        if (settings.video && !receiverOptions.videoQueueLimitMs)
+            throw IOException("UNSUPPORTED_CONFIG: receiver does not support video input queue limits; update the receiver")
+        if (settings.audio && !receiverOptions.audioQueueLimitMs)
+            throw IOException("UNSUPPORTED_CONFIG: receiver does not support audio input queue limits; update the receiver")
+    }
+
+    internal fun selectReceiverOptions(request: JSONObject, settings: Settings, playbackStats: Boolean) {
+        requireQueueLimits(settings)
+        val selected = org.screencopy.receiver.protocol.ReceiverOptions(
+            playbackStats = receiverOptions.playbackStats && playbackStats,
+            videoQueueLimitMs = settings.videoQueueLimitMs.takeIf { settings.video },
+            audioQueueLimitMs = settings.audioQueueLimitMs.takeIf { settings.audio }
+        )
+        selectedReceiverOptions = selected
+        ReceiverOptionProtocol.apply(request, selected, settings.video, settings.audio)
     }
 
     internal fun selectDiagnosticProxy(request: JSONObject, claim: DiagnosticArmRegistry.Claim) {
@@ -277,6 +297,11 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
                 if (session <= 0 || acceptance.session != session || acceptance.type != Wire.SESSION_ACCEPT || attached)
                     throw IOException("PROTOCOL: invalid SESSION_ACCEPT")
                 val json = acceptance.json()
+                val acceptedPayload = try {
+                    org.screencopy.receiver.protocol.StrictJson.decode(acceptance.payload)
+                } catch (error: org.screencopy.receiver.protocol.ProtocolException) {
+                    throw IOException("PROTOCOL: ${error.message}", error)
+                }
                 if (json.has("mediaTransport"))
                     throw IOException("PROTOCOL: media transport overrides are not supported")
                 val tracks = json.getJSONArray("tracks")
@@ -287,6 +312,13 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
                 val expected = listOfNotNull(1.takeIf { withVideo }, 2.takeIf { withAudio })
                 if (actual.size != actual.toSet().size || actual != expected)
                     throw IOException("PROTOCOL: receiver did not accept exactly the requested tracks")
+                val selected = selectedReceiverOptions
+                    ?: throw IOException("PROTOCOL: sender did not select receiver options")
+                try {
+                    ReceiverOptionProtocol.accepted(acceptedPayload, selected, withVideo, withAudio)
+                } catch (error: org.screencopy.receiver.protocol.ProtocolException) {
+                    throw IOException("${error.code}: ${error.message}", error)
+                }
                 val token = Json.string(json, "mediaToken")
                 if (!token.matches(Regex("[0-9A-Fa-f]{64}")))
                     throw IOException("PROTOCOL: invalid media connection token")

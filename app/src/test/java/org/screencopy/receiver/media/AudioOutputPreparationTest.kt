@@ -185,7 +185,7 @@ class AudioOutputPreparationTest {
         val tick = Semaphore(0)
         val errors = ConcurrentLinkedQueue<String>()
         val clock = PlaybackClock(now::get) { waits.incrementAndGet(); check(tick.tryAcquire(3, TimeUnit.SECONDS)) }
-            .apply { audioExpected = true; anchorVideo(1_000_000) }
+            .apply { audioExpected = true }
         val platform = FakePlatform(now = now)
         val player = testAudioPlayer(format, clock, { code, detail -> errors.add("$code: $detail") },
             { PlatformAudioOutput(format, { code, detail -> errors.add("$code: $detail") }, platform) })

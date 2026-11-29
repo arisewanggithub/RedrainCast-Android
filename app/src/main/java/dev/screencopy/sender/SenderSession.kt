@@ -307,6 +307,7 @@ class SenderSession internal constructor(
             lastIncoming = now()
             trace.phase(SessionStopTrace.Phase.CAPABILITIES)
             connected.requireVideoClock(settings)
+            connected.requireQueueLimits(settings)
             if (settings.video) {
                 connected.requireVideoRotation()
                 connected.requireFpsSupport(settings.maxFps)
@@ -323,7 +324,8 @@ class SenderSession internal constructor(
             statisticsUnavailable = requestedStatistics && !options.playbackStats
             if (statisticsUnavailable)
                 diagnostic("event=RECEIVER_OPTION_UNAVAILABLE option=playbackStats nonfatal=true")
-            val request = org.screencopy.receiver.protocol.ReceiverOptionProtocol.apply(settings.request(), options)
+            val request = settings.request()
+            connected.selectReceiverOptions(request, settings, options.playbackStats)
             connected.selectVideoClock(request, settings)
             connected.selectSessionTelemetry(request)
             if (armed != null) connected.selectDiagnosticProxy(request, armed)

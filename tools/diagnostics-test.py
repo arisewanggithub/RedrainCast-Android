@@ -527,7 +527,39 @@ class ParsingTests(unittest.TestCase):
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
-    async def test_fully_populated_timing_fetch_passes_client_and_page_validation(self):
+    def assert_independent_fixture_clocks(self, metrics):
+        for pair in ("minimumDeadlineCadenceExample", "maximumDeadlineCadenceExample"):
+            for side in ("previous", "current"):
+                scheduling = metrics[pair][side]
+                clock = scheduling["clock"]
+                self.assertEqual({"readAtNs", "mappingRevision", "delayUs", "positionUs"}, set(clock))
+                self.assertEqual("3", clock["mappingRevision"])
+                self.assertEqual("100", clock["delayUs"])
+                self.assertEqual(int(scheduling["scheduleAtNs"]) - 100, int(clock["readAtNs"]))
+                self.assertEqual(int(scheduling["ptsUs"]) - 101, int(clock["positionUs"]))
+
+    async def test_independent_timing_fetch_passes_collector_exchange(self):
+        record = timing_event()
+        metrics = record["data"]["metrics"]
+        metrics.pop("audioObservationAge")
+        for example in (metrics["latestSchedulingExample"],
+                        metrics["worstCallbackErrorExample"]["scheduling"],
+                        *(metrics[pair][side] for pair in
+                          ("minimumDeadlineCadenceExample", "maximumDeadlineCadenceExample")
+                          for side in ("previous", "current"))):
+            example.update(ptsUs="200", scheduleAtNs="1000200000",
+                           clock=dict(readAtNs="1000199900", mappingRevision="3",
+                                      delayUs="100", positionUs="99"))
+        response = reply("FETCH", receiver_pair(page([record], "1")))
+        client = collector.Client(stream(response), Writer())
+        result = await client.request("FETCH", {"pairId": "pair", "afterSenderSeq": "0",
+                                                "afterReceiverSeq": "0", "limit": 32})
+        records, cursor = collector.validate_page(result, "pair", {"sender": 0, "receiver": 0},
+                                                  flags={"sender": [], "receiver": ["video.timing"]})
+        self.assertEqual(1, cursor["receiver"])
+        self.assert_independent_fixture_clocks(records[0]["record"]["data"]["metrics"])
+
+    async def test_legacy_fully_populated_timing_fetch_passes_client_and_page_validation(self):
         record = timing_event()
         response = reply("FETCH", receiver_pair(page([record], "1")))
         encoded = json.dumps(response).encode()
@@ -565,9 +597,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                                              flags={"sender": [], "receiver": ["video.timing"]})
         metrics = next(item["record"]["data"]["metrics"] for item in records
                        if item["record"]["data"].get("metrics", {}).get("schema") == "video_frame_timing")
-        for pair in ("minimumDeadlineCadenceExample", "maximumDeadlineCadenceExample"):
-            for side in ("previous", "current"):
-                self.assertEqual("2", metrics[pair][side]["clock"]["lastPacketCorrection"]["sequence"])
+        self.assert_independent_fixture_clocks(metrics)
 
     async def test_generated_legacy_receiver_capture_is_explicitly_rejected(self):
         fixture = json.loads(fixture_path("receiver-legacy-capture.json").read_bytes())

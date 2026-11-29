@@ -29,9 +29,9 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
         private set
     val text: String get() = display?.let { model ->
         (listOf(model.header) + (model.kpis + model.totals + model.video + model.audio +
-            model.footer + model.details).map { "${it.label}: ${it.value}" } +
-            model.connections.map { "${it.channel}: ${it.queued}, ${it.span}, ${it.lastActivity}, ${it.rtt}" } +
-            model.notes + listOf(model.queueCaption, model.peakCaption, model.totalsCaption) +
+            model.footer).map { "${it.label}: ${it.value}" } +
+            model.connections.map { "${it.channel}: ${it.queued}, ${it.span}, ${it.limits}, ${it.lastActivity}, ${it.rtt}" } +
+            model.notes + listOf(model.queueCaption, model.totalsCaption) +
             if (detailed) model.diagnostics.map { "${it.label}: ${it.value}" } else emptyList()).joinToString("\n")
     }.orEmpty()
     val textSize: Float get() = values.values.firstOrNull()?.textSize ?: 0f
@@ -94,22 +94,23 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
             "receiverCanvas" -> "Canvas px"
             "renderTarget" -> "Render px"
             "displayOutput" -> "Display px"
+            "displayRefreshHz" -> "Display Hz"
             "configuredBitrate" -> "Set bitrate"
             "videoBitrate" -> "Bitrate"
-            "networkLoss" -> "Loss"
             "audioFormat" -> "Format"
             "audioBitrate" -> "Bitrate"
             "pcmBufferTarget" -> "PCM/target"
             "devicePadding" -> "Padding"
             "insertedSilence" -> "Silence ms"
             "discardedPcm" -> "Discard ms"
-            "avSkew" -> "Skew"
-            "peakObservedSkew" -> "Peak |skew|"
             "scheduledFrames" -> "Scheduled"
-            "devicePlayed" -> "Device ms"
+            "devicePlayed" -> "Played s"
             else -> field.label
         } else field.label
-        val captions = fields.map { label(caption(it), size) }
+        val largeCompactText = size <= 12f && resources.configuration.fontScale > 1.15f
+        val captions = fields.map { label(caption(it), size).apply {
+            if (largeCompactText) typeface = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+        } }
         val captionWidth = captions.maxOfOrNull {
             kotlin.math.ceil(it.paint.measureText(it.text.toString())).toInt() + it.compoundPaddingLeft + it.compoundPaddingRight
         } ?: 0
@@ -122,8 +123,12 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
                 addView(captions[index].apply {
                     tag = "label:${field.id}"
                     contentDescription = field.label
-                }, if (size <= 12f) LayoutParams(captionWidth, -2) else LayoutParams(0, -2, labelWeight))
-                val value = label(fieldValue(field, size), size, numeric = true).apply { tag = "value:${field.id}" }
+                }, if (size <= 12f && !largeCompactText)
+                    LayoutParams(captionWidth, -2) else LayoutParams(0, -2, labelWeight))
+                val value = label(fieldValue(field, size), size, numeric = true).apply {
+                    tag = "value:${field.id}"
+                    if (largeCompactText) typeface = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+                }
                 values[field.id] = value
                 addView(value, LayoutParams(0, -2, valueWeight))
             }, LayoutParams(-1, -2))
@@ -134,6 +139,7 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
     private fun section(parent: LinearLayout, title: String, size: Float): LinearLayout {
         val column = LinearLayout(context).apply {
             orientation = VERTICAL
+            tag = "section:$title"
             setPadding(dp(4), 0, dp(4), 0)
         }
         column.addView(label(title, size, bold = true))
@@ -150,8 +156,7 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
         val labels = TableRow(context)
         val numbers = TableRow(context)
         fields.forEach { field ->
-            val caption = if (size <= 12f && field.id == "playbackEpoch") "Play epoch" else field.label
-            labels.addView(label(caption, size).apply {
+            labels.addView(label(field.label, size).apply {
                 tag = "label:${field.id}"
                 contentDescription = field.label
             },
@@ -181,13 +186,18 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
                     if (id == null) when (index) {
                         0 -> "Ch."
                         2 -> "Span ms"
-                        3 -> "Last ms"
-                        4 -> "RTT ms"
+                        3 -> "Caps"
+                        4 -> "Last ms"
+                        5 -> "RTT ms"
                         else -> text
                     } else if (index == 0 && text == "Control") "Ctrl"
-                    else if (index >= 2) text.removeSuffix(" ms") else text
+                    else if (index == 2 || index >= 4) text.removeSuffix(" ms") else text
                 } else text
                 val cell = label(title, size, numeric = id != null && index > 0, bold = id == null).apply {
+                    if (size <= 12f) {
+                        setPadding(0, 0, 0, 0)
+                        if (id != null && index > 0) typeface = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+                    }
                     contentDescription = if (id == null || index == 0) text else null
                     if (index > 0) gravity = Gravity.END or Gravity.CENTER_VERTICAL
                     tag = "connection:${id ?: "header"}:$index"
@@ -200,14 +210,14 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
         table.addView(row(null, model.connectionHeaders), LayoutParams(-1, -2))
         model.connections.forEach { item ->
             table.addView(row(item.id, listOf(item.channel, queueText(item.queued, size),
-                item.span, item.lastActivity, item.rtt)), LayoutParams(-1, -2))
+                item.span, queueText(item.limits, size), item.lastActivity, item.rtt)), LayoutParams(-1, -2))
         }
         parent.addView(table, LayoutParams(-1, -2))
-        parent.addView(label(if (size <= 12f) "Waiting packets / bytes" else model.queueCaption, size))
+        if (size > 12f) parent.addView(label(model.queueCaption, size))
     }
 
     private fun queueText(value: String, size: Float): String = if (size <= 12f)
-        value.replace(" packets · ", "/").replace(" B", "B") else value
+        value.replace(" packets · ", " / ") else value
 
     private fun fieldValue(field: StatisticsField, size: Float): String = if (size > 12f) field.value else
         when (field.id) {
@@ -305,23 +315,15 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
         val video = bodySection("VIDEO STREAM")
         if (layoutMode == 2) video.layoutParams = LayoutParams(0, -2, 1.35f)
         table(video, model.video, size)
-        val audio = bodySection("AUDIO & SYNC")
+        val audio = bodySection("AUDIO")
         if (layoutMode == 2) audio.layoutParams = LayoutParams(0, -2, 1.25f)
         table(audio, model.audio, size)
-        val compactNote = "Source skew: +video ahead, not latency · peak 1 Hz · PCM total(+recent) ms"
         if (layoutMode == 0 || layoutMode == 1) {
-            audio.addView(label(model.peakCaption, size))
             model.notes.forEach { audio.addView(label(it, size)) }
-        } else if (layoutMode == 2) {
-            audio.addView(label(compactNote, size))
         }
         addView(body, LayoutParams(-1, -2))
         rule(this)
         connections(this, model, size)
-        stackedFields(this, model.details, size, "statisticsPlatformDetails")
-        if (layoutMode == 4) {
-            addView(label(compactNote, size))
-        }
         if (detailed) {
             rule(this)
             addView(label("DISPLAY DIAGNOSTICS", size, bold = true))
@@ -387,15 +389,16 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
             build(model, layoutMode)
         }
         display = model
-        (model.kpis + model.totals + model.video + model.audio + model.footer + model.details +
+        (model.kpis + model.totals + model.video + model.audio + model.footer +
             if (detailed) model.diagnostics else emptyList()).forEach {
             values[it.id]?.text = fieldValue(it, if (mode == 0) 16f else 10f)
         }
         model.connections.forEach {
             listOf(queueText(it.queued, if (mode == 0) 16f else 10f),
-                it.span, it.lastActivity, it.rtt).forEachIndexed { index, value ->
+                it.span, queueText(it.limits, if (mode == 0) 16f else 10f),
+                it.lastActivity, it.rtt).forEachIndexed { index, value ->
                 values["connection:${it.id}:${index + 1}"]?.text =
-                    if (mode != 0 && index > 0) value.removeSuffix(" ms") else value
+                    if (mode != 0 && (index == 1 || index >= 3)) value.removeSuffix(" ms") else value
             }
         }
         model.kpis.take(3).forEach { values[it.id]?.setTextColor(blue) }

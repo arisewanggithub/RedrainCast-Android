@@ -428,19 +428,19 @@ including READY and FAILED. Repeated unchanged samples
 are limited to one per 250 ms per player; `omittedRepeats` counts repeats
 since the prior emitted sample. Normal recorder admission and retention loss
 still apply.
-Under audio-led initial startup, `firstVideoUs` and `releasedVideoUs` can be
-null even when audio is READY or playing. A missing first-video timestamp is
-not itself an audio-start gate; compare decision, source-clock observations
-and the audio work intervals rather than inferring a video wait. Existing
-captures from older builds may reflect the former first-video gate.
+Current independent-clock builds leave `firstVideoUs` and `releasedVideoUs`
+null; those retained fields do not represent an audio/video startup gate. Audio
+startup and work intervals are interpreted from the audio-owned decision and
+source-clock observations. Older captures may contain values from the former
+coupled-clock behavior.
 
 `audio_clock_observation` samples active output at most every 250 ms and
 includes one clock observation sequence, source sample and mapped PTS,
 submitted/consumed/presented frames, native timestamp/frame and applied
-offset. Video scheduling examples carry that same coherent observation inline
-and its sequence, including when a later sampled event is not retained. The
+offset. Current video scheduling does not consume or embed this audio
+observation; older captures may include it as a coupled-clock field. The
 snapshot describes the timing read, not independent samples from later
-checkpoints; it does not prove scheduler behavior.
+checkpoints, and does not prove scheduler behavior.
 
 For `PREPARATION_TIMEOUT`, newer control terminals optionally carry the typed
 `preparationTimeout` phase, elapsed nanoseconds and active producer count;
@@ -609,7 +609,8 @@ Samples are ordinary bounded records,
 so absence does not prove a decision did not occur. Flags use bits 1 audio
 expected, 2 audio started, 4 resuming and 8 recovering; clock modes are 0
 unavailable, 1 monotonic, 2 audio without observation, 3 callback audio and 4
-observed audio. The decision describes scheduling, not physical presentation.
+observed audio. These audio-internal decisions do not drive video scheduling
+and do not describe physical presentation.
 
 ### Video progress evidence
 
@@ -621,7 +622,7 @@ and `maxReleaseCallNs`. Hold time runs from holding a decoded output to codec
 release invocation; release-call time is wall-clock time in that API call, not
 time to presentation. Invalid/regressing clock samples are omitted. Source intervals are computed only between successive
 render callbacks in one generation; regressions are counted, not converted to
-positive intervals. Release delay is the playback clock's signed delay before
+positive intervals. Release delay is the independent video timeline's signed delay before
 clamping to zero, not measured display lateness. A null delay means the clock
 was unavailable. Release `sourceAtNs` is the requested codec deadline, whereas
 render callback `sourceAtNs` is the codec-provided render timestamp. Observation
@@ -634,7 +635,7 @@ and video generation, retaining provisional correlation contributions for the
 most recent 128 PTS groups. Every range has decimal `count` and nullable
 signed decimal `minNs`/`maxNs`; snapshots are not additive:
 
-* `decodedMinusDeadline` is minus the signed playback-clock delay sampled at
+* `decodedMinusDeadline` is minus the signed video-timeline delay sampled at
   decoded output availability. Negative means available before that estimate.
   `suppliedMinusDeadline` compares the actual codec release timestamp with the
   **unclamped** deadline estimated from the existing schedule delay and
@@ -670,55 +671,30 @@ signed decimal `minNs`/`maxNs`; snapshots are not additive:
   The clock snapshot is taken atomically at the **delay read actually used**,
   not from a later stats-panel query. `readAtNs` is the local monotonic time
   used for that read and the absolute-deadline calculation; `scheduleAtNs` is
-  this same time, not the calculated deadline or a later timing read. `positionUs` includes the monotonic guard,
-  while `sourcePositionUs` is its unguarded input (including bounded DAC/source-map
-  prediction for qualified cached audio, not necessarily the cached observed PTS).
-  `delayUs` is the original
-  signed delay. Modes are `CACHED_AUDIO`, `CALLBACK_AUDIO` (legacy callback
-  observation), `AUDIO_INITIAL` (attached audio without an observation),
-  `MONOTONIC` (no attached audio), `UNAVAILABLE` (no anchor), and debug-only
-  `VIRTUAL_SYNC` (video scheduling experiment, not physical audio evidence).
-* `audioObservationSequence` identifies an accepted cached observation within
-  the playback clock; unchanged values across decisions mean the same cached
-  observation, not a repeated hardware sample read or an unchanged predicted
-  scheduling position. For native audio `audioObservationAtNs` is the exact
-  `AudioPosition` presentation-read time, not the later publication time. It and
-  signed `audioObservationAgeNs` use receiver-local `System.nanoTime`, with age
-  measured at `scheduleAtNs`. `audioObservationAge` and `clockReadToSchedule`
-  summarize these signed nanosecond ages and read-to-schedule intervals over
-  eligible decisions. Null means unknown, not zero.
-* `audioOutputSource` and `audioTimestampAgeAtObservationUs` come from the
-  exact `AudioOutputTiming` used to publish that cached observation. The
-  source is AudioPosition's qualified timestamp/head fallback classification,
-  not a claimed native effective clock source. Hardware timestamp age is at
-  the audio read, **not** at video scheduling; it is distinct from cached
-  observation age. Legacy callbacks have no output classification. Android
-  AudioTrack supplies timestamps in the monotonic domain; no wall clock or
-  sender timestamp is subtracted to obtain observation age.
-* `observedAppliedOffsetUs` is the source-map slew offset at the cached audio
-  observation. Nullable `lastPacketCorrection` retains the latest packet-map
-  change since audio attachment, with sequence, before/after offsets, delta,
-  and `appliedOffsetAtPacketUs`. A packet correction is not proof that its whole
-  delta was applied to the audible clock: buffered anchors and bounded slew
-  intervene. `recoveringAudio` is the actual recovery flag. A changed mapping
-  between delay read and schedule invalidates the intended deadline, but the
-  snapshot retains both revisions and `mappingStable=false`.
+  this same time, not the calculated deadline or a later timing read.
+  `positionUs` is the video PTS estimated from its own monotonic anchor, including
+  the monotonic guard; `delayUs` is the original signed difference between the
+  frame PTS and that position. Neither uses audio observations.
+  `clockReadToSchedule` summarizes signed read-to-schedule intervals over
+  eligible decisions; current video scheduling uses the same sample, so these
+  are zero. A changed mapping between delay read and schedule invalidates the
+  intended deadline, but the snapshot retains both revisions and
+  `mappingStable=false`. The current independent timeline retains its first
+  video anchor and reports constant revision zero. Sustained-lateness fallback
+  permits immediate output after bounded decoded catch-up without changing
+  that mapping; recovered delivery resumes ordinary PTS pacing. A newest stale
+  decoded picture held for 500 ms also enables that fallback, so an isolated
+  late static-screen update does not depend on further frames.
 
 `worstCallbackErrorExample`, `latestSchedulingExample`, and the minimum/maximum
 pair examples are nullable objects. Pair objects contain signed decimal
 `deadlineCadenceMinusPtsNs` and `previous`/`current` scheduling objects.
 Scheduling fields `ptsUs`, `deadlineNs`, `releaseNs`, `scheduleAtNs`, and
 `mappingRevision` are nullable decimal strings; `mappingStable` is Boolean
-and `clock` is nullable. Clock objects contain string `mode`, Boolean
-`recoveringAudio`, nullable decimal strings for `readAtNs`, `mappingRevision`,
-signed `delayUs`, `positionUs`, `sourcePositionUs`, `audioObservationSequence`,
-`audioObservationAtNs`, signed `audioObservationAgeNs`,
-`audioTimestampAgeAtObservationUs`, and signed `observedAppliedOffsetUs`;
-`audioOutputSource` is a nullable enum name. The nullable `audioObservation`
-object has the fields of `audio_clock_observation` without its `schema`.
-The nullable `lastPacketCorrection` object contains decimal `sequence` and
-signed decimal `beforeOffsetUs`, `afterOffsetUs`, `deltaUs` and
-`appliedOffsetAtPacketUs`.
+and `clock` is nullable. Clock objects contain decimal strings `readAtNs` and
+`mappingRevision`, and nullable decimal strings for signed `delayUs` and
+`positionUs`. Audio observations and packet corrections are not part of this
+video clock snapshot.
 
 Only 128 PTS groups, constant-size cumulative ranges and four retained
 scheduling exemplars (latest, minimum pair, maximum pair, worst callback)
@@ -729,11 +705,10 @@ chains or references to retired groups. Fully retired edges are accumulated
 and discarded. Retired endpoint tokens survive only while referenced by these
 bounded edges or the two stream tails, so they cannot form unbounded history. There is
 no additional per-frame stream. Capture/generation resets
-discard this context with the existing tracker. Audio publication retains
-constant-size context without another output query; video snapshots are only
-created under both active receiver video gates. These fields can
-associate deadline variation with reused observations, source-map changes,
-monotonic guarding or read-to-schedule time, but cannot establish causation,
+discard this context with the existing tracker. Video snapshots are only
+created under both active receiver video gates. These fields can associate
+deadline variation with video timeline position, mapping revisions, monotonic
+guarding or read-to-schedule time, but cannot establish causation,
 thread wakeup latency, native PLL corrections, compositor latch or scanout.
 The existing periodic aggregate remains one record, rather than introducing
 a per-frame stream. Only receiver `video_frame_timing` records have a

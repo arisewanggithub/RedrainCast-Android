@@ -24,7 +24,7 @@ class StartupBackpressureTest {
             starting.countDown()
             check(resume.await(3, TimeUnit.SECONDS))
             now.set(80_000_000L)
-        }.apply { audioExpected = true; anchorVideo(1_000_000) }
+        }.apply { audioExpected = true }
         val output = BoundedOutput(now)
         val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), clock,
             { code, detail -> errors.add("$code: $detail") }, { output })
@@ -74,7 +74,8 @@ class StartupBackpressureTest {
             audioWaiting.countDown()
             check(resume.await(3, TimeUnit.SECONDS))
             now.updateAndGet { maxOf(it, 80_000_000L) }
-        }.apply { audioExpected = true; anchorVideo(1_000_000) }
+        }.apply { audioExpected = true }
+        val videoTimeline = VideoSchedulingTimeline(now::get)
         val output = BoundedOutput(now)
         val audio = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), clock,
             { code, detail -> failures.add("$code: $detail") }, { output })
@@ -85,7 +86,7 @@ class StartupBackpressureTest {
             override fun step() {
                 if (pending == null) pending = next()
                 pending?.let {
-                    val delay = clock.videoDelayUs(it.ptsUs)
+                    val delay = videoTimeline.schedule(it.ptsUs).delayUs
                     if (delay != null && delay < -250_000) throw PlaybackException("Synthetic video exceeded the production lateness bound")
                     if ((delay ?: Long.MAX_VALUE) <= 16_666) {
                         displayed.incrementAndGet()

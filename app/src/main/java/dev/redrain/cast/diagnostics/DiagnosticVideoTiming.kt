@@ -84,7 +84,7 @@ internal class DiagnosticVideoTiming(val generation: Int) {
         var unmatched = 0L
         var ambiguous = 0L
         var mappingChanged = 0L
-        var ranges = Array(10) { Range() }
+        var ranges = Array(9) { Range() }
         var lastScheduleSequence = 0L
         var latestSchedule: ScheduleExample? = null
         var minimum: PairExample? = null
@@ -273,8 +273,7 @@ internal class DiagnosticVideoTiming(val generation: Int) {
         if (g.success && !g.unsafe && g.outputs == 1 && g.releases == 1) {
             if (newer) totals.latestSchedule = example(g)
             g.clock?.let { c ->
-                difference(g.scheduleAtNs, c.readAtNs)?.let(r[9]::add)
-                c.audioObservationAtNs?.let { difference(g.scheduleAtNs, it)?.let(r[8]::add) }
+                difference(g.scheduleAtNs, c.readAtNs)?.let(r[8]::add)
             }
         }
     }
@@ -364,7 +363,7 @@ internal class DiagnosticVideoTiming(val generation: Int) {
             val rangeNames = arrayOf("decodedMinusDeadline", "suppliedMinusDeadline", "callbackMinusDeadline",
                 "observedMinusCallback", "ptsCadence", "deadlineCadence", "callbackCadence",
                 "callbackCadenceMinusPts", "callbackCadenceMinusDeadline", "deadlineCadenceMinusPts",
-                "audioObservationAge", "clockReadToSchedule")
+                "clockReadToSchedule")
             rangeNames.forEachIndexed { index, name ->
                 val range = ranges[index]
                 json.put(name, JSONObject().put("count", "${range[0]}")
@@ -404,27 +403,10 @@ internal class DiagnosticVideoTiming(val generation: Int) {
                 put("clock", e.clock?.let { c ->
                     JSONObject().apply {
                         fun value(name: String, number: Long?) { put(name, number?.toString() ?: JSONObject.NULL) }
-                        put("mode", c.mode)
                         value("readAtNs", c.readAtNs)
                         value("mappingRevision", c.mappingRevision)
                         value("delayUs", c.delayUs)
                         value("positionUs", c.positionUs)
-                        value("sourcePositionUs", c.sourcePositionUs)
-                        value("audioObservationSequence", c.audioObservationSequence)
-                        value("audioObservationAtNs", c.audioObservationAtNs)
-                        value("audioObservationAgeNs", c.audioObservationAtNs?.let {
-                            try { Math.subtractExact(e.scheduleAt, it) } catch (_: ArithmeticException) { null }
-                        })
-                        put("audioOutputSource", c.audioOutputSource?.name ?: JSONObject.NULL)
-                        value("audioTimestampAgeAtObservationUs", c.audioTimestampAgeUs)
-                        value("observedAppliedOffsetUs", c.observedAppliedOffsetUs)
-                        put("audioObservation", c.audioObservation?.let(::audioClockObservationJson) ?: JSONObject.NULL)
-                        put("recoveringAudio", c.recoveringAudio)
-                        put("lastPacketCorrection", c.lastPacketCorrection?.let {
-                            JSONObject().put("sequence", "${it.sequence}").put("beforeOffsetUs", "${it.beforeOffsetUs}")
-                                .put("afterOffsetUs", "${it.afterOffsetUs}").put("deltaUs", "${it.deltaUs}")
-                                .put("appliedOffsetAtPacketUs", "${it.appliedOffsetUs}")
-                        } ?: JSONObject.NULL)
                     }
                 } ?: JSONObject.NULL)
             }

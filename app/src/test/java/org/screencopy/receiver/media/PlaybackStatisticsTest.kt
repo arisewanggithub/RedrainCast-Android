@@ -4,24 +4,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackStatisticsTest {
-    @Test fun audioQueueAcceptsOneSecondOfRealisticPcmAndReportsActualLimits() {
+    @Test fun audioQueueAccepts250msOfRealisticPcmAndReportsActualLimits() {
         for (packetMs in listOf(20, 5)) {
             val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), PlaybackClock(),
                 { _, _ -> fail("not started") }, { Output() }).apply { statisticsEnabled = true }
             try {
-                val count = 1000 / packetMs
+                val count = 250 / packetMs
                 repeat(count + 1) { index ->
                     assertNull(player.tryOffer(AccessUnit(index * packetMs * 1000L,
                         ByteArray(packetMs * 48 * 4))))
                 }
                 val stats = player.queueStatistics()
                 assertEquals(count + 1, stats.entries)
-                assertEquals(1_000_000L, stats.spanUs)
-                assertEquals(1_000_000L, stats.maximumSpanUs)
+                assertEquals(count * packetMs * 1000L, stats.spanUs)
+                assertEquals(250_000L, stats.maximumSpanUs)
                 assertEquals(256, stats.maximumEntries)
-                val pressure = checkNotNull(player.tryOffer(AccessUnit(1_000_001, ByteArray(packetMs * 48 * 4))))
+                val overLimitUs = 250_000L + packetMs * 1000L
+                val pressure = checkNotNull(player.tryOffer(AccessUnit(overLimitUs, ByteArray(packetMs * 48 * 4))))
                 assertEquals(QueueLimit.PTS, pressure.limit)
-                assertEquals(1_000_001L, pressure.spanUs)
+                assertEquals(overLimitUs, pressure.spanUs)
                 assertEquals(stats.maximumSpanUs, pressure.maxSpanUs)
                 assertEquals(stats.maximumEntries, pressure.maxPackets)
             } finally { player.close() }
@@ -52,7 +53,7 @@ class PlaybackStatisticsTest {
         }
     }
 
-    @Test fun audioQueueAcceptsOneSecondOfOpusPacketStarts() {
+    @Test fun audioQueueAccepts250msOfOpusPacketStarts() {
         val player = testAudioPlayer(AudioFormat("opus", 48000, 2, byteArrayOf()), PlaybackClock(),
             { _, _ -> fail("not started") }, { Output() }, opusFactory = {
                 object : OpusPacketDecoder {
@@ -61,13 +62,13 @@ class PlaybackStatisticsTest {
                 }
             })
         try {
-            repeat(51) { index ->
+            repeat(13) { index ->
                 assertNull(player.tryOffer(AccessUnit(index * 20_000L, ByteArray(200))))
             }
-            val pressure = checkNotNull(player.tryOffer(AccessUnit(1_020_000, ByteArray(200))))
+            val pressure = checkNotNull(player.tryOffer(AccessUnit(260_000, ByteArray(200))))
             assertEquals(QueueLimit.PTS, pressure.limit)
-            assertEquals(1_020_000L, pressure.spanUs)
-            assertEquals(51, player.queuedPackets())
+            assertEquals(260_000L, pressure.spanUs)
+            assertEquals(13, player.queuedPackets())
         } finally { player.close() }
     }
 
@@ -84,7 +85,7 @@ class PlaybackStatisticsTest {
             }
         }
         val clock = PlaybackClock(now::get) { now.addAndGet(it * 1_000_000) }
-            .apply { audioExpected = true; anchorVideo(1_000_000) }
+            .apply { audioExpected = true }
         val failures = java.util.concurrent.ConcurrentLinkedQueue<String>()
         val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), clock,
             { code, detail -> failures.add("$code $detail") }, { output }).apply { statisticsEnabled = true }
@@ -120,7 +121,6 @@ class PlaybackStatisticsTest {
         assertNull(stale.rxFps)
         assertNull(stale.decodedFps)
         assertNull(stale.presentedFps)
-        assertNull(stale.syncMs)
     }
 
     @Test fun enablingStatisticsPreservesAllSourceSamplesAndDoesNotAddNativeTimingQueries() {
@@ -128,7 +128,7 @@ class PlaybackStatisticsTest {
             val now = java.util.concurrent.atomic.AtomicLong(1_000_000_000)
             val output = Output()
             val clock = PlaybackClock(now::get) { now.addAndGet(it * 1_000_000) }
-                .apply { audioExpected = true; anchorVideo(1_000_000) }
+                .apply { audioExpected = true }
             val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), clock,
                 { code, detail -> fail("$code $detail") }, { output }).apply { statisticsEnabled = enabled }
             val step = AudioPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
@@ -159,7 +159,6 @@ class PlaybackStatisticsTest {
         var queries = 0
         val clock = PlaybackClock({ now }, { now += it * 1_000_000 }).apply {
             audioExpected = true
-            anchorVideo(1_000_000)
         }
         assertNull(clock.cachedPlayedAudioSource())
         clock.prepareAudio(TrimmedAudio(0, 960, 1_000_000))
@@ -200,7 +199,6 @@ class PlaybackStatisticsTest {
         assertEquals(60.0, snapshot.rxFps!!, 0.0)
         assertEquals(60.0, snapshot.presentedFps!!, 0.0)
         assertEquals(0.48, snapshot.videoMbps!!, 0.00001)
-        assertEquals(100.0, snapshot.syncMs!!, 0.0)
         assertEquals(600.0 / 66, snapshot.recentSkippedPercent!!, 0.00001)
         assertEquals(60.0, snapshot.recentSilenceMs!!, 0.0)
         assertEquals(0.0, sampler.sample(3000, input(count = 60)).rxFps!!, 0.0)
@@ -213,7 +211,7 @@ class PlaybackStatisticsTest {
         assertNull(snapshot.rxFps)
     }
 
-    @Test fun audioOnlyStatisticsShowVideoAndAvSyncAsUnavailableRatherThanZero() {
+    @Test fun audioOnlyStatisticsShowVideoAsUnavailableRatherThanZero() {
         val source = input(count = 4).copy(videoCodec = "", encodedWidth = null, encodedHeight = null,
             requestedFps = 0, configuredVideoBps = 0, receivedVideo = 0, videoBytes = 0,
             video = null, videoQueue = null, videoEnabled = false, audioCodec = "raw")
@@ -230,7 +228,6 @@ class PlaybackStatisticsTest {
         assertEquals("N/A", display.video.first { it.id == "encodedSize" }.value)
         assertEquals("N/A", display.video.first { it.id == "captureLimit" }.value)
         assertEquals("N/A", display.video.first { it.id == "videoBitrate" }.value)
-        assertEquals("N/A", display.audio.first { it.id == "avSkew" }.value)
     }
 
     @Test fun skippedPercentageUsesActualPresentedPlusSkippedRatherThanDecodedOrReceived() {
@@ -244,7 +241,7 @@ class PlaybackStatisticsTest {
         val sampler = PlaybackStatisticsSampler()
         sampler.sample(1000, input(count = 10))
         assertNull(sampler.sample(2000, input(generation = 2, count = 20)).rxFps)
-        assertNull(sampler.sample(3000, input(generation = 2, epoch = 2, count = 30)).rxFps)
+        assertEquals(10.0, sampler.sample(3000, input(generation = 2, epoch = 2, count = 30)).rxFps!!, 0.0)
         assertNull(sampler.sample(4000, input(generation = 2, epoch = 2, count = 1)).rxFps)
         sampler.reset()
         assertNull(sampler.sample(5000, input(count = 50)).rxFps)
@@ -256,17 +253,20 @@ class PlaybackStatisticsTest {
         sampler.sample(1000, first)
         val snapshot = sampler.sample(2000, first)
         assertNull(snapshot.presentedFps)
-        assertNull(snapshot.syncMs)
         assertNull(snapshot.audioMbps)
         val text = PlaybackStatisticsText.format(snapshot, 1080, 1920)
         assertTrue(text.contains("N/A"))
         assertTrue(text.contains("not network loss"))
-        assertTrue(text.contains("Generation"))
+        assertTrue(text.contains("Video generation"))
         val model = PlaybackStatisticsText.display(snapshot, 1080, 1920)
         assertEquals("N/A", model.connections.last().rtt)
         assertEquals("Off", model.audio.first().value)
-        assertEquals("N/A", model.footer.first { it.id == "playbackEpoch" }.value)
-        assertEquals("N/A", model.footer.first { it.id == "occluded" }.value)
+        assertEquals(listOf("state"), model.footer.map { it.id })
+        assertEquals("Video generation", model.video.first { it.id == "generation" }.label)
+        assertEquals("1", model.video.first { it.id == "scheduledFrames" }.value)
+        assertEquals("Audio instance", model.audio.first { it.id == "audioEpoch" }.label)
+        assertEquals("N/A", model.audio.first { it.id == "devicePlayed" }.value)
+        assertTrue((model.video + model.audio + model.footer).none { it.id in setOf("playbackEpoch", "occluded") })
     }
 
     @Test fun commonLabelOrderFieldIdsUnitsAndNullSemanticsMatchGoldenDisplayManifest() {
@@ -289,9 +289,10 @@ class PlaybackStatisticsTest {
                 assertTrue(entry.optString("unit").isNotEmpty() || entry.optString("meaning").isNotEmpty())
             }
         }
-        assertEquals(listOf("Channel", "Queued", "Span", "Last activity", "RTT"), model.connectionHeaders)
+        assertEquals(listOf("Channel", "Queued", "Span", "Safety caps", "Last activity", "RTT"), model.connectionHeaders)
         assertEquals(listOf("Video", "Audio", "Control"), model.connections.map { it.channel })
         assertEquals("H.264", model.video.first().value)
+        assertTrue(model.video.none { it.id == "networkLoss" })
         assertEquals("60 FPS", model.video.first { it.id == "captureLimit" }.value)
         for ((raw, label) in listOf("h265" to "H.265 (HEVC)", "av1" to "AV1")) {
             val display = PlaybackStatisticsText.display(PlaybackStatisticsSampler().sample(1000, input().copy(videoCodec = raw)), 1, 1)
@@ -326,6 +327,43 @@ class PlaybackStatisticsTest {
         assertTrue(active4k.diagnostics.last().value.contains("not scanout proof"))
     }
 
+    @Test fun displayRefreshUsesOnlyValidReportedModeRate() {
+        val snapshot = PlaybackStatisticsSampler().sample(1000, input())
+        fun value(rate: Float?) = PlaybackStatisticsText.display(snapshot, 1, 1,
+            PlaybackDisplayMeasurements(displayRefreshHz = rate)).video.first { it.id == "displayRefreshHz" }.value
+        assertEquals("59.94 Hz", value(59.94f))
+        assertEquals("120.00 Hz", value(120f))
+        for (rate in listOf(null, 0f, -1f, Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY))
+            assertEquals("N/A", value(rate))
+    }
+
+    @Test fun devicePlayedDisplaysCumulativeSecondsAndUnknownRemainsUnavailable() {
+        fun value(source: PlaybackStatisticsInput) = PlaybackStatisticsText.display(
+            PlaybackStatisticsSampler().sample(1000, source), 1, 1).audio.first { it.id == "devicePlayed" }.value
+        val source = input()
+        assertEquals("0.2 s", value(source))
+        assertEquals("N/A", value(source.copy(audio = null)))
+    }
+
+    @Test fun queueAndSafetyCapBytesUseComparableKibibytes() {
+        fun display(videoBytes: Int, audioBytes: Int, videoCap: Int, audioCap: Int): List<StatisticsConnection> {
+            val sample = input().copy(
+                videoQueue = EncodedQueueStatistics(2, videoBytes, 0, null, videoCap, 48),
+                audioQueue = EncodedQueueStatistics(1, audioBytes, 0, null, audioCap, 256))
+            return PlaybackStatisticsText.display(PlaybackStatisticsSampler().sample(1000, sample), 1, 1).connections
+        }
+        val small = display(0, 1, 102, 103)
+        assertEquals("2 packets · 0.0 KiB", small[0].queued)
+        assertEquals("1 packets · <0.1 KiB", small[1].queued)
+        assertEquals("48 packets · <0.1 KiB", small[0].limits)
+        assertEquals("256 packets · 0.1 KiB", small[1].limits)
+        val typical = display(2_048, 3_840, 8 * 1024 * 1024, 512 * 1024)
+        assertEquals("2 packets · 2.0 KiB", typical[0].queued)
+        assertEquals("1 packets · 3.8 KiB", typical[1].queued)
+        assertEquals("48 packets · 8192.0 KiB", typical[0].limits)
+        assertEquals("256 packets · 512.0 KiB", typical[1].limits)
+    }
+
     @Test fun lastPacketActivityNeverReusesQueueAdmissionAgeAndOnlyControlHasRtt() {
         val sample = input().copy(videoLastPacketAgeMs = 125, audioLastPacketAgeMs = 250, rttMs = 78)
         val model = PlaybackStatisticsText.display(PlaybackStatisticsSampler().sample(1000, sample), 1920, 1080)
@@ -342,55 +380,20 @@ class PlaybackStatisticsTest {
         assertEquals("N/A", empty.connections[1].lastActivity)
     }
 
-    @Test fun observedPeakUsesOnlyOneHzSamplesAndResetsWithEpochNotAnInventedRecentWindowMaximum() {
+    @Test fun trackCounterDiscontinuitiesResetOnlyTheirOwnMeasurementBaselines() {
         val sampler = PlaybackStatisticsSampler()
-        sampler.sample(1000, input(count = 1))
-        val second = sampler.sample(2000, input(count = 2, observedMs = 2000).copy(
-            video = VideoStatistics(2, 2, 0, 2, 1_200_000, 2_000_000_000)))
-        assertEquals(200.0, second.generationSyncPeakMs!!, 0.0)
-        val third = sampler.sample(3000, input(count = 3, observedMs = 3000))
-        assertEquals(100.0, third.recentSyncPeakMs!!, 0.0)
-        assertEquals(200.0, third.generationSyncPeakMs!!, 0.0)
-        val model = PlaybackStatisticsText.display(third, 1920, 1080)
-        assertEquals("200.0 ms", model.audio.last().value)
-        assertTrue(model.peakCaption.contains("sampled 1 Hz"))
-        assertEquals(100.0, sampler.sample(4000, input(epoch = 2, count = 4, observedMs = 4000)).generationSyncPeakMs!!, 0.0)
-    }
+        sampler.sample(1000, input(count = 10))
+        val audioRegression = input(count = 20).copy(receivedAudio = 1, audioBytes = 100)
+        val sample = sampler.sample(2000, audioRegression)
+        assertEquals(10.0, sample.rxFps!!, 0.0)
+        assertEquals(0.08, sample.videoMbps!!, 0.00001)
+        assertNull(sample.audioMbps)
 
-    @Test fun staggeredOrUnknownObservationTimesCannotCreateFalseSkewOrInflateThePeak() {
-        val sampler = PlaybackStatisticsSampler()
-        val aligned = input(count = 1)
-        assertEquals(100.0, sampler.sample(1000, aligned).syncMs!!, 0.0)
-        val lagged = input(count = 2, observedMs = 2000).copy(
-            video = VideoStatistics(2, 2, 0, 2, 1_083_333, 2_000_000_000),
-            audio = checkNotNull(aligned.audio).copy(playedSourcePtsUs = 1_000_000,
-                playedSourceObservedAtNs = 1_910_000_000))
-        val invalid = sampler.sample(2000, lagged)
-        assertNull("Publication lag is not physical A/V skew", invalid.syncMs)
-        assertNull(invalid.recentSyncPeakMs)
-        assertEquals("Invalid observations cannot become a generation maximum", 100.0,
-            invalid.generationSyncPeakMs!!, 0.0)
-        for (missing in listOf(
-            lagged.copy(video = lagged.video!!.copy(renderedAtNs = null)),
-            lagged.copy(audio = lagged.audio!!.copy(playedSourceObservedAtNs = null)),
-            input(count = 3, observedMs = 1000),
-            input(count = 3, observedMs = 3000)
-        )) assertNull(sampler.sample(2000, missing).syncMs)
-    }
-
-    @Test fun onlyFreshPairsWithinTenMillisecondsAreComparedWithoutExtrapolation() {
-        val source = input(count = 1, observedMs = 2000)
-        val audio = checkNotNull(source.audio)
-        for ((separationNs, accepted) in listOf(10_000_000L to true, 10_000_001L to false)) {
-            val pair = source.copy(audio = audio.copy(playedSourceObservedAtNs = 2_000_000_000 - separationNs))
-            val result = PlaybackStatisticsSampler().sample(2000, pair)
-            if (accepted) assertEquals(100.0, result.syncMs!!, 0.0) else assertNull(result.syncMs)
-        }
-        assertEquals(100.0, PlaybackStatisticsSampler().sample(2250, source).syncMs!!, 0.0)
-        assertNull(PlaybackStatisticsSampler().sample(2251, source).syncMs)
-        val reset = PlaybackStatisticsSampler().sample(3000, input(generation = 2, epoch = 2, count = 1, observedMs = 1000))
-        assertNull(reset.syncMs)
-        assertNull(reset.generationSyncPeakMs)
+        val recoveredAudio = input(count = 30).copy(receivedAudio = 2, audioBytes = 200)
+        val recovery = sampler.sample(3000, recoveredAudio)
+        assertEquals(10.0, recovery.rxFps!!, 0.0)
+        assertEquals(0.08, recovery.videoMbps!!, 0.00001)
+        assertEquals(0.0008, recovery.audioMbps!!, 0.00001)
     }
 
     private class Output : AudioOutput {

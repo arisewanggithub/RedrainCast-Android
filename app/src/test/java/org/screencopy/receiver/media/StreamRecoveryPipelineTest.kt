@@ -156,8 +156,7 @@ class StreamRecoveryPipelineTest {
                 server.start()
                 Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { peer ->
                     peer.soTimeout = 3000
-                    sendControl(peer, Type.HELLO, JSONObject().put("role", "sender").put("name", "Phone")
-                        .put("versions", JSONArray().put(3)).put("streamRecovery", true).put("streamRecoveryVersion", 2), 0)
+                    sendControl(peer, Type.HELLO, senderHello(), 0)
                     expect(peer, Type.HELLO)
                     sendControl(peer, Type.SESSION_REQUEST, request().apply { getJSONObject("audio").put("codec", "raw") })
                     MediaSockets.attach(server, expect(peer, Type.SESSION_ACCEPT)).use { media ->
@@ -572,8 +571,7 @@ class StreamRecoveryPipelineTest {
         server.start()
         Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { peer ->
             peer.soTimeout = 4000
-            sendControl(peer, Type.HELLO, JSONObject().put("role", "sender").put("name", "Phone")
-                .put("versions", JSONArray().put(3)).put("streamRecovery", true).put("streamRecoveryVersion", 2), 0)
+            sendControl(peer, Type.HELLO, senderHello(), 0)
             assertTrue(expect(peer, Type.HELLO).json().getBoolean("streamRecovery"))
             sendControl(peer, Type.SESSION_REQUEST, request())
             MediaSockets.attach(server, expect(peer, Type.SESSION_ACCEPT)).use { media ->
@@ -706,8 +704,18 @@ class StreamRecoveryPipelineTest {
         override fun close() { closed = true }
     }
 
+    private fun senderHello() = JSONObject().put("role", "sender").put("name", "Phone")
+        .put("versions", JSONArray().put(3)).put("videoClockVersion", VideoClockProtocol.VERSION)
+        .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())
+        .put("streamRecovery", true).put("streamRecoveryVersion", StreamRecoveryProtocol.VERSION)
+
     private fun request() = StrictJson.decode(
         """{"video":{"codec":"h265","encoder":"","bitrate":20000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":true,"codec":"opus","encoder":"","bitrate":192000,"source":"playback","codecOptions":""}}""".toByteArray())
+        .apply {
+            ReceiverOptionProtocol.apply(this,
+                ReceiverOptions(videoQueueLimitMs = 250, audioQueueLimitMs = 250))
+            put("videoClock", JSONObject().put("version", VideoClockProtocol.VERSION).put("mode", "independent"))
+        }
 
     private fun videoConfig(generation: Long) = Message.json(Type.STREAM_CONFIG,
         JSONObject().put("codec", "h265").put("width", 720).put("height", 1280)
@@ -1123,9 +1131,7 @@ class StreamRecoveryPipelineTest {
             server.start()
             Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { peer ->
                 peer.soTimeout = 4000
-                sendControl(peer, Type.HELLO, JSONObject().put("role", "sender").put("name", "Phone")
-                    .put("versions", JSONArray().put(3)).put("videoRotation", true).put("streamRecovery", true)
-                    .put("streamRecoveryVersion", 2), 0)
+                sendControl(peer, Type.HELLO, senderHello().put("videoRotation", true), 0)
                 assertTrue(expect(peer, Type.HELLO).json().getBoolean("streamRecovery"))
                 sendControl(peer, Type.SESSION_REQUEST, request())
                 MediaSockets.attach(server, expect(peer, Type.SESSION_ACCEPT)).use { media ->

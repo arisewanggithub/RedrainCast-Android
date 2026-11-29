@@ -2,8 +2,6 @@ package org.screencopy.receiver.protocol
 
 import org.json.JSONObject
 
-enum class VideoClockMode { LEGACY, AUDIO, INDEPENDENT }
-
 object VideoClockProtocol {
     const val VERSION = 1
     const val IMPLEMENTED = true
@@ -32,35 +30,34 @@ object VideoClockProtocol {
         return true
     }
 
-    fun requireSelection(negotiated: Boolean, video: Boolean, audio: Boolean, sync: Boolean) {
-        protocolRequire(!video || !audio || sync || negotiated,
-            "Independent video/audio casting is not supported by this sender and receiver yet", "UNSUPPORTED_CONFIG")
+    fun requireSelection(negotiated: Boolean, video: Boolean, audio: Boolean) {
+        protocolRequire(!video || !audio || negotiated,
+            "Independent video/audio playback is not supported by this receiver; update the receiver", "UNSUPPORTED_CONFIG")
     }
 
-    fun apply(root: JSONObject, negotiated: Boolean, video: Boolean, audio: Boolean, sync: Boolean): JSONObject {
-        requireSelection(negotiated, video, audio, sync)
+    fun apply(root: JSONObject, negotiated: Boolean, video: Boolean, audio: Boolean): JSONObject {
+        requireSelection(negotiated, video, audio)
         if (negotiated && video && audio)
-            root.put(SELECTION, JSONObject().put("version", VERSION).put("mode", if (sync) "audio" else "independent"))
+            root.put(SELECTION, JSONObject().put("version", VERSION).put("mode", "independent"))
         return root
     }
 
-    fun selection(root: JSONObject, negotiated: Boolean, video: Boolean, audio: Boolean): VideoClockMode {
+    fun selection(root: JSONObject, negotiated: Boolean, video: Boolean, audio: Boolean) {
         if (!root.has(SELECTION)) {
-            protocolRequire(!negotiated || !video || !audio, "Negotiated videoClock selection is missing")
-            return VideoClockMode.LEGACY
+            requireSelection(negotiated, video, audio)
+            protocolRequire(!video || !audio, "Negotiated independent videoClock selection is missing",
+                "UNSUPPORTED_CONFIG")
+            return
         }
         val value = root.obj(SELECTION)
         val keys = value.keys().asSequence().toSet()
         protocolRequire(keys == setOf("version", "mode"), "Invalid videoClock members")
         val version = value.integer("version")
         protocolRequire(version == VERSION, "Incompatible video clock selection", "UNSUPPORTED_CONFIG")
-        val mode = when (value.string("mode")) {
-            "audio" -> VideoClockMode.AUDIO
-            "independent" -> VideoClockMode.INDEPENDENT
-            else -> throw ProtocolException("PROTOCOL", "Invalid videoClock mode")
-        }
+        val mode = value.string("mode")
         protocolRequire(video && audio, "videoClock requires both tracks")
         protocolRequire(negotiated, "Video clock was not negotiated", "UNSUPPORTED_CONFIG")
-        return mode
+        protocolRequire(mode == "independent",
+            "Audio-led playback is no longer supported; update the sender for independent playback", "UNSUPPORTED_CONFIG")
     }
 }

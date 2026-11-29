@@ -81,7 +81,8 @@ class SourceEpochPipelineTest {
         val base = 8_000_000_000L
         val now = AtomicLong()
         val clock = PlaybackClock(now::get, { now.addAndGet(it * 1_000_000) })
-            .apply { audioExpected = true; anchorVideo(base) }
+            .apply { audioExpected = true }
+        val videoTimeline = VideoSchedulingTimeline(now::get)
         val errors = ConcurrentLinkedQueue<String>()
         val corrections = ConcurrentLinkedQueue<AudioClockCorrection>()
         val output = ClockedOutput(now, deviceRate)
@@ -93,7 +94,7 @@ class SourceEpochPipelineTest {
             override fun step() {
                 if (pending == null) pending = next()
                 pending?.let {
-                    val delay = clock.videoDelayUs(it.ptsUs)
+                    val delay = videoTimeline.schedule(it.ptsUs).delayUs
                     if (delay != null && delay < -250_000) throw PlaybackException("Interleaved video exceeded lateness bound")
                     if (delay != null && delay <= 16_666) { displayed.incrementAndGet(); pending = null }
                     else Thread.sleep(1)
@@ -131,8 +132,7 @@ class SourceEpochPipelineTest {
                 assertTrue("Shared clock must not rewind", current >= previousClock)
                 previousClock = current
                 if (withVideo && index == 200) {
-                    clock.endVideoPreroll()
-                    clock.anchorVideo(base + index * frames * 1_000_000L / format.sampleRate)
+                    videoTimeline.anchorVideo(base + index * frames * 1_000_000L / format.sampleRate)
                     assertEquals("Video generation must not reset audio source mapping", current, clock.currentUs())
                 }
                 assertTrue(player.queuedPackets() <= 48)

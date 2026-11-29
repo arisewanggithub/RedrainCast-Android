@@ -7,7 +7,7 @@ class Settings {
     var videoCodec = "h264"
     var videoEncoder = ""
     var video = true
-    var syncVideoToAudio = true
+    var videoQueueLimitMs = 250
     var fullscreen = false
     var orientation = "0"
     var receiverOrientation = "auto"
@@ -21,6 +21,7 @@ class Settings {
     var cropX = 0
     var cropY = 0
     var audio = true
+    var audioQueueLimitMs = 250
     var audioCodec = "raw"
     var audioEncoder = ""
     var audioSource = "playback"
@@ -35,13 +36,14 @@ class Settings {
             "codec" to videoCodec, "encoder" to videoEncoder, "bitrate" to videoBitrate,
             "maxSize" to maxSize, "maxFps" to maxFps, "displayId" to displayId,
             "orientation" to orientation, "codecOptions" to videoOptions,
-            "enabled" to video, "fullscreen" to fullscreen, "syncVideoToAudio" to syncVideoToAudio,
+            "enabled" to video, "fullscreen" to fullscreen, "queueLimitMs" to videoQueueLimitMs,
             "crop" to if (cropWidth == 0 && cropHeight == 0 && cropX == 0 && cropY == 0) JSONObject.NULL
                 else Wire.obj("width" to cropWidth, "height" to cropHeight, "x" to cropX, "y" to cropY)
         ),
         "audio" to Wire.obj(
             "enabled" to audio, "codec" to audioCodec, "encoder" to audioEncoder,
-            "bitrate" to audioBitrate, "source" to audioSource, "codecOptions" to audioOptions
+            "bitrate" to audioBitrate, "source" to audioSource, "codecOptions" to audioOptions,
+            "queueLimitMs" to audioQueueLimitMs
         ),
         "ShowPlaybackStatistics" to showPlaybackStatistics
     )
@@ -49,6 +51,8 @@ class Settings {
     fun validate() {
         require(invalidSavedError == null, invalidSavedError ?: "Saved settings are invalid")
         require(video || audio, "Enable video, audio, or both")
+        require(videoQueueLimitMs in queueLimits, "Invalid video input queue limit")
+        require(audioQueueLimitMs in queueLimits, "Invalid audio input queue limit")
         if (video) {
             require(videoCodec in setOf("h264", "h265", "av1"), "Unknown video codec")
             range(videoBitrate, 100_000, 200_000_000, "Video bitrate")
@@ -109,6 +113,7 @@ class Settings {
 
     companion object {
         fun audioCodecs(): List<String> = listOf("raw", "opus", "aac")
+        private val queueLimits = setOf(250, 500, 750, 1000)
 
         private val name = Regex("[A-Za-z0-9._-]{1,160}")
         fun require(valid: Boolean, message: String) { if (!valid) throw IllegalArgumentException(message) }
@@ -148,7 +153,7 @@ class Settings {
                 videoCodec = Json.string(v, "codec")
                 videoEncoder = Json.string(v, "encoder")
                 if (v.has("enabled")) video = Json.bool(v, "enabled")
-                if (v.has("syncVideoToAudio")) syncVideoToAudio = Json.bool(v, "syncVideoToAudio")
+                if (v.has("queueLimitMs")) videoQueueLimitMs = Json.integer(v, "queueLimitMs")
                 if (v.has("fullscreen")) fullscreen = Json.bool(v, "fullscreen")
                 videoBitrate = Json.integer(v, "bitrate")
                 maxSize = Json.integer(v, "maxSize")
@@ -168,6 +173,7 @@ class Settings {
                     cropY = Json.integer(cropValue, "y")
                 }
                 audio = Json.bool(a, "enabled")
+                if (a.has("queueLimitMs")) audioQueueLimitMs = Json.integer(a, "queueLimitMs")
                 audioCodec = Json.string(a, "codec")
                 audioEncoder = Json.string(a, "encoder")
                 audioBitrate = Json.integer(a, "bitrate")

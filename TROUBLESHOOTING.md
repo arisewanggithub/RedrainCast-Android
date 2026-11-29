@@ -17,10 +17,11 @@ The APK version contains `virtual-audio`. Omit the property (or set it to
 Install the experimental APK on the receiver as well as the sender if both
 devices need the same build. The receiver decodes and drops PCM without creating
 an AudioTrack. Audio is intentionally inaudible. A bounded 100 ms virtual FIFO
-advances at nominal sample rate and drives internal A/V timing; it is not a
-hardware playback measurement. Its completion and video-recovery proof use this
-simulated timing, not native audio presentation. Receiver logcat marks startup,
-first discard and recovery proof with `VIRTUAL_AUDIO_*` and
+advances at nominal sample rate and drives internal audio timing; it is not a
+hardware playback measurement. Audio completion and recovery proof use this
+simulated timing, not native audio presentation. Video scheduling and recovery
+proof use independent video timing. Receiver logcat marks startup,
+first discard and audio recovery proof with `VIRTUAL_AUDIO_*` and
 `physical_playback=false`.
 
 To prevent simulated counts being reported as native playback, receiver session
@@ -31,26 +32,18 @@ transport remain enabled for an unarmed cast. Success would not establish an
 AudioTrack hardware cause: pacing and clock behavior also changed. Reinstall a
 normal build on each device to end the experiment.
 
-## Temporary hybrid audio/video clock experiment
+## Temporary hybrid audio diagnostic build
 
 Mode 1 is the default. Mode 2 is the silent discard build above. Mode 3 is
 `.\gradlew.bat :app:assembleDebug -PhybridAudioExperiment=true`; the version
 contains `hybrid-audio`. Properties are mutually exclusive and release builds
 always use mode 1. The receiver log identifies mode 1, 2 or 3. Mode 3 still
-creates and writes the real AudioTrack: native head/timestamps control writable
-capacity, output metrics and discard safety; recovery continues to use real
-accepted writes and native observations, not the virtual clock. An accepted
-write is not proof of audible playback. Only video
-scheduling uses the independent `VIRTUAL_SYNC` clock. It advances at nominal
-source rate, capped by accepted source submissions, and bounds its simulated
-FIFO to 100 ms by skipping excess virtual backlog. It does not model device
-latency, silence or source timestamp corrections, and is not playback evidence.
-Before audio attaches and after it detaches, video uses the ordinary recovery
-clock rather than a virtual audio clock.
-Select `video.progress,video.timing` to retain `VIRTUAL_SYNC` scheduling labels
-in a compatible diagnostic capture; otherwise use the receiver's mode log.
-Video scheduling differences can themselves affect a comparison; no outcome
-alone proves a hardware or scheduler cause.
+creates and writes the real AudioTrack; native head/timestamps control writable
+capacity and output metrics. An accepted write is not proof of audible playback.
+Video always uses its independent video-owned monotonic timeline; there is no
+audio-master or selectable synchronization mode. Use only a compatible
+diagnostic capture and the receiver's mode log when comparing experimental
+builds; no outcome alone proves a hardware or scheduler cause.
 
 ## Connection or startup fails
 
@@ -74,11 +67,26 @@ alone proves a hardware or scheduler cause.
 
 ## Video stalls, judder, missing frames or black output
 
-In negotiated audio-synchronized mode, only eight pictures up to 500 ms ahead may be
-submitted to the Surface. A farther-ahead picture retains one codec output
-instead of discarding every newer picture; codec and encoded-queue bounds then
-provide backpressure. Continuous input beyond those capacities can still cause
-congestion/recovery or late-picture skips; lossless overload is not promised.
+Video scheduling is independent of audio observations. Catch-up replaces at most
+eight strictly late decoded pictures per worker step; future and exactly-due
+pictures are not replaced. Timed codec release schedules their video-owned
+presentation deadlines without waiting for actual presentation. Codec and encoded
+queue bounds then provide backpressure. Continuous input beyond those capacities
+can still cause congestion/recovery or late-picture skips; lossless overload is
+not promised. When stale dropping is enabled, at least three advancing decoded
+pictures over 250 ms late across 500 ms permit immediate presentation of the
+picture retained after bounded catch-up. Before that, the newest stale decoded
+picture is retained while compressed input continues; newer decoded output can
+replace it. If that picture remains held for 500 ms, it is presented even without
+further frames, preserving an isolated late static-screen update.
+The original video timeline is not
+shifted: when delivery catches up, ordinary PTS pacing resumes without retaining
+the transient delay. The fallback ends on a picture no more than 250 ms late
+or a protected recovery picture; another stale run needs fresh evidence.
+This is a bounded decoded-output policy, not proof of network delay or the
+sender's live edge. Static screens need no continuing pictures to maintain the
+last presentation. Recovery-picture protection, audio timing and recovery
+deadlines are unaffected.
 Audio startup catchup ends after presented preroll, even with continuous input.
 Recovery preserves a finite admitted backlog through submission before normal
 bounded decoded-FIFO regulation resumes; it does not wait for a live queue to
@@ -100,7 +108,8 @@ also opens this view, but it reports no active receiver statistics. Android 11
 reports the independent panel unavailable. N/A and stale readings are not zero.
 Requested FPS/bitrate are not measured throughput; encoded size, app view,
 display mode and the unavailable render target are different measurements.
-Android display mode is not proof of optical resolution or scanout.
+Android display mode is not proof of optical resolution or scanout. Display
+refresh is the attached Android mode's nominal Hz, not instantaneous VRR or video FPS.
 
 For paired evidence, use [v2 collection](#collect-live-paired-v2-diagnostics)
 and include `session,recovery,video.progress` on both roles and receiver
@@ -122,9 +131,10 @@ Compare callback/deadline cadence with source PTS cadence and inspect missing,
 ambiguous, evicted, mapping-change and future-callback counters first. Timing
 snapshots can revise earlier provisional matches and must not be summed or
 subtracted as monotonic deltas. `deadlineCadenceMinusPts` and scheduling
-examples can expose reused audio observations, clock mapping changes and
-local timing, but do not establish jitter's cause or physical presentation.
-Cached observation age differs from native timestamp age; null is unknown.
+examples can expose video-owned PTS pacing, decoded catch-up, monotonic
+submission floors and local timing, but do not establish jitter's cause,
+live-edge distance or physical presentation. Video scheduling and recovery
+proof do not read or wait for audio observations. Null timing evidence is unknown.
 
 ### Optional debug sender frame trace
 
@@ -233,16 +243,14 @@ mute the sender's local media playback.
 
 Check whether audio was enabled, the chosen source is permitted by Android
 capture policy, and whether symptoms persist with a comparable source/route.
-Statistics' A/V skew is rendered video PTS minus played **source** audio PTS,
-not end-to-end latency; unavailable or stale observations are N/A. Device
-played frames can include silence. Peak skew is sampled at 1 Hz, not a per-frame
-maximum. Neither skew nor underrun counts alone establish audible glitches.
-
-With video-to-audio sync, the receiver can schedule pictures up to 500 ms ahead
-and limits submissions whose requested presentation time is still in the future
-to eight. Larger leads or saturated scheduling can still cause frame skips.
-Codec and Surface buffer capacity varies by device, and a picture already
-submitted to the Surface cannot be recalled if the audio clock is lost.
+Playback statistics report video and audio progress independently; they do not
+estimate cross-track synchronization. Device-played audio frames can include
+silence, and underrun counts alone do not establish audible glitches. Receiver
+video scheduling uses its own monotonic timeline and continues through audio
+startup/recovery. The selected per-track input queue limit bounds queued
+packet-start timestamp span; byte/packet safety limits and codec/Surface
+capacity can also constrain throughput. A picture already submitted to the
+Surface cannot be recalled if it later becomes stale.
 
 On an identity-verified receiver, with participants' consent, begin a bounded
 collection session before reproducing the issue. This uses the device's own
@@ -529,9 +537,9 @@ is no automatic upload. Do not port-forward or scan.
    Detail includes write/decode CPU, queue and native capacity samples plus
    sampled boundary overhead; see the protocol for limitations. Omitting work preserves the legacy
    v1 trace, including when a legacy sender connects to an updated receiver.
-   On audio-led builds, a missing `firstVideoUs` during audio startup is expected
-   and does not mean the audio gate is waiting for video. Older captures may
-   reflect the former first-video gate; inspect the decision and clock fields.
+   Current audio startup uses its own timing path and video scheduling has a
+   separate monotonic timeline. Older captures may reflect the former shared
+   clock behavior; inspect the decision and per-track fields.
    Ordinary `PLAYED_AUDIO` trims discard only source samples behind actually
    presented audio, using qualified native frames mapped to original, unslewed
    source samples—not the sync clock's fallback floor or phase slew. Native
@@ -540,9 +548,10 @@ is no automatic upload. Do not port-forward or scan.
    queued/incoming PTS span, including proved played packets: an earlier FIFO
    decode can invalidate proof before a later dependency is processed.
    Post-decode trimming still benefits safely proved samples, but stale encoded
-   backlog can hit the audio queue's one-second PTS span, 256-packet limit, or
-   shared 512 KiB encoded/retained-input byte cap first. These are independent
-   bounds, not a guarantee of one second of audio for every packetization.
+   backlog can hit the selected audio input-queue PTS span (250 ms by default),
+   256-packet limit, or shared 512 KiB encoded/retained-input byte cap first.
+   These independent bounds do not guarantee a fixed amount of audio for every
+   packetization.
    Negotiated track recovery or legacy wait/congestion semantics handle that
    pressure; dependencies are not silently dropped. A large span or
    newer arrivals do not prove staleness: if output is stalled and all queued

@@ -43,7 +43,7 @@ class AudioOutputClockPipelineTest {
             override fun close() { outputClosed.set(true) }
         }
         val clock = PlaybackClock(now::get) { now.addAndGet(it * 1_000_000) }
-            .apply { audioExpected = true; anchorVideo(1_000_000) }
+            .apply { audioExpected = true }
         val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), clock,
             { code, detail -> fail("$code: $detail") }, { output })
         val step = AudioPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
@@ -68,13 +68,11 @@ class AudioOutputClockPipelineTest {
                 repeat(100) {
                     assertEquals(1_010_000L, clock.currentUs())
                     assertEquals(10_000L, player.sourcePositionUs())
-                    clock.anchorVideo(1_020_000)
                     clock.beginAudioRecovery()
                 }
             }.get(1, TimeUnit.SECONDS)
             assertEquals("Other workers cannot add native output queries", beforeReads, queries.get())
             assertSame("Reads cannot make stalled native timing look fresh", observation, clock.cachedPlayedAudioObservation())
-            assertFalse(clock.canProveVideo(1_010_000, observation))
             release.countDown()
             pumping.get(1, TimeUnit.SECONDS)
             player.close()
@@ -141,7 +139,7 @@ class AudioOutputClockPipelineTest {
         }
         val errors = ConcurrentLinkedQueue<String>()
         val clock = PlaybackClock(now::get) { now.addAndGet(it * 1_000_000) }
-            .apply { audioExpected = true; anchorVideo(8_000_000_000) }
+            .apply { audioExpected = true }
         val output = PlatformAudioOutput(format, { code, detail -> errors.add("$code: $detail") }, platform)
         val readings = ConcurrentLinkedQueue<AudioOutputTiming>()
         val player = testAudioPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, { output },
@@ -181,8 +179,6 @@ class AudioOutputClockPipelineTest {
             assertEquals("Only nominal native preparation may set playback parameters", listOf(1f), native.speeds.toList())
             val presented = player.sourcePositionUs()
             assertEquals(8_000_000_000 + presented, clock.currentUs())
-            clock.endVideoPreroll()
-            assertEquals(0L, clock.videoDelayUs(8_001_280_000))
         } finally { player.close() }
         assertTrue(native.closed)
     }

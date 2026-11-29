@@ -1879,11 +1879,14 @@ class SenderSessionTeardownTest {
 
     private fun negotiate(link: ReceiverLink, telemetry: Boolean = false) {
         link.connect()
-        val request = Settings().apply { audio = false }.request()
+        val settings = Settings().apply { audio = false }
+        val request = settings.request()
         if (telemetry) {
             assertTrue(link.sessionTelemetry)
             link.selectSessionTelemetry(request)
         }
+        link.selectReceiverOptions(request, settings, playbackStats = telemetry)
+        link.selectVideoClock(request, settings)
         link.send(Wire.control(Wire.SESSION_REQUEST, ID, request))
         val acceptance = link.receive()
         if (telemetry) assertTrue(link.acceptedSessionTelemetry(acceptance.json()))
@@ -1907,13 +1910,17 @@ class SenderSessionTeardownTest {
         control.soTimeout = 4000
         assertEquals(Wire.HELLO, Wire.read(control.inputStream).type)
         Wire.write(control.outputStream, Wire.control(Wire.HELLO, 0,
-            Wire.obj("role" to "receiver", "name" to "Fixture", "versions" to JSONArray().put(3), "videoRotation" to true).apply {
+            Wire.obj("role" to "receiver", "name" to "Fixture", "versions" to JSONArray().put(3),
+                "videoRotation" to true,
+                "receiverOptions" to org.screencopy.receiver.protocol.ReceiverOptionProtocol.IMPLEMENTED.wireValue()).apply {
                 if (v2) put("streamRecovery", true).put("streamRecoveryVersion", 2)
                 if (telemetry) put("sessionTelemetry", dev.redrain.cast.diagnostics.SessionTelemetryProtocol.capability())
             }))
-        assertEquals(Wire.SESSION_REQUEST, Wire.read(control.inputStream).type)
+        val request = Wire.read(control.inputStream)
+        assertEquals(Wire.SESSION_REQUEST, request.type)
         Wire.write(control.outputStream, Wire.control(Wire.SESSION_ACCEPT, ID,
-            Wire.obj("tracks" to JSONArray().put(1), "mediaToken" to "a".repeat(64)).apply {
+            Wire.obj("tracks" to JSONArray().put(1), "mediaToken" to "a".repeat(64),
+                "receiverOptions" to request.json().getJSONObject("receiverOptions")).apply {
                 if (telemetry) put("sessionTelemetry", dev.redrain.cast.diagnostics.SessionTelemetryProtocol.capability())
             }))
     }

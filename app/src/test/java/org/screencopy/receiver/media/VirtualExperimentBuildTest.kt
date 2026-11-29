@@ -30,7 +30,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class VirtualExperimentBuildTest {
     @Test fun ordinaryDebugUsesNormalClockByDefault() {
         assumeTrue(BuildConfig.DEBUG && !BuildConfig.HYBRID_AUDIO_EXPERIMENT)
-        assertFalse(PlaybackClock().hybridVideoSync)
+        assertNull(PlaybackClock().currentUs())
     }
 
     @Test fun hybridUsesPhysicalOutput() {

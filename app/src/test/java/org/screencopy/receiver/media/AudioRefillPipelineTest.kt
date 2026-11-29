@@ -217,7 +217,7 @@ class AudioRefillPipelineTest {
         private val time = AtomicLong(1_000_000_000)
         val output = QuantumOutput(maximumWrite, zeroAfter)
         private val clock = PlaybackClock(time::get) { time.addAndGet(it * 1_000_000) }
-            .apply { audioExpected = true; anchorVideo(1_000_000) }
+            .apply { audioExpected = true }
         val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), clock,
             { code, detail -> fail("$code: $detail") }, { output }, onServiceDiagnostic = diagnostic)
         private val step = AudioPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }

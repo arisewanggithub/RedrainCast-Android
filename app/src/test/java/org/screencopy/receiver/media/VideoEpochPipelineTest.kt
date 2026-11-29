@@ -15,7 +15,7 @@ class VideoEpochPipelineTest {
         val base = 8_000_000_000L
         val now = AtomicLong(1_000_000_000)
         val clock = PlaybackClock(now::get) { now.addAndGet(it * 1_000_000) }
-            .apply { audioExpected = true; anchorVideo(base) }
+            .apply { audioExpected = true }
         val errors = ConcurrentLinkedQueue<String>()
         val events = ConcurrentLinkedQueue<VideoDiagnostic>()
         val output = ClockedOutput(now)
@@ -55,7 +55,6 @@ class VideoEpochPipelineTest {
                         audioPtsAtVideoReplacement = before
                         renderer.close()
                         assertTrue(decoders.last().closed)
-                        clock.endVideoPreroll()
                         renderer = video(2)
                         assertSame("Video generation must preserve the running audio source observation",
                             observed, clock.cachedPlayedAudioObservation())

@@ -100,7 +100,7 @@ class OpusPtsOrderTest {
         val entered = CountDownLatch(1)
         val resume = CountDownLatch(1)
         val format = Configuration.audio(fixture().getJSONObject("opusConfig"), Request("h264", "opus", 60, ""))
-        val clock = PlaybackClock(now::get).apply { audioExpected = true; anchorVideo(1_000_000) }
+        val clock = PlaybackClock(now::get).apply { audioExpected = true }
         val decoder = object : OpusPacketDecoder {
             override fun decode(packet: ByteArray): ShortArray {
                 entered.countDown()
@@ -134,7 +134,7 @@ class OpusPtsOrderTest {
         state.ready(2)
         val now = AtomicLong()
         val clock = PlaybackClock(now::get) { now.addAndGet(it * 1_000_000) }
-            .apply { audioExpected = true; anchorVideo(1_000_000) }
+            .apply { audioExpected = true }
         val errors = ConcurrentLinkedQueue<String>()
         val adjustments = ConcurrentLinkedQueue<AudioClockCorrection>()
         val output = RecordingOutput(now)
