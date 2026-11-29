@@ -328,11 +328,91 @@ class ProtocolTest {
         }
     }
 
-    @Test fun sharedTrackLifecycleFixtureGatesStartupAndPreservesAudioOnRotation() {
+    private fun fixtureVideoClockNegotiated(fixture: JSONObject): Boolean {
+        val offer = fixture.obj("helloOffer")
+        val ack = fixture.obj("helloAck")
+        fun recoveryFields(hello: JSONObject): Pair<Boolean, Int?> {
+            val enabled = if (hello.has("streamRecovery")) hello.boolean("streamRecovery") else false
+            val version = if (hello.has("streamRecoveryVersion")) hello.integer("streamRecoveryVersion") else null
+            protocolRequire(version == null || version > 0, "Invalid stream recovery version")
+            return enabled to version
+        }
+        val (offeredRecovery, offeredVersion) = recoveryFields(offer)
+        val (acknowledgedRecovery, acknowledgedVersion) = recoveryFields(ack)
+        val recoveryAccepted = offeredRecovery && offeredVersion == StreamRecoveryProtocol.VERSION
+        protocolRequire(!acknowledgedRecovery || acknowledgedVersion == StreamRecoveryProtocol.VERSION,
+            "Incompatible stream recovery acknowledgement", "UNSUPPORTED_CONFIG")
+        protocolRequire(!acknowledgedRecovery || recoveryAccepted, "Unsolicited stream recovery acknowledgement")
+        val clockAccepted = VideoClockProtocol.acceptOffer(offer, recoveryAccepted)
+        return VideoClockProtocol.acknowledge(ack, clockAccepted, acknowledgedRecovery)
+    }
+
+    @Test fun sharedTrackLifecycleFixtureAdmitsReadyTracksAndPreservesAudioOnRotation() {
         val fixture = StrictJson.decode(fixture("track-lifecycle.json"))
+        fun assertNotNegotiated(value: JSONObject) {
+            val negotiated = fixtureVideoClockNegotiated(value)
+            assertFalse(negotiated)
+            assertThrows(ProtocolException::class.java) {
+                VideoClockProtocol.selection(value, negotiated, video = true, audio = true)
+            }
+        }
+        for (field in listOf("streamRecovery", "streamRecoveryVersion")) {
+            val missingOffer = JSONObject(fixture.toString()).apply {
+                getJSONObject("helloOffer").remove(field)
+                getJSONObject("helloAck").remove("streamRecovery")
+                getJSONObject("helloAck").remove("streamRecoveryVersion")
+                getJSONObject("helloAck").remove("videoClockVersion")
+            }
+            assertNotNegotiated(missingOffer)
+        }
+        val noRecoveryOffer = JSONObject(fixture.toString()).apply {
+            getJSONObject("helloOffer").remove("streamRecovery")
+            getJSONObject("helloOffer").remove("streamRecoveryVersion")
+            getJSONObject("helloAck").remove("streamRecovery")
+            getJSONObject("helloAck").remove("streamRecoveryVersion")
+            getJSONObject("helloAck").remove("videoClockVersion")
+        }
+        assertNotNegotiated(noRecoveryOffer)
+        val noRecoveryAck = JSONObject(fixture.toString()).apply {
+            getJSONObject("helloAck").remove("streamRecovery")
+            getJSONObject("helloAck").remove("videoClockVersion")
+        }
+        assertNotNegotiated(noRecoveryAck)
+        val ackWithoutVersion = JSONObject(fixture.toString()).apply {
+            getJSONObject("helloAck").remove("streamRecoveryVersion")
+        }
+        assertThrows(ProtocolException::class.java) { fixtureVideoClockNegotiated(ackWithoutVersion) }
+        for (side in listOf("helloOffer", "helloAck")) {
+            for ((field, value) in listOf("streamRecovery" to "true", "streamRecoveryVersion" to "2",
+                "streamRecoveryVersion" to 0, "streamRecoveryVersion" to -1, "videoClockVersion" to "1")) {
+                val malformed = JSONObject(fixture.toString()).apply { getJSONObject(side).put(field, value) }
+                assertThrows(ProtocolException::class.java) { fixtureVideoClockNegotiated(malformed) }
+            }
+        }
+        val incompatibleOffer = JSONObject(fixture.toString()).apply {
+            getJSONObject("helloOffer").put("streamRecoveryVersion", 1)
+            getJSONObject("helloAck").remove("streamRecovery")
+            getJSONObject("helloAck").remove("streamRecoveryVersion")
+            getJSONObject("helloAck").remove("videoClockVersion")
+        }
+        assertNotNegotiated(incompatibleOffer)
+        val incompatibleAck = JSONObject(fixture.toString()).apply {
+            getJSONObject("helloAck").put("streamRecoveryVersion", 1)
+        }
+        assertThrows(ProtocolException::class.java) { fixtureVideoClockNegotiated(incompatibleAck) }
+        val noClockOffer = JSONObject(fixture.toString()).apply {
+            getJSONObject("helloOffer").remove("videoClockVersion")
+            getJSONObject("helloAck").remove("videoClockVersion")
+        }
+        assertNotNegotiated(noClockOffer)
+        val noClockAck = JSONObject(fixture.toString()).apply { getJSONObject("helloAck").remove("videoClockVersion") }
+        assertNotNegotiated(noClockAck)
         val session = fixture.integer("session").toLong()
         val sequence = fixture.array("sequence")
-        val state = TrackState(listOf(1, 2))
+        val negotiated = fixtureVideoClockNegotiated(fixture)
+        assertTrue(negotiated)
+        VideoClockProtocol.selection(fixture, negotiated, video = true, audio = true)
+        val state = TrackState(listOf(1, 2), trackLocalStartup = negotiated)
         val generations = mutableMapOf<Int, Long>()
         val requested = Request("h264", "opus", 60, "")
         for (index in 0 until sequence.length()) {
@@ -358,16 +438,13 @@ class ProtocolTest {
                     state.ready(track)
                 }
                 "assert" to "MEDIA_BLOCKED" -> {
-                    val blocked = if (step.has("tracks")) {
-                        val tracks = step.array("tracks")
-                        (0 until tracks.length()).map { tracks.getInt(it) }
-                    } else listOf(1, 2)
-                    blocked.forEach { track ->
+                    val tracks = step.array("tracks")
+                    repeat(tracks.length()) {
+                        val track = tracks.getInt(it)
                         assertThrows(ProtocolException::class.java) {
                             state.media(media(track, checkNotNull(generations[track]), 1_000_000))
                         }
                     }
-                    if (generations[1] == 2L) state.media(media(2, 1, 1_000_000))
                 }
                 "assert" to "MEDIA_ALLOWED" -> {
                     val tracks = step.array("tracks")
