@@ -782,6 +782,11 @@ Every accepted dual-track cast has negotiated independent video timing. Each
 track may initialize and admit media without waiting for the other track's
 initial READY; there is no all-tracks startup barrier. Initial audio retains
 bounded codec preroll, and the existing per-track and session deadlines apply.
+`fixtures/track-lifecycle.json` illustrates this negotiated dual-track mode
+with the relevant recovery and clock HELLO offer/acknowledgement fields: video
+admits media before audio READY, and audio continues during video generation
+replacement. Its assertions cover track admission, not codec decodability or
+actual presentation.
 Video KEY/COMPLETE proves the current video generation without reading or
 waiting for an audio observation. Audio startup and recovery use their own
 source/output timing; audio availability or recovery never gates video
