@@ -18,6 +18,7 @@ import org.screencopy.receiver.protocol.ReceiverOptionCapabilities
 import dev.redrain.cast.diagnostics.SessionTelemetryProtocol
 import dev.redrain.cast.diagnostics.DiagnosticArmRegistry
 import org.screencopy.receiver.protocol.DiagnosticProxyNegotiation
+import org.screencopy.receiver.protocol.VideoClockProtocol
 import org.json.JSONObject
 
 /** Three plain TCP connections on a trusted LAN; the media token binds them to one session. */
@@ -33,6 +34,8 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
     var videoRotation: Boolean = false
         private set
     var streamRecovery: Boolean = false
+        private set
+    internal var videoClock: Boolean = false
         private set
     var uncappedFps: Boolean = false
         private set
@@ -130,6 +133,7 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
                     "diagProxy" to proxy,
                     "sessionTelemetry" to SessionTelemetryProtocol.capability()
                 )
+                VideoClockProtocol.offer(senderHello)
                 if (!senderVideoEnabled) senderHello.put("audioOnlyVersion", 1)
                 send(Wire.control(Wire.HELLO, 0, senderHello))
                 val hello = receive()
@@ -188,6 +192,11 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
                     throw IOException("PROTOCOL: invalid stream recovery version")
                 if (streamRecovery && recoveryVersion != StreamRecoveryProtocol.VERSION)
                     throw IOException("UNSUPPORTED_CONFIG: incompatible stream recovery protocol; update the receiver")
+                videoClock = try {
+                    VideoClockProtocol.acknowledge(json, VideoClockProtocol.IMPLEMENTED, streamRecovery)
+                } catch (error: org.screencopy.receiver.protocol.ProtocolException) {
+                    throw IOException("${error.code}: ${error.message}", error)
+                }
                 if (streamRecovery) sockets[0].soTimeout = 0
             }
         } catch (error: Exception) { close(); throw error }
@@ -195,6 +204,19 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
 
     internal fun selectSessionTelemetry(request: JSONObject) {
         if (sessionTelemetry) request.put("sessionTelemetry", SessionTelemetryProtocol.capability())
+    }
+
+    internal fun requireVideoClock(settings: Settings) {
+        try {
+            VideoClockProtocol.requireSelection(videoClock, settings.video, settings.audio, settings.syncVideoToAudio)
+        } catch (error: org.screencopy.receiver.protocol.ProtocolException) {
+            throw IOException("${error.code}: ${error.message}", error)
+        }
+    }
+
+    internal fun selectVideoClock(request: JSONObject, settings: Settings) {
+        requireVideoClock(settings)
+        VideoClockProtocol.apply(request, videoClock, settings.video, settings.audio, settings.syncVideoToAudio)
     }
 
     internal fun selectDiagnosticProxy(request: JSONObject, claim: DiagnosticArmRegistry.Claim) {

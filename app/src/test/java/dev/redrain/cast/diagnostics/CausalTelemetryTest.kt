@@ -21,6 +21,52 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 class CausalTelemetryTest {
+    @Test fun progressSnapshotIsImmutableAndFrozenBeforeLaterConcurrentUpdates() {
+        val cache = CausalEvidence.Cache()
+        val input = LongArray(15) { it.toLong() }
+        cache.recordProgress(CausalEvidence.Stage.INPUT, 3, 100, input)
+        input.fill(999)
+        val frozen = CountDownLatch(1)
+        val updated = CountDownLatch(1)
+        val failure = java.util.concurrent.atomic.AtomicReference<Throwable>()
+        val writer = Thread {
+            try {
+                check(frozen.await(3, TimeUnit.SECONDS))
+                cache.recordProgress(CausalEvidence.Stage.INPUT, 3, 200, LongArray(15) { 200 })
+            } catch (error: Throwable) {
+                failure.set(error)
+            } finally { updated.countDown() }
+        }
+        writer.start()
+        try {
+            cache.freeze(3, 150)
+            frozen.countDown()
+            assertTrue(updated.await(3, TimeUnit.SECONDS))
+            assertNull(failure.get())
+            val row = cache.rows().single { it.stage == CausalEvidence.Stage.INPUT.ordinal }
+            assertEquals(1L, row.value)
+            assertEquals(100L, row.atNs)
+            assertEquals((0L until 15L).toList(), row.detail)
+        } finally {
+            frozen.countDown()
+            writer.join(3000)
+        }
+    }
+
+    @Test fun progressAndOrdinaryRowsShareGenerationAndTimestampOrdering() {
+        val cache = CausalEvidence.Cache()
+        cache.recordProgress(CausalEvidence.Stage.INPUT, 1, 10, LongArray(15) { 10 })
+        cache.recordProgress(CausalEvidence.Stage.INPUT, 1, 9, LongArray(15) { 9 })
+        assertEquals(10L, cache.rows().single { it.stage == CausalEvidence.Stage.INPUT.ordinal }.atNs)
+        cache.record(checkpoint(CausalEvidence.Stage.INPUT, 2, 20, List(15) { 20 }))
+        cache.recordProgress(CausalEvidence.Stage.INPUT, 1, 30, LongArray(15) { 30 })
+        cache.recordProgress(CausalEvidence.Stage.INPUT, 2, 19, LongArray(15) { 19 })
+        val latest = cache.rows().single { it.stage == CausalEvidence.Stage.INPUT.ordinal }
+        assertEquals(2, latest.generation)
+        assertEquals(20L, latest.atNs)
+        assertEquals(List(15) { 20L }, latest.detail)
+    }
+
     @Test fun receiverBuildIdentifierSurvivesTelemetryAndReport() {
         val telemetry = ReceiverTelemetrySession({ true })
         TelemetryRegistry.beginReceiver(9709, telemetry)

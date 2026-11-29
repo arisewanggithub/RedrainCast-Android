@@ -11,6 +11,84 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class DiagnosticRecorderTest {
+    @Test fun queueSnapshotsKeepCaptureGenerationAgeAndRejectedBoundary() {
+        val id = start(setOf("audio.queue"))
+        recorder.receiverQueue(73, 4, DiagnosticStage.ADMITTED, 10, 10, 1, 8,
+            2, 16, 100, 0, 1000, 150)
+        recorder.receiverQueue(73, 4, DiagnosticStage.REJECTED, 10, 10, 1, 8,
+            2, 16, 100, 0, 1000, 175)
+        recorder.end(id)
+        recorder.receiverQueue(73, 5, DiagnosticStage.ADMITTED, 20, 20, 1, 8,
+            2, 16, 100, 0, 1000, 200)
+        val rows = allRecords(id).filter { it.optString("kind") == "AUDIO_QUEUE" }
+        assertEquals(2, rows.size)
+        assertEquals(listOf("admitted", "rejected"), rows.map { it.getJSONObject("data").getString("stage") })
+        assertTrue(rows.all { it.getInt("generation") == 4 })
+        assertEquals(listOf("50", "75"), rows.map {
+            it.getJSONObject("data").getJSONObject("metrics").getString("oldestAgeNs")
+        })
+    }
+
+    @Test fun stalledQueuePublisherDoesNotBlockOtherQueuePublishers() {
+        val id = start(setOf("audio.queue"))
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val first = AtomicBoolean(true)
+        val failure = AtomicReference<Throwable>()
+        recorder.afterSequenceReservation = {
+            if (first.compareAndSet(true, false)) {
+                entered.countDown()
+                check(release.await(3, TimeUnit.SECONDS))
+            }
+        }
+        fun publish(stage: DiagnosticStage) = recorder.receiverQueue(73, 4, stage, 10, 10,
+            1, 8, 2, 16, 100, 0, 1000, 150)
+        val slow = Thread {
+            try { publish(DiagnosticStage.ADMITTED) }
+            catch (error: Throwable) { failure.set(error) }
+        }
+        slow.start()
+        try {
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            val done = CountDownLatch(1)
+            val fast = Thread {
+                try { publish(DiagnosticStage.REJECTED) }
+                catch (error: Throwable) { failure.set(error) }
+                finally { done.countDown() }
+            }
+            fast.start()
+            assertTrue(done.await(3, TimeUnit.SECONDS))
+            fast.join()
+        } finally {
+            release.countDown()
+            slow.join(3000)
+            recorder.afterSequenceReservation = null
+        }
+        assertNull(failure.get())
+        recorder.end(id)
+        val rows = allRecords(id).filter { it.optString("kind") == "AUDIO_QUEUE" }
+        assertEquals(listOf("admitted", "rejected"), rows.map { it.getJSONObject("data").getString("stage") })
+    }
+
+    @Test fun queueOverflowCountsRoutineLossAndKeepsReservedRejection() {
+        val id = start(setOf("audio.queue"))
+        recorder.tick()
+        repeat(DiagnosticRecorder.PENDING - DiagnosticRecorder.CRITICAL_RESERVED + 5) {
+            recorder.receiverQueue(73, 4, DiagnosticStage.ADMITTED, it.toLong(), it.toLong(),
+                1, 8, 2, 16, 100, 0, 1000, 150)
+        }
+        recorder.receiverQueue(73, 4, DiagnosticStage.REJECTED, 999, 999,
+            1, 8, 2, 16, 100, 0, 1000, 150)
+        recorder.tick()
+        val page = recorder.fetch(id, 0, 32)
+        assertEquals("5", page.getJSONObject("lossWatermarks").getJSONObject("admission")
+            .getJSONObject("routine_capacity").getString("count"))
+        assertTrue(allRecords(id).any {
+            it.optString("kind") == "AUDIO_QUEUE" && it.getJSONObject("data").getString("stage") == "rejected"
+        })
+        recorder.end(id)
+    }
+
     @Test fun activationInsideExistingHoldDoesNotInventOuterOwnership() {
         val recorder = DiagnosticRecorder()
         val lock = Any()

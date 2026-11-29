@@ -31,6 +31,7 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
     private val lastPts = LongArray(3) { -1 }
     private val opusSourcePts = BooleanArray(3)
     private var started = false
+    private var trackLocalStartup = false
     private var ending = false
     private var drainStartedMedia = false
     private var recoveryAudioHeld = false
@@ -43,6 +44,11 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
     private val writeAdmitted = LongArray(3)
     private val lastWriteMs = LongArray(3)
     @Volatile internal var diagnosticSession = 0L
+
+    internal fun enableTrackLocalStartup() = synchronized(monitor) {
+        check(generation.all { it == 0 }) { "Track-local startup must be selected before configuration" }
+        trackLocalStartup = true
+    }
 
     private fun diagnosticQueue(stage: DiagnosticStage, cutoff: Long = -1,
                                 reason: DiagnosticReason = DiagnosticReason.NONE, timing: AudioPacketTiming? = null) {
@@ -439,7 +445,8 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
                         pendingWrites[track] = entry; monitor.notifyAll()
                         return message
                     }
-                } else if (started && ready[track] == message.generation && (track != 2 || !recoveryAudioHeld)) {
+                } else if ((started || trackLocalStartup) && ready[track] == message.generation &&
+                    (track != 2 || !recoveryAudioHeld)) {
                     queue.remove(); mediaBytes -= message.payload.size
                     if (track == 1) diagnosticVideo(message, DiagnosticVideoStage.QUEUE_REMOVED)
                     updateIncidentQueue(track)

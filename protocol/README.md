@@ -301,6 +301,16 @@ TCP listener ports are dynamic; 27184 is not an implicit receiver endpoint.
    and version mismatches are rejected. A missing `video.enabled` remains
    video-enabled for older senders. A receiver without the acknowledgement
    rejects audio-only explicitly; video is never silently enabled as fallback.
+   The optional redesigned clock capability is integer `videoClockVersion:1`,
+   offered only with `streamRecovery:true` and `streamRecoveryVersion:2`, and
+   acknowledged only when that recovery version is negotiated. A dual-track
+   sender that receives the
+   acknowledgement selects `videoClock:{"version":1,"mode":"audio"}` or
+   `{"version":1,"mode":"independent"}` in SESSION_REQUEST. The selection is
+   omitted for single-track casts and cannot be sent without negotiation. Missing
+   capability preserves legacy behavior for the default setting; an explicitly
+   requested independent dual-track cast must fail rather than fall back.
+   Updated Android endpoints advertise this capability; older endpoints do not.
 2. Sender sends SESSION_REQUEST (type 3) with a positive session ID and explicit
    video/audio settings. Receiver replies SESSION_ACCEPT (4), exact enabled
    `tracks:[1]`, `[2]`, or `[1,2]`, and a fresh 64-hex-character `mediaToken`.
@@ -760,7 +770,7 @@ are cancelled and still check the live session/generation before touching output
 Stop cancels pending cooldowns, halts installed workers and waits for both track
 operations before final retirement; native joins stay outside the playback state
 lock and video lifetime gate.
-The initial barrier is distinct from recovery: neither track activates until
+Without `videoClockVersion:1`, the initial barrier is distinct from recovery: neither track activates until
 all initial requested tracks are READY. Initial audio retains bounded latest
 preroll while waiting, instead of overflowing into an early generation reset.
 Its first release trims the obsolete prefix and preserves compressed admission
@@ -768,8 +778,18 @@ order. If initial compressed priming has been retired and cannot be safely
 released at the initial boundary, restart only audio after both tracks are READY
 so the receiver can apply its explicit recovery cutoff. Later track recoveries
 do not reintroduce this initial all-tracks barrier.
+With that capability negotiated, each initialized track admits its own media and
+recovery without waiting for the other track's initial READY. Initial audio
+still retains bounded codec preroll and the existing per-track and session
+deadlines apply, including when a requested track never becomes ready. Video
+KEY/COMPLETE proves the current video generation without reading or waiting for
+an audio observation. In audio mode video waits for a current audio observation,
+discarding decoded output while continuing bounded dependency decoding when
+audio is unavailable. Audio return requests a video recovery if output was lost;
+an already submitted Surface buffer may still render. Independent mode uses a
+video-owned monotonic clock. Neither mode makes audio wait for video.
 
-After that barrier, the first usable audio slice starts without waiting for a
+In legacy recovery after that barrier, the first usable audio slice starts without waiting for a
 video packet. Its audible source PTS establishes the initial clock; once output
 is attached, observed audio presentation drives video scheduling. A first video
 packet, whether earlier or later, does not re-anchor or retrim audio. Before an
@@ -789,8 +809,10 @@ change fails. An announced encoder configuration change is serialized as another
 sequential generation, retaining the same unresolved deadline. Decoder-reported
 visible raster, including alignment crop, must match that configuration.
 Picture PTS and rotation remain associated unchanged through decode/presentation.
-Future decoded pictures are released with their PTS-derived deadline mapped onto
-the receiver's monotonic clock; pictures already due remain immediate.
+In legacy and independent modes future decoded pictures are released with their
+PTS-derived deadline mapped onto the receiver's monotonic clock; pictures already
+due remain immediate. Audio mode holds a decoded picture until its audio-derived
+deadline and may discard newer decoded pictures to keep ownership bounded.
 Catch-up replaces a held decoded picture only while its deadline is strictly
 past, checking the clock again for each replacement. Future and exactly-due
 pictures are scheduled rather than replaced. Each worker step replaces at most
@@ -801,7 +823,9 @@ Allow dependent video after the verified key so the decoder can produce output.
 KEY acknowledges usable decoded output at/after that key, not merely admission.
 Pictures more than 250 ms behind the continuing source clock are discarded only
 after decode; compressed dependencies are still consumed. A late decoded key
-can be followed by usable dependent output without resetting healthy audio.
+can be followed by usable dependent output without resetting healthy audio. The
+first picture after an audio-triggered refresh may render late so a static screen
+is not lost or repeatedly reset while waiting for a newer picture.
 KEY proof is validated by the live generation and exact sent key PTS, not its
 wall-clock age at sender receipt. Legitimate network/decode/control-return delay
 does not invalidate a key that met source freshness at admission. KEY and
@@ -815,12 +839,15 @@ Its cached STREAM_CONFIG additionally requires canonical int64-string
 must match the accepted audio configuration; a format change requires a new
 session. Initial configuration has no recovery cutoff.
 New native audio gets a fresh decoder/resampler/output epoch, but not a new
-PlaybackClock. Audio detach snapshots the presented source position and keeps
+PlaybackClock. For legacy recovery, audio detach snapshots the presented source position and keeps
 it advancing monotonically until the resumed output takes ownership.
 While audio is actually detached during recovery, presented video can advance
 that source clock (never rewind it), including after an earlier audio epoch had
 already become master. Attached healthy or resumed audio remains master even
 while recovery completion is pending.
+With `videoClockVersion:1`, video never advances audio's recovery anchor or
+affects its startup: trimming uses the sender cutoff and the last actually
+presented source-audio position, and audio does not wait for video.
 Original packet PTS/bytes are never retimed. Opus pre-skip is initial-only.
 Only recovering audio is held in its bounded mux while awaiting audio READY
 and its own preroll coverage. Healthy audio is never held for a video proof.

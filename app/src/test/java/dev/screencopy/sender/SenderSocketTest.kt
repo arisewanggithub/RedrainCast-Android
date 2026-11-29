@@ -19,6 +19,50 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 class SenderSocketTest {
+    @Test fun gatedVideoClockRejectsUncheckedDualTrackAndLeavesSingleTracksAlone() {
+        ServerSocket(0).use { server ->
+            val peer = CompletableFuture.runAsync {
+                server.accept().use { socket ->
+                    socket.soTimeout = 3000
+                    assertEquals(1, Wire.read(socket.inputStream).json().getInt("videoClockVersion"))
+                    Wire.write(socket.outputStream, hello())
+                    assertEquals(-1, socket.inputStream.read())
+                }
+            }
+            ReceiverLink(ReceiverTarget("127.0.0.1", server.localPort)).use { link ->
+                link.connect()
+                val settings = Settings().apply { syncVideoToAudio = false }
+                val error = assertThrows(IOException::class.java) { link.requireVideoClock(settings) }
+                assertTrue(checkNotNull(error.message).contains("UNSUPPORTED_CONFIG"))
+                settings.audio = false
+                link.requireVideoClock(settings)
+                settings.audio = true
+                settings.video = false
+                link.requireVideoClock(settings)
+                settings.video = true
+                settings.syncVideoToAudio = true
+                link.requireVideoClock(settings)
+            }
+            peer.get(3, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test fun videoClockAcknowledgementWithoutRecoveryIsRejected() {
+        for (value in listOf(1, "1", 0)) ServerSocket(0).use { server ->
+            val peer = CompletableFuture.runAsync {
+                server.accept().use { socket ->
+                    Wire.read(socket.inputStream)
+                    Wire.write(socket.outputStream, Wire.control(Wire.HELLO, 0,
+                        hello().json().put("videoClockVersion", value)))
+                }
+            }
+            ReceiverLink(ReceiverTarget("127.0.0.1", server.localPort)).use { link ->
+                assertTrue(assertThrows(IOException::class.java) { link.connect() }.message!!.contains("PROTOCOL"))
+            }
+            peer.get(3, TimeUnit.SECONDS)
+        }
+    }
+
     @Test fun explicitWorkSelectionRejectsOldReceiverBeforeSessionRequestWhileLegacyStillConnects() {
         for (work in listOf(false, true)) ServerSocket(0).use { server ->
             val flags = if (work) setOf("audio.timing", "audio.timing.work") else setOf("audio.timing")

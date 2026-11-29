@@ -379,6 +379,46 @@ class SharingSettingsTest {
         controller.pause().stop().destroy()
     }
 
+    @Test fun syncVideoSettingPersistsSeparatelyFromRequestsAndExistingSessions() {
+        val controller = activity()
+        val current = Settings()
+        var saved: Settings? = null
+        val dialog = show(controller.get(), current, { saved = it }, {})
+        try {
+            val checkbox = field<CheckBox>(dialog, "syncVideoToAudio")
+            assertTrue(checkbox.isChecked)
+            assertTrue(checkbox.isEnabled)
+            checkbox.isChecked = false
+            field<CheckBox>(dialog, "audio").isChecked = false
+            assertFalse(checkbox.isEnabled)
+            assertFalse(checkbox.isChecked)
+            field<CheckBox>(dialog, "audio").isChecked = true
+            assertTrue(checkbox.isEnabled)
+            click(dialog, AlertDialog.BUTTON_POSITIVE)
+            assertNotNull(field<TextView>(dialog, "settingsError").text.toString(), saved)
+            assertTrue(current.syncVideoToAudio)
+            assertFalse(checkNotNull(saved).syncVideoToAudio)
+            val loaded = SharingSettings.load(controller.get()) { throw it }
+            assertFalse(loaded.syncVideoToAudio)
+            assertFalse(loaded.request().has("videoClock"))
+            assertFalse(loaded.request().getJSONObject("video").has("syncVideoToAudio"))
+        } finally {
+            dialog.dismiss()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test fun syncVideoSavedSettingDefaultsOnAndRequiresBoolean() {
+        val saved = Settings().saved()
+        saved.getJSONObject("video").remove("syncVideoToAudio")
+        assertTrue(Settings.from(saved).syncVideoToAudio)
+        for (invalid in listOf("false", 0, org.json.JSONObject.NULL)) {
+            val invalidSaved = org.json.JSONObject(saved.toString())
+            invalidSaved.getJSONObject("video").put("syncVideoToAudio", invalid)
+            assertThrows(IllegalArgumentException::class.java) { Settings.from(invalidSaved) }
+        }
+    }
+
     class FailedWriteActivity : Activity() {
         var failWrites = false
 

@@ -40,6 +40,7 @@ import org.screencopy.receiver.protocol.ReceiverOrientation
 import org.screencopy.receiver.ui.ReceiverScreenEvent
 import org.screencopy.receiver.ui.SessionOrientation
 import org.screencopy.receiver.ui.VideoPresentation
+import org.screencopy.receiver.ui.VideoLayoutAcknowledgement
 import org.screencopy.receiver.ui.PlaybackStatisticsSurface
 import org.screencopy.receiver.ui.PlaybackStatisticsDetails
 import org.screencopy.receiver.ui.StatisticsWindowProtection
@@ -152,6 +153,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
     private lateinit var sdrBox: FrameLayout
     private lateinit var hdrView: SurfaceView
     private var presentationMode = VideoPresentation.Mode.SDR_TEXTURE
+    private var pendingVideoLayout: AutoCloseable? = null
     private val nativeHdrDisplay = AtomicReference<Boolean?>(null)
     private val receiveCapabilities = AtomicReference(org.screencopy.receiver.protocol.ReceiveCapabilities())
     private lateinit var playbackStatistics: PlaybackStatisticsSurface
@@ -470,9 +472,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
                             showPlayer()
                         }
                     } },
-                    onVideoRotation = { degrees, owns -> main.post {
+                    prepareVideoRotation = { degrees, owns, applied -> main.post {
                         if (current(run) && owns()) {
+                            pendingVideoLayout?.close()
+                            pendingVideoLayout = null
                             rotation = degrees; hasPresentation = true; fitVideo()
+                            if (current(run) && owns()) {
+                                if (!videoBox.isHardwareAccelerated) {
+                                    listenerFault = true
+                                    showError(IllegalStateException("Video rotation requires hardware-rendered layout acknowledgement"))
+                                    retireListener()
+                                    return@post
+                                }
+                                lateinit var pending: AutoCloseable
+                                pending = VideoLayoutAcknowledgement(videoBox, { current(run) && owns() }, {
+                                    if (pendingVideoLayout === pending) pendingVideoLayout = null
+                                    if (current(run) && owns()) applied()
+                                }, { action -> main.post { action() } })
+                                pendingVideoLayout = pending
+                            }
                         }
                     } },
                     acquireSession = {
@@ -560,6 +578,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
     }
 
     private fun retireListener(after: (Boolean) -> Unit = {}) {
+        pendingVideoLayout?.close()
+        pendingVideoLayout = null
         val run = listenerRun
         listenerRun = null
         if (run != null) retiringRuns.add(run)

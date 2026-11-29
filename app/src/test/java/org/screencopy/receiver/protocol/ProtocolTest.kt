@@ -210,6 +210,28 @@ class ProtocolTest {
         assertThrows(ProtocolException::class.java) { state.configure(1, 4) }
     }
 
+    @Test fun negotiatedTrackLocalReadinessAdmitsOnlyTheReadyGeneration() {
+        for (first in listOf(1, 2)) {
+            val second = 3 - first
+            val state = TrackState(listOf(1, 2), trackLocalStartup = true)
+            state.configure(first, 1)
+            assertThrows(ProtocolException::class.java) { state.media(media(first, 1, 10)) }
+            state.ready(first)
+            state.media(media(first, 1, 10))
+            assertThrows(ProtocolException::class.java) { state.media(media(second, 1, 10)) }
+            state.configure(first, 2)
+            assertThrows(ProtocolException::class.java) { state.media(media(first, 1, 20)) }
+            state.configure(second, 1)
+            state.ready(second)
+            assertTrue(state.allInitiallyReady())
+            assertFalse(state.allReady())
+            state.media(media(second, 1, 10))
+            state.ready(first)
+            state.media(media(first, 2, 20))
+            assertTrue(state.allReady())
+        }
+    }
+
     @Test fun audioDisabledCannotAcquireAnAudioTrack() {
         val state = TrackState(listOf(1))
         assertThrows(ProtocolException::class.java) { state.configure(2, 1) }

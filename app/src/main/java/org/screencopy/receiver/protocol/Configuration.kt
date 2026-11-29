@@ -12,13 +12,13 @@ data class Request(val videoCodec: String, val audioCodec: String?, val fps: Int
     val receiverOptions: ReceiverOptions = ReceiverOptions(),
     val videoBitrate: Int = 0, val audioBitrate: Int? = null,
     val videoColor: HdrVideoColor? = null, val diagnosticRequested: Boolean = false,
-    val videoEnabled: Boolean = true) {
+    val videoEnabled: Boolean = true, val videoClockMode: VideoClockMode = VideoClockMode.LEGACY) {
     val tracks: List<Int> get() = listOfNotNull(1.takeIf { videoEnabled }, 2.takeIf { audioCodec != null })
 
     companion object {
         fun parse(json: JSONObject, negotiated: ReceiverOptionCapabilities = ReceiverOptionCapabilities(),
             hdrNegotiated: Boolean = false, receiveCapabilities: ReceiveCapabilities = ReceiveCapabilities(),
-            audioOnlyNegotiated: Boolean = false): Request {
+            audioOnlyNegotiated: Boolean = false, videoClockNegotiated: Boolean = false): Request {
             val options = ReceiverOptionProtocol.selection(json, negotiated)
             val diagnosticRequested = DiagnosticDelegation.requested(json)
             protocolRequire(!json.has("mediaTransport"),
@@ -52,6 +52,7 @@ data class Request(val videoCodec: String, val audioCodec: String?, val fps: Int
             val audio = json.obj("audio")
             val enabled = audio.boolean("enabled")
             protocolRequire(videoEnabled || enabled, "Enable audio or video; a cast cannot send no tracks")
+            val videoClockMode = VideoClockProtocol.selection(json, videoClockNegotiated, videoEnabled, enabled)
             val audioCodec = audio.string("codec")
             protocolRequire(audioCodec in listOf("opus", "aac", "raw"), "Unsupported audio codec", "UNSUPPORTED_CONFIG")
             audio.string("encoder", 256)
@@ -64,7 +65,7 @@ data class Request(val videoCodec: String, val audioCodec: String?, val fps: Int
                     (if (enabled) "audio $audioCodec ${audio.integer("bitrate")} bps" else "audio disabled"),
                 receiverOrientation, options, video.integer("bitrate"),
                 if (enabled && audioCodec != "raw") audio.integer("bitrate") else null, color, diagnosticRequested,
-                videoEnabled)
+                videoEnabled, videoClockMode)
         }
     }
 }
@@ -155,14 +156,17 @@ object Configuration {
     }
 }
 
-class TrackState(private val tracks: List<Int>) {
+class TrackState(private val tracks: List<Int>, private val trackLocalStartup: Boolean = false) {
     private val generations = mutableMapOf<Int, Long>()
     private val timestamps = mutableMapOf<Int, Long>()
     private val ready = mutableSetOf<Int>()
     private val codecs = mutableMapOf<Int, String>()
     private var initialReady = false
+    private val initiallyReady = mutableSetOf<Int>()
 
     fun allReady(): Boolean = ready.containsAll(tracks)
+    fun allInitiallyReady(): Boolean = initiallyReady.containsAll(tracks)
+    fun initiallyReady(track: Int): Boolean = track in initiallyReady
 
     fun configure(track: Int, generation: Long, codec: String? = null) {
         protocolRequire(track in tracks, "Track is not enabled")
@@ -176,11 +180,14 @@ class TrackState(private val tracks: List<Int>) {
     fun ready(track: Int) {
         protocolRequire(generations.containsKey(track), "Track not configured")
         ready.add(track)
+        initiallyReady.add(track)
         if (ready.containsAll(tracks)) initialReady = true
     }
 
     fun media(message: Message) {
-        protocolRequire(initialReady && message.track in ready, "Media arrived before all initial tracks were ready")
+        protocolRequire((trackLocalStartup || initialReady) && message.track in ready,
+            if (trackLocalStartup) "Media arrived before its track was ready"
+            else "Media arrived before all initial tracks were ready")
         protocolRequire(generations[message.track] == message.generation, "Stale media generation")
         protocolRequire(message.ptsUs >= 0, "Negative media PTS")
         val opus = message.type == Type.AUDIO_PACKET && message.track == 2 && codecs[message.track] == "opus"

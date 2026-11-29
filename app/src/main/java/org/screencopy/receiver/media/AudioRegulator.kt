@@ -152,7 +152,7 @@ internal class AudioRegulator(private val rate: Int, private val channels: Int) 
 
 /** Device frames include underrun silence; source presentation must not. */
 internal class AudioPresentationTimeline(private val rate: Int) {
-    private data class Span(val deviceStart: Long, val deviceEnd: Long, val sourceStart: Long, val sourceEnd: Long)
+    internal data class Span(val deviceStart: Long, val deviceEnd: Long, val sourceStart: Long, val sourceEnd: Long)
     private val spans = ArrayDeque<Span>()
     private var deviceWritten = 0L
     private var sourceWritten = 0L
@@ -242,11 +242,12 @@ internal class AudioPresentationTimeline(private val rate: Int) {
         }
         return sourcePresented / rate
     }
-    @Synchronized fun projection(): (Long) -> Long {
-        val history = spans.toList()
-        val floor = sourcePresented
-        val limit = deviceWritten
-        return { deviceFrames ->
+    internal class Projection internal constructor(
+        private val rate: Int, private val floor: Long, private val limit: Long, spans: List<Span>
+    ) : (Long) -> Long {
+        private val history = spans.toList()
+
+        override fun invoke(deviceFrames: Long): Long {
             require(deviceFrames in 0..limit)
             var units = floor
             for (span in history) {
@@ -258,9 +259,10 @@ internal class AudioPresentationTimeline(private val rate: Int) {
                     break
                 }
             }
-            units / rate
+            return units / rate
         }
     }
+    @Synchronized fun projection(): Projection = Projection(rate, sourcePresented, deviceWritten, spans)
     @Synchronized fun clear() {
         spans.clear()
         deviceWritten = 0

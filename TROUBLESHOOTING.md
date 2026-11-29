@@ -74,6 +74,24 @@ alone proves a hardware or scheduler cause.
 
 ## Video stalls, judder, missing frames or black output
 
+In negotiated audio-synchronized mode, only eight pictures up to 500 ms ahead may be
+submitted to the Surface. A farther-ahead picture retains one codec output
+instead of discarding every newer picture; codec and encoded-queue bounds then
+provide backpressure. Continuous input beyond those capacities can still cause
+congestion/recovery or late-picture skips; lossless overload is not promised.
+Audio startup catchup ends after presented preroll, even with continuous input.
+Recovery preserves a finite admitted backlog through submission before normal
+bounded decoded-FIFO regulation resumes; it does not wait for a live queue to
+become empty. These changes do not shorten audio already submitted to hardware
+or reinterpret presentation timestamps.
+
+Rotation waits for earlier ordered Surface submission deadlines and an acknowledged
+hardware-rendered UI frame commit before releasing the new orientation.
+Informational MediaCodec callbacks may be missing or delayed and never gate rotation.
+A missing UI acknowledgement fails explicitly after three seconds; retired-session
+UI work cannot authorize presentation. UI frame commit proves swap-chain submission,
+not optical scanout or that every older Surface picture was displayed.
+
 Enable **Show playback statistics on receiver (next cast)** in sender Settings →
 Advanced and save before starting. During playback with statistics active,
 long-press the receiver video for the scrollable **Full playback diagnostics**
@@ -219,6 +237,12 @@ Statistics' A/V skew is rendered video PTS minus played **source** audio PTS,
 not end-to-end latency; unavailable or stale observations are N/A. Device
 played frames can include silence. Peak skew is sampled at 1 Hz, not a per-frame
 maximum. Neither skew nor underrun counts alone establish audible glitches.
+
+With video-to-audio sync, the receiver can schedule pictures up to 500 ms ahead
+and limits submissions whose requested presentation time is still in the future
+to eight. Larger leads or saturated scheduling can still cause frame skips.
+Codec and Surface buffer capacity varies by device, and a picture already
+submitted to the Surface cannot be recalled if the audio clock is lost.
 
 On an identity-verified receiver, with participants' consent, begin a bounded
 collection session before reproducing the issue. This uses the device's own

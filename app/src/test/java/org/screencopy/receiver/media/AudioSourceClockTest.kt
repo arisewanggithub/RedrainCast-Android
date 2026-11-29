@@ -76,6 +76,37 @@ class AudioSourceClockTest {
         assertTrue(correction.logMessage().contains("sequence=2"))
     }
 
+    @Test fun projectionMatchesPresentedMappingAcrossAnchorsWithoutAdvancingAudio() {
+        fun source() = AudioSourceClock(1_000_000, 48000).apply {
+            packet(0, 1_000_000)
+            packet(100_000, 1_150_000)
+            packet(200_000, 1_160_000)
+            written(300_000)
+            current(123_457)
+        }
+        val actual = source()
+        val projection = actual.projection()
+        for (sample in listOf(0L, 123_457L, 199_999L, 200_000L, 250_000L, 400_000L)) {
+            assertEquals(source().current(sample), projection.projected(sample))
+        }
+        assertEquals(source().current(123_457), actual.current(123_457))
+        assertThrows(IllegalArgumentException::class.java) { projection.projected(-1) }
+    }
+
+    @Test fun projectionKeepsItsOwnBoundedHistoryAfterAudioChanges() {
+        val source = AudioSourceClock(1_000_000, 48000)
+        source.packet(0, 1_000_000)
+        source.packet(50_000, 1_100_000)
+        source.written(100_000)
+        val projection = source.projection()
+        val expected = projection.projected(200_000)
+        source.current(100_000)
+        source.packet(150_000, 1_120_000)
+        source.written(200_000)
+        assertEquals(expected, projection.projected(200_000))
+        assertNotEquals(expected, source.projection().projected(200_000))
+    }
+
     @Test fun outputHistoryIsBoundedAndInvalidSampleAccountingStillFails() {
         val source = AudioSourceClock(1_000_000, 48000)
         source.packet(0, 1_000_000)

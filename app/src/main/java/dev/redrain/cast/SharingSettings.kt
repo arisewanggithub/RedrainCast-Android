@@ -226,6 +226,14 @@ object SharingSettings {
         }
         val videoControls = column()
         videoGroup.addView(videoControls, spacing())
+        val syncVideoToAudio = CheckBox(activity).apply {
+            tag = "syncVideoToAudio"
+            setText(R.string.rc_sync_video_to_audio)
+            isChecked = current.syncVideoToAudio
+            minimumHeight = dp(48)
+            videoControls.addView(this, spacing())
+        }
+        label(videoControls, R.string.rc_sync_video_to_audio_hint)
         val supportedVideo = listOf("h264", "h265", "av1").filter { encoders.names(it).isNotEmpty() }
         val savedVideoSupported = current.videoCodec in supportedVideo
         val videoCodecs = supportedVideo
@@ -503,6 +511,7 @@ object SharingSettings {
             val videoOn = videoEnabled.isChecked
             val audioOn = audio.isChecked
             videoControls.visibility = if (videoOn) View.VISIBLE else View.GONE
+            syncVideoToAudio.isEnabled = videoOn && audioOn
             videoAdvanced.visibility = if (videoOn) View.VISIBLE else View.GONE
             audioControls.visibility = if (audioOn) View.VISIBLE else View.GONE
             videoEnabled.isEnabled = audioOn
@@ -718,6 +727,7 @@ object SharingSettings {
                     next = Settings.from(current.saved(), validate = false).apply {
                         showPlaybackStatistics = playbackStatistics.isChecked
                         this.video = videoEnabled.isChecked
+                        this.syncVideoToAudio = syncVideoToAudio.isChecked
                         this.fullscreen = fullscreen.isChecked && (!legacyNoCrop || fullscreenTouched)
                         if (this.video) {
                             this.videoCodec = videoCodec.value

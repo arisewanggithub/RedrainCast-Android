@@ -65,25 +65,39 @@ class PacketBudget(
     private val maxDurationUs: Long
 ) {
     private val entries = ArrayDeque<Pair<Long, Int>>()
+    private val minima = ArrayDeque<Long>()
+    private val maxima = ArrayDeque<Long>()
     private var bytes = 0
 
     @Synchronized
     fun add(packet: AccessUnit) {
-        pressure(packet)?.let { throw QueueCongestionException(it) }
+        pressureLocked(packet)?.let { throw QueueCongestionException(it) }
+        addCheckedLocked(packet)
+    }
+
+    // TrackWorker owns its budget and calls these methods under its queue monitor.
+    internal fun addCheckedLocked(packet: AccessUnit) {
         entries.addLast(packet.ptsUs to packet.bytes.size)
         bytes += packet.bytes.size
+        while (minima.isNotEmpty() && minima.last() > packet.ptsUs) minima.removeLast()
+        while (maxima.isNotEmpty() && maxima.last() < packet.ptsUs) maxima.removeLast()
+        minima.addLast(packet.ptsUs)
+        maxima.addLast(packet.ptsUs)
     }
 
     @Synchronized
     fun pressure(packet: AccessUnit, track: Int = 0, maxPackets: Int = Int.MAX_VALUE, waitedMs: Long = 0,
-                 retainedBytes: Int = 0): QueuePressure? {
+                 retainedBytes: Int = 0): QueuePressure? =
+        pressureLocked(packet, track, maxPackets, waitedMs, retainedBytes)
+
+    internal fun pressureLocked(packet: AccessUnit, track: Int = 0, maxPackets: Int = Int.MAX_VALUE,
+                                waitedMs: Long = 0, retainedBytes: Int = 0): QueuePressure? {
         require(packet.ptsUs >= 0) { "Negative presentation timestamp" }
         require(retainedBytes >= 0)
         // Played proof can be invalidated by an earlier FIFO decode. It cannot
         // exempt queued dependencies from the admission duration bound.
-        val pts = entries.map { it.first } + packet.ptsUs
-        val minimum = pts.minOrNull() ?: 0L
-        val maximum = pts.maxOrNull() ?: minimum
+        val minimum = minOf(minima.firstOrNull() ?: packet.ptsUs, packet.ptsUs)
+        val maximum = maxOf(maxima.firstOrNull() ?: packet.ptsUs, packet.ptsUs)
         val attemptedBytes = bytes.toLong() + retainedBytes + packet.bytes.size
         val limit = when {
             entries.size >= maxPackets -> QueueLimit.PACKETS
@@ -96,10 +110,19 @@ class PacketBudget(
     }
 
     @Synchronized
-    fun remove() {
-        bytes -= entries.removeFirst().second
+    fun remove() = removeLocked()
+
+    internal fun removeLocked() {
+        val entry = entries.removeFirst()
+        bytes -= entry.second
+        if (minima.first() == entry.first) minima.removeFirst()
+        if (maxima.first() == entry.first) maxima.removeFirst()
     }
 
     @Synchronized
-    fun clear() { entries.clear(); bytes = 0 }
+    fun clear() = clearLocked()
+
+    internal fun clearLocked() { entries.clear(); minima.clear(); maxima.clear(); bytes = 0 }
+    internal fun bytesLocked(): Int = bytes
+    internal fun spanLocked(): Long = if (entries.isEmpty()) 0 else maxima.first() - minima.first()
 }

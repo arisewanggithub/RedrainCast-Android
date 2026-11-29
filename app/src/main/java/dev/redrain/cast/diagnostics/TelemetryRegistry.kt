@@ -42,6 +42,13 @@ internal object TelemetryRegistry {
             atNs.coerceAtLeast(0), 0, values.toList()))
     }
 
+    fun causalProgress(session: Long, stage: CausalEvidence.Stage, generation: Int,
+                       values: LongArray, atNs: Long) {
+        val owner = find("receiver", session)?.owner as? ReceiverTelemetrySession ?: return
+        if (generation < 0) return
+        owner.causalProgress(stage, generation, atNs.coerceAtLeast(0), values)
+    }
+
     fun freezeReceiver(session: Long, generation: Int, atNs: Long = System.nanoTime()) {
         (find("receiver", session)?.owner as? ReceiverTelemetrySession)
             ?.freezeCausal(generation, atNs.coerceAtLeast(0))
@@ -54,6 +61,24 @@ internal object TelemetryRegistry {
             pressure.incomingPtsUs, listOf(pressure.encodedBytes.toLong(),
                 pressure.retainedDecodedBytes.toLong(), pressure.queuedPackets.toLong(),
                 pressure.attemptedBytes, pressure.spanUs, pressure.limit.ordinal.toLong())))
+    }
+
+    fun receiverQueueState(session: Long, track: Int, generation: Int, count: Int, bytes: Int,
+                           spanUs: Long, oldestAtNs: Long?, maximumCount: Int, maximumBytes: Int,
+                           ageAtNs: Long) {
+        val owner = find("receiver", session)?.owner as? ReceiverTelemetrySession ?: return
+        if (track !in 1..2 || generation < 0) return
+        owner.receiverQueueState(ReceiverQueueSnapshot(track, generation, count, bytes, spanUs,
+            oldestAtNs, maximumCount, maximumBytes, ageAtNs, System.nanoTime(), System.nanoTime()))
+    }
+
+    fun receiverQueueObservation(session: Long, stage: DiagnosticStage, generation: Int,
+                                 pts: Long, bytes: Int, reason: DiagnosticReason) {
+        val sink = find("receiver", session) ?: return
+        if (generation < 0 || !sink.sample(33)) return
+        val owner = sink.owner as ReceiverTelemetrySession
+        owner.receiverQueueObservation(ReceiverQueueObservation(stage, generation,
+            System.nanoTime(), pts, bytes, reason))
     }
 
     fun end(role: String, owner: Any?) {

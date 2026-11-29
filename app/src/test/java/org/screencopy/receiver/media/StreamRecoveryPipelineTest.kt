@@ -795,6 +795,7 @@ class StreamRecoveryPipelineTest {
     }
 
     @Test(timeout = 10_000) fun slowAudioConstructionKeepsVideoDecoderAndSourceClockContinuous() {
+        val recoveryTime = AtomicLong(-1)
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val decoders = ConcurrentLinkedQueue<Decoder>()
@@ -803,13 +804,19 @@ class StreamRecoveryPipelineTest {
         val clocks = ConcurrentLinkedQueue<PlaybackClock>()
         val failures = ConcurrentLinkedQueue<String>()
         ReceiverServer.forProtocolTests("Receiver", onFailure = { failures.add(it.logMessage()) },
-            clockFactory = { PlaybackClock().also(clocks::add) },
+            clockFactory = { PlaybackClock({
+                recoveryTime.get().takeIf { it >= 0 } ?: System.nanoTime()
+            }).also(clocks::add) },
             videoFactory = { format, clock, failed, generation ->
                 VideoPlayer(format, clock, failed, Decoder(false).also(decoders::add), generation)
             },
             audioFactory = { format, clock, failed ->
                 formats.add(format)
-                if (formats.size == 2) { entered.countDown(); check(release.await(3, TimeUnit.SECONDS)) }
+                if (formats.size == 2) {
+                    recoveryTime.set(System.nanoTime())
+                    entered.countDown()
+                    check(release.await(3, TimeUnit.SECONDS))
+                }
                 testAudioPlayer(format, clock, failed, { Output().also(outputs::add) }, opusFactory = {
                     object : OpusPacketDecoder {
                         override fun decode(packet: ByteArray) = ShortArray(1920)
@@ -830,24 +837,28 @@ class StreamRecoveryPipelineTest {
                     assertTrue(outputs.first().closed)
                     Wire.write(media.video.outputStream, frame(1_020_000))
                     Wire.write(media.video.outputStream, frame(1_040_000))
+                    recoveryTime.addAndGet(40_000_000)
                     await { decoders.single().pts.contains(1_040_000) }
                     await { decoders.single().rendered.get() > renderedBefore }
                     assertFalse(decoders.single().closed)
                     assertEquals(1, clocks.size)
                     assertTrue(checkNotNull(clocks.single().currentUs()) >= sourceBefore)
+                    // Construction may outlast the original recovery packet window.
+                    recoveryTime.addAndGet(400_000_000)
                     release.countDown()
                     val ready = expect(peer, Type.STREAM_READY)
                     assertEquals(2, ready.track)
                     assertEquals(2L, ready.generation)
+                    val recoveryPtsUs = maxOf(1_200_000, checkNotNull(clocks.single().currentUs()))
                     repeat(5) { index ->
                         Wire.write(media.audio.outputStream, Message(Type.AUDIO_PACKET, 41, 2, 2,
-                            1_120_000 + index * 20_000L, 0, byteArrayOf(8, 1)))
+                            recoveryPtsUs - 80_000 + index * 20_000L, 0, byteArrayOf(8, 1)))
                     }
                     val complete = expect(peer, Type.STATUS).json()
                     assertEquals(StreamRecoveryProtocol.COMPLETE, complete.getString("state"))
                     assertEquals(2, complete.getInt("track"))
                     assertFalse(complete.has("keyPtsUs"))
-                    assertTrue(StreamRecoveryProtocol.timestamp(complete, "audioPtsUs") >= 1_200_000)
+                    assertTrue(StreamRecoveryProtocol.timestamp(complete, "audioPtsUs") >= recoveryPtsUs)
                     assertEquals(listOf(312, 0), formats.map { it.preSkip })
                     assertEquals(1, decoders.size)
                     assertTrue(failures.toString(), failures.isEmpty())

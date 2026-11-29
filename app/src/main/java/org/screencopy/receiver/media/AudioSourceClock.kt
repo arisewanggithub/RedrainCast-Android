@@ -15,7 +15,7 @@ data class AudioClockCorrection(
 /** Source anchors follow presented samples, never the newest packet still buffered at the output. */
 internal class AudioSourceClock(private val firstPtsUs: Long, private val sampleRate: Int) {
     init { require(firstPtsUs >= 0 && sampleRate > 0) { "Invalid audio source clock format" } }
-    private data class Anchor(val sampleUs: Long, val offsetUs: Long)
+    internal data class Anchor(val sampleUs: Long, val offsetUs: Long)
     private val anchors = ArrayDeque<Anchor>().apply { add(Anchor(0, 0)) }
     private val maxAnchors = sampleRate / 4 + 2
     private var submittedUs = 0L
@@ -62,15 +62,45 @@ internal class AudioSourceClock(private val firstPtsUs: Long, private val sample
     internal fun pendingAnchors(): Int = anchors.size
     internal fun appliedOffsetUs(): Long = appliedOffsetUs
 
-    // Video prediction must not consume source anchors or slew credit owned by actual audio.
-    internal fun projected(positionUs: Long): Long = AudioSourceClock(firstPtsUs, sampleRate).also {
-        it.anchors.clear()
-        it.anchors.addAll(anchors)
-        it.submittedUs = submittedUs
-        it.playedUs = playedUs
-        it.appliedOffsetUs = appliedOffsetUs
-        it.slewRemainder = slewRemainder
-    }.current(positionUs)
+    internal class Projection internal constructor(
+        private val firstPtsUs: Long,
+        private val submittedUs: Long,
+        private val playedUs: Long,
+        private val appliedOffsetUs: Long,
+        private val slewRemainder: Long,
+        anchors: List<Anchor>
+    ) {
+        private val anchors = anchors.toList()
+
+        fun projected(positionUs: Long): Long {
+            require(positionUs >= 0) { "Audio presented sample position is negative" }
+            val presented = maxOf(playedUs, minOf(positionUs, submittedUs))
+            var played = playedUs
+            var offset = appliedOffsetUs
+            var remainder = slewRemainder
+            var index = 0
+            fun advance(position: Long) {
+                val credit = position - played + remainder
+                val maximum = credit / 50
+                remainder = credit % 50
+                val difference = Math.subtractExact(anchors[index].offsetUs, offset)
+                offset = Math.addExact(offset, difference.coerceIn(-maximum, maximum))
+                played = position
+            }
+            while (index + 1 < anchors.size && anchors[index + 1].sampleUs <= presented) {
+                advance(anchors[index + 1].sampleUs)
+                index++
+            }
+            advance(presented)
+            return Math.addExact(firstPtsUs, Math.addExact(played, offset))
+        }
+    }
+
+    // Prediction retains a bounded source mapping without consuming audio's anchors or slew credit.
+    internal fun projection(): Projection =
+        Projection(firstPtsUs, submittedUs, playedUs, appliedOffsetUs, slewRemainder, anchors)
+
+    internal fun projected(positionUs: Long): Long = projection().projected(positionUs)
 
     private fun advance(positionUs: Long) {
         check(positionUs >= playedUs) { "Audio source mapping attempted to rewind presented samples" }

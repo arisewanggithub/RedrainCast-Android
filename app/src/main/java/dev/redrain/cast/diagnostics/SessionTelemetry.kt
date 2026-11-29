@@ -9,11 +9,13 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicReferenceArray
 
+internal sealed interface TelemetryState
+
 /** Numeric observations only; decimal strings preserve signed 64-bit values through StrictJson. */
 internal data class TelemetryRow(
     val kind: Int, val stage: Int, val track: Int, val generation: Int,
     val atNs: Long, val value: Long, val detail: List<Long>
-) {
+) : TelemetryState {
     companion object {
         val EVIDENCE_KIND = DiagnosticKind.entries.size + 2
     }
@@ -32,12 +34,51 @@ internal data class TelemetryRow(
     }
 
     private fun encodedBytes(): Int =
-        16 + kind.toString().length + stage.toString().length + track.toString().length +
-            generation.toString().length + atNs.toString().length + value.toString().length +
-            detail.sumOf { it.toString().length + 3 }
+        16 + decimalLength(kind.toLong()) + decimalLength(stage.toLong()) + decimalLength(track.toLong()) +
+            decimalLength(generation.toLong()) + decimalLength(atNs) + decimalLength(value) +
+            detail.sumOf { decimalLength(it) + 3 }
+
+    private fun decimalLength(value: Long): Int {
+        if (value == Long.MIN_VALUE) return 20
+        var magnitude = if (value < 0) -value else value
+        var length = if (value < 0) 2 else 1
+        if (magnitude >= 10_000_000_000_000_000L) { magnitude /= 10_000_000_000_000_000L; length += 16 }
+        if (magnitude >= 100_000_000L) { magnitude /= 100_000_000L; length += 8 }
+        if (magnitude >= 10_000L) { magnitude /= 10_000L; length += 4 }
+        if (magnitude >= 100L) { magnitude /= 100L; length += 2 }
+        if (magnitude >= 10L) length++
+        return length
+    }
 
     internal fun json(): JSONArray = JSONArray().put(kind).put(stage).put(track).put(generation)
         .put("$atNs").put("$value").put(JSONArray().apply { detail.forEach { put("$it") } })
+}
+
+internal data class ReceiverQueueSnapshot(
+    val track: Int, val generation: Int, val count: Int, val bytes: Int, val spanUs: Long,
+    val oldestAtNs: Long?, val maximumCount: Int, val maximumBytes: Int,
+    val ageAtNs: Long, val evidenceAtNs: Long, val sampleAtNs: Long
+) : TelemetryState {
+    fun row(slot: Int): TelemetryRow = if (slot == 48 + track) {
+        TelemetryRow(TelemetryRow.EVIDENCE_KIND, IncidentEvidence.Stage.QUEUE_STATE.ordinal,
+            track, generation, evidenceAtNs.coerceAtLeast(0), 0,
+            listOf(count.toLong(), bytes.toLong(), spanUs, oldestAtNs ?: -1))
+    } else {
+        check(slot == 60 + track)
+        TelemetryRow(DiagnosticKind.entries.size + 1, DiagnosticStage.SAMPLE.ordinal,
+            track, generation, sampleAtNs.coerceAtLeast(0), spanUs,
+            listOf(count.toLong(), maximumCount.toLong(), bytes.toLong(), maximumBytes.toLong(),
+                oldestAtNs?.let { (ageAtNs - it).coerceAtLeast(0) / 1_000_000 } ?: -1))
+    }
+}
+
+internal data class ReceiverQueueObservation(
+    val stage: DiagnosticStage, val generation: Int, val atNs: Long, val pts: Long,
+    val bytes: Int, val reason: DiagnosticReason
+) : TelemetryState {
+    fun row() = TelemetryRow(DiagnosticKind.AUDIO_QUEUE.ordinal + 1, stage.ordinal, 2, generation,
+        atNs.coerceAtLeast(0), pts,
+        listOf(bytes.toLong(), -1, reason.ordinal.toLong(), DiagnosticPoint.QUEUE.ordinal.toLong(), 0))
 }
 
 internal object SessionTelemetryProtocol {
@@ -192,7 +233,7 @@ internal object SessionTelemetryProtocol {
 internal class SessionTelemetryCollector(private val clock: () -> Long = System::nanoTime) {
     val causal = CausalEvidence.Cache()
     private data class Operation(val row: TelemetryRow, val unknownGeneration: Boolean)
-    private val states = AtomicReferenceArray<TelemetryRow?>(66)
+    private val states = AtomicReferenceArray<TelemetryState?>(66)
     private val operations = AtomicReferenceArray<Operation?>(16)
     private val ingress = AtomicReferenceArray<TelemetryRow?>(128)
     private val next = AtomicLong()
@@ -203,6 +244,7 @@ internal class SessionTelemetryCollector(private val clock: () -> Long = System:
     private val firstFailure = AtomicReference<TelemetryRow?>()
     private val firstFaultLock = Any()
     internal var afterFaultFreezeForTest: (() -> Unit)? = null
+    internal var beforeQueueRowForTest: (() -> Unit)? = null
     private val pending = ArrayDeque<TelemetryRow>()
     private var sequence = 0L
     private var omitted = 0L
@@ -212,6 +254,27 @@ internal class SessionTelemetryCollector(private val clock: () -> Long = System:
         require(slot in 0 until states.length())
         val previous = states.getAndSet(slot, row.copy(detail = row.detail.toList()))
         if (previous != null) coalesced.incrementAndGet()
+    }
+
+    fun receiverQueueState(snapshot: ReceiverQueueSnapshot) {
+        require(snapshot.track in 1..2 && snapshot.generation >= 0)
+        // The queue monitor orders publication; the telemetry consumer builds the rows.
+        if (states.getAndSet(48 + snapshot.track, snapshot) != null) coalesced.incrementAndGet()
+        if (states.getAndSet(60 + snapshot.track, snapshot) != null) coalesced.incrementAndGet()
+    }
+
+    fun receiverQueueObservation(snapshot: ReceiverQueueObservation) {
+        if (states.getAndSet(33, snapshot) != null) coalesced.incrementAndGet()
+    }
+
+    private fun stateRow(slot: Int): TelemetryRow? = when (val state = states.get(slot)) {
+        null -> null
+        is TelemetryRow -> state
+        is ReceiverQueueSnapshot -> {
+            beforeQueueRowForTest?.invoke()
+            state.row(slot)
+        }
+        is ReceiverQueueObservation -> state.row()
     }
 
     fun firstRejection(row: TelemetryRow) {
@@ -285,7 +348,7 @@ internal class SessionTelemetryCollector(private val clock: () -> Long = System:
             return true
         }
         // The first rejection and settled outcomes must survive state truncation.
-        states.get(65)?.let { if (!append(stateRows, it, true)) omitted++ }
+        stateRow(65)?.let { if (!append(stateRows, it, true)) omitted++ }
         for (i in 0 until operations.length()) {
             val row = operations.get(i)?.row ?: continue
             if (!append(stateRows, row, true)) omitted++
@@ -295,7 +358,7 @@ internal class SessionTelemetryCollector(private val clock: () -> Long = System:
             if (index >= 60) index + 1 else index
         }
         for (i in ordered) {
-            val row = states.get(i) ?: continue
+            val row = stateRow(i) ?: continue
             if (stateRows.length() >= 64) { omitted++; continue }
             if (!append(stateRows, row, true)) omitted++
         }
