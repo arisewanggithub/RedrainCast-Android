@@ -7,6 +7,7 @@ class Settings {
     var videoCodec = "h264"
     var videoEncoder = ""
     var video = true
+    var syncVideoToAudio = true
     var fullscreen = false
     var orientation = "0"
     var receiverOrientation = "auto"
@@ -34,7 +35,7 @@ class Settings {
             "codec" to videoCodec, "encoder" to videoEncoder, "bitrate" to videoBitrate,
             "maxSize" to maxSize, "maxFps" to maxFps, "displayId" to displayId,
             "orientation" to orientation, "codecOptions" to videoOptions,
-            "enabled" to video, "fullscreen" to fullscreen,
+            "enabled" to video, "fullscreen" to fullscreen, "syncVideoToAudio" to syncVideoToAudio,
             "crop" to if (cropWidth == 0 && cropHeight == 0 && cropX == 0 && cropY == 0) JSONObject.NULL
                 else Wire.obj("width" to cropWidth, "height" to cropHeight, "x" to cropX, "y" to cropY)
         ),
@@ -147,6 +148,7 @@ class Settings {
                 videoCodec = Json.string(v, "codec")
                 videoEncoder = Json.string(v, "encoder")
                 if (v.has("enabled")) video = Json.bool(v, "enabled")
+                if (v.has("syncVideoToAudio")) syncVideoToAudio = Json.bool(v, "syncVideoToAudio")
                 if (v.has("fullscreen")) fullscreen = Json.bool(v, "fullscreen")
                 videoBitrate = Json.integer(v, "bitrate")
                 maxSize = Json.integer(v, "maxSize")

@@ -12,6 +12,151 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class TrackWorkerSchedulingTest {
+    @Test fun delayedAdmissionHistoryCannotBeOvertakenByDequeueHistory() {
+        val admissionEntered = CountDownLatch(1)
+        val releaseAdmission = CountDownLatch(1)
+        val dequeueAttempted = CountDownLatch(1)
+        val dequeueDone = CountDownLatch(1)
+        val events = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val failure = AtomicReference<Throwable>()
+        val worker = object : TrackWorker("ordered-history", 10, { _, _ -> fail("not started") }, 2) {
+            fun dequeue() = next()
+            override fun packetEvent(kind: String, packet: AccessUnit, queued: Int) {
+                if (kind == "admit") {
+                    admissionEntered.countDown()
+                    check(releaseAdmission.await(3, TimeUnit.SECONDS))
+                }
+                events.add("$kind:${packet.ptsUs}:$queued")
+            }
+            override fun step() {}
+            override fun release() {}
+        }
+        val packet = AccessUnit(12, ByteArray(1))
+        val admission = Thread {
+            try { check(worker.tryOffer(packet) == null) }
+            catch (error: Throwable) { failure.compareAndSet(null, error) }
+        }
+        val dequeue = Thread {
+            try {
+                dequeueAttempted.countDown()
+                check(worker.dequeue() == packet)
+            } catch (error: Throwable) { failure.compareAndSet(null, error) }
+            finally { dequeueDone.countDown() }
+        }
+        try {
+            admission.start()
+            assertTrue(admissionEntered.await(3, TimeUnit.SECONDS))
+            dequeue.start()
+            assertTrue(dequeueAttempted.await(3, TimeUnit.SECONDS))
+            assertFalse(dequeueDone.await(100, TimeUnit.MILLISECONDS))
+        } finally {
+            releaseAdmission.countDown()
+            admission.join(3000)
+            if (dequeue.state != Thread.State.NEW) dequeue.join(3000)
+            worker.close()
+        }
+        assertNull(failure.get())
+        assertFalse(admission.isAlive)
+        assertFalse(dequeue.isAlive)
+        assertEquals(listOf("admit:12:1", "dequeue:12:0"), events)
+    }
+
+    @Test fun rejectionFreezePrecedesConcurrentDequeueCheckpoint() {
+        val telemetry = ReceiverTelemetrySession({ true })
+        TelemetryRegistry.beginReceiver(139, telemetry)
+        val detecting = CountDownLatch(1)
+        val releaseDetection = CountDownLatch(1)
+        val dequeueAttempted = CountDownLatch(1)
+        val dequeueDone = CountDownLatch(1)
+        val failure = AtomicReference<Throwable>()
+        val worker = object : TrackWorker("ordered-freeze", 1, { _, _ -> fail("not started") }, 2) {
+            @Volatile var armed = false
+            private val calls = AtomicInteger()
+            override fun causalNowNs(): Long {
+                if (armed && calls.incrementAndGet() == 2) {
+                    detecting.countDown()
+                    check(releaseDetection.await(3, TimeUnit.SECONDS))
+                }
+                return System.nanoTime()
+            }
+            fun dequeue() = next()
+            override fun step() {}
+            override fun release() {}
+        }.also { it.diagnosticSession = 139; it.diagnosticGeneration = 3 }
+        val rejected = AtomicReference<QueuePressure>()
+        val admission = Thread {
+            try { rejected.set(checkNotNull(worker.tryOffer(AccessUnit(11, ByteArray(1))))) }
+            catch (error: Throwable) { failure.compareAndSet(null, error) }
+        }
+        val dequeue = Thread {
+            try {
+                dequeueAttempted.countDown()
+                checkNotNull(worker.dequeue())
+            } catch (error: Throwable) { failure.compareAndSet(null, error) }
+            finally { dequeueDone.countDown() }
+        }
+        try {
+            assertNull(worker.tryOffer(AccessUnit(10, ByteArray(1))))
+            worker.armed = true
+            admission.start()
+            assertTrue(detecting.await(3, TimeUnit.SECONDS))
+            dequeue.start()
+            assertTrue(dequeueAttempted.await(3, TimeUnit.SECONDS))
+            assertFalse(dequeueDone.await(100, TimeUnit.MILLISECONDS))
+            releaseDetection.countDown()
+            admission.join(3000)
+            dequeue.join(3000)
+            assertNull(failure.get())
+            assertFalse(admission.isAlive)
+            assertFalse(dequeue.isAlive)
+            TelemetryRegistry.end("receiver", telemetry)
+            val batch = SessionTelemetryProtocol.parse(checkNotNull(
+                telemetry.requestFinal(true, System.nanoTime() + 1_000_000_000L)).payload)
+            val input = batch.events.single { it.kind == CausalEvidence.KIND &&
+                it.stage == CausalEvidence.Stage.INPUT.ordinal && it.value == 1L }
+            assertEquals(11L, input.detail[1])
+            assertEquals(-1L, input.detail[13])
+            assertEquals(-1L, input.detail[14])
+            val capture = batch.events.single { it.kind == CausalEvidence.KIND &&
+                it.stage == CausalEvidence.Stage.CAPTURE.ordinal }
+            assertEquals(rejected.get().detectedAtNs, capture.atNs)
+        } finally {
+            releaseDetection.countDown()
+            admission.join(3000)
+            if (dequeue.state != Thread.State.NEW) dequeue.join(3000)
+            worker.close()
+            TelemetryRegistry.end("receiver", telemetry)
+            telemetry.requestFinal(false, System.nanoTime())
+        }
+    }
+
+    @Test fun reorderedQueueStatisticsAndReservationsFollowFifoChanges() {
+        val worker = object : TrackWorker("queue-snapshot", 20, { _, _ -> fail("not started") }, 2,
+            maxPackets = 5, maxSpanUs = 100) {
+            fun dequeue() = next()
+            fun reserve(bytes: Int) = reserveInputBytes(bytes)
+            fun releaseReservation(bytes: Int) = releaseInputReservation(bytes)
+            override fun step() {}
+            override fun release() {}
+        }.also { it.statisticsEnabled = true }
+        try {
+            listOf(50L, 10, 90, 10).forEach { assertNull(worker.tryOffer(AccessUnit(it, ByteArray(3)))) }
+            assertEquals(12, worker.queueStatistics().bytes)
+            assertEquals(80L, worker.queueStatistics().spanUs)
+            assertTrue(worker.reserve(8))
+            assertEquals(QueueLimit.BYTES, worker.tryOffer(AccessUnit(50, ByteArray(1)))?.limit)
+            assertEquals(50L, worker.dequeue()?.ptsUs)
+            assertEquals(10L, worker.dequeue()?.ptsUs)
+            assertEquals(80L, worker.queueStatistics().spanUs)
+            assertEquals(90L, worker.dequeue()?.ptsUs)
+            assertEquals(0L, worker.queueStatistics().spanUs)
+            worker.releaseReservation(8)
+            assertNull(worker.tryOffer(AccessUnit(110, ByteArray(1))))
+            assertEquals(100L, worker.queueStatistics().spanUs)
+            assertEquals(QueueLimit.PTS, worker.tryOffer(AccessUnit(111, ByteArray(1)))?.limit)
+        } finally { worker.close() }
+    }
+
     @Test fun nonRecoveryAdmissionClaimsTransientPressureBeforeSuccessfulRetry() {
         val timing = DiagnosticAudioTiming()
         val checking = CountDownLatch(1)

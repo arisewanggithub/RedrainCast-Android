@@ -306,13 +306,14 @@ class SenderSession internal constructor(
             else connected.connectArmed(10_000, armed) { DiagnosticAccess.arms.remainingMs(armed) }
             lastIncoming = now()
             trace.phase(SessionStopTrace.Phase.CAPABILITIES)
+            connected.requireVideoClock(settings)
             if (settings.video) {
                 connected.requireVideoRotation()
                 connected.requireFpsSupport(settings.maxFps)
             }
             if (connected.streamRecovery)
                 recovery = StreamRecoverySender(session, mux, diagnostic = ::recoveryDiagnostic,
-                    withAudio = settings.audio, withVideo = settings.video)
+                    withAudio = settings.audio, withVideo = settings.video, trackLocalStartup = connected.videoClock)
             diagnostic("event=STREAM_RECOVERY_NEGOTIATED enabled=${connected.streamRecovery}")
             val capture = ProjectionCapture(context, owner, ::captureFailed, frameTrace).also { backend = it }
             settings = capture.validate(settings)
@@ -323,6 +324,7 @@ class SenderSession internal constructor(
             if (statisticsUnavailable)
                 diagnostic("event=RECEIVER_OPTION_UNAVAILABLE option=playbackStats nonfatal=true")
             val request = org.screencopy.receiver.protocol.ReceiverOptionProtocol.apply(settings.request(), options)
+            connected.selectVideoClock(request, settings)
             connected.selectSessionTelemetry(request)
             if (armed != null) connected.selectDiagnosticProxy(request, armed)
             val proxyDeadline = if (armed != null) minOf(now() + diagnosticSetupTimeoutNs, phaseDeadline, armed.expiresNs) else 0

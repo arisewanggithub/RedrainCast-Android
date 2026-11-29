@@ -40,6 +40,7 @@ internal class AudioCausalStartGate {
     }
 }
 
+/** Service diagnostic callbacks must only use process-lifetime resources; reports may outlive this player. */
 class AudioPlayer(
     private val format: AudioFormat,
     private val clock: PlaybackClock,
@@ -121,6 +122,7 @@ class AudioPlayer(
     }
     private var statisticsAtNs = Long.MIN_VALUE
     private var startupCatchup = true
+    private var recoveryInputBoundary: Long? = null
     @Volatile internal var preservingRecovery = false
         private set
     @Volatile internal var recoverySourceBoundary: Long? = null
@@ -275,6 +277,7 @@ class AudioPlayer(
 
     private val serviceDiagnostic = AudioServiceDiagnostic(format.sampleRate)
     private val eventHistory = onServiceDiagnostic?.let { AudioEventHistory() }
+    private val diagnosticReports = onServiceDiagnostic?.let { AudioDiagnosticReports.dispatcher }
 
     internal fun packetReceived(ptsUs: Long, bytes: Int) {
         eventHistory?.record(clock.monotonicNs(), "receive", ptsUs, bytes.toLong())
@@ -364,11 +367,9 @@ class AudioPlayer(
 
     private fun reportService(final: Boolean = false) {
         if (output is VirtualDiscardAudioOutput) return
-        serviceDiagnostic.report(clock.monotonicNs(), regulator.discardedFrames, final)?.let { report ->
+        serviceDiagnostic.capture(clock.monotonicNs(), regulator.discardedFrames, final)?.let { report ->
             onServiceDiagnostic?.let { callback ->
-                // Final reporting runs on the closing caller, not the audio worker.
-                if (final) callback(report)
-                else timedAudioWork(DiagnosticAudioTiming.CALLBACK) { callback(report) }
+                diagnosticReports?.publish(report, callback)
             }
         }
     }
@@ -404,6 +405,7 @@ class AudioPlayer(
             releaseDecodedInput(decoded.samples.size * 2)
             queueResampled(decoded.samples, decoded.slice, decoded.rawPtsUs)
         }
+        recoveryQueueEmpty()
         if ((startupCatchup || preservingRecovery) && regulator.bufferedFrames >= regulator.targetFrames) {
             stage = "STARTUP_OUTPUT_WAIT"
             Thread.sleep(2)
@@ -471,10 +473,12 @@ class AudioPlayer(
         measured("decode") { timedAudioWork(DiagnosticAudioTiming.DECODE) { pumpAac() } }
     }
 
-    // Called with the admission lock held, so packets admitted after this boundary
-    // cannot accidentally be included in the already-drained recovery backlog.
     private fun recoveryQueueEmpty() {
         if (!preservingRecovery || pending != null || recoveryAudio.isNotEmpty()) return
+        val boundary = recoveryInputBoundary ?: return
+        // Recovery protects the backlog present at first output, not indefinitely
+        // arriving live audio. Counts also preserve Opus packets with overlapping PTS.
+        if (!dequeuedThrough(boundary) || waiting != null) return
         if (format.codec == "aac") {
             if (aacRecoveryInputBoundaryUs == null)
                 aacRecoveryInputBoundaryUs = latestAacInputPtsUs
@@ -570,7 +574,7 @@ class AudioPlayer(
         var trimCutoff = if (trimReason == 0L) slice.audiblePtsUs else -1L
         recordTrim(0, TrimmedAudio(0, samples.size / format.channels, ptsUs), slice, -1, -1)
         recoveryCutoffUs?.let { cutoff ->
-            val position = if (firstPtsUs == null) clock.currentUs() else null
+            val position = if (firstPtsUs == null) clock.recoveryTrimPositionUs() else null
             val before = slice
             val effectiveCutoff = if (firstPtsUs == null) maxOf(cutoff, position ?: cutoff) else cutoff
             slice = trimRecoveryAudio(slice, effectiveCutoff, format.sampleRate)
@@ -661,7 +665,7 @@ class AudioPlayer(
             val slice = timedAudioWork(DiagnosticAudioTiming.PREPARATION, decoded.timing, decoded.packetId) {
                 stage = "STARTUP_SYNC"
                 val fresh = recoveryCutoffUs?.let { cutoff ->
-                    val position = clock.currentUs()
+                    val position = clock.recoveryTrimPositionUs()
                     val effectiveCutoff = maxOf(cutoff, position ?: cutoff)
                     trimRecoveryAudio(decoded.slice, effectiveCutoff, format.sampleRate).also {
                         if (it != decoded.slice) {
@@ -760,6 +764,7 @@ class AudioPlayer(
                 clock.anchorObservedAudio(audiblePtsUs, format.sampleRate)
             }
             preservingRecovery = recoveryCutoffUs != null
+            if (preservingRecovery) recoveryInputBoundary = inputQueueBoundary()
         }
         stage = "SOURCE_MAP"
         queueResampled(samples, slice, rawPtsUs)
@@ -879,8 +884,7 @@ class AudioPlayer(
         }
         // Admission locking must not precede writable output servicing.
         if (startupCatchup &&
-            presentation.presentedUs(timing.presentedFrames) >= regulator.targetFrames * 1_000_000L / format.sampleRate &&
-            queuedPackets() == 0)
+            presentation.presentedUs(timing.presentedFrames) >= regulator.targetFrames * 1_000_000L / format.sampleRate)
             startupCatchup = false
         val finished = clock.monotonicNs()
         if (finished - lastOutputProgressNs > 250_000_000L && pendingOutput) {
@@ -976,7 +980,9 @@ class AudioPlayer(
             timing.clockSource.ordinal.toLong(), queued.toLong(),
             if (pending != null) 1 else 0, if (waiting != null) 1 else 0, lastOutputProgressNs)
         eventHistory?.record(now, "observe", count.toLong(), queued.toLong())
-        eventHistory?.dump(now, count)?.forEach { onServiceDiagnostic?.invoke(it) }
+        eventHistory?.capture(now, count)?.let { report ->
+            onServiceDiagnostic?.let { diagnosticReports?.publish(report, it) }
+        }
         serviceDiagnostic.observe(count, timing.submittedFrames - timing.consumedFrames,
             regulator.bufferedFrames, queued, pending != null || waiting != null)
         cachedUnderruns = count.toLong()

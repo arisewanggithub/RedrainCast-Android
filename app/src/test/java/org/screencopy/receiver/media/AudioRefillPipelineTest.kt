@@ -4,6 +4,9 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -106,13 +109,18 @@ class AudioRefillPipelineTest {
     }
 
     @Test fun diagnosticsCountNativeUnderrunsAndAcceptedSilenceWithoutChangingSourceWrites() {
-        val logs = mutableListOf<String>()
-        Fixture(diagnostic = logs::add).use { fixture ->
+        val logs = CopyOnWriteArrayList<String>()
+        val reported = CountDownLatch(1)
+        Fixture(diagnostic = {
+            logs.add(it)
+            if (it.contains("event=AUDIO_SERVICE_WINDOW")) reported.countDown()
+        }).use { fixture ->
             fixture.packet(960)
             fixture.step()
             fixture.output.mix(1920)
             fixture.advance(5_000_000_000)
             fixture.step()
+            assertTrue(reported.await(3, TimeUnit.SECONDS))
             val report = logs.single { it.contains("event=AUDIO_SERVICE_WINDOW") }
             assertTrue(logs.toString(), logs.any { it.contains("event=AUDIO_UNDERRUN_HISTORY") })
             assertTrue(logs.toString(), logs.any { it.contains(",dequeue,") })
@@ -125,6 +133,49 @@ class AudioRefillPipelineTest {
             assertEquals(960L, fixture.player.sourceSubmittedFrames)
             assertEquals((0 until 1920).map(Int::toShort), fixture.output.samples.take(1920))
             assertTrue(fixture.output.samples.drop(1920).all { it == 0.toShort() })
+        }
+    }
+
+    @Test fun slowDiagnosticCallbackDoesNotBlockAudioOrPlayerRetirement() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val stepDone = CountDownLatch(1)
+        val closeDone = CountDownLatch(1)
+        val finalSeen = CountDownLatch(1)
+        val error = AtomicReference<Throwable>()
+        val fixture = Fixture(diagnostic = {
+            if (it.contains("event=AUDIO_UNDERRUN_HISTORY")) {
+                entered.countDown()
+                check(release.await(10, TimeUnit.SECONDS))
+            }
+            if (it.contains("event=AUDIO_SERVICE_WINDOW") && it.contains("final=true")) finalSeen.countDown()
+        })
+        try {
+            fixture.packet(960)
+            fixture.step()
+            fixture.output.mix(1920)
+            fixture.advance(5_000_000_000)
+            val step = Thread {
+                try { fixture.step() } catch (failure: Throwable) { error.set(failure) }
+                finally { stepDone.countDown() }
+            }
+            step.start()
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            assertTrue(stepDone.await(3, TimeUnit.SECONDS))
+            step.join()
+            fixture.advance(1)
+            val closer = Thread {
+                try { fixture.close() } catch (failure: Throwable) { error.set(failure) }
+                finally { closeDone.countDown() }
+            }
+            closer.start()
+            assertTrue(closeDone.await(3, TimeUnit.SECONDS))
+            closer.join()
+            assertNull(error.get())
+            release.countDown()
+            assertTrue(finalSeen.await(3, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
         }
     }
 

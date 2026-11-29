@@ -12,6 +12,441 @@ import java.util.concurrent.atomic.AtomicInteger
 class VideoPipelineTest {
     private val format = VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), 50)
 
+    @Test fun recoveredStaticPictureIsNotLostWhenItArrivesLate() {
+        val now = AtomicLong(1_000_000_000)
+        val clock = PlaybackClock(now::get)
+        val timeline = clock.videoTimeline(audioLed = true)
+        val source = clock.anchorObservedAudio(2_000_000, 48000)
+        clock.audioWritten(100_000)
+        clock.observeAudio(source, 0, now.get())
+        timeline.refreshAfterDiscard()
+        timeline.finishRefresh(checkNotNull(timeline.claimRefresh()), requested = true)
+        timeline.recoveryCompleted()
+        val decoder = FakeDecoder(block = false)
+        val errors = ConcurrentLinkedQueue<String>()
+        val player = VideoPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, decoder,
+            videoTimeline = timeline).apply { dropStaleOutput = true }
+        try {
+            player.start()
+            player.offer(AccessUnit(1_000_000, byteArrayOf(1), true))
+            await { decoder.rendered.isNotEmpty() || errors.isNotEmpty() }
+            assertTrue(errors.toString(), errors.isEmpty())
+            assertEquals(1, decoder.rendered.size)
+        } finally { player.close() }
+    }
+
+    @Test fun audioLedVideoRetainsFutureStaticPicturesRatherThanCreatingARefreshGap() {
+        val now = AtomicLong(1_000_000_000)
+        val clock = PlaybackClock(now::get)
+        val timeline = clock.videoTimeline(audioLed = true)
+        val source = clock.anchorObservedAudio(1_000_000, 48000)
+        clock.audioWritten(600_000)
+        clock.observeAudio(source, 0, now.get())
+        val decoder = FakeDecoder(block = false)
+        val errors = ConcurrentLinkedQueue<String>()
+        val refreshes = AtomicInteger()
+        val player = VideoPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, decoder,
+            videoTimeline = timeline).apply {
+            onAudioRefresh = {
+                refreshes.incrementAndGet()
+                timeline.finishRefresh(it, requested = true)
+                timeline.recoveryCompleted()
+            }
+        }
+        try {
+            player.start()
+            player.offer(AccessUnit(1_520_000, byteArrayOf(1), true))
+            player.offer(AccessUnit(1_540_000, byteArrayOf(1), false))
+            await { decoder.inputs.size == 2 || errors.isNotEmpty() }
+            assertTrue(errors.toString(), errors.isEmpty())
+            assertEquals(2, decoder.inputs.size)
+            assertTrue(decoder.rendered.isEmpty())
+            now.addAndGet(20_000_000)
+            clock.observeAudio(source, 520_000, now.get())
+            await { decoder.rendered.size == 2 || errors.isNotEmpty() }
+            assertEquals(listOf(now.get(), now.get() + 20_000_000), decoder.renderTimes.toList())
+            now.addAndGet(300_000_000)
+            clock.observeAudio(source, 540_000, now.get())
+            assertTrue(errors.toString(), errors.isEmpty())
+            assertEquals(0, refreshes.get())
+            assertTrue(decoder.skipped.isEmpty())
+        } finally { player.close() }
+    }
+
+    @Test fun audioLedLowFrameRateWith442msLeadPresentsInOrderWithoutReplacement() {
+        val now = AtomicLong(1_000_000_000)
+        val clock = PlaybackClock(now::get)
+        val timeline = clock.videoTimeline(audioLed = true)
+        val source = clock.anchorObservedAudio(1_000_000, 48_000)
+        clock.audioWritten(4_000_000)
+        clock.observeAudio(source, 0, now.get())
+        val decoder = FakeDecoder(block = false)
+        val errors = ConcurrentLinkedQueue<String>()
+        val player = VideoPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, decoder,
+            videoTimeline = timeline)
+        try {
+            player.start()
+            repeat(24) { index ->
+                val elapsedUs = index * 83_333L
+                now.set(1_000_000_000 + elapsedUs * 1_000)
+                clock.observeAudio(source, elapsedUs, now.get())
+                decoder.presentDue(now.get())
+                player.offer(AccessUnit(1_442_000 + elapsedUs, byteArrayOf(1), index == 0))
+                await { decoder.rendered.size > index || errors.isNotEmpty() }
+                assertTrue(errors.toString(), errors.isEmpty())
+            }
+            decoder.presentDue(now.addAndGet(500_000_000))
+            assertEquals((1..24).toList(), decoder.presented.toList())
+            assertTrue(decoder.skipped.toString(), decoder.skipped.isEmpty())
+            assertEquals(1_442_000_000L, decoder.renderTimes.first())
+            assertEquals(decoder.renderTimes.sorted(), decoder.renderTimes.toList())
+            assertTrue(decoder.maximumOutstanding.get() <= 2)
+        } finally { player.close() }
+    }
+
+    @Test(timeout = 30_000) fun sustained860msLeadKeeps12fpsForTenMinutesWithBoundedCodecAndSurface() {
+        val now = AtomicLong(1_000_000_000)
+        val clock = PlaybackClock(now::get)
+        val timeline = clock.videoTimeline(audioLed = true)
+        val source = clock.anchorObservedAudio(1_000_000, 48_000)
+        clock.audioWritten(393_000)
+        clock.observeAudio(source, 0, now.get())
+        val decoder = FakeDecoder(block = false, maxCodecBuffered = 8)
+        val errors = ConcurrentLinkedQueue<String>()
+        val player = VideoPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, decoder,
+            videoTimeline = timeline)
+        try {
+            player.start()
+            repeat(7200) { index ->
+                val elapsedUs = index * 1_000_000L / 12
+                now.set(1_000_000_000 + elapsedUs * 1000)
+                // Steady native output: 120 ms writable/client buffer, 273 ms
+                // consumed-to-presented transit. Remaining lead is upstream audio.
+                clock.audioWritten(elapsedUs + 393_000)
+                clock.observeAudio(source, elapsedUs, now.get(), AudioOutputTiming(48_000, 5760,
+                    (elapsedUs + 393_000) * 48_000 / 1_000_000,
+                    (elapsedUs + 273_000) * 48_000 / 1_000_000,
+                    elapsedUs * 48_000 / 1_000_000, 0, AudioClockSource.TIMESTAMP,
+                    positionAtNs = now.get()))
+                decoder.presentDue(now.get())
+                player.offer(AccessUnit(1_860_000 + elapsedUs, byteArrayOf(1), index == 0))
+                await { decoder.inputs.size > index || errors.isNotEmpty() }
+                assertTrue(errors.toString(), errors.isEmpty())
+            }
+            repeat(12) { tick ->
+                val elapsedUs = (7199L + tick + 1) * 1_000_000 / 12
+                now.set(1_000_000_000 + elapsedUs * 1000)
+                clock.audioWritten(elapsedUs + 393_000)
+                clock.observeAudio(source, elapsedUs, now.get())
+                decoder.presentDue(now.get())
+                val expected = (((elapsedUs - 360_000) * 12 / 1_000_000) + 1).coerceAtMost(7200).toInt()
+                await { decoder.rendered.size >= expected || errors.isNotEmpty() }
+            }
+            decoder.presentDue(now.get())
+            assertTrue(errors.toString(), errors.isEmpty())
+            assertEquals((1..7200).toList(), decoder.presented.toList())
+            assertTrue(decoder.skipped.toString(), decoder.skipped.isEmpty())
+            assertEquals(1_860_000_000L, decoder.renderTimes.first())
+            assertEquals(decoder.renderTimes.sorted(), decoder.renderTimes.toList())
+            assertTrue(decoder.maximumCodecBuffered.get() <= 8)
+            assertTrue(decoder.maximumSurfaceBuffered.get() <= 8)
+            assertEquals(12.0, decoder.presented.size / 600.0, 0.001)
+        } finally { player.close() }
+    }
+
+    @Test fun audioLedFutureSurfaceQueueIsBoundedAndHeldPictureCanRecover() {
+        val now = AtomicLong(1_000_000_000)
+        val clock = PlaybackClock(now::get)
+        val timeline = clock.videoTimeline(audioLed = true)
+        val source = clock.anchorObservedAudio(1_000_000, 48_000)
+        clock.audioWritten(1_000_000)
+        clock.observeAudio(source, 0, now.get())
+        val decoder = FakeDecoder(block = false)
+        val errors = ConcurrentLinkedQueue<String>()
+        val player = VideoPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, decoder,
+            videoTimeline = timeline)
+        try {
+            player.start()
+            repeat(8) { index ->
+                player.offer(AccessUnit(1_442_000 + index * 1_000L, byteArrayOf(1), index == 0))
+                await { decoder.rendered.size > index || errors.isNotEmpty() }
+            }
+            player.offer(AccessUnit(1_450_000, byteArrayOf(1)))
+            player.offer(AccessUnit(1_451_000, byteArrayOf(1)))
+            await { decoder.inputs.size == 10 || errors.isNotEmpty() }
+            assertTrue(errors.toString(), errors.isEmpty())
+            assertEquals(8, decoder.rendered.size)
+            assertTrue(decoder.skipped.isEmpty())
+            now.addAndGet(450_000_000)
+            clock.observeAudio(source, 450_000, now.get())
+            await { decoder.rendered.size == 10 || errors.isNotEmpty() }
+            assertTrue(errors.toString(), errors.isEmpty())
+            decoder.presentDue(now.addAndGet(500_000_000))
+            assertEquals((1..10).toList(), decoder.presented.toList())
+            assertEquals(decoder.renderTimes.sorted(), decoder.renderTimes.toList())
+        } finally { player.close() }
+    }
+
+    @Test fun continuousInputBeyondCodecAndSchedulingCapacityReportsBoundedAdmissionPressure() {
+        val now = AtomicLong(1_000_000_000)
+        val clock = PlaybackClock(now::get)
+        val timeline = clock.videoTimeline(audioLed = true)
+        val source = clock.anchorObservedAudio(1_000_000, 48_000)
+        clock.audioWritten(1_000_000)
+        clock.observeAudio(source, 0, now.get())
+        val decoder = FakeDecoder(block = false, maxCodecBuffered = 2)
+        val errors = ConcurrentLinkedQueue<String>()
+        val player = VideoPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, decoder,
+            videoTimeline = timeline)
+        try {
+            player.start()
+            repeat(8) { index ->
+                player.offer(AccessUnit(1_442_000 + index * 1000L, byteArrayOf(1), index == 0))
+                await { decoder.rendered.size > index || errors.isNotEmpty() }
+            }
+            repeat(2) { player.offer(AccessUnit(1_450_000 + it * 1000L, byteArrayOf(1))) }
+            await { decoder.inputs.size == 10 || errors.isNotEmpty() }
+            var pressure: QueuePressure? = null
+            for (index in 10 until 100) {
+                pressure = player.tryOffer(AccessUnit(1_442_000 + index * 1000L, byteArrayOf(1)))
+                if (pressure != null) break
+            }
+            assertNotNull("Overload was silently admitted without a bound", pressure)
+            assertTrue(checkNotNull(pressure).queuedPackets <= 48)
+            assertEquals(8, decoder.rendered.size)
+            assertTrue(decoder.maximumCodecBuffered.get() <= 2)
+            assertTrue(decoder.maximumSurfaceBuffered.get() <= 8)
+            assertTrue(errors.toString(), errors.isEmpty())
+        } finally { player.close() }
+    }
+
+    @Test fun audioLedRecoveryDoesNotSubmitNewPicturesWhileClockIsUnavailable() {
+        val now = AtomicLong(1_000_000_000)
+        val clock = PlaybackClock(now::get)
+        val timeline = clock.videoTimeline(audioLed = true)
+        val source = clock.anchorObservedAudio(1_000_000, 48_000)
+        clock.audioWritten(1_000_000)
+        clock.observeAudio(source, 0, now.get())
+        val decoder = FakeDecoder(block = false)
+        val errors = ConcurrentLinkedQueue<String>()
+        val player = VideoPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, decoder,
+            videoTimeline = timeline)
+        try {
+            player.start()
+            player.offer(AccessUnit(1_442_000, byteArrayOf(1), true))
+            await { decoder.rendered.size == 1 || errors.isNotEmpty() }
+            clock.beginAudioRecovery()
+            player.offer(AccessUnit(1_462_000, byteArrayOf(1)))
+            await { decoder.skipped.isNotEmpty() || errors.isNotEmpty() }
+            assertEquals(1, decoder.rendered.size)
+            assertTrue(errors.toString(), errors.isEmpty())
+            clock.endAudioRecovery()
+            clock.observeAudio(source, 20_000, now.get())
+            timeline.claimRefresh()?.let { timeline.finishRefresh(it, requested = true) }
+            timeline.recoveryCompleted()
+            player.offer(AccessUnit(1_482_000, byteArrayOf(1)))
+            await { decoder.rendered.size == 2 || errors.isNotEmpty() }
+            assertTrue(errors.toString(), errors.isEmpty())
+            assertEquals(listOf(1, 3), decoder.rendered.toList())
+            assertEquals(decoder.renderTimes.sorted(), decoder.renderTimes.toList())
+        } finally { player.close() }
+    }
+
+    @Test fun audioLedRotationWaitsForEarlierScheduledPictures() {
+        val now = AtomicLong(1_000_000_000)
+        val clock = PlaybackClock(now::get)
+        val timeline = clock.videoTimeline(audioLed = true)
+        val source = clock.anchorObservedAudio(1_000_000, 48_000)
+        clock.audioWritten(1_000_000)
+        clock.observeAudio(source, 0, now.get())
+        val decoder = FakeDecoder(block = false)
+        val errors = ConcurrentLinkedQueue<String>()
+        val rotations = ConcurrentLinkedQueue<Int>()
+        val decoded = AtomicInteger()
+        val player = VideoPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, decoder,
+            onRotation = rotations::add, videoTimeline = timeline).apply { onDecoded = { decoded.incrementAndGet() } }
+        try {
+            player.start()
+            player.offer(AccessUnit(1_442_000, byteArrayOf(1), true, 0))
+            await { decoder.rendered.size == 1 || errors.isNotEmpty() }
+            player.offer(AccessUnit(1_462_000, byteArrayOf(1), false, 90))
+            await { decoded.get() == 2 || errors.isNotEmpty() }
+            assertEquals(listOf(0), rotations.toList())
+            assertEquals(1, decoder.rendered.size)
+            now.addAndGet(462_000_000)
+            decoder.presentDue(now.get())
+            clock.observeAudio(source, 462_000, now.get())
+            await { decoder.rendered.size == 2 || errors.isNotEmpty() }
+            assertTrue(errors.toString(), errors.isEmpty())
+            assertEquals(listOf(0, 90), rotations.toList())
+            assertEquals(listOf(1), decoder.presented.toList())
+        } finally { player.close() }
+    }
+
+    @Test fun missingLastRenderedCallbackDoesNotFailRotationAndLayoutCommitIsStillRequired() =
+        rotationWithMissingCallback(dropPicture = false)
+
+    @Test fun droppedLastSurfacePictureDoesNotFailRotationAndLayoutCommitIsStillRequired() =
+        rotationWithMissingCallback(dropPicture = true)
+
+    private fun rotationWithMissingCallback(dropPicture: Boolean) {
+        val now = AtomicLong(1_000_000_000)
+        val clock = PlaybackClock(now::get)
+        val timeline = clock.videoTimeline(audioLed = true)
+        val source = clock.anchorObservedAudio(1_000_000, 48_000)
+        clock.audioWritten(2_000_000)
+        clock.observeAudio(source, 0, now.get())
+        val decoder = FakeDecoder(block = false, observeRendering = true, deliverRenderedCallbacks = false)
+        val errors = ConcurrentLinkedQueue<String>()
+        val decoded = AtomicInteger()
+        val requests = ConcurrentLinkedQueue<Int>()
+        val acknowledgement = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>(null)
+        val player = VideoPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, decoder,
+            videoTimeline = timeline, prepareRotation = { rotation, owns, applied ->
+                assertTrue(owns())
+                requests.add(rotation)
+                if (rotation == 0) applied() else acknowledgement.set(applied)
+            }).apply { onDecoded = { decoded.incrementAndGet() } }
+        try {
+            player.start()
+            player.offer(AccessUnit(1_442_000, byteArrayOf(1), true, 0))
+            await { decoder.rendered.size == 1 || errors.isNotEmpty() }
+            player.offer(AccessUnit(1_462_000, byteArrayOf(1), false, 90))
+            await { decoded.get() == 2 || errors.isNotEmpty() }
+            now.addAndGet(500_000_000)
+            clock.observeAudio(source, 500_000, now.get())
+            if (dropPicture) decoder.dropDue(now.get()) else decoder.presentDue(now.get())
+            await { acknowledgement.get() != null || errors.isNotEmpty() }
+            assertEquals(if (dropPicture) emptyList<Int>() else listOf(1), decoder.presented.toList())
+            assertEquals(1, decoder.rendered.size)
+            now.addAndGet(100_000_000)
+            clock.observeAudio(source, 600_000, now.get())
+            assertEquals(1, decoder.rendered.size)
+            checkNotNull(acknowledgement.get()).invoke()
+            await { decoder.rendered.size == 2 || errors.isNotEmpty() }
+            assertTrue(errors.toString(), errors.isEmpty())
+            assertEquals(listOf(0, 90), requests.toList())
+            assertEquals(now.get(), decoder.renderTimes.last())
+            now.addAndGet(4_000_000_000)
+            clock.audioWritten(6_000_000)
+            clock.observeAudio(source, 4_600_000, now.get())
+            decoder.presentDue(now.get())
+            assertTrue(errors.toString(), errors.isEmpty())
+        } finally { player.close() }
+    }
+
+    @Test fun rotationAcknowledgementAfterCloseCannotReleaseOwnedOutput() {
+        val clock = PlaybackClock().apply { anchorVideo(1_000_000) }
+        val decoder = FakeDecoder(block = false)
+        val errors = ConcurrentLinkedQueue<String>()
+        val acknowledgement = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>(null)
+        val ownership = java.util.concurrent.atomic.AtomicReference<(() -> Boolean)?>(null)
+        val player = VideoPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, decoder,
+            prepareRotation = { _, owns, applied -> ownership.set(owns); acknowledgement.set(applied) })
+        try {
+            player.start()
+            player.offer(AccessUnit(1_000_000, byteArrayOf(1), true, 90))
+            await { acknowledgement.get() != null || errors.isNotEmpty() }
+            player.close()
+            assertFalse(checkNotNull(ownership.get()).invoke())
+            checkNotNull(acknowledgement.get()).invoke()
+            assertTrue(decoder.rendered.isEmpty())
+            assertTrue(decoder.closed)
+            assertTrue(errors.toString(), errors.isEmpty())
+        } finally { if (!decoder.closed) player.close() }
+    }
+
+    @Test fun audioClockJumpCannotScheduleNewerPictureBeforeAlreadySubmittedPicture() {
+        val now = AtomicLong(1_000_000_000)
+        val clock = PlaybackClock(now::get)
+        val timeline = clock.videoTimeline(audioLed = true)
+        val source = clock.anchorObservedAudio(1_000_000, 48_000)
+        clock.audioWritten(1_000_000)
+        clock.observeAudio(source, 0, now.get())
+        val decoder = FakeDecoder(block = false)
+        val errors = ConcurrentLinkedQueue<String>()
+        val player = VideoPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, decoder,
+            videoTimeline = timeline)
+        try {
+            player.start()
+            player.offer(AccessUnit(1_442_000, byteArrayOf(1), true))
+            await { decoder.rendered.size == 1 || errors.isNotEmpty() }
+            now.addAndGet(10_000_000)
+            clock.observeAudio(source, 400_000, now.get())
+            player.offer(AccessUnit(1_462_000, byteArrayOf(1)))
+            await { decoder.rendered.size == 2 || errors.isNotEmpty() }
+            assertTrue(errors.toString(), errors.isEmpty())
+            assertEquals(listOf(1_442_000_000L, 1_442_000_000L), decoder.renderTimes.toList())
+        } finally { player.close() }
+    }
+
+    @Test fun audioClockLossDiscardsAnUnreleasedFuturePicture() {
+        val now = AtomicLong(1_000_000_000)
+        val clock = PlaybackClock(now::get)
+        val timeline = clock.videoTimeline(audioLed = true)
+        val source = clock.anchorObservedAudio(1_000_000, 48_000)
+        clock.audioWritten(1_000_000)
+        clock.observeAudio(source, 0, now.get())
+        val decoder = FakeDecoder(block = false)
+        val errors = ConcurrentLinkedQueue<String>()
+        val decoded = AtomicInteger()
+        val player = VideoPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, decoder,
+            videoTimeline = timeline).apply { onDecoded = { decoded.incrementAndGet() } }
+        try {
+            player.start()
+            player.offer(AccessUnit(1_600_000, byteArrayOf(1), true))
+            await { decoded.get() == 1 || errors.isNotEmpty() }
+            assertTrue(decoder.rendered.isEmpty())
+            clock.beginAudioRecovery()
+            await { decoder.skipped.size == 1 || errors.isNotEmpty() }
+            assertTrue(errors.toString(), errors.isEmpty())
+            assertEquals(listOf(1), decoder.skipped.toList())
+            assertTrue(decoder.rendered.isEmpty())
+        } finally { player.close() }
+    }
+
+    @Test fun optInVideoWorkerSchedulesWithoutTakingAudioClockMonitor() {
+        val now = AtomicLong(1_000_000_000)
+        val clock = PlaybackClock(now::get)
+        val timeline = clock.videoTimeline(audioLed = true)
+        val audio = clock.anchorObservedAudio(8_000_000_000, 48000)
+        clock.audioWritten(100_000)
+        clock.observeAudio(audio, 0, now.get())
+        val decoder = FakeDecoder(block = false)
+        val errors = ConcurrentLinkedQueue<String>()
+        val player = VideoPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, decoder,
+            videoTimeline = timeline)
+        try {
+            synchronized(clock) {
+                player.start()
+                player.offer(AccessUnit(8_000_000_000, byteArrayOf(1), true))
+                await { decoder.rendered.isNotEmpty() || errors.isNotEmpty() }
+                assertTrue(errors.toString(), errors.isEmpty())
+                assertEquals(1, decoder.rendered.size)
+            }
+        } finally { player.close() }
+    }
+
+    @Test fun optInVideoWorkerConsumesDependenciesButDiscardsWhileAudioUnavailable() {
+        val clock = PlaybackClock()
+        val timeline = clock.videoTimeline(audioLed = true)
+        val decoder = FakeDecoder(block = false)
+        val errors = ConcurrentLinkedQueue<String>()
+        val player = VideoPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, decoder,
+            videoTimeline = timeline)
+        try {
+            player.start()
+            repeat(3) { index ->
+                player.offer(AccessUnit(8_000_000_000 + index * 20_000L, byteArrayOf(1), index == 0))
+                await { decoder.skipped.size > index || errors.isNotEmpty() }
+            }
+            assertTrue(errors.toString(), errors.isEmpty())
+            assertEquals(3, decoder.inputs.size)
+            assertEquals(3, decoder.skipped.size)
+            assertTrue(decoder.rendered.isEmpty())
+        } finally { player.close() }
+    }
+
     @Test fun presentationRotationChangesWithoutReplacingTheDecoderOrCompressedStream() {
         val decoder = FakeDecoder(block = false)
         val clock = PlaybackClock()
@@ -284,27 +719,40 @@ class VideoPipelineTest {
         private val inputFailure: Exception? = null,
         private val outputFailure: Exception? = null,
         private val releaseFailure: Exception? = null,
+        private val maxCodecBuffered: Int = Int.MAX_VALUE,
+        private val observeRendering: Boolean = false,
+        private val deliverRenderedCallbacks: Boolean = true,
         private val pictures: (Long, Int) -> List<VideoOutput> = { pts, index -> listOf(VideoOutput(index, pts, 1, 0)) }
     ) : VideoDecoder {
         override val description = "Test decoder"
+        override val supportsRenderedStatistics get() = observeRendering
+        private var listener: (Long, Long) -> Unit = { _, _ -> }
+        override fun renderedStatistics(listener: (Long, Long) -> Unit) { this.listener = listener }
         val outputReady = CountDownLatch(1)
         val resume = CountDownLatch(1)
         val inputs = ConcurrentLinkedQueue<Long>()
         val rendered = ConcurrentLinkedQueue<Int>()
         val renderTimes = ConcurrentLinkedQueue<Long>()
+        val presented = ConcurrentLinkedQueue<Int>()
+        private val surfaceQueue = ConcurrentLinkedQueue<Pair<Int, Long>>()
         val skipped = ConcurrentLinkedQueue<Int>()
         val maximumOutstanding = AtomicInteger()
+        val maximumCodecBuffered = AtomicInteger()
+        val maximumSurfaceBuffered = AtomicInteger()
+        private val ptsByIndex = java.util.concurrent.ConcurrentHashMap<Int, Long>()
         private val outstanding = AtomicInteger()
         private val outputs = ConcurrentLinkedQueue<VideoOutput>()
         @Volatile var closed = false
         override fun dequeueInput(): Int {
             inputFailure?.let { throw it }
-            return if (inputUnavailable) -1 else 0
+            return if (inputUnavailable || outputs.size + outstanding.get() >= maxCodecBuffered) -1 else 0
         }
         override fun input(index: Int): ByteBuffer? = if (missingInput) null else ByteBuffer.allocate(capacity)
         override fun queueInput(index: Int, size: Int, ptsUs: Long, keyFrame: Boolean) {
             inputs.add(ptsUs)
+            ptsByIndex[inputs.size] = ptsUs
             outputs.addAll(pictures(ptsUs, inputs.size))
+            maximumCodecBuffered.updateAndGet { maxOf(it, outputs.size + outstanding.get()) }
         }
         override fun dequeueOutput(): VideoOutput? {
             outputFailure?.let { throw it }
@@ -318,10 +766,22 @@ class VideoPipelineTest {
         override fun releaseOutput(index: Int, renderAtNs: Long?) {
             releaseFailure?.let { throw it }
             if (renderAtNs != null) {
-                rendered.add(index)
+                surfaceQueue.add(index to renderAtNs)
+                maximumSurfaceBuffered.updateAndGet { maxOf(it, surfaceQueue.size) }
                 renderTimes.add(renderAtNs)
+                rendered.add(index)
             } else skipped.add(index)
             outstanding.decrementAndGet()
+        }
+        fun presentDue(nowNs: Long) {
+            while (surfaceQueue.peek()?.second?.let { it <= nowNs } == true) {
+                val (index, atNs) = checkNotNull(surfaceQueue.poll())
+                presented.add(index)
+                if (observeRendering && deliverRenderedCallbacks) listener(checkNotNull(ptsByIndex[index]), atNs)
+            }
+        }
+        fun dropDue(nowNs: Long) {
+            while (surfaceQueue.peek()?.second?.let { it <= nowNs } == true) surfaceQueue.poll()
         }
         override fun close() { closed = true }
     }

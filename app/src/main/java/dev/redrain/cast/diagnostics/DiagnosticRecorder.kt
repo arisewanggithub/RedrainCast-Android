@@ -545,6 +545,28 @@ class DiagnosticRecorder(private val clock: () -> Long = System::nanoTime) {
             endPts, count, bytes, cutoff, reason, point, metadata), isCritical(kind, stage))
     }
 
+    internal fun receiverQueue(session: Long, generation: Int, stage: DiagnosticStage,
+                               pts: Long, endPts: Long, count: Int, bytes: Int,
+                               maxPackets: Int, maxBytes: Int, oldestAtNs: Long?,
+                               spanUs: Long, maxSpanUs: Long, ageAtNs: Long) {
+        val reason = if (stage == DiagnosticStage.REJECTED) DiagnosticReason.CAPACITY else DiagnosticReason.NONE
+        TelemetryRegistry.receiverQueueObservation(session, stage, generation, pts, bytes, reason)
+        val current = gate ?: return
+        if (!ownerActive() || !current.collecting || current.role != "receiver" ||
+            current.session != session || DiagnosticKind.AUDIO_QUEUE.group !in current.flags) return
+        val ns = clock()
+        if (ns >= current.expires) {
+            drop(current, Drop.EXPIRED, ns)
+            return
+        }
+        val metadata = ReceiverQueueMetadata(count, maxPackets, bytes, maxBytes,
+            oldestAtNs, ageAtNs, spanUs, maxSpanUs)
+        submit(current, observation(ns, DiagnosticKind.AUDIO_QUEUE, stage, "receiver", session, 2,
+            generation, 0, pts, endPts, count.toLong(), bytes.toLong(), -1, reason,
+            DiagnosticPoint.QUEUE, metadata), isCritical(DiagnosticKind.AUDIO_QUEUE, stage),
+            maxAttempts = 8)
+    }
+
     internal fun audioStartDecision(session: Long, generation: Int, operation: Long,
                                     decision: org.screencopy.receiver.media.AudioStartDecision) {
         if (!enabled("receiver", session, DiagnosticKind.AUDIO_OUTPUT)) return
@@ -709,9 +731,9 @@ class DiagnosticRecorder(private val clock: () -> Long = System::nanoTime) {
     private fun tail(c: Capture) = c.queueState.get() and Long.MAX_VALUE
     private fun submit(
         c: Capture, event: Observation, priority: Boolean,
-        countDrop: Boolean = true, finalSummary: Boolean = false
+        countDrop: Boolean = true, finalSummary: Boolean = false, maxAttempts: Int = Int.MAX_VALUE
     ): Boolean {
-        val ticket = reserve(c, event.ns, priority, countDrop, finalSummary) ?: return false
+        val ticket = reserve(c, event.ns, priority, countDrop, finalSummary, maxAttempts) ?: return false
         publish(c, ticket, event)
         return true
     }

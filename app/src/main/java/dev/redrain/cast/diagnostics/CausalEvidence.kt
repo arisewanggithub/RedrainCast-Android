@@ -56,8 +56,24 @@ internal object CausalEvidence {
      * an immutable first-fault copy, and bounded subsequent mapping/start transitions.
      */
     class Cache {
-        private data class Frozen(val generation: Int, val atNs: Long, val track: Int, val rows: List<TelemetryRow>)
-        private val latest = AtomicReferenceArray<TelemetryRow?>(8)
+        private sealed interface Checkpoint {
+            val generation: Int
+            val atNs: Long
+            fun row(value: Long): TelemetryRow
+        }
+        private data class RowCheckpoint(val original: TelemetryRow) : Checkpoint {
+            override val generation get() = original.generation
+            override val atNs get() = original.atNs
+            override fun row(value: Long) = if (value == original.value) original else original.copy(value = value)
+        }
+        private class ProgressCheckpoint(val stage: Stage, override val generation: Int,
+                                         override val atNs: Long, val values: LongArray) : Checkpoint {
+            override fun row(value: Long) = TelemetryRow(KIND, stage.ordinal, 2, generation, atNs,
+                value, values.toList())
+        }
+        private data class Frozen(val generation: Int, val atNs: Long, val track: Int,
+                                  val checkpoints: List<Checkpoint>, val firstStart: TelemetryRow?)
+        private val latest = AtomicReferenceArray<Checkpoint?>(8)
         private val first = AtomicReference<Frozen?>()
         private val firstStart = AtomicReference<TelemetryRow?>()
         private val transitions = AtomicReferenceArray<TelemetryRow?>(6)
@@ -68,6 +84,7 @@ internal object CausalEvidence {
             require(row.kind == KIND && row.stage in 0..7 && row.value == 0L)
             val immutable = row.copy(detail = row.detail.toList())
             val index = row.stage
+            val checkpoint = RowCheckpoint(immutable)
             while (true) {
                 val old = latest.get(index)
                 if (old != null && (old.generation > row.generation ||
@@ -78,7 +95,7 @@ internal object CausalEvidence {
                     }
                     return
                 }
-                if (latest.compareAndSet(index, old, immutable)) break
+                if (latest.compareAndSet(index, old, checkpoint)) break
             }
             if (row.stage == Stage.START.ordinal) {
                 while (true) {
@@ -113,17 +130,31 @@ internal object CausalEvidence {
             }
         }
 
+        fun recordProgress(stage: Stage, generation: Int, atNs: Long, values: LongArray) {
+            require(generation >= 0 && atNs >= 0)
+            require(stage == Stage.INPUT && values.size == 15 || stage == Stage.WORKER && values.size == 17)
+            // Freeze retains this immutable checkpoint; row encoding happens on the consumer.
+            val checkpoint = ProgressCheckpoint(stage, generation, atNs, values.copyOf())
+            val index = stage.ordinal
+            while (true) {
+                val old = latest.get(index)
+                if (old != null && (old.generation > generation ||
+                        old.generation == generation && old.atNs > atNs)) return
+                if (latest.compareAndSet(index, old, checkpoint)) return
+            }
+        }
+
         fun freeze(generation: Int, atNs: Long, track: Int = 2) {
             if (first.get() != null) return
-            val rows = (0 until latest.length()).mapNotNull { latest.get(it)?.copy(value = 1) } +
-                listOfNotNull(firstStart.get())
-            first.compareAndSet(null, Frozen(generation, atNs, track, rows))
+            val checkpoints = (0 until latest.length()).mapNotNull { latest.get(it) }
+            first.compareAndSet(null, Frozen(generation, atNs, track, checkpoints, firstStart.get()))
         }
 
         fun rows(): List<TelemetryRow> {
             val frozen = first.get()
-            val checkpoints = frozen?.rows ?: ((0 until latest.length()).mapNotNull { latest.get(it) } +
-                listOfNotNull(firstStart.get()))
+            val checkpoints = if (frozen != null)
+                frozen.checkpoints.map { it.row(1) } + listOfNotNull(frozen.firstStart)
+            else (0 until latest.length()).mapNotNull { latest.get(it)?.row(0) } + listOfNotNull(firstStart.get())
             if (checkpoints.isEmpty()) return emptyList()
             val later = (0 until transitions.length()).mapNotNull { transitions.get(it) }
                 .distinct().sortedBy { it.atNs }

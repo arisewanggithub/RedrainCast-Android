@@ -228,6 +228,101 @@ class AudioPipelineTest {
     @Test(timeout = 15_000) fun continuousNewAudioDoesNotKeepRecoveryPreservationActive() =
         lookaheadRecoveryExit("opus", continuous = true)
 
+    @Test fun continuous440msEncodedBacklogDoesNotKeepStartupCatchupActive() =
+        continuousHardwareBacklog(recovering = false)
+
+    @Test fun continuous440msEncodedBacklogHasAFinitePreservedRecoveryBoundary() =
+        continuousHardwareBacklog(recovering = true)
+
+    private fun continuousHardwareBacklog(recovering: Boolean) {
+        val time = AtomicLong(1_000_000_000)
+        val clock = PlaybackClock(time::get).apply {
+            audioExpected = true
+            audioOwnsPlayback = true
+            if (recovering) beginAudioRecovery()
+        }
+        val videoTimeline = clock.videoTimeline(audioLed = true)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val submitted = CountDownLatch(1)
+        val errors = ConcurrentLinkedQueue<String>()
+        val heard = ConcurrentLinkedQueue<Short>()
+        val output = BoundedOutput(time, presentationDelayUs = 273_000) { samples, offset, count ->
+            repeat(count) { if (samples[offset + it] != 0.toShort()) heard.add(samples[offset + it]) }
+        }
+        val player = testAudioPlayer(AudioFormat("opus", 48000, 2, byteArrayOf()), clock,
+            { code, detail -> errors.add("$code: $detail") }, { output },
+            opusFactory = { object : OpusPacketDecoder {
+                override fun decode(packet: ByteArray): ShortArray {
+                    val index = packet[0].toInt()
+                    if (index == 0) {
+                        entered.countDown()
+                        check(release.await(3, TimeUnit.SECONDS))
+                    }
+                    return ShortArray(1920) { (index + 1).toShort() }
+                }
+                override fun close() {}
+            } },
+            resamplerFactory = { _, _ -> object : PcmResampler {
+                private val held = ArrayDeque<Short>()
+                override val delayFrames get() = held.size / 2
+                override fun convert(samples: ShortArray, offsetFrames: Int, frames: Int): ShortArray {
+                    for (index in offsetFrames * 2 until (offsetFrames + frames) * 2) held.addLast(samples[index])
+                    return ShortArray((held.size - 34).coerceAtLeast(0)) { held.removeFirst() }
+                }
+                override fun compensate(deltaFrames: Int, distanceFrames: Int) {}
+                override fun close() {}
+            } }).apply {
+                if (recovering) recoveryCutoffUs = 1_000_000
+                onFirstSubmitted = { if (recovering) clock.endAudioRecovery(); submitted.countDown() }
+            }
+        val startupGate = AudioPlayer::class.java.getDeclaredField("startupCatchup").apply { isAccessible = true }
+        val regulator = AudioPlayer::class.java.getDeclaredField("regulator").apply { isAccessible = true }
+        fun offer(index: Int) = assertNull(player.tryOffer(AccessUnit(1_000_000 + index * 20_000L,
+            byteArrayOf(index.toByte()))))
+        val positions = mutableListOf<Long>()
+        try {
+            player.start()
+            offer(0)
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            // 620 ms of source: after filling 120 ms native + ~50 ms decoded,
+            // the continuously replenished encoded queue remains near the observed 440 ms.
+            repeat(30) { offer(it + 1) }
+            release.countDown()
+            assertTrue(submitted.await(3, TimeUnit.SECONDS))
+            var observedBacklog = false
+            var maximumVideoLeadUs = 0L
+            var preservationEndedAtUs: Long? = null
+            repeat(90) { tick ->
+                val before = output.timingCalls.get()
+                offer(31 + tick)
+                time.addAndGet(20_000_000)
+                await { output.timingCalls.get() > before + 2 || errors.isNotEmpty() }
+                assertTrue(errors.toString(), errors.isEmpty())
+                if (tick in 8..12 && player.queuedPackets() >= 20) observedBacklog = true
+                videoTimeline.schedule(1_000_000 + (31 + tick) * 20_000L).delayUs?.let {
+                    maximumVideoLeadUs = maxOf(maximumVideoLeadUs, it)
+                }
+                if (preservationEndedAtUs == null && !player.preservingRecovery && !startupGate.getBoolean(player))
+                    preservationEndedAtUs = (tick + 1) * 20_000L
+                clock.cachedPlayedAudioObservation()?.ptsUs?.let(positions::add)
+            }
+            await { player.queuedPackets() <= 2 || errors.isNotEmpty() }
+            assertTrue(errors.toString(), errors.isEmpty())
+            assertTrue("Fixture did not recreate the encoded backlog", observedBacklog)
+            assertTrue("Fixture did not recreate the observed video lead: $maximumVideoLeadUs",
+                maximumVideoLeadUs >= 800_000)
+            assertNotNull("Continuous input never released the drain guard", preservationEndedAtUs)
+            assertTrue(checkNotNull(preservationEndedAtUs) <= 800_000)
+            assertTrue((regulator.get(player) as AudioRegulator).discardedFrames > 0)
+            assertEquals(17, player.retainedSourceFrames)
+            assertEquals(positions.sorted(), positions)
+            val audible = heard.toList()
+            assertTrue(audible.isNotEmpty())
+            assertEquals(audible.sorted(), audible)
+        } finally { release.countDown(); player.close() }
+    }
+
     private fun lookaheadRecoveryExit(codec: String, continuous: Boolean = false) {
         val time = AtomicLong()
         val entered = CountDownLatch(1)
@@ -919,6 +1014,41 @@ class AudioPipelineTest {
         } finally { player.close() }
     }
 
+    @Test fun audioOwnedRecoveryTrimsOnlyToSenderCutoffAndPlayedAudioWithoutWaitingForVideo() {
+        val time = AtomicLong()
+        val sleeps = AtomicInteger()
+        val clock = PlaybackClock(time::get) { sleeps.incrementAndGet() }.apply {
+            audioExpected = true
+            audioOwnsPlayback = true
+        }
+        val old = clock.anchorObservedAudio(1_000_000, 48000)
+        clock.audioWritten(100_000)
+        clock.observeAudio(old, 50_000, time.get())
+        clock.beginAudioRecovery()
+        clock.videoPresented(9_000_000, 5_000_000_000)
+        clock.anchorVideo(9_000_000)
+        time.set(4_000_000_000)
+        clock.detachObservedAudio(old)
+        assertEquals(1_050_000L, clock.recoveryTrimPositionUs())
+        val errors = ConcurrentLinkedQueue<String>()
+        val proofs = ConcurrentLinkedQueue<Long>()
+        val output = BoundedOutput(time)
+        val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), clock,
+            { code, detail -> errors.add("$code: $detail") }, { output }).apply {
+                recoveryCutoffUs = 1_060_001
+                onFirstSubmitted = proofs::add
+            }
+        try {
+            player.start()
+            player.offer(packet(1_050_000))
+            await { proofs.isNotEmpty() || errors.isNotEmpty() }
+            assertTrue(errors.toString(), errors.isEmpty())
+            assertEquals(listOf(1_060_020L), proofs.toList())
+            assertEquals(479L, player.sourceSubmittedFrames)
+            assertEquals(0, sleeps.get())
+        } finally { player.close() }
+    }
+
     private fun packet(pts: Long) = AccessUnit(pts, ByteArray(1920 * 2))
     private fun await(condition: () -> Boolean) {
         val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
@@ -926,20 +1056,24 @@ class AudioPipelineTest {
         assertTrue("Production audio worker made no progress", condition())
     }
 
-    private class BoundedOutput(private val time: AtomicLong,
+    private class BoundedOutput(private val time: AtomicLong, private val presentationDelayUs: Long = 0,
         private val onWrite: (ShortArray, Int, Int) -> Unit = { _, _, _ -> }) : AudioOutput {
         val samples = AtomicInteger()
         val playing = AtomicBoolean()
         val closed = AtomicBoolean()
         val speeds = ConcurrentLinkedQueue<Float>()
+        val timingCalls = AtomicInteger()
         private var startNs = 0L
         override val underrunCount = 0
         override fun play() { startNs = time.get(); playing.set(true) }
         override fun pause() { playing.set(false) }
         override fun positionUs(): Long = if (playing.get()) minOf((time.get() - startNs) / 1000, samples.get() * 1_000_000L / 96000) else 0
         override fun timing(): AudioOutputTiming {
+            timingCalls.incrementAndGet()
             val frames = positionUs() * 48000 / 1_000_000
-            return AudioOutputTiming(48000, 5760, samples.get().toLong() / 2, frames, frames, null, AudioClockSource.HEAD_UNAVAILABLE)
+            val presented = (frames - presentationDelayUs * 48000 / 1_000_000).coerceAtLeast(0)
+            return AudioOutputTiming(48000, 5760, samples.get().toLong() / 2, frames, presented, null,
+                if (presentationDelayUs == 0L) AudioClockSource.HEAD_UNAVAILABLE else AudioClockSource.TIMESTAMP)
         }
         override fun write(samples: ShortArray, offset: Int, count: Int): Int {
             val buffered = this.samples.get() - positionUs() * 96000 / 1_000_000

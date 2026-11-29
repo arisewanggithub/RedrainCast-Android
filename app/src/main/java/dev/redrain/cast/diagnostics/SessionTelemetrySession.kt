@@ -49,6 +49,8 @@ internal class ReceiverTelemetrySession(
 
     private val collector = SessionTelemetryCollector(clock)
     fun causal(row: TelemetryRow) = produce { collector.causal.record(row) }
+    fun causalProgress(stage: CausalEvidence.Stage, generation: Int, atNs: Long, values: LongArray) =
+        produce { collector.causal.recordProgress(stage, generation, atNs, values) }
     fun firstRejection(row: TelemetryRow) = produce { collector.firstRejection(row) }
     fun freezeCausal(generation: Int, atNs: Long) = produce { collector.causal.freeze(generation, atNs) }
     private val active = AtomicBoolean(true)
@@ -73,6 +75,8 @@ internal class ReceiverTelemetrySession(
     }
 
     fun state(slot: Int, row: TelemetryRow) = produce { collector.state(slot, row) }
+    fun receiverQueueState(snapshot: ReceiverQueueSnapshot) = produce { collector.receiverQueueState(snapshot) }
+    fun receiverQueueObservation(snapshot: ReceiverQueueObservation) = produce { collector.receiverQueueObservation(snapshot) }
     fun operation(slot: Int, row: TelemetryRow, unknownGeneration: Boolean) =
         produce { collector.operation(slot, row, unknownGeneration) }
 

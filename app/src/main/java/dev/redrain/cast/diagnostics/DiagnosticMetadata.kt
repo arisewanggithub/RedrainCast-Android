@@ -109,6 +109,14 @@ data class DiagnosticQueue(
         .put("spanUs", "$spanUs").put("maxSpanUs", "$maxSpanUs")
 }
 
+internal data class ReceiverQueueMetadata(
+    val packets: Int, val maxPackets: Int, val bytes: Int, val maxBytes: Int,
+    val oldestAtNs: Long?, val ageAtNs: Long, val spanUs: Long, val maxSpanUs: Long
+) : DiagnosticMetadata {
+    override fun json(): JSONObject = DiagnosticQueue(packets, maxPackets, bytes, maxBytes,
+        oldestAtNs?.let { (ageAtNs - it).coerceAtLeast(0) }, spanUs, maxSpanUs).json()
+}
+
 data class DiagnosticOutput(
     val submittedFrames: Long, val consumedFrames: Long, val presentedFrames: Long,
     val timestampAgeUs: Long?, val clockSource: AudioClockSource, val underruns: Int? = null

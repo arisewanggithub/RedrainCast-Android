@@ -28,7 +28,8 @@ internal class StreamRecoverySender(
     private val now: () -> Long = System::nanoTime,
     private val diagnostic: (String) -> Unit = {},
     private val withAudio: Boolean = true,
-    private val withVideo: Boolean = true
+    private val withVideo: Boolean = true,
+    private val trackLocalStartup: Boolean = false
 ) {
     private enum class State { WAIT_READY, WAIT_SOURCE, WAIT_PROOF, ACTIVE }
     private val state = Array(3) { State.WAIT_READY }
@@ -50,6 +51,10 @@ internal class StreamRecoverySender(
     private val writtenAudio = ArrayList<Pair<Long, Long>>()
     private var pendingAudioCompletion: Long? = null
 
+    init {
+        if (trackLocalStartup) budget.enableTrackLocalStartup()
+    }
+
     @Synchronized fun config(track: Int, generation: Int, config: JSONObject) {
         requireTrack(track)
         requireWithinDeadline()
@@ -67,8 +72,8 @@ internal class StreamRecoverySender(
     @Synchronized fun ready(): Boolean {
         requireWithinDeadline()
         if (!initialReady) {
-            if (!budget.allReady()) return false
-            initialReady = true
+            initialReady = budget.allReady()
+            if (!initialReady && !trackLocalStartup) return false
         }
         for (track in enabledTracks()) {
             if (state[track] != State.WAIT_READY || !budget.trackReady(track)) continue
@@ -188,14 +193,15 @@ internal class StreamRecoverySender(
         sourcePts[track] = packet.pts
         val mapped = packet.copy(generation = wireGeneration[track])
         if (track == 2 && state[2] in setOf(State.WAIT_READY, State.WAIT_SOURCE)) {
-            if (initialReady && wireGeneration[2] == 1 && initialAudioCutoffPending) {
+            val audioReady = initialReady || trackLocalStartup && state[2] == State.WAIT_SOURCE
+            if (audioReady && wireGeneration[2] == 1 && initialAudioCutoffPending) {
                 minimumPts[2] = maxOf(now() / 1000, packet.pts)
                 initialAudioCutoffPending = false
             }
             val pressure = budget.holdRecoveryAudio(mapped, checkNotNull(audioTiming),
-                if (initialReady && !initialAudioCutoffPending) minimumPts[2] else null)
+                if (audioReady && !initialAudioCutoffPending) minimumPts[2] else null)
             if (pressure != null) {
-                if (!initialReady) throw SenderCongestionException(pressure)
+                if (!audioReady) throw SenderCongestionException(pressure)
                 begin(2, "audio-preroll-capacity")
             }
             releaseAudioIfReady()

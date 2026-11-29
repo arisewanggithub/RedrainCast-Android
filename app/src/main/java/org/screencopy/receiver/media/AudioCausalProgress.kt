@@ -31,8 +31,9 @@ internal class AudioCausalProgress(private val publish: (CausalEvidence.Stage, L
         worker(end)
     }
     private fun worker(now: Long) = publish(CausalEvidence.Stage.WORKER,
-        longArrayOf(phase, phaseAt, stepBegin, stepEnd, dequeueAt, dequeuePts) +
-            first + maximum + slow, now)
+        longArrayOf(phase, phaseAt, stepBegin, stepEnd, dequeueAt, dequeuePts,
+            first[0], first[1], first[2], first[3], first[4],
+            maximum[0], maximum[1], maximum[2], maximum[3], maximum[4], slow), now)
 }
 
 /** Admission and dequeue callers already share TrackWorker's queue monitor. */

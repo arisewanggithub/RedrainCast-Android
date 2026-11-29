@@ -240,8 +240,13 @@ settings are changed by statistics.
   only on Save. Send video and Send audio can be selected independently, but at
   least one track must remain enabled. Video codec, size, Maximum capture FPS,
   bitrate and receiver orientation are grouped under Video; audio codec, source
-  and encoded bitrate are grouped under Audio. Crop and other existing advanced
-  controls are under Advanced. Selection fields
+  and encoded bitrate are grouped under Audio.
+  The **Sync video to audio** checkbox defaults on and is saved for the next cast.
+  Compatible Android endpoints use audio as master when checked and an independent
+  video clock when unchecked. Older receivers retain legacy synchronized behavior;
+  independent dual-track casts require explicit capability support. Single-track
+  casts ignore this setting.
+  Crop and other existing advanced controls are under Advanced. Selection fields
   open standard Android single-choice dialogs with the current option checked.
   Text inputs select their full value when gaining focus for easy replacement;
   subsequent taps in the focused field retain normal cursor placement.

@@ -102,21 +102,16 @@ internal class AudioServiceDiagnostic(private val rate: Int) {
         }
     }
 
-    fun report(nowNs: Long, discardedFrames: Long, final: Boolean = false): String? {
+    fun report(nowNs: Long, discardedFrames: Long, final: Boolean = false): String? =
+        capture(nowNs, discardedFrames, final)?.lines()?.single()
+
+    fun capture(nowNs: Long, discardedFrames: Long, final: Boolean = false): AudioDiagnosticSnapshot? {
         if (!started || nowNs <= windowNs || !final && nowNs - windowNs < 5_000_000_000L) return null
-        val message = "event=AUDIO_SERVICE_WINDOW elapsed_us=${(nowNs - startNs) / 1000}" +
-            " window_us=${(nowNs - windowNs) / 1000} final=$final steps=$steps slow_steps_ge_5ms=$slowSteps" +
-            " native_underruns=$windowUnderruns native_underruns_total=$totalUnderruns counter_resets=$counterResets" +
-            " inserted_silence_frames=$silenceFrames silence_episodes=$silenceEpisodes" +
-            " discarded_pcm_frames=${discardedFrames - lastDiscardedFrames} sample_rate=$rate zero_writes=$zeroWrites" +
-            " max_refill_gap_us=${maxRefillGapNs / 1000} gap_previous_pre_padding_us=$gapPreviousPaddingUs" +
-            " gap_pcm_frames=$gapPcmFrames gap_last_arrival_age_us=${gapArrivalAgeUs ?: "unknown"}" +
-            " min_padding_us=${if (minimumPaddingUs == Long.MAX_VALUE) "unknown" else minimumPaddingUs}" +
-            " min_padding_pcm_frames=$minimumPaddingPcmFrames" +
-            " empty_observations=$starvationSamples empty_with_pending_input=$queuedStarvationSamples" +
-            listOf("step", "input", "decode", "refill").joinToString("") { stage ->
-                " " + (longest[stage] ?: Duration(0, 0)).fields("max_$stage")
-            }
+        val snapshot = Snapshot(nowNs - startNs, nowNs - windowNs, final, steps, slowSteps,
+            windowUnderruns, totalUnderruns, counterResets, silenceFrames, silenceEpisodes,
+            discardedFrames - lastDiscardedFrames, rate, zeroWrites, maxRefillGapNs,
+            gapPreviousPaddingUs, gapPcmFrames, gapArrivalAgeUs, minimumPaddingUs,
+            minimumPaddingPcmFrames, starvationSamples, queuedStarvationSamples, longest.toMap())
         windowNs = nowNs
         lastDiscardedFrames = discardedFrames
         windowUnderruns = 0
@@ -135,6 +130,30 @@ internal class AudioServiceDiagnostic(private val rate: Int) {
         silenceEpisodes = 0
         starvationSamples = 0
         queuedStarvationSamples = 0
-        return message
+        return snapshot
+    }
+
+    private data class Snapshot(
+        val elapsedNs: Long, val windowNs: Long, val final: Boolean, val steps: Long, val slowSteps: Long,
+        val windowUnderruns: Long, val totalUnderruns: Long, val counterResets: Long,
+        val silenceFrames: Long, val silenceEpisodes: Long, val discardedFrames: Long, val rate: Int,
+        val zeroWrites: Long, val maxRefillGapNs: Long, val gapPreviousPaddingUs: Long, val gapPcmFrames: Int,
+        val gapArrivalAgeUs: Long?, val minimumPaddingUs: Long, val minimumPaddingPcmFrames: Int,
+        val starvationSamples: Long, val queuedStarvationSamples: Long, val longest: Map<String, Duration>
+    ) : AudioDiagnosticSnapshot {
+        override fun lines(): List<String> = listOf(
+            "event=AUDIO_SERVICE_WINDOW elapsed_us=${elapsedNs / 1000}" +
+                " window_us=${windowNs / 1000} final=$final steps=$steps slow_steps_ge_5ms=$slowSteps" +
+                " native_underruns=$windowUnderruns native_underruns_total=$totalUnderruns counter_resets=$counterResets" +
+                " inserted_silence_frames=$silenceFrames silence_episodes=$silenceEpisodes" +
+                " discarded_pcm_frames=$discardedFrames sample_rate=$rate zero_writes=$zeroWrites" +
+                " max_refill_gap_us=${maxRefillGapNs / 1000} gap_previous_pre_padding_us=$gapPreviousPaddingUs" +
+                " gap_pcm_frames=$gapPcmFrames gap_last_arrival_age_us=${gapArrivalAgeUs ?: "unknown"}" +
+                " min_padding_us=${if (minimumPaddingUs == Long.MAX_VALUE) "unknown" else minimumPaddingUs}" +
+                " min_padding_pcm_frames=$minimumPaddingPcmFrames" +
+                " empty_observations=$starvationSamples empty_with_pending_input=$queuedStarvationSamples" +
+                listOf("step", "input", "decode", "refill").joinToString("") { stage ->
+                    " " + (longest[stage] ?: Duration(0, 0)).fields("max_$stage")
+                })
     }
 }

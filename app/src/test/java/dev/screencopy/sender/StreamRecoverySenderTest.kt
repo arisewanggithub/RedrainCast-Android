@@ -8,6 +8,105 @@ import java.util.concurrent.atomic.AtomicLong
 import dev.redrain.cast.diagnostics.*
 
 class StreamRecoverySenderTest {
+    @Test fun trackLocalStartupForwardsEachReadyTrackBeforeTheOtherIsConfigured() {
+        for (firstTrack in listOf(1, 2)) {
+            val now = AtomicLong(1_000_000_000)
+            val budget = MediaBudget(true, now::get, 1)
+            val sender = StreamRecoverySender(73, budget, now::get, trackLocalStartup = true)
+            fun finish(track: Int): Wire.Message = checkNotNull(budget.pollLane(track, 1)).also {
+                budget.beginWrite(it); sender.written(it); budget.endWrite(it)
+            }
+            fun config(track: Int) = if (track == 1) Wire.obj("codec" to "h264")
+                else Wire.obj("codec" to "raw", "sampleRate" to 48000, "channels" to 2)
+            sender.config(firstTrack, 1, config(firstTrack))
+            finish(firstTrack)
+            budget.ready(firstTrack, 1)
+            assertEquals(firstTrack == 1, sender.ready())
+            if (firstTrack == 1) {
+                sender.packet(video(1_000_000, true))
+                assertEquals(Wire.VIDEO_FRAME, finish(1).type)
+                sender.keyProved(1, 1_000_000)
+                sender.completed(1, 1, 1_000_000)
+            } else {
+                sender.packet(audio(1_000_000))
+                assertEquals(Wire.AUDIO_PACKET, finish(2).type)
+            }
+            assertFalse(sender.isStreaming())
+            val second = 3 - firstTrack
+            sender.config(second, 1, config(second))
+            finish(second)
+            budget.ready(second, 1)
+            assertEquals(second == 1, sender.ready())
+            if (second == 1) {
+                sender.packet(video(1_000_000, true))
+                finish(1)
+                sender.keyProved(1, 1_000_000)
+                sender.completed(1, 1, 1_000_000)
+            } else {
+                sender.packet(audio(1_000_000))
+                finish(2)
+            }
+            assertTrue(sender.isStreaming())
+        }
+    }
+
+    @Test fun trackLocalRecoveryCanCompleteBeforeOtherTrackIsInitiallyReady() {
+        val now = AtomicLong(1_000_000_000)
+        val budget = MediaBudget(true, now::get, 1)
+        val sender = StreamRecoverySender(73, budget, now::get, trackLocalStartup = true)
+        fun finish(track: Int): Wire.Message = checkNotNull(budget.pollLane(track, 1)).also {
+            budget.beginWrite(it); sender.written(it); budget.endWrite(it)
+        }
+        sender.config(2, 1, Wire.obj("codec" to "raw", "sampleRate" to 48000, "channels" to 2))
+        finish(2); budget.ready(2, 1); sender.ready()
+        sender.packet(audio(1_000_000)); finish(2)
+        sender.request(2, 1)
+        val config = finish(2)
+        assertEquals(2, config.generation)
+        budget.ready(2, 2); sender.ready()
+        sender.packet(audio(1_000_000))
+        val recovered = finish(2)
+        assertEquals(2, recovered.generation)
+        sender.completed(2, 2, recovered.pts)
+        assertFalse(sender.isStreaming())
+        sender.config(1, 1, Wire.obj("codec" to "h264"))
+        finish(1); budget.ready(1, 1)
+        assertTrue(sender.ready())
+        sender.packet(video(1_000_000, true)); finish(1)
+        sender.keyProved(1, 1_000_000)
+        sender.completed(1, 1, 1_000_000)
+        assertTrue(sender.isStreaming())
+    }
+
+    @Test fun negotiatedConcurrentRecoveriesReleaseEachReadyTrackSeparately() {
+        val now = AtomicLong(1_000_000_000)
+        val budget = MediaBudget(true, now::get, 1)
+        val sender = StreamRecoverySender(73, budget, now::get, trackLocalStartup = true)
+        fun finish(track: Int): Wire.Message = checkNotNull(budget.pollLane(track, 1)).also {
+            budget.beginWrite(it); sender.written(it); budget.endWrite(it)
+        }
+        sender.config(1, 1, Wire.obj("codec" to "h264"))
+        sender.config(2, 1, Wire.obj("codec" to "raw", "sampleRate" to 48000, "channels" to 2))
+        for (track in 1..2) { finish(track); budget.ready(track, 1); sender.ready() }
+        sender.packet(video(1_000_000, true)); finish(1)
+        sender.keyProved(1, 1_000_000); sender.completed(1, 1, 1_000_000)
+        sender.packet(audio(1_000_000)); finish(2)
+        sender.request(1, 1); sender.request(2, 1)
+        finish(1); finish(2)
+        budget.ready(2, 2); sender.ready()
+        sender.packet(audio(1_000_000))
+        assertEquals(2, finish(2).generation)
+        sender.completed(2, 2, 1_000_000)
+        assertNull(budget.pollLane(1, 1))
+        now.set(1_500_000_000)
+        budget.ready(1, 2)
+        assertTrue(sender.ready())
+        sender.packet(video(1_500_000, true))
+        assertEquals(2, finish(1).generation)
+        sender.keyProved(2, 1_500_000); sender.completed(1, 2, 1_500_000)
+        assertTrue(sender.isStreaming())
+    }
+
     @Test fun remoteVideoDistinguishesSourceFilteringQueueAdmissionRemovalAndRecoveryDiscard() {
         val diagnostics = RemoteDiagnostics.recorder
         diagnostics.grantConsent()

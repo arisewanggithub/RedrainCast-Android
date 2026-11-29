@@ -15,6 +15,97 @@ class SessionTelemetryTest {
     private fun row(value: Long = 1, detail: List<Long> = emptyList()) =
         TelemetryRow(1, 2, 1, 1, 100, value, detail)
 
+    @Test fun compactQueueObservationsCoalesceWithOriginalGenerationAndTimestamp() {
+        val collector = SessionTelemetryCollector { 900 }
+        collector.receiverQueueObservation(ReceiverQueueObservation(
+            DiagnosticStage.ADMITTED, 1, 10, 100, 8, DiagnosticReason.NONE))
+        collector.receiverQueueObservation(ReceiverQueueObservation(
+            DiagnosticStage.REJECTED, 2, 20, 200, 16, DiagnosticReason.CAPACITY))
+        val batch = SessionTelemetryProtocol.parse(collector.publish(final = true))
+        val value = batch.state.single()
+        assertEquals(2, value.generation)
+        assertEquals(20L, value.atNs)
+        assertEquals(200L, value.value)
+        assertEquals(DiagnosticStage.REJECTED.ordinal, value.stage)
+        assertEquals(listOf(16L, -1, DiagnosticReason.CAPACITY.ordinal.toLong(),
+            DiagnosticPoint.QUEUE.ordinal.toLong(), 0), value.detail)
+        assertEquals(1, batch.coalesced)
+    }
+
+    @Test fun rowSizeValidationMatchesDecimalEncodingAtBoundaries() {
+        fun encodedSize(value: Long, detail: List<Long>) =
+            16 + "1".length * 3 + Int.MAX_VALUE.toString().length + Long.MAX_VALUE.toString().length +
+                value.toString().length + detail.sumOf { it.toString().length + 3 }
+        fun checkSize(value: Long, detail: List<Long>) {
+            val expected = encodedSize(value, detail)
+            if (expected <= 512) {
+                TelemetryRow(1, 2, 1, Int.MAX_VALUE, Long.MAX_VALUE, value, detail)
+            } else {
+                assertThrows(IllegalArgumentException::class.java) {
+                    TelemetryRow(1, 2, 1, Int.MAX_VALUE, Long.MAX_VALUE, value, detail)
+                }
+            }
+        }
+        val atLimit = List(20) { if (it < 4) Long.MIN_VALUE else Long.MAX_VALUE }
+        val aboveLimit = List(20) { if (it < 5) Long.MIN_VALUE else Long.MAX_VALUE }
+        assertEquals(512, encodedSize(Long.MIN_VALUE, atLimit))
+        assertEquals(513, encodedSize(Long.MIN_VALUE, aboveLimit))
+        checkSize(Long.MIN_VALUE, atLimit)
+        checkSize(Long.MIN_VALUE, aboveLimit)
+        val values = mutableListOf(0L, 1L, -1L, Long.MIN_VALUE, Long.MAX_VALUE)
+        var power = 1L
+        repeat(19) {
+            values.addAll(listOf(power - 1, power, power + 1, -power + 1, -power, -power - 1))
+            if (it < 18) power *= 10
+        }
+        values.forEach { value ->
+            checkSize(value, List(20) { if (it < 10) Long.MIN_VALUE else value })
+            checkSize(value, List(20) { value })
+        }
+    }
+
+    @Test fun queueStateMaterializationDoesNotBlockNewerQueueSnapshots() {
+        val collector = SessionTelemetryCollector { 900 }
+        fun snapshot(generation: Int, count: Int) = ReceiverQueueSnapshot(
+            2, generation, count, count * 10, count * 100L, 10, 48, 1000, 2_000_010, 20, 21)
+        collector.receiverQueueState(snapshot(1, 1))
+        val reading = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val first = AtomicBoolean(true)
+        collector.beforeQueueRowForTest = {
+            if (first.compareAndSet(true, false)) {
+                reading.countDown()
+                check(resume.await(3, TimeUnit.SECONDS))
+            }
+        }
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val publishing = executor.submit<ByteArray> { collector.publish() }
+            assertTrue(reading.await(3, TimeUnit.SECONDS))
+            executor.submit { collector.receiverQueueState(snapshot(2, 2)) }.get(2, TimeUnit.SECONDS)
+            resume.countDown()
+            val firstBatch = SessionTelemetryProtocol.parse(publishing.get(3, TimeUnit.SECONDS))
+            val evidence = firstBatch.state.single { it.kind == TelemetryRow.EVIDENCE_KIND &&
+                it.stage == IncidentEvidence.Stage.QUEUE_STATE.ordinal }
+            assertEquals(1, evidence.generation)
+            assertEquals(listOf(1L, 10L, 100L, 10L), evidence.detail)
+            val latest = SessionTelemetryProtocol.parse(collector.publish(final = true))
+            val latestEvidence = latest.state.single { it.kind == TelemetryRow.EVIDENCE_KIND &&
+                it.stage == IncidentEvidence.Stage.QUEUE_STATE.ordinal }
+            val latestMetric = latest.state.single { it.kind == DiagnosticKind.entries.size + 1 &&
+                it.stage == DiagnosticStage.SAMPLE.ordinal }
+            assertEquals(2, latestEvidence.generation)
+            assertEquals(listOf(2L, 20L, 200L, 10L), latestEvidence.detail)
+            assertEquals(2, latestMetric.generation)
+            assertEquals(200L, latestMetric.value)
+            assertEquals(listOf(2L, 48L, 20L, 1000L, 2L), latestMetric.detail)
+            assertEquals(2L, latest.coalesced)
+        } finally {
+            resume.countDown()
+            executor.shutdownNow()
+        }
+    }
+
     @Test fun boundedPublicationRetainsFirstCausesAcrossOverflow() {
         val collector = SessionTelemetryCollector { 123 }
         repeat(64) { collector.state(it, row(it.toLong(), List(15) { Long.MIN_VALUE })) }

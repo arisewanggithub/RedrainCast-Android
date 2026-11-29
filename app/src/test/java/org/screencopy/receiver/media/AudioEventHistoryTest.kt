@@ -2,6 +2,9 @@ package org.screencopy.receiver.media
 
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class AudioEventHistoryTest {
     @Test fun boundedHistoryIncludesOrderedPacketAndPreRefillEvidence() {
@@ -27,5 +30,72 @@ class AudioEventHistoryTest {
         assertTrue(history.dump(500000000, 3).isEmpty())
         assertTrue(history.dump(1000001000, 3).first().contains("native_delta=2"))
         assertTrue(history.dump(2000001000, 3).isEmpty())
+    }
+
+    @Test fun concurrentRecordsProduceConsistentOrderedDumpSnapshots() {
+        val history = AudioEventHistory()
+        history.start(0)
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        val writer = Thread {
+            try {
+                start.await()
+                repeat(2000) { history.record(it * 1000L, "receive", it.toLong(), 1) }
+            } finally { done.countDown() }
+        }
+        writer.start()
+        try {
+            start.countDown()
+            repeat(40) { index ->
+                val lines = history.dump((index + 1) * 1_000_000_000L, index + 1)
+                if (lines.isEmpty()) return@repeat
+                val count = Regex("entries=(\\d+)").find(lines.first())!!.groupValues[1].toInt()
+                val entries = lines.drop(1).flatMap { it.substringAfter(" data=").split(";") }
+                assertEquals(count, entries.size)
+                val ids = entries.map { it.split(",")[2].toLong() }
+                assertEquals(ids.sorted(), ids)
+                assertEquals(ids.size, ids.toSet().size)
+            }
+            assertTrue(done.await(3, TimeUnit.SECONDS))
+        } finally {
+            start.countDown()
+            writer.join(3000)
+        }
+    }
+
+    @Test fun stalledProducerDropsRoutineRecordsAndDefersUnderrunWithoutBlocking() {
+        val history = AudioEventHistory()
+        history.start(0)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        history.afterRecordLockForTest = { entered.countDown(); release.await() }
+        val producer = Thread { history.record(1, "receive", 1, 1) }
+        producer.start()
+        try {
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            val done = CountDownLatch(1)
+            val failure = AtomicReference<Throwable>()
+            val other = Thread {
+                try {
+                    history.record(2, "admit", 2, 1)
+                    assertTrue(history.dump(3, 1).isEmpty())
+                } catch (error: Throwable) { failure.set(error) }
+                finally { done.countDown() }
+            }
+            other.start()
+            assertTrue(done.await(3, TimeUnit.SECONDS))
+            other.join()
+            assertNull(failure.get())
+        } finally {
+            release.countDown()
+            producer.join(3000)
+        }
+        history.afterRecordLockForTest = null
+        history.record(4, "dequeue", 3, 1)
+        val lines = history.dump(5, 1)
+        assertTrue(lines.first().contains("native_delta=1"))
+        assertTrue(lines.first().contains("dropped=1"))
+        assertTrue(lines.last().contains("receive,1,1"))
+        assertTrue(lines.last().contains("dequeue,3,1"))
     }
 }
