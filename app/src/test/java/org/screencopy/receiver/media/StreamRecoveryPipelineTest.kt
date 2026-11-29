@@ -950,6 +950,9 @@ class StreamRecoveryPipelineTest {
         val players = ConcurrentLinkedQueue<AudioPlayer>()
         val outputs = ConcurrentLinkedQueue<Output>()
         val decoded = ConcurrentLinkedQueue<Int>()
+        val gatePressureDecode = AtomicBoolean()
+        val pressureDecodeEntered = CountDownLatch(1)
+        val releasePressureDecode = CountDownLatch(1)
         val failures = ConcurrentLinkedQueue<String>()
         val clocks = ConcurrentLinkedQueue<PlaybackClock>()
         ReceiverServer.forProtocolTests("Receiver", onFailure = { failures.add(it.logMessage()) },
@@ -961,8 +964,13 @@ class StreamRecoveryPipelineTest {
                 testAudioPlayer(format, clock, failed, { Output().also(outputs::add) }, opusFactory = {
                     object : OpusPacketDecoder {
                         override fun decode(packet: ByteArray): ShortArray {
-                            decoded.add(packet.last().toInt() and 255)
-                            return ShortArray(1920) { (packet.last().toInt() and 255).toShort() }
+                            val marker = packet.last().toInt() and 255
+                            if (marker == 131 && gatePressureDecode.compareAndSet(true, false)) {
+                                pressureDecodeEntered.countDown()
+                                releasePressureDecode.await()
+                            }
+                            decoded.add(marker)
+                            return ShortArray(1920) { marker.toShort() }
                         }
                         override fun close() {}
                     }
@@ -997,20 +1005,29 @@ class StreamRecoveryPipelineTest {
                 await { outputs.last().writtenFrames.get() > 0 || failures.isNotEmpty() }
                 assertTrue(outputs.last().writtenFrames.get() > 0)
                 assertTrue(retained.getInt(player) <= 512 * 1024)
-                repeat(52) { index ->
+                gatePressureDecode.set(true)
+                try {
                     Wire.write(media.audio.outputStream, Message(Type.AUDIO_PACKET, 41, 2, 2,
-                        6_620_000 + index * 20_000L, 0, byteArrayOf(8, (131 + index).toByte())))
+                        6_620_000, 0, byteArrayOf(8, 131.toByte())))
+                    assertTrue("decoder must be held before queue-pressure burst",
+                        pressureDecodeEntered.await(2, TimeUnit.SECONDS))
+                    repeat(51) { index ->
+                        Wire.write(media.audio.outputStream, Message(Type.AUDIO_PACKET, 41, 2, 2,
+                            6_640_000 + index * 20_000L, 0, byteArrayOf(8, (132 + index).toByte())))
+                    }
+                    val pressure = expect(peer, Type.STATUS).json()
+                    assertEquals(StreamRecoveryProtocol.REQUEST, pressure.getString("state"))
+                    assertEquals(2, pressure.getInt("track"))
+                    assertEquals(2, pressure.getInt("generation"))
+                    assertTrue(deadlineStart.getLong(connection) > originalDeadlineStart)
+                    assertTrue(retained.getInt(player) <= 512 * 1024)
+                    assertTrue(player.queuedPackets() <= 51)
+                    val decodedAtPressure = decoded.toList()
+                    assertTrue(decodedAtPressure.size in 131..183)
+                    assertEquals((0 until decodedAtPressure.size).toList(), decodedAtPressure)
+                } finally {
+                    releasePressureDecode.countDown()
                 }
-                val pressure = expect(peer, Type.STATUS).json()
-                assertEquals(StreamRecoveryProtocol.REQUEST, pressure.getString("state"))
-                assertEquals(2, pressure.getInt("track"))
-                assertEquals(2, pressure.getInt("generation"))
-                assertTrue(deadlineStart.getLong(connection) > originalDeadlineStart)
-                assertTrue(retained.getInt(player) <= 512 * 1024)
-                assertTrue(player.queuedPackets() <= 51)
-                val decodedAtPressure = decoded.toList()
-                assertTrue(decodedAtPressure.size in 131..183)
-                assertEquals((0 until decodedAtPressure.size).toList(), decodedAtPressure)
                 sendControl(peer, Type.PING, JSONObject().put("nonce", 222))
                 assertEquals(222, expect(peer, Type.PONG).json().getInt("nonce"))
                 Wire.write(media.video.outputStream, frame(1_040_000))
