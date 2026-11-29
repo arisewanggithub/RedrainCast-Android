@@ -369,13 +369,14 @@ class ReceiverProxyRetirementTest {
                         assertTrue(fetching.await(3, TimeUnit.SECONDS))
                         checkNotNull(source.audioTiming(session)).pressure(System.nanoTime(), session, 2, 1)
                         link.attach(session, accepted, false)
+                        // The retirement clock is frozen; gate real-time closure for both STOP and ERROR.
+                        val field = ReceiverServer::class.java.getDeclaredField("timer").apply { isAccessible = true }
+                        (field.get(server) as ScheduledExecutorService).execute {
+                            timerBlocked.countDown()
+                            releaseServerTimer.await()
+                        }
+                        assertTrue(timerBlocked.await(3, TimeUnit.SECONDS))
                         if (fatal) {
-                            val field = ReceiverServer::class.java.getDeclaredField("timer").apply { isAccessible = true }
-                            (field.get(server) as ScheduledExecutorService).execute {
-                                timerBlocked.countDown()
-                                releaseServerTimer.await()
-                            }
-                            assertTrue(timerBlocked.await(3, TimeUnit.SECONDS))
                             link.send(Wire.control(Wire.ERROR, session,
                                 Wire.obj("code" to "AUDIO_FAILED", "message" to "test", "fatal" to true)))
                         } else link.send(Wire.control(Wire.STOP, session, Wire.obj("reason" to "test")))
