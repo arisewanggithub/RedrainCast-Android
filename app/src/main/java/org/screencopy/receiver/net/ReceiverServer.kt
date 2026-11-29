@@ -2016,6 +2016,10 @@ class ReceiverServer private constructor(
 
         private fun configureRecovery(message: Message) {
             val track = message.track
+            if (track == 1 && videoOutput.isClosed) {
+                onDiscoveryDiagnostic("event=RETIRED_TRACK_CONFIGURATION track=$track generation=${message.generation}")
+                return
+            }
             if (track == 1) lastVideoPacketAt = null else lastAudioPacketAt = null
             val (settings, originalAudioFormat) = withPlaybackLock {
                 if (stopping.get()) return
@@ -2075,7 +2079,11 @@ class ReceiverServer private constructor(
             recoveryScheduler.schedule(track, message.generation.toInt(), ::current) {
                 try {
                     synchronized(trackPlaybackOperations[track]) operations@ {
-                        if (!current()) return@operations
+                        if (!current()) {
+                            if (track == 1 && videoOutput.isClosed)
+                                onDiscoveryDiagnostic("event=RETIRED_TRACK_CONFIGURATION track=$track generation=${message.generation}")
+                            return@operations
+                        }
                         val retired: Pair<VideoPlayer?, AudioPlayer?> = withPlaybackLock {
                             if (track == 1) (video to null).also { video = null }
                             else (null to audio).also { audio = null }

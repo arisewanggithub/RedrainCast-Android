@@ -317,7 +317,7 @@ class SenderSessionTeardownTest {
                         storageExecutor = java.util.concurrent.Executor { it.run() }, onFinished = finished::countDown)
                     try {
                         link.connect()
-                        val request = Settings().apply { audio = false }.request()
+                        val request = videoOnlyRequest(link)
                         link.selectSessionTelemetry(request)
                         link.send(Wire.control(Wire.SESSION_REQUEST, ID, request))
                         val acceptance = link.receive()
@@ -548,7 +548,7 @@ class SenderSessionTeardownTest {
                                 storageExecutor = java.util.concurrent.Executor { it.run() }, onFinished = finished::countDown)
                             try {
                                 link.connect()
-                                val request = Settings().apply { audio = false }.request()
+                                val request = videoOnlyRequest(link)
                                 link.selectSessionTelemetry(request)
                                 link.send(Wire.control(Wire.SESSION_REQUEST, ID, request))
                                 val acceptance = link.receive()
@@ -669,7 +669,7 @@ class SenderSessionTeardownTest {
                     try {
                         assertTrue(entered.await(2, TimeUnit.SECONDS))
                         link.connect()
-                        val request = Settings().apply { audio = false }.request()
+                        val request = videoOnlyRequest(link)
                         link.selectSessionTelemetry(request)
                         link.send(Wire.control(Wire.SESSION_REQUEST, ID, request))
                         val acceptance = link.receive()
@@ -739,7 +739,7 @@ class SenderSessionTeardownTest {
                 }
             }
             link.connect()
-            link.send(Wire.control(Wire.SESSION_REQUEST, ID, Settings().apply { audio = false }.request()))
+            link.send(Wire.control(Wire.SESSION_REQUEST, ID, videoOnlyRequest(link)))
             val acceptance = link.receive()
             session.prepare(link, playing = false)
             session.sender.stop()
@@ -811,7 +811,7 @@ class SenderSessionTeardownTest {
                         try {
                             link.connect()
                             assertTrue(link.sessionTelemetry)
-                            val request = Settings().apply { audio = false }.request()
+                            val request = videoOnlyRequest(link)
                             link.selectSessionTelemetry(request)
                             link.send(Wire.control(Wire.SESSION_REQUEST, ID, request))
                             val acceptance = link.receive()
@@ -1013,7 +1013,7 @@ class SenderSessionTeardownTest {
                 }
             }
             link.connect()
-            link.send(Wire.control(Wire.SESSION_REQUEST, ID, Settings().apply { audio = false }.request()))
+            link.send(Wire.control(Wire.SESSION_REQUEST, ID, videoOnlyRequest(link)))
             val acceptance = link.receive()
             val sockets = ReceiverLink::class.java.getDeclaredField("sockets").apply { isAccessible = true }
                 .get(link) as Array<*>
@@ -1087,7 +1087,7 @@ class SenderSessionTeardownTest {
                 }
             }
             link.connect()
-            link.send(Wire.control(Wire.SESSION_REQUEST, ID, Settings().apply { audio = false }.request()))
+            link.send(Wire.control(Wire.SESSION_REQUEST, ID, videoOnlyRequest(link)))
             val acceptance = link.receive()
             val deadline = AtomicReference<Runnable?>()
             captureAttachmentDeadline(link, deadline)
@@ -1120,7 +1120,7 @@ class SenderSessionTeardownTest {
                 }
             }
             link.connect()
-            link.send(Wire.control(Wire.SESSION_REQUEST, ID, Settings().apply { audio = false }.request()))
+            link.send(Wire.control(Wire.SESSION_REQUEST, ID, videoOnlyRequest(link)))
             val acceptance = link.receive()
             captureAttachmentDeadline(link, deadline)
             val failures = AtomicInteger()
@@ -1368,7 +1368,7 @@ class SenderSessionTeardownTest {
                     try {
                         connected.connect()
                         assertTrue(connected.sessionTelemetry)
-                        val request = Settings().apply { audio = false }.request()
+                        val request = videoOnlyRequest(connected)
                         connected.selectSessionTelemetry(request)
                         connected.send(Wire.control(Wire.SESSION_REQUEST, ID, request))
                         val acceptance = connected.receive()
@@ -1447,7 +1447,7 @@ class SenderSessionTeardownTest {
                 }
             }
             link.connect()
-            link.send(Wire.control(Wire.SESSION_REQUEST, ID, Settings().apply { audio = false }.request()))
+            link.send(Wire.control(Wire.SESSION_REQUEST, ID, videoOnlyRequest(link)))
             val acceptance = link.receive()
             session.prepare(link, playing = false)
             session.startWorkers()
@@ -1875,6 +1875,14 @@ class SenderSessionTeardownTest {
         }
 
         private fun field(name: String) = SenderSession::class.java.getDeclaredField(name).apply { isAccessible = true }
+    }
+
+    private fun videoOnlyRequest(link: ReceiverLink): org.json.JSONObject {
+        val settings = Settings().apply { audio = false }
+        return settings.request().also {
+            link.selectReceiverOptions(it, settings, playbackStats = false)
+            link.selectVideoClock(it, settings)
+        }
     }
 
     private fun negotiate(link: ReceiverLink, telemetry: Boolean = false) {

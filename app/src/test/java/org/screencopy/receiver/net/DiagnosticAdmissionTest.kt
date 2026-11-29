@@ -275,7 +275,7 @@ class DiagnosticAdmissionTest {
                     send(peer, Type.HELLO, offer)
                     assertEquals(Type.HELLO, read(peer).type)
                     val request = settings(if (diagnostics) true else null)
-                    if (stats) request.put("receiverOptions", JSONObject().put("version", 1).put("playbackStats", true))
+                    if (stats) request.getJSONObject("receiverOptions").put("playbackStats", true)
                     send(peer, Type.SESSION_REQUEST, request, 77)
                     assertEquals(Type.SESSION_ACCEPT, read(peer).type)
                     if (diagnostics) assertEquals(Type.STATUS, read(peer).type)

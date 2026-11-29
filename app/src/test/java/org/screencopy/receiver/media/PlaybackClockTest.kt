@@ -53,6 +53,7 @@ class PlaybackClockTest {
         clock.audioWritten(240_000)
         assertEquals(0L, clock.audioStartDelayUs(1_000_000))
         now.addAndGet(20_000_000)
+        clock.observeAudio(source, 20_000, now.get())
         assertEquals(1_020_000L, clock.currentUs())
         clock.detachObservedAudio(source)
         assertEquals(1_020_000L, clock.currentUs())

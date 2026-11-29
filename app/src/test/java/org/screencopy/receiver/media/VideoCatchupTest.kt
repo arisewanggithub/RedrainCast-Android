@@ -461,6 +461,8 @@ class VideoCatchupTest {
         val renderTimes = mutableListOf<Long>()
         val skipped = mutableListOf<Int>()
         private val outputs = ArrayDeque<VideoOutput>()
+        private val labelsByBuffer = mutableMapOf<Int, Int>()
+        private var nextBufferIndex = 0
         private var outstanding = 0
         var maximumOutstanding = 0
         var closed = false
@@ -469,7 +471,9 @@ class VideoCatchupTest {
         override fun queueInput(index: Int, size: Int, ptsUs: Long, keyFrame: Boolean) {
             inputs.add(ptsUs)
             offsets.forEachIndexed { picture, offset ->
-                outputs.addLast(VideoOutput(indices[picture], ptsUs + offset, 1, 0))
+                val bufferIndex = nextBufferIndex++
+                outputs.addLast(VideoOutput(bufferIndex, ptsUs + offset, 1, 0))
+                labelsByBuffer[bufferIndex] = indices[picture]
             }
         }
         override fun dequeueOutput(): VideoOutput? = outputs.removeFirstOrNull()?.also {
@@ -477,8 +481,9 @@ class VideoCatchupTest {
             maximumOutstanding = maxOf(maximumOutstanding, outstanding)
         }
         override fun releaseOutput(index: Int, renderAtNs: Long?) {
-            if (renderAtNs == null) skipped.add(index) else {
-                rendered.add(index)
+            val label = checkNotNull(labelsByBuffer.remove(index))
+            if (renderAtNs == null) skipped.add(label) else {
+                rendered.add(label)
                 renderTimes.add(renderAtNs)
             }
             outstanding--

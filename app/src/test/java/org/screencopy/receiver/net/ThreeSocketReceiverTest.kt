@@ -664,17 +664,18 @@ class ThreeSocketReceiverTest {
                         Wire.write(media.audio.outputStream, config)
                         assertEquals(Type.STREAM_READY, Wire.read(owner.inputStream).type)
                         clock.anchorAudio(0) { entered.countDown(); release.await(); 0 }
-                        Wire.write(media.audio.outputStream, config.copy(generation = 2,
-                            payload = config.json().put("recoveryPtsUs", "0").toString().toByteArray()))
-                        assertEquals(Type.STREAM_READY, Wire.read(owner.inputStream).type)
-                        Wire.write(media.audio.outputStream, Message(Type.AUDIO_PACKET, session = 217, track = 2,
-                            generation = 2, ptsUs = 1_000_000, payload = ByteArray(4)))
+                        val observation = CompletableFuture.runAsync { clock.currentUs() }
                         assertTrue(entered.await(2, TimeUnit.SECONDS))
+                        Wire.write(media.video.outputStream, videoConfig(217).copy(generation = 2))
+                        assertEquals(Type.STREAM_READY, Wire.read(owner.inputStream).type)
                         Wire.write(media.video.outputStream, Message(Type.VIDEO_FRAME, session = 217, track = 1,
-                            generation = 1, ptsUs = 0, flags = 1, payload = byteArrayOf(0, 0, 0, 1, 0x65)))
+                            generation = 2, ptsUs = 0, flags = 1, payload = byteArrayOf(0, 0, 0, 1, 0x65)))
                         assertTrue("video key blocked by audio clock callback", videoOffered.await(2, TimeUnit.SECONDS))
-                        release.countDown()
+                        Wire.write(media.audio.outputStream, Message(Type.AUDIO_PACKET, session = 217, track = 2,
+                            generation = 1, ptsUs = 1_000_000, payload = ByteArray(4)))
                         assertTrue(audioOffered.await(2, TimeUnit.SECONDS))
+                        release.countDown()
+                        observation.get(2, TimeUnit.SECONDS)
                         stop(owner, 217)
                     }
                 }
@@ -854,7 +855,7 @@ class ThreeSocketReceiverTest {
         }
     }
 
-    @Test(timeout = 30_000) fun receiverFailureCaptureUsesOriginatingTrackGenerationAndRejectsRetiredCallbacks() {
+    @Test(timeout = 30_000) fun receiverFailureCapturePreservesFirstFaultGenerationAndRejectsRetiredCallbacks() {
         for (track in 1..2) for (generation in 1..2) {
             val callbacks = java.util.concurrent.ConcurrentHashMap<Int, (String, String) -> Unit>()
             val audioCreations = AtomicInteger()
@@ -891,7 +892,8 @@ class ThreeSocketReceiverTest {
                         }
                         if (generation == 2) {
                             val replacement = if (track == 1) videoConfig(session).copy(generation = 2)
-                                else audioConfig.copy(generation = 2)
+                                else audioConfig.copy(generation = 2,
+                                    payload = audioConfig.json().put("recoveryPtsUs", "0").toString().toByteArray())
                             Wire.write(if (track == 1) media.video.outputStream else media.audio.outputStream, replacement)
                             ready(2)
                             checkNotNull(callbacks[1])("DECODER_FAILED", "retired callback")
@@ -925,7 +927,7 @@ class ThreeSocketReceiverTest {
                         val capture = batch.events.single {
                             it.kind == CausalEvidence.KIND && it.stage == CausalEvidence.Stage.CAPTURE.ordinal
                         }
-                        assertEquals(generation, capture.generation)
+                        assertEquals(if (track == 2) 1 else generation, capture.generation)
                         assertEquals(track.toLong(), capture.detail[4])
                     }
                 }
@@ -968,16 +970,12 @@ class ThreeSocketReceiverTest {
             ).use { server ->
                 server.start()
                 control(server).use { owner ->
-                    val acceptance = negotiate(owner, 216, telemetry = true, audio = true)
-                    assertFalse(acceptance.json().has("streamRecovery"))
+                    val acceptance = negotiate(owner, 216, telemetry = true, audio = true, audioOnly = true)
                     MediaSockets.attach(server, acceptance).use { media ->
-                        configure(media.video, 216)
-                        var response: Message
-                        do { response = Wire.read(owner.inputStream) } while (response.type == Type.STATUS)
-                        assertEquals("failures=$failures response=${response.json()}", Type.STREAM_READY, response.type)
                         Wire.write(media.audio.outputStream, Message.json(Type.STREAM_CONFIG,
                             JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
                                 .put("sampleFormat", "s16le").put("csd", JSONArray()), 216, 2, 1))
+                        var response: Message
                         do { response = Wire.read(owner.inputStream) } while (response.type == Type.STATUS)
                         assertEquals("failures=$failures response=${response.json()}", Type.STREAM_READY, response.type)
                         assertTrue(entered.await(2, TimeUnit.SECONDS))
@@ -2360,12 +2358,14 @@ class ThreeSocketReceiverTest {
 
     private fun negotiate(owner: Socket, session: Long, telemetry: Boolean = false, recovery: Boolean = false,
                           audio: Boolean = false, expected: Type = Type.SESSION_ACCEPT,
-                          videoClock: Boolean = audio, videoClockMode: String = "independent",
+                          audioOnly: Boolean = false, videoClock: Boolean = audio && !audioOnly,
+                          videoClockMode: String = "independent",
                           videoQueueLimitMs: Int = 250, audioQueueLimitMs: Int = 250): Message {
         val capability = dev.redrain.cast.diagnostics.SessionTelemetryProtocol.capability()
         send(owner, Type.HELLO, JSONObject().put("role", "sender").put("versions", JSONArray().put(3)).put("name", "Windows")
             .apply {
                 if (telemetry) put("sessionTelemetry", capability)
+                if (audioOnly) put("audioOnlyVersion", 1)
                 if (recovery || videoClock) put("streamRecovery", true).put("streamRecoveryVersion", StreamRecoveryProtocol.VERSION)
                 if (videoClock) put("videoClockVersion", VideoClockProtocol.VERSION)
                 put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())
@@ -2373,19 +2373,26 @@ class ThreeSocketReceiverTest {
         val hello = Wire.read(owner.inputStream)
         assertEquals(Type.HELLO, hello.type)
         assertFalse(hello.json().has("videoRotation"))
+        if (audioOnly) {
+            assertEquals(1, hello.json().getInt("audioOnlyVersion"))
+            assertFalse(hello.json().has("streamRecovery"))
+            assertFalse(hello.json().has("videoClockVersion"))
+        }
         if (videoClock) assertEquals(VideoClockProtocol.VERSION, hello.json().getInt("videoClockVersion"))
         if (telemetry) assertTrue(dev.redrain.cast.diagnostics.SessionTelemetryProtocol.supported(hello.json()))
         val request = StrictJson.decode(
             """{"video":{"codec":"h264","encoder":"","bitrate":8000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":false,"codec":"opus","encoder":"","bitrate":192000,"source":"output","codecOptions":""}}""".toByteArray())
             .apply {
+                if (audioOnly) getJSONObject("video").put("enabled", false)
                 if (telemetry) put("sessionTelemetry", capability)
                 if (audio) getJSONObject("audio").put("enabled", true).put("codec", "raw")
                 if (videoClock && audio)
                     put("videoClock", JSONObject().put("version", 1).put("mode", videoClockMode))
             }
         ReceiverOptionProtocol.apply(request,
-            ReceiverOptions(videoQueueLimitMs = videoQueueLimitMs, audioQueueLimitMs = audioQueueLimitMs.takeIf { audio }),
-            videoEnabled = true, audioEnabled = audio)
+            ReceiverOptions(videoQueueLimitMs = videoQueueLimitMs.takeIf { !audioOnly },
+                audioQueueLimitMs = audioQueueLimitMs.takeIf { audio }),
+            videoEnabled = !audioOnly, audioEnabled = audio)
         send(owner, Type.SESSION_REQUEST, request, session)
         return Wire.read(owner.inputStream).also {
             assertEquals(expected, it.type)

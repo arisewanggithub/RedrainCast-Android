@@ -283,8 +283,11 @@ decode their codes. Detail counts for stages 0 through 8 are respectively
 * CAPTURE: layout revision, available-stage mask, omitted later transitions,
   later-transition sequence, trigger track (-1 before freezing). The CAPTURE
   row's generation belongs to that trigger track, not necessarily audio.
-  Track failure captures retain the originating track generation, while the
-  legacy SESSION FAILED event continues to use generation zero.
+  If a terminal track failure creates the initial freeze, CAPTURE retains the
+  failing track's originating generation. If pressure or recovery froze an
+  earlier bundle, CAPTURE remains that immutable first-fault bundle even when
+  a later track failure occurs at another generation. The legacy SESSION
+  FAILED event continues to use generation zero.
   Missing bits and -1 fields explicitly mean unavailable.
 
 All rows still satisfy 512 bytes/20 numeric details. The first bundle, later

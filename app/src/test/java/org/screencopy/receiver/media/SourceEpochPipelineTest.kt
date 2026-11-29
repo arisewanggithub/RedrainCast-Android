@@ -81,8 +81,9 @@ class SourceEpochPipelineTest {
         val base = 8_000_000_000L
         val now = AtomicLong()
         val clock = PlaybackClock(now::get, { now.addAndGet(it * 1_000_000) })
-            .apply { audioExpected = true }
+            .apply { audioExpected = true; audioOwnsPlayback = true }
         val videoTimeline = VideoSchedulingTimeline(now::get)
+        if (withVideo) videoTimeline.anchorVideo(base)
         val errors = ConcurrentLinkedQueue<String>()
         val corrections = ConcurrentLinkedQueue<AudioClockCorrection>()
         val output = ClockedOutput(now, deviceRate)

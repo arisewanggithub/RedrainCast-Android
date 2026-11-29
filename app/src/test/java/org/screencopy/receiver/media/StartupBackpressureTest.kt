@@ -27,7 +27,7 @@ class StartupBackpressureTest {
         }.apply { audioExpected = true }
         val output = BoundedOutput(now)
         val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), clock,
-            { code, detail -> errors.add("$code: $detail") }, { output })
+            { code, detail -> errors.add("$code: $detail") }, { output }, audioQueueSpanUs = 1_000_000)
         val producer = Executors.newSingleThreadExecutor()
         try {
             player.start()
@@ -76,9 +76,10 @@ class StartupBackpressureTest {
             now.updateAndGet { maxOf(it, 80_000_000L) }
         }.apply { audioExpected = true }
         val videoTimeline = VideoSchedulingTimeline(now::get)
+        videoTimeline.anchorVideo(1_000_000)
         val output = BoundedOutput(now)
         val audio = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), clock,
-            { code, detail -> failures.add("$code: $detail") }, { output })
+            { code, detail -> failures.add("$code: $detail") }, { output }, audioQueueSpanUs = 500_000)
         val displayed = AtomicInteger()
         val video = object : TrackWorker("synthetic-decoded-video", 8 * 1024 * 1024,
             { code, detail -> failures.add("$code: $detail") }, track = 1) {

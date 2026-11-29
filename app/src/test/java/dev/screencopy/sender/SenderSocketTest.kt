@@ -40,7 +40,7 @@ class SenderSocketTest {
                 settings.video = false
                 link.requireVideoClock(settings)
                 settings.video = true
-                link.requireVideoClock(settings)
+                assertThrows(IOException::class.java) { link.requireVideoClock(settings) }
             }
             peer.get(3, TimeUnit.SECONDS)
         }

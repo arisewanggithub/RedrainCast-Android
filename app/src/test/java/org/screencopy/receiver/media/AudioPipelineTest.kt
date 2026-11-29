@@ -55,7 +55,7 @@ class AudioPipelineTest {
         val clock = PlaybackClock({ 0L }) {
             entered.countDown()
             release.await()
-        }.apply { beginAudioRecovery() }
+        }.apply { beginRecoveryAgainstSharedClockTimeline() }
         val diagnostics = RemoteDiagnostics.recorder
         val telemetry = ReceiverTelemetrySession({ true })
         val errors = ConcurrentLinkedQueue<String>()
@@ -106,7 +106,7 @@ class AudioPipelineTest {
         val telemetry = ReceiverTelemetrySession({ true })
         val errors = ConcurrentLinkedQueue<String>()
         val clock = PlaybackClock({ 0L }) { Thread.yield() }.apply {
-            beginAudioRecovery()
+            beginRecoveryAgainstSharedClockTimeline()
         }
         TelemetryRegistry.beginReceiver(9802, telemetry)
         val player = testAudioPlayer(AudioFormat("opus", 48000, 2, byteArrayOf()), clock,
@@ -271,7 +271,7 @@ class AudioPipelineTest {
                 }
                 override fun compensate(deltaFrames: Int, distanceFrames: Int) {}
                 override fun close() {}
-            } }).apply {
+            } }, audioQueueSpanUs = 750_000).apply {
                 if (recovering) recoveryCutoffUs = 1_000_000
                 onFirstSubmitted = { if (recovering) clock.endAudioRecovery(); submitted.countDown() }
             }
@@ -323,7 +323,7 @@ class AudioPipelineTest {
         val clock = PlaybackClock(time::get) {
             entered.countDown()
             check(release.await(3, TimeUnit.SECONDS))
-        }.apply { beginAudioRecovery() }
+        }.apply { beginRecoveryAgainstSharedClockTimeline() }
         val errors = ConcurrentLinkedQueue<String>()
         val written = ConcurrentLinkedQueue<Short>()
         val output = BoundedOutput(time) { samples, offset, count ->
@@ -415,7 +415,7 @@ class AudioPipelineTest {
             atStartWait.countDown()
             check(releaseStart.await(3, TimeUnit.SECONDS))
         }.apply {
-            beginAudioRecovery()
+            beginRecoveryAgainstSharedClockTimeline()
         }
         val errors = ConcurrentLinkedQueue<String>()
         val written = ConcurrentLinkedQueue<Short>()
@@ -483,7 +483,7 @@ class AudioPipelineTest {
         val totalFrames = firstFrames + 2 * 5760
         val time = AtomicLong()
         val clock = PlaybackClock(time::get) { Thread.yield() }.apply {
-            beginAudioRecovery()
+            beginRecoveryAgainstSharedClockTimeline()
         }
         val errors = ConcurrentLinkedQueue<String>()
         val decoded = AtomicInteger()
@@ -556,7 +556,7 @@ class AudioPipelineTest {
 
     @Test fun recoveryReservesForMaximumOpusOutputAndStillRejectsOversizedDecodedPackets() {
         val clock = PlaybackClock({ 0L }) { Thread.yield() }.apply {
-            beginAudioRecovery()
+            beginRecoveryAgainstSharedClockTimeline()
         }
         val errors = ConcurrentLinkedQueue<String>()
         val decoded = AtomicInteger()
@@ -625,7 +625,7 @@ class AudioPipelineTest {
     @Test(timeout = 15_000) fun futureRecoveryBackpressuresEncodedDependenciesAndResumesWithoutLosingSamples() {
         val time = AtomicLong()
         val clock = PlaybackClock(time::get) { Thread.yield() }.apply {
-            beginAudioRecovery()
+            beginRecoveryAgainstSharedClockTimeline()
         }
         val decoded = ConcurrentLinkedQueue<Int>()
         val written = ConcurrentLinkedQueue<Short>()
@@ -644,7 +644,7 @@ class AudioPipelineTest {
                     }
                     override fun close() {}
                 }
-            }).apply {
+            }, audioQueueSpanUs = 1_000_000).apply {
                 recoveryCutoffUs = 4_000_000
                 onFirstSubmitted = proofs::add
             }
@@ -698,9 +698,7 @@ class AudioPipelineTest {
         val clock = PlaybackClock(time::get) {
             waits.incrementAndGet()
             check(tick.tryAcquire(3, TimeUnit.SECONDS))
-        }.apply {
-            beginAudioRecovery()
-        }
+        }.apply { beginRecoveryAgainstSharedClockTimeline() }
         val errors = ConcurrentLinkedQueue<String>()
         val proofs = ConcurrentLinkedQueue<Long>()
         val output = BoundedOutput(time)
@@ -1000,6 +998,13 @@ class AudioPipelineTest {
     }
 
     private fun packet(pts: Long) = AccessUnit(pts, ByteArray(1920 * 2))
+    private fun PlaybackClock.beginRecoveryAgainstSharedClockTimeline() {
+        audioExpected = true
+        audioOwnsPlayback = false
+        prepareAudio(TrimmedAudio(0, 960, 1_050_000))
+        beginAudioRecovery()
+    }
+
     private fun await(condition: () -> Boolean) {
         val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
         while (!condition() && System.nanoTime() < end) Thread.sleep(1)

@@ -109,7 +109,9 @@ class OpusPtsOrderTest {
             }
             override fun close() {}
         }
-        val player = testAudioPlayer(format, clock, { _, _ -> }, { RecordingOutput(now) }, opusFactory = { decoder })
+        val queueSpanUs = 1_000_000L
+        val player = testAudioPlayer(format, clock, { _, _ -> }, { RecordingOutput(now) }, opusFactory = { decoder },
+            audioQueueSpanUs = queueSpanUs)
         try {
             player.start()
             player.offer(AccessUnit(1_000_000, packet()))
@@ -118,7 +120,7 @@ class OpusPtsOrderTest {
             val error = assertThrows(QueueCongestionException::class.java) { player.offer(AccessUnit(799_999, packet())) }
             assertEquals(QueueLimit.PTS, error.pressure.limit)
             assertEquals(1_000_001L, error.pressure.spanUs)
-            assertEquals(DEFAULT_AUDIO_QUEUE_SPAN_US, error.pressure.maxSpanUs)
+            assertEquals(queueSpanUs, error.pressure.maxSpanUs)
             assertEquals(3, player.queuedPackets())
         } finally { resume.countDown(); player.close() }
     }
