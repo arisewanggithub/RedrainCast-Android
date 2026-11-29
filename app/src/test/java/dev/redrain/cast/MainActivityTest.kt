@@ -1616,7 +1616,7 @@ class MainActivityTest {
             context.applicationInfo.loadLabel(context.packageManager).toString())
         val info = context.packageManager.getPackageInfo(packageName, 0)
         assertEquals(BuildConfig.VERSION_NAME, info.versionName)
-        assertEquals(40L, info.longVersionCode)
+        assertEquals(41L, info.longVersionCode)
         val activity = context.packageManager.getActivityInfo(
             android.content.ComponentName(context, MainActivity::class.java), 0)
         assertEquals("dev.redrain.cast.MainActivity", activity.name)
