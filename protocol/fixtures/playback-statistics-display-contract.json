@@ -20,6 +20,7 @@
         { "id": "presentationOutput", "label": "Output", "meaning": "Cached actual presentation path: HDR output, SDR (tone-mapped), SDR output, or N/A before successful presentation. Incoming HDR does not imply HDR output." },
         { "id": "encodedSize", "label": "Encoded size", "unit": "px" },
         { "id": "captureLimit", "label": "Capture limit", "unit": "FPS", "meaning": "Requested maximum, not observed rate." },
+        { "id": "displayRefreshHz", "label": "Display refresh", "unit": "Hz", "meaning": "Android attached display active mode nominal refresh rate, not instantaneous VRR or video FPS; N/A when unavailable." },
         { "id": "canvasSize", "label": "Receiver canvas", "unit": "px", "meaning": "Physical pixel viewport, not DIP or source raster." },
         { "id": "rotation", "label": "Rotation", "meaning": "Applied degrees and requested orientation." },
         { "id": "videoBitrate", "label": "Video bitrate", "unit": "Mbps", "meaning": "Received video payload over the sample interval." },
@@ -28,39 +29,34 @@
       ]
     },
     {
-      "id": "audioSync",
-      "title": "AUDIO & SYNC",
+      "id": "audio",
+      "title": "AUDIO",
       "fields": [
         { "id": "audioCodec", "label": "Audio format" },
         { "id": "audioBitrate", "label": "Audio bitrate", "unit": "Mbps", "meaning": "Received audio payload over the sample interval." },
         { "id": "pcmBufferTarget", "label": "PCM buffer / target", "unit": "ms" },
         { "id": "devicePadding", "label": "Device padding", "unit": "ms", "meaning": "Cached native device padding; no added UI-thread query." },
         { "id": "insertedSilence", "label": "Inserted silence", "unit": "ms", "meaning": "Total plus recent sample delta, not acoustic-silence measurement." },
-        { "id": "discardedPcm", "label": "Discarded PCM", "unit": "ms", "meaning": "Total plus recent sample delta, not compressed packet drops." },
-        { "id": "avSkew", "label": "A/V skew", "unit": "ms", "meaning": "Video source PTS minus played-source audio PTS. Positive means video ahead." },
-        { "id": "peakObservedSkew", "label": "Peak observed skew", "unit": "ms", "meaning": "Maximum absolute valid 1-Hz overlay sample in the current session/generation/playback epoch. Native diagnostic maxima remain separate." }
+        { "id": "discardedPcm", "label": "Discarded PCM", "unit": "ms", "meaning": "Total plus recent sample delta, not compressed packet drops." }
       ]
     }
   ],
   "connections": {
     "title": "CONNECTIONS & QUEUES",
-    "columns": ["Channel", "Queued", "Span", "Last activity", "RTT"],
+    "columns": ["Channel", "Queued", "Span", "Safety caps", "Last activity", "RTT"],
     "rows": ["Video", "Audio", "Control"],
     "mediaQueueScope": "Encoded waiting packets only, excluding dequeued/in-flight codec work. Does not alter media admission limits or inclusive diagnostic counters.",
     "mediaQueued": "Packet count and payload bytes.",
-    "mediaSpan": "PTS range of the encoded waiting packets, in ms.",
+    "mediaSpan": "Actual packet-start PTS range / selected per-track queue maximum, in ms.",
+    "safetyCaps": "Additional per-track encoded queue byte and packet caps.",
     "mediaLastActivity": "Monotonic age since the last valid media packet received; not queue oldest-admission age.",
     "controlLastActivity": "Monotonic age since last valid control message.",
     "controlRtt": "Only a matching reply to a locally generated nonce with a locally recorded send timestamp.",
     "notApplicable": "Control Queued/Span and media RTT display an em dash.",
-    "footnote": "Encoded queues: waiting packets"
+    "footnote": "Other encoded queue limits may also apply."
   },
   "footer": ["State", "Generation", "Playback epoch", "Occluded"],
-  "notes": [
-    "Positive skew = video ahead",
-    "Source timestamps · not end-to-end latency",
-    "Peak observed skew uses 1-Hz samples."
-  ],
+  "notes": ["Queue span is packet-start PTS range", "Silence/discard: total (+recent)"],
   "formatting": {
     "videoCodecs": { "h264": "H.264", "h265": "H.265 (HEVC)", "av1": "AV1" },
     "audioCodecs": { "raw": "PCM", "pcm": "PCM", "opus": "Opus", "aac": "AAC" },
@@ -94,18 +90,18 @@
     {
       "id": "playbackEpoch",
       "windows": "Native playback instance/rebuild epoch.",
-      "android": "N/A if there is no equivalent native playback-instance counter; do not relabel audio epoch."
+      "android": "Not displayed without an equivalent native playback-instance counter; Audio instance is a separate local audio counter."
     },
     {
       "id": "occluded",
       "windows": "Cached presentation occlusion status.",
-      "android": "N/A when not measured."
+      "android": "Not displayed when not measured."
     }
   ],
   "optionalPlatformDetails": [
-    { "id": "scheduledFrames", "label": "Scheduled frames", "meaning": "Distinct from actual Presented." },
-    { "id": "audioEpoch", "label": "Audio epoch", "meaning": "Distinct from native Playback epoch." },
-    { "id": "devicePlayed", "label": "Device played", "unit": "ms", "meaning": "Includes device silence; distinct from played-source PTS." },
+    { "id": "scheduledFrames", "label": "Scheduled frames", "meaning": "Distinct from actual Presented; Android places it in Video stream." },
+    { "id": "audioEpoch", "label": "Audio epoch", "meaning": "Distinct from native Playback epoch; Android labels it Audio instance in Audio, not a protocol generation." },
+    { "id": "devicePlayed", "label": "Device played", "unit": "s (one decimal on Android)", "meaning": "Includes device silence; distinct from played-source PTS. Android places it in Audio." },
     { "id": "configuredAudioBitrate", "label": "Configured audio bitrate", "unit": "Mbps" }
   ],
   "lifecycle": {

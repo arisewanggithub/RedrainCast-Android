@@ -7,22 +7,14 @@ import dev.redrain.cast.diagnostics.DiagnosticKind
 import dev.redrain.cast.diagnostics.DiagnosticStage
 import dev.redrain.cast.diagnostics.DiagnosticPoint
 import dev.redrain.cast.diagnostics.DiagnosticAudioClockObservation
-import java.util.concurrent.atomic.AtomicReference
-
-internal data class VideoSchedulingClock(
-    val delayUs: Long?, val readAtNs: Long, val mappingRevision: Long,
-    val mode: String, val positionUs: Long?, val sourcePositionUs: Long?,
-    val audioObservationSequence: Long?, val audioObservationAtNs: Long?,
-    val audioOutputSource: AudioClockSource?, val audioTimestampAgeUs: Long?,
-    val observedAppliedOffsetUs: Long?, val lastPacketCorrection: AudioClockCorrection?,
-    val recoveringAudio: Boolean,
-    val audioObservation: AudioClockObservation? = null,
-    val audioEpoch: Long? = null
-)
 
 internal data class AudioClockObservation(
     val sequence: Long, val atNs: Long, val sampleUs: Long, val sourcePtsUs: Long,
     val timing: AudioOutputTiming?, val appliedOffsetUs: Long
+)
+
+internal data class VideoSchedulingClock(
+    val delayUs: Long?, val readAtNs: Long, val mappingRevision: Long, val positionUs: Long?
 )
 
 internal data class AudioStartDecision(
@@ -44,14 +36,10 @@ class PlaybackClock(
     private val nanoTime: () -> Long = System::nanoTime,
     private val sleepMs: (Long) -> Unit = Thread::sleep
 ) {
-    internal var hybridVideoSync = dev.redrain.cast.BuildConfig.DEBUG &&
-        dev.redrain.cast.BuildConfig.HYBRID_AUDIO_EXPERIMENT
-        set(value) { field = dev.redrain.cast.BuildConfig.DEBUG && value }
     private var basePtsUs = -1L
     private var baseNs = 0L
     private var audioPositionUs: (() -> Long)? = null
     private var audioSource: AudioSourceClock? = null
-    private var virtualVideoSync: VirtualVideoSyncClock? = null
     private var lastPositionUs: Long? = null
     private data class PlayedAudioState(
         val source: AudioSourceClock, val observation: SourceTimestampObservation,
@@ -64,15 +52,6 @@ class PlaybackClock(
     private var observedAppliedOffsetUs: Long? = null
     private var coherentObservation: AudioClockObservation? = null
     private var lastPacketCorrection: AudioClockCorrection? = null
-    private var audioProjection: ((Long) -> Long?)? = null
-    private var immutableAudioProjection: AudioVideoPrediction? = null
-    private var audioVideoEpoch = 0L
-    private var audioVideoObserved = false
-    private var publishAudioVideo = false
-    private val audioVideoSnapshot = AtomicReference(AudioVideoSnapshot(0, 0, null, 0, null, null,
-        null, null, null, null, false))
-    private var lastVideoPositionUs: Long? = null
-    private var releasedVideoUs: Long? = null
     internal fun cachedPlayedAudioSource(): Long? = observedAudio?.ptsUs
     internal fun cachedAudioDiscardCutoffUs(): Long? = playedAudioState?.cutoffUs
     internal fun cachedPlayedAudioCoverage(source: AudioSourceClock): PlayedAudioCoverage? =
@@ -84,15 +63,12 @@ class PlaybackClock(
     @Volatile var audioExpected = false
     @Volatile internal var audioOwnsPlayback = false
     @Volatile internal var recoveryStartup = false
-    private var firstVideoPtsUs: Long? = null
     private var startupAtNs: Long? = null
     private var audioStarted = false
     @Volatile private var resumingAudio = false
     private var recoveringAudio = false
     @Volatile private var audioRecoveryFloorUs: Long? = null
     private var audioRecoverySerial = 0L
-    private var firstVideoAtNs: Long? = null
-    private var videoPrerollEnded = false
     private var mappingRevision = 0L
     @Volatile internal var diagnosticSession = 0L
     @Volatile internal var diagnosticGeneration = 0
@@ -124,7 +100,6 @@ class PlaybackClock(
                 val oldObservation = observedAudio
                 val oldCoherentObservation = coherentObservation
                 try { block() } finally {
-                    if (publishAudioVideo) publishAudioVideoLocked()
                     if (mappingRevision != oldRevision) {
                         atNs = nanoTime()
                         generation = diagnosticGeneration
@@ -163,32 +138,6 @@ class PlaybackClock(
     }
     @Synchronized internal fun mappingRevision(): Long = mappingRevision
 
-    @Synchronized internal fun videoTimeline(audioLed: Boolean): VideoSchedulingTimeline {
-        if (audioLed) {
-            publishAudioVideo = true
-            publishAudioVideoLocked()
-        }
-        return VideoSchedulingTimeline(audioLed, audioVideoSnapshot, nanoTime)
-    }
-
-    private fun publishAudioVideoLocked() {
-        val source = audioSource
-        val observation = observedAudio.takeIf { source != null && audioVideoObserved }
-        audioVideoSnapshot.set(AudioVideoSnapshot(audioVideoEpoch, mappingRevision, observation,
-            audioObservationSequence, observedOutputTiming, observedAppliedOffsetUs, lastPacketCorrection,
-            coherentObservation, source?.projection(), immutableAudioProjection, recoveringAudio))
-    }
-
-    fun anchorVideo(ptsUs: Long) = mapped(CausalEvidence.Mapping.VIDEO_ANCHOR) {
-        if (audioOwnsPlayback) return@mapped
-        if (firstVideoPtsUs == null) {
-            firstVideoPtsUs = ptsUs
-            firstVideoAtNs = nanoTime()
-        }
-        noteMedia()
-        if (!audioExpected) anchor(ptsUs)
-    }
-
     @Synchronized
     fun noteAudioPacket() = noteMedia()
 
@@ -225,54 +174,18 @@ class PlaybackClock(
             audioRecoverySerial = serial
         }
         if (audioOwnsPlayback && !recoveringAudio) audioRecoveryFloorUs = observedAudio?.ptsUs
-        audioProjection = null
-        immutableAudioProjection = null
-        audioVideoEpoch = Math.incrementExact(audioVideoEpoch)
-        audioVideoObserved = false
         mappingRevision++
         recoveringAudio = true
         resumingAudio = true
-        if (!audioOwnsPlayback && basePtsUs < 0) firstVideoPtsUs?.let {
-            basePtsUs = it
-            baseNs = checkNotNull(firstVideoAtNs)
-        }
     }
 
     internal fun endAudioRecovery(serial: Long? = null) = mapped(CausalEvidence.Mapping.RECOVERY_END) {
         if (serial != null && serial != audioRecoverySerial) return@mapped
-        audioProjection = null
-        immutableAudioProjection = null
         mappingRevision++
         recoveringAudio = false
         resumingAudio = false
         audioRecoveryFloorUs = null
     }
-
-    internal fun videoPresented(ptsUs: Long, presentationAtNs: Long = nanoTime(),
-                                virtualScheduling: Boolean = false) = mapped(CausalEvidence.Mapping.VIDEO_RELEASE) {
-        require(ptsUs >= 0) { "Negative video presentation timestamp" }
-        if (audioOwnsPlayback) return@mapped
-        releasedVideoUs = ptsUs
-        if (virtualScheduling) return@mapped
-        if (!recoveringAudio || audioSource != null) return@mapped
-        val current = positionLocked()
-        if (current == null || ptsUs > current) {
-            basePtsUs = ptsUs
-            baseNs = presentationAtNs
-            lastPositionUs = current
-            mappingRevision++
-        }
-    }
-
-    @Synchronized
-    fun videoDelayUs(ptsUs: Long): Long? {
-        checkStartup()
-        require(ptsUs >= 0) { "Negative presentation timestamp" }
-        return 0
-    }
-
-    @Synchronized
-    fun endVideoPreroll() { videoPrerollEnded = true }
 
     fun audioStartDelayUs(ptsUs: Long): Long {
         observeCallback()
@@ -321,7 +234,7 @@ class PlaybackClock(
             publishedRevision = mappingRevision
             publishedMode = mode
             return AudioStartDecision(reason, mode, ptsUs,
-                delay?.let { ptsUs - it } ?: positionLocked(), delay, firstVideoPtsUs, releasedVideoUs,
+                delay?.let { ptsUs - it } ?: positionLocked(), delay, null, null,
                 (now - started).coerceAtLeast(0) / 1000, mappingRevision,
                 (if (audioExpected) 1L else 0L) + (if (audioStarted) 2L else 0L) +
                     (if (resumingAudio) 4L else 0L) + (if (recoveringAudio) 8L else 0L),
@@ -383,15 +296,10 @@ class PlaybackClock(
     private fun attachAudio(ptsUs: Long, sampleRate: Int): AudioSourceClock {
         check(audioStartDelayLocked(ptsUs) <= 0) { "Audio cannot start before its source presentation time" }
         audioPositionUs = null
-        audioVideoEpoch = Math.incrementExact(audioVideoEpoch)
-        audioVideoObserved = false
         mappingRevision++
         return AudioSourceClock(ptsUs, sampleRate).also {
             audioSource = it
-            virtualVideoSync = if (hybridVideoSync) VirtualVideoSyncClock(ptsUs, nanoTime()) else null
             playedAudioState = null
-            audioProjection = null
-            immutableAudioProjection = null
             observedOutputTiming = null
             observedAppliedOffsetUs = null
             coherentObservation = null
@@ -412,7 +320,6 @@ class PlaybackClock(
         val positionAtNs = timing?.positionAtNs ?: observedAtNs
         if (observedAudio?.let { positionAtNs < it.observedAtNs } == true) return null
         val observation = SourceTimestampObservation(source.current(sampleUs), positionAtNs)
-        audioVideoObserved = true
         // Destructive trimming never uses the slewed sync clock or its head/projection floor.
         val qualified = timing?.virtualDiscard != true && timing?.clockSource == AudioClockSource.TIMESTAMP &&
             timing.qualifiedTimestampFrames != null
@@ -423,34 +330,6 @@ class PlaybackClock(
         observedAppliedOffsetUs = source.appliedOffsetUs()
         coherentObservation = if (retainEvidence && timing?.virtualDiscard != true) AudioClockObservation(audioObservationSequence, positionAtNs, sampleUs,
             checkNotNull(observedAudio).ptsUs, timing, checkNotNull(observedAppliedOffsetUs)) else null
-        immutableAudioProjection = null
-        audioProjection = if (!recoveringAudio && timing?.virtualDiscard != true && timing?.clockSource == AudioClockSource.TIMESTAMP &&
-            timing.positionAtNs != null && timing.timestampAtNs != null && timing.timestampEstimateFrames != null &&
-            timing.positionAtNs <= observedAtNs && timing.sampleRate > 0 &&
-            timing.positionAtNs - timing.timestampAtNs in 0..AudioPosition.TIMESTAMP_VALID_NS &&
-            timing.playbackSpeed.isFinite() && timing.playbackSpeed > 0 &&
-            timing.presentedFrames in 0..timing.consumedFrames &&
-            timing.timestampEstimateFrames in 0..timing.consumedFrames &&
-            presentedSourceAtFrame != null) {
-            val atNs = timing.positionAtNs
-            val remainingNs = AudioPosition.TIMESTAMP_VALID_NS - (atNs - timing.timestampAtNs)
-            if (presentedSourceAtFrame is AudioPresentationTimeline.Projection) {
-                immutableAudioProjection = AudioVideoPrediction(atNs, remainingNs, timing.sampleRate,
-                    timing.playbackSpeed, timing.presentedFrames, timing.timestampEstimateFrames,
-                    timing.consumedFrames, presentedSourceAtFrame)
-            }
-            val prediction: (Long) -> Long? = { nowNs ->
-                val elapsedNs = nowNs - atNs
-                if (elapsedNs in 0..remainingNs) {
-                    val frames = (elapsedNs * timing.sampleRate / 1_000_000_000.0 * timing.playbackSpeed).toLong()
-                    val estimate = timing.timestampEstimateFrames +
-                        minOf(frames, timing.consumedFrames - timing.timestampEstimateFrames)
-                    presentedSourceAtFrame(maxOf(timing.presentedFrames, estimate))
-                } else null
-            }
-            prediction
-        } else null
-        if (publishAudioVideo) publishAudioVideoLocked()
         return coherentObservation
     }
 
@@ -471,8 +350,6 @@ class PlaybackClock(
     @Synchronized
     internal fun audioWritten(sampleUs: Long) {
         checkNotNull(audioSource).written(sampleUs)
-        virtualVideoSync?.submit(sampleUs, nanoTime())
-        if (publishAudioVideo) publishAudioVideoLocked()
     }
 
     internal fun monotonicNs(): Long = nanoTime()
@@ -500,13 +377,7 @@ class PlaybackClock(
             resumingAudio = audioStarted || recoveringAudio
             audioPositionUs = null
             audioSource = null
-            audioVideoEpoch = Math.incrementExact(audioVideoEpoch)
-            audioVideoObserved = false
-            virtualVideoSync = null
-            if (hybridVideoSync) lastVideoPositionUs = null
             playedAudioState = null
-            audioProjection = null
-            immutableAudioProjection = null
             observedOutputTiming = null
             observedAppliedOffsetUs = null
             coherentObservation = null
@@ -522,15 +393,7 @@ class PlaybackClock(
 
     internal fun recoveryTrimPositionUs(): Long? = if (audioOwnsPlayback) audioRecoveryFloorUs else currentUs()
 
-    internal fun refreshAudioObservation() = observeCallback()
-
     @Synchronized internal fun currentUsCached(): Long? = positionLocked()
-
-    @Synchronized
-    internal fun canProveVideo(ptsUs: Long, previousObservation: SourceTimestampObservation?): Boolean {
-        if (audioSource != null && (observedAudio == null || observedAudio === previousObservation)) return false
-        return positionLocked()?.let { ptsUs - it >= -250_000 } != false
-    }
 
     private fun observeCallback() {
         val (source, callback) = synchronized(this) {
@@ -540,34 +403,6 @@ class PlaybackClock(
         }
         val sampleUs = callback()
         observeAudio(source, sampleUs, nanoTime())
-    }
-
-    internal fun videoSchedulingClock(ptsUs: Long): VideoSchedulingClock {
-        observeCallback()
-        return synchronized(this) {
-            val now = nanoTime()
-            var raw: Long? = null
-            val actual = positionLocked(now) { raw = it }
-            val virtual = virtualVideoSync?.position(now)
-            if (virtual != null) raw = virtual
-            else audioProjection?.invoke(now)?.let { sampleUs -> raw = audioSource?.projected(sampleUs) }
-            val position = raw?.let {
-                maxOf(it, if (virtual == null) actual ?: it else it, lastVideoPositionUs ?: it)
-                    .also { guarded -> lastVideoPositionUs = guarded }
-            }
-            VideoSchedulingClock(position?.let { ptsUs - it }, now, mappingRevision,
-                when {
-                    virtual != null -> "VIRTUAL_SYNC"
-                    audioSource != null && observedAudio == null -> "AUDIO_INITIAL"
-                    audioSource != null && audioPositionUs != null -> "CALLBACK_AUDIO"
-                    audioSource != null -> "CACHED_AUDIO"
-                    position != null -> "MONOTONIC"
-                    else -> "UNAVAILABLE"
-                }, position, raw,
-                observedAudio?.let { audioObservationSequence }, observedAudio?.observedAtNs,
-                observedOutputTiming?.clockSource, observedOutputTiming?.timestampAgeUs,
-                observedAppliedOffsetUs, lastPacketCorrection, recoveringAudio, coherentObservation)
-        }
     }
 
     private fun positionLocked(atNs: Long = nanoTime(), onSourcePosition: ((Long?) -> Unit)? = null): Long? {

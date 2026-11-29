@@ -60,7 +60,9 @@ class PlaybackStatisticsPipelineTest {
                 if (recovery) hello.put("streamRecovery", true).put("streamRecoveryVersion", 2)
                 send(Type.HELLO, hello, 0)
                 assertTrue(ReceiverOptionProtocol.capabilities(expect(Type.HELLO).json()).playbackStats)
-                send(Type.SESSION_REQUEST, ReceiverOptionProtocol.apply(Settings().apply { audio = false }.request(), ReceiverOptions(true)))
+                send(Type.SESSION_REQUEST, ReceiverOptionProtocol.apply(
+                    Settings().apply { audio = false }.request(),
+                    ReceiverOptions(playbackStats = true, videoQueueLimitMs = 250)))
                 MediaSockets.attach(server, expect(Type.SESSION_ACCEPT)).use { media ->
                     fun configure(generation: Long): Long {
                         Wire.write(media.video.outputStream, Message.json(Type.STREAM_CONFIG,

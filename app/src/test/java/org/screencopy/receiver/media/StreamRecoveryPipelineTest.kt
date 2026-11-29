@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicLong
 import dev.screencopy.sender.MediaBudget
 import dev.screencopy.sender.ReceiverLink
 import dev.screencopy.sender.ReceiverTarget
+import dev.screencopy.sender.Settings
 import dev.screencopy.sender.StreamRecoverySender
 import dev.screencopy.sender.Wire as SenderWire
 
@@ -156,8 +157,7 @@ class StreamRecoveryPipelineTest {
                 server.start()
                 Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { peer ->
                     peer.soTimeout = 3000
-                    sendControl(peer, Type.HELLO, JSONObject().put("role", "sender").put("name", "Phone")
-                        .put("versions", JSONArray().put(3)).put("streamRecovery", true).put("streamRecoveryVersion", 2), 0)
+                    sendControl(peer, Type.HELLO, senderHello(), 0)
                     expect(peer, Type.HELLO)
                     sendControl(peer, Type.SESSION_REQUEST, request().apply { getJSONObject("audio").put("codec", "raw") })
                     MediaSockets.attach(server, expect(peer, Type.SESSION_ACCEPT)).use { media ->
@@ -572,8 +572,7 @@ class StreamRecoveryPipelineTest {
         server.start()
         Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { peer ->
             peer.soTimeout = 4000
-            sendControl(peer, Type.HELLO, JSONObject().put("role", "sender").put("name", "Phone")
-                .put("versions", JSONArray().put(3)).put("streamRecovery", true).put("streamRecoveryVersion", 2), 0)
+            sendControl(peer, Type.HELLO, senderHello(), 0)
             assertTrue(expect(peer, Type.HELLO).json().getBoolean("streamRecovery"))
             sendControl(peer, Type.SESSION_REQUEST, request())
             MediaSockets.attach(server, expect(peer, Type.SESSION_ACCEPT)).use { media ->
@@ -706,8 +705,18 @@ class StreamRecoveryPipelineTest {
         override fun close() { closed = true }
     }
 
+    private fun senderHello() = JSONObject().put("role", "sender").put("name", "Phone")
+        .put("versions", JSONArray().put(3)).put("videoClockVersion", VideoClockProtocol.VERSION)
+        .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())
+        .put("streamRecovery", true).put("streamRecoveryVersion", StreamRecoveryProtocol.VERSION)
+
     private fun request() = StrictJson.decode(
         """{"video":{"codec":"h265","encoder":"","bitrate":20000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":true,"codec":"opus","encoder":"","bitrate":192000,"source":"playback","codecOptions":""}}""".toByteArray())
+        .apply {
+            ReceiverOptionProtocol.apply(this,
+                ReceiverOptions(videoQueueLimitMs = 250, audioQueueLimitMs = 250))
+            put("videoClock", JSONObject().put("version", VideoClockProtocol.VERSION).put("mode", "independent"))
+        }
 
     private fun videoConfig(generation: Long) = Message.json(Type.STREAM_CONFIG,
         JSONObject().put("codec", "h265").put("width", 720).put("height", 1280)
@@ -832,24 +841,25 @@ class StreamRecoveryPipelineTest {
                     await { outputs.single().writtenFrames.get() > 0 }
                     val sourceBefore = checkNotNull(clocks.single().currentUs())
                     val renderedBefore = decoders.single().rendered.get()
-                    Wire.write(media.audio.outputStream, audioConfig(2, 1_200_000))
+                    val recoveryPtsUs = maxOf(1_200_000L, sourceBefore + 440_000)
+                    Wire.write(media.audio.outputStream, audioConfig(2, recoveryPtsUs))
                     assertTrue(entered.await(2, TimeUnit.SECONDS))
                     assertTrue(outputs.first().closed)
+                    recoveryTime.addAndGet(40_000_000)
+                    val sourceAfterDelay = checkNotNull(clocks.single().currentUs())
+                    assertTrue(sourceAfterDelay >= sourceBefore)
                     Wire.write(media.video.outputStream, frame(1_020_000))
                     Wire.write(media.video.outputStream, frame(1_040_000))
-                    recoveryTime.addAndGet(40_000_000)
                     await { decoders.single().pts.contains(1_040_000) }
                     await { decoders.single().rendered.get() > renderedBefore }
                     assertFalse(decoders.single().closed)
                     assertEquals(1, clocks.size)
-                    assertTrue(checkNotNull(clocks.single().currentUs()) >= sourceBefore)
                     // Construction may outlast the original recovery packet window.
                     recoveryTime.addAndGet(400_000_000)
                     release.countDown()
                     val ready = expect(peer, Type.STREAM_READY)
                     assertEquals(2, ready.track)
                     assertEquals(2L, ready.generation)
-                    val recoveryPtsUs = maxOf(1_200_000, checkNotNull(clocks.single().currentUs()))
                     repeat(5) { index ->
                         Wire.write(media.audio.outputStream, Message(Type.AUDIO_PACKET, 41, 2, 2,
                             recoveryPtsUs - 80_000 + index * 20_000L, 0, byteArrayOf(8, 1)))
@@ -907,11 +917,12 @@ class StreamRecoveryPipelineTest {
                             1_020_000 + index * 20_000L, 0, byteArrayOf(8, 1)))
                     }
                     assertEquals(2, expect(peer, Type.STATUS).json().getInt("track"))
-                    Wire.write(media.audio.outputStream, audioConfig(2, 5_000_000))
+                    val audioRecoveryPtsUs = 2_100_000L
+                    Wire.write(media.audio.outputStream, audioConfig(2, audioRecoveryPtsUs))
                     assertTrue(constructing.await(2, TimeUnit.SECONDS))
                     val before = decoders.single().rendered.get()
                     time.set(5_000_000_000)
-                    Wire.write(media.video.outputStream, frame(5_000_000))
+                    Wire.write(media.video.outputStream, frame(5_020_000))
                     sendControl(peer, Type.PING, JSONObject().put("nonce", 993))
                     assertEquals(993, expect(peer, Type.PONG).json().getInt("nonce"))
                     await { decoders.single().rendered.get() > before }
@@ -919,12 +930,12 @@ class StreamRecoveryPipelineTest {
                     assertEquals(2, expect(peer, Type.STREAM_READY).track)
                     repeat(5) { index ->
                         Wire.write(media.audio.outputStream, Message(Type.AUDIO_PACKET, 41, 2, 2,
-                            4_920_000 + index * 20_000L, 0, byteArrayOf(8, 1)))
+                            audioRecoveryPtsUs - 80_000 + index * 20_000L, 0, byteArrayOf(8, 1)))
                     }
                     val complete = expect(peer, Type.STATUS).json()
                     assertEquals(2, complete.getInt("track"))
                     assertEquals(StreamRecoveryProtocol.COMPLETE, complete.getString("state"))
-                    assertTrue(StreamRecoveryProtocol.timestamp(complete, "audioPtsUs") >= 5_000_000)
+                    assertTrue(StreamRecoveryProtocol.timestamp(complete, "audioPtsUs") >= audioRecoveryPtsUs)
                     assertTrue(failures.toString(), failures.isEmpty())
                     sendControl(peer, Type.STOP, JSONObject().put("reason", "delayed initial audio recovered"))
                     expect(peer, Type.SESSION_END)
@@ -933,12 +944,15 @@ class StreamRecoveryPipelineTest {
         }
     }
 
-    @Test(timeout = 15_000) fun futureDecodedRecoveryPressureRequestsAnotherAudioGenerationWithoutClosingSession() {
+    @Test(timeout = 15_000) fun futureAudioRecoveryStartsIndependentlyAndPressureRequestsAnotherGeneration() {
         val time = AtomicLong(1_000_000_000)
         val videos = ConcurrentLinkedQueue<Decoder>()
         val players = ConcurrentLinkedQueue<AudioPlayer>()
         val outputs = ConcurrentLinkedQueue<Output>()
         val decoded = ConcurrentLinkedQueue<Int>()
+        val gatePressureDecode = AtomicBoolean()
+        val pressureDecodeEntered = CountDownLatch(1)
+        val releasePressureDecode = CountDownLatch(1)
         val failures = ConcurrentLinkedQueue<String>()
         val clocks = ConcurrentLinkedQueue<PlaybackClock>()
         ReceiverServer.forProtocolTests("Receiver", onFailure = { failures.add(it.logMessage()) },
@@ -950,8 +964,13 @@ class StreamRecoveryPipelineTest {
                 testAudioPlayer(format, clock, failed, { Output().also(outputs::add) }, opusFactory = {
                     object : OpusPacketDecoder {
                         override fun decode(packet: ByteArray): ShortArray {
-                            decoded.add(packet.last().toInt() and 255)
-                            return ShortArray(1920) { (packet.last().toInt() and 255).toShort() }
+                            val marker = packet.last().toInt() and 255
+                            if (marker == 131 && gatePressureDecode.compareAndSet(true, false)) {
+                                pressureDecodeEntered.countDown()
+                                releasePressureDecode.await()
+                            }
+                            decoded.add(marker)
+                            return ShortArray(1920) { marker.toShort() }
                         }
                         override fun close() {}
                     }
@@ -976,31 +995,50 @@ class StreamRecoveryPipelineTest {
                     await { decoded.size > index || failures.isNotEmpty() }
                     assertTrue(failures.toString(), failures.isEmpty())
                 }
-                await { retained.getInt(player) == 131 * 3840 || failures.isNotEmpty() }
+                var recovered: JSONObject
+                do { recovered = expect(peer, Type.STATUS).json() }
+                while (recovered.optString("state") != StreamRecoveryProtocol.COMPLETE)
+                assertEquals(StreamRecoveryProtocol.COMPLETE, recovered.getString("state"))
+                assertEquals(2, recovered.getInt("track"))
+                assertEquals(2, recovered.getInt("generation"))
                 assertEquals((0 until 131).toList(), decoded.toList())
-                assertEquals(0, outputs.last().writtenFrames.get())
-                repeat(52) { index ->
-                    Wire.write(media.audio.outputStream, Message(Type.AUDIO_PACKET, 41, 2, 2,
-                        6_620_000 + index * 20_000L, 0, byteArrayOf(8, (131 + index).toByte())))
-                }
-                val pressure = expect(peer, Type.STATUS).json()
-                assertEquals(StreamRecoveryProtocol.REQUEST, pressure.getString("state"))
-                assertEquals(2, pressure.getInt("track"))
-                assertEquals(2, pressure.getInt("generation"))
-                assertEquals(originalDeadlineStart, deadlineStart.getLong(connection))
+                await { outputs.last().writtenFrames.get() > 0 || failures.isNotEmpty() }
+                assertTrue(outputs.last().writtenFrames.get() > 0)
                 assertTrue(retained.getInt(player) <= 512 * 1024)
-                assertTrue(player.queuedPackets() <= 51)
-                assertEquals(131, decoded.size)
+                gatePressureDecode.set(true)
+                try {
+                    Wire.write(media.audio.outputStream, Message(Type.AUDIO_PACKET, 41, 2, 2,
+                        6_620_000, 0, byteArrayOf(8, 131.toByte())))
+                    assertTrue("decoder must be held before queue-pressure burst",
+                        pressureDecodeEntered.await(2, TimeUnit.SECONDS))
+                    repeat(51) { index ->
+                        Wire.write(media.audio.outputStream, Message(Type.AUDIO_PACKET, 41, 2, 2,
+                            6_640_000 + index * 20_000L, 0, byteArrayOf(8, (132 + index).toByte())))
+                    }
+                    val pressure = expect(peer, Type.STATUS).json()
+                    assertEquals(StreamRecoveryProtocol.REQUEST, pressure.getString("state"))
+                    assertEquals(2, pressure.getInt("track"))
+                    assertEquals(2, pressure.getInt("generation"))
+                    assertTrue(deadlineStart.getLong(connection) > originalDeadlineStart)
+                    assertTrue(retained.getInt(player) <= 512 * 1024)
+                    assertTrue(player.queuedPackets() <= 51)
+                    val decodedAtPressure = decoded.toList()
+                    assertTrue(decodedAtPressure.size in 131..183)
+                    assertEquals((0 until decodedAtPressure.size).toList(), decodedAtPressure)
+                } finally {
+                    releasePressureDecode.countDown()
+                }
                 sendControl(peer, Type.PING, JSONObject().put("nonce", 222))
                 assertEquals(222, expect(peer, Type.PONG).json().getInt("nonce"))
                 Wire.write(media.video.outputStream, frame(1_040_000))
                 await { videos.single().pts.contains(1_040_000) }
-                Wire.write(media.audio.outputStream, audioConfig(3, 4_020_000))
+                val recoveryPtsUs = checkNotNull(clocks.single().currentUs())
+                Wire.write(media.audio.outputStream, audioConfig(3, recoveryPtsUs))
                 assertEquals(3L, expect(peer, Type.STREAM_READY).generation)
                 assertTrue(outputs.first().closed)
                 assertFalse(videos.single().closed)
-                time.addAndGet(3_020_000_000)
-                val freshPts = checkNotNull(clocks.single().currentUs())
+                time.addAndGet(40_000_000)
+                val freshPts = recoveryPtsUs + 40_000
                 val previousDecoded = decoded.size
                 Wire.write(media.audio.outputStream, Message(Type.AUDIO_PACKET, 41, 2, 3,
                     freshPts, 0, byteArrayOf(8, 77)))
@@ -1025,13 +1063,12 @@ class StreamRecoveryPipelineTest {
         val decoding = CountDownLatch(1)
         val release = CountDownLatch(1)
         val time = AtomicLong(1_000_000_000)
-        val clocks = ConcurrentLinkedQueue<PlaybackClock>()
         val recoveryDecoded = AtomicInteger()
         val decoders = ConcurrentLinkedQueue<Decoder>()
         val outputs = ConcurrentLinkedQueue<Output>()
         val failures = ConcurrentLinkedQueue<String>()
         ReceiverServer.forProtocolTests("Receiver", onFailure = { failures.add(it.logMessage()) },
-            clockFactory = { PlaybackClock(time::get).also(clocks::add) },
+            clockFactory = { PlaybackClock(time::get) },
             videoFactory = { format, clock, failed, generation ->
                 VideoPlayer(format, clock, failed, Decoder(false).also(decoders::add), generation)
             },
@@ -1064,17 +1101,16 @@ class StreamRecoveryPipelineTest {
                     assertEquals(1, request.getInt("generation"))
                     Wire.write(media.video.outputStream, frame(1_300_000))
                     await { decoders.single().pts.contains(1_300_000) }
-                    Wire.write(media.audio.outputStream, audioConfig(2, 1_400_000))
+                    val recoveryPtsUs = 1_520_000L
+                    Wire.write(media.audio.outputStream, audioConfig(2, recoveryPtsUs))
                     assertEquals(2, expect(peer, Type.STREAM_READY).track)
                     assertFalse(decoders.single().closed)
                     assertTrue(outputs.first().closed)
-                    time.addAndGet(1_000_000_000)
                     repeat(5) { index ->
                         Wire.write(media.audio.outputStream, Message(Type.AUDIO_PACKET, 41, 2, 2,
                             1_320_000 + index * 20_000L, 0, byteArrayOf(8, 1)))
                     }
-                    val freshPts = checkNotNull(clocks.single().currentUs())
-                    assertTrue(freshPts > 1_420_000)
+                    val freshPts = recoveryPtsUs + 20_000
                     Wire.write(media.audio.outputStream, Message(Type.AUDIO_PACKET, 41, 2, 2,
                         freshPts, 0, byteArrayOf(8, 1)))
                     val complete = expect(peer, Type.STATUS).json()
@@ -1123,9 +1159,7 @@ class StreamRecoveryPipelineTest {
             server.start()
             Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { peer ->
                 peer.soTimeout = 4000
-                sendControl(peer, Type.HELLO, JSONObject().put("role", "sender").put("name", "Phone")
-                    .put("versions", JSONArray().put(3)).put("videoRotation", true).put("streamRecovery", true)
-                    .put("streamRecoveryVersion", 2), 0)
+                sendControl(peer, Type.HELLO, senderHello().put("videoRotation", true), 0)
                 assertTrue(expect(peer, Type.HELLO).json().getBoolean("streamRecovery"))
                 sendControl(peer, Type.SESSION_REQUEST, request())
                 MediaSockets.attach(server, expect(peer, Type.SESSION_ACCEPT)).use { media ->
@@ -1239,7 +1273,10 @@ class StreamRecoveryPipelineTest {
             ReceiverLink(ReceiverTarget("127.0.0.1", server.listeningPort)).use { link ->
                 link.connect()
                 assertTrue(link.streamRecovery)
+                val senderSettings = Settings()
                 val settings = request().apply { getJSONObject("audio").put("codec", "raw") }
+                link.selectReceiverOptions(settings, senderSettings, playbackStats = false)
+                link.selectVideoClock(settings, senderSettings)
                 link.send(SenderWire.control(SenderWire.SESSION_REQUEST, 41, settings))
                 link.attach(41, link.receive(), true)
                 val mux = MediaBudget(true)

@@ -12,14 +12,13 @@ data class Request(val videoCodec: String, val audioCodec: String?, val fps: Int
     val receiverOptions: ReceiverOptions = ReceiverOptions(),
     val videoBitrate: Int = 0, val audioBitrate: Int? = null,
     val videoColor: HdrVideoColor? = null, val diagnosticRequested: Boolean = false,
-    val videoEnabled: Boolean = true, val videoClockMode: VideoClockMode = VideoClockMode.LEGACY) {
+    val videoEnabled: Boolean = true) {
     val tracks: List<Int> get() = listOfNotNull(1.takeIf { videoEnabled }, 2.takeIf { audioCodec != null })
 
     companion object {
         fun parse(json: JSONObject, negotiated: ReceiverOptionCapabilities = ReceiverOptionCapabilities(),
             hdrNegotiated: Boolean = false, receiveCapabilities: ReceiveCapabilities = ReceiveCapabilities(),
             audioOnlyNegotiated: Boolean = false, videoClockNegotiated: Boolean = false): Request {
-            val options = ReceiverOptionProtocol.selection(json, negotiated)
             val diagnosticRequested = DiagnosticDelegation.requested(json)
             protocolRequire(!json.has("mediaTransport"),
                 "Only custom TCP media is supported; omit mediaTransport", "UNSUPPORTED_CONFIG")
@@ -52,7 +51,8 @@ data class Request(val videoCodec: String, val audioCodec: String?, val fps: Int
             val audio = json.obj("audio")
             val enabled = audio.boolean("enabled")
             protocolRequire(videoEnabled || enabled, "Enable audio or video; a cast cannot send no tracks")
-            val videoClockMode = VideoClockProtocol.selection(json, videoClockNegotiated, videoEnabled, enabled)
+            val options = ReceiverOptionProtocol.selection(json, negotiated, videoEnabled, enabled)
+            VideoClockProtocol.selection(json, videoClockNegotiated, videoEnabled, enabled)
             val audioCodec = audio.string("codec")
             protocolRequire(audioCodec in listOf("opus", "aac", "raw"), "Unsupported audio codec", "UNSUPPORTED_CONFIG")
             audio.string("encoder", 256)
@@ -65,7 +65,7 @@ data class Request(val videoCodec: String, val audioCodec: String?, val fps: Int
                     (if (enabled) "audio $audioCodec ${audio.integer("bitrate")} bps" else "audio disabled"),
                 receiverOrientation, options, video.integer("bitrate"),
                 if (enabled && audioCodec != "raw") audio.integer("bitrate") else null, color, diagnosticRequested,
-                videoEnabled, videoClockMode)
+                videoEnabled)
         }
     }
 }

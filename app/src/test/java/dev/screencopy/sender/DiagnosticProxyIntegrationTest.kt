@@ -29,6 +29,14 @@ import java.util.concurrent.atomic.AtomicReference
 class DiagnosticProxyIntegrationTest {
     private val session = 77L
 
+    private fun videoOnlyRequest(link: ReceiverLink): org.json.JSONObject {
+        val settings = Settings().apply { audio = false }
+        return settings.request().also {
+            link.selectReceiverOptions(it, settings, playbackStats = false)
+            link.selectVideoClock(it, settings)
+        }
+    }
+
     @Test(timeout = 15_000) fun receiverOnlySendsWorkToExplicitlySelectedUpdatedPeers() {
         for (work in listOf(false, true)) {
             val source = DiagnosticRecorder()
@@ -45,7 +53,7 @@ class DiagnosticProxyIntegrationTest {
                     val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                     ReceiverLink(target).use { link ->
                         link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                        val request = Settings().apply { audio = false }.request()
+                        val request = videoOnlyRequest(link)
                         link.selectDiagnosticProxy(request, claim)
                         link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                         val accepted = link.receive()
@@ -119,7 +127,7 @@ class DiagnosticProxyIntegrationTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     val accepted = link.receive()
@@ -214,7 +222,7 @@ class DiagnosticProxyIntegrationTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     val accepted = link.receive()
@@ -287,7 +295,7 @@ class DiagnosticProxyIntegrationTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     val accepted = link.receive()
@@ -347,7 +355,7 @@ class DiagnosticProxyIntegrationTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     val accepted = link.receive()
@@ -401,7 +409,7 @@ class DiagnosticProxyIntegrationTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     val accepted = link.receive()
@@ -460,7 +468,7 @@ class DiagnosticProxyIntegrationTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     val accepted = link.receive()
@@ -507,7 +515,7 @@ class DiagnosticProxyIntegrationTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     val accepted = link.receive()
@@ -571,7 +579,7 @@ class DiagnosticProxyIntegrationTest {
                         ReceiverLink(target).use { link ->
                             link.connectArmed(5000, claim) { registry.remainingMs(claim) }
                             assertEquals(30, pool.ordinaryCount())
-                            val request = Settings().apply { audio = false }.request()
+                            val request = videoOnlyRequest(link)
                             link.selectDiagnosticProxy(request, claim)
                             link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                             val accepted = link.receive()
@@ -658,7 +666,7 @@ class DiagnosticProxyIntegrationTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { old ->
                     old.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = videoOnlyRequest(old)
                     old.selectDiagnosticProxy(request, claim)
                     old.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     val accepted = old.receive()
@@ -688,8 +696,7 @@ class DiagnosticProxyIntegrationTest {
                         ReceiverLink(target).use { next ->
                             next.connect()
                             val nextSession = session + 1
-                            next.send(Wire.control(Wire.SESSION_REQUEST, nextSession,
-                                Settings().apply { audio = false }.request()))
+                            next.send(Wire.control(Wire.SESSION_REQUEST, nextSession, videoOnlyRequest(next)))
                             val nextAccepted = next.receive()
                             assertEquals(Wire.SESSION_ACCEPT, nextAccepted.type)
                             val token = nextAccepted.json().getString("mediaToken")
@@ -714,7 +721,7 @@ class DiagnosticProxyIntegrationTest {
                         try {
                             ReceiverLink(target).use { armed ->
                                 armed.connectArmed(5000, replacement) { replacementRegistry.remainingMs(replacement) }
-                                val armedRequest = Settings().apply { audio = false }.request()
+                                val armedRequest = videoOnlyRequest(armed)
                                 armed.selectDiagnosticProxy(armedRequest, replacement)
                                 armed.send(Wire.control(Wire.SESSION_REQUEST, replacement.session, armedRequest))
                                 val armedAccepted = armed.receive()
@@ -772,7 +779,7 @@ class DiagnosticProxyIntegrationTest {
                     val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                     ReceiverLink(target).use { link ->
                         link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                        val request = Settings().apply { audio = false }.request()
+                        val request = videoOnlyRequest(link)
                         link.selectDiagnosticProxy(request, claim)
                         link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                         val accepted = link.receive()
@@ -832,7 +839,7 @@ class DiagnosticProxyIntegrationTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     val accepted = link.receive()
@@ -891,7 +898,7 @@ class DiagnosticProxyIntegrationTest {
                     val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                     ReceiverLink(target).use { link ->
                         link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                        val request = Settings().apply { audio = false }.request()
+                        val request = videoOnlyRequest(link)
                         link.selectDiagnosticProxy(request, claim)
                         link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                         val accepted = link.receive()
@@ -954,8 +961,7 @@ class DiagnosticProxyIntegrationTest {
                                 availableAgain.await(4, TimeUnit.SECONDS))
                             ReceiverLink(target).use { later ->
                                 later.connect()
-                                later.send(Wire.control(Wire.SESSION_REQUEST, session + 1,
-                                    Settings().apply { audio = false }.request()))
+                                later.send(Wire.control(Wire.SESSION_REQUEST, session + 1, videoOnlyRequest(later)))
                                 val laterAccepted = later.receive()
                                 assertEquals(Wire.SESSION_ACCEPT, laterAccepted.type)
                                 later.attach(session + 1, laterAccepted, false)
@@ -1017,7 +1023,7 @@ class DiagnosticProxyIntegrationTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     val accepted = link.receive()
@@ -1151,8 +1157,7 @@ class DiagnosticProxyIntegrationTest {
                             val receiverCursor = receiverPage.getString("nextAfterSeq").toLong()
                             ReceiverLink(target).use { later ->
                                 later.connect()
-                                later.send(Wire.control(Wire.SESSION_REQUEST, session + 1,
-                                    Settings().apply { audio = false }.request()))
+                                later.send(Wire.control(Wire.SESSION_REQUEST, session + 1, videoOnlyRequest(later)))
                                 val laterAccepted = later.receive()
                                 assertEquals(Wire.SESSION_ACCEPT, laterAccepted.type)
                                 later.attach(session + 1, laterAccepted, false)
@@ -1189,7 +1194,7 @@ class DiagnosticProxyIntegrationTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     val accepted = link.receive()
@@ -1267,7 +1272,7 @@ class DiagnosticProxyIntegrationTest {
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                 ReceiverLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                    val request = Settings().apply { audio = false }.request()
+                    val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     val accepted = link.receive()
@@ -1322,7 +1327,7 @@ class DiagnosticProxyIntegrationTest {
                             val target = ReceiverTarget("127.0.0.1", server.listeningPort)
                             ReceiverLink(target).use { link ->
                                 link.connectArmed(5000, claim) { registry.remainingMs(claim) }
-                                val request = Settings().apply { audio = false }.request()
+                                val request = videoOnlyRequest(link)
                                 link.selectDiagnosticProxy(request, claim)
                                 link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                                 val accepted = link.receive()

@@ -759,6 +759,125 @@ class MainActivityTest {
         await { activity.resourcesRetired }
     }
 
+    @Test fun visibleMeasurementsFollowModeAndAttachedDisplayWithoutDisplayEvents() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val manager = activity.getSystemService(android.hardware.display.DisplayManager::class.java)
+        val first = manager.getDisplay(android.view.Display.DEFAULT_DISPLAY)
+        val original = first.mode
+        val secondId = org.robolectric.shadows.ShadowDisplayManager.addDisplay("800x600")
+        val second = manager.getDisplay(secondId)
+        var attached: android.view.Display? = first
+        org.robolectric.util.ReflectionHelpers.setField(activity, "attachedDisplay", { attached })
+        fun mode(display: android.view.Display, rate: Float) =
+            org.robolectric.util.ReflectionHelpers.callConstructor(android.view.Display.Mode::class.java,
+                org.robolectric.util.ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, display.mode.modeId),
+                org.robolectric.util.ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 1920),
+                org.robolectric.util.ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 1080),
+                org.robolectric.util.ReflectionHelpers.ClassParameter.from(Float::class.javaPrimitiveType, rate))
+        fun refresh() = org.robolectric.util.ReflectionHelpers.callInstanceMethod<
+            org.screencopy.receiver.media.PlaybackDisplayMeasurements>(activity, "refreshDisplayMeasurements")
+        try {
+            org.robolectric.shadows.ShadowDisplayManager.setSupportedModes(first.displayId, mode(first, 60f))
+            assertEquals(60f, refresh().displayRefreshHz!!, 0f)
+            org.robolectric.shadows.ShadowDisplayManager.setSupportedModes(first.displayId, mode(first, 59.94f))
+            assertEquals(59.94f, refresh().displayRefreshHz!!, 0f)
+            org.robolectric.shadows.ShadowDisplayManager.setSupportedModes(first.displayId, mode(first, 0f))
+            assertNull(refresh().displayRefreshHz)
+            org.robolectric.shadows.ShadowDisplayManager.setSupportedModes(secondId, mode(second, 120f))
+            attached = second
+            assertEquals(120f, refresh().displayRefreshHz!!, 0f)
+            assertEquals(secondId, org.robolectric.util.ReflectionHelpers.getField<Int>(activity, "displayId"))
+            attached = null
+            assertNull(refresh().displayRefreshHz)
+            assertNull(refresh().displayOutput)
+            controller.pause().stop()
+            attached = first
+            assertNull(refresh().displayRefreshHz)
+        } finally {
+            org.robolectric.shadows.ShadowDisplayManager.setSupportedModes(first.displayId, original)
+            org.robolectric.shadows.ShadowDisplayManager.removeDisplay(secondId)
+            controller.destroy()
+        }
+        await { activity.resourcesRetired }
+    }
+
+    @Test @Config(sdk = [30])
+    fun hdrDiscoveryFollowsAttachmentAndDisplayMovementWithoutStatisticsOrRepeatedNotifications() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).create()
+        val activity = controller.get()
+        val manager = activity.getSystemService(android.hardware.display.DisplayManager::class.java)
+        val first = manager.getDisplay(android.view.Display.DEFAULT_DISPLAY)
+        val secondId = org.robolectric.shadows.ShadowDisplayManager.addDisplay("800x600")
+        val second = manager.getDisplay(secondId)
+        shadowOf(first).setDisplayHdrCapabilities(first.displayId, 1000f, 500f, 0.01f,
+            android.view.Display.HdrCapabilities.HDR_TYPE_HDR10)
+        shadowOf(second).setDisplayHdrCapabilities(secondId, 1000f, 500f, 0.01f)
+        var attached: android.view.Display? = null
+        org.robolectric.util.ReflectionHelpers.setField(activity, "attachedDisplay", { attached })
+        val native = org.robolectric.util.ReflectionHelpers.getField<java.util.concurrent.atomic.AtomicReference<Boolean?>>(
+            activity, "nativeHdrDisplay")
+        val caps = org.robolectric.util.ReflectionHelpers.getField<
+            java.util.concurrent.atomic.AtomicReference<org.screencopy.receiver.protocol.ReceiveCapabilities>>(
+            activity, "receiveCapabilities")
+        val originalWorker = org.robolectric.util.ReflectionHelpers.getField<java.util.concurrent.ExecutorService>(activity, "worker")
+        val worker = org.mockito.Mockito.mock(java.util.concurrent.ExecutorService::class.java)
+        val runClass = Class.forName("dev.redrain.cast.MainActivity\$ListenerRun")
+        val constructor = runClass.getDeclaredConstructor(Surface::class.java, Surface::class.java).apply { isAccessible = true }
+        val run = constructor.newInstance(org.mockito.Mockito.mock(Surface::class.java),
+            org.mockito.Mockito.mock(Surface::class.java))
+        val server = org.mockito.Mockito.mock(org.screencopy.receiver.net.ReceiverServer::class.java)
+        org.robolectric.util.ReflectionHelpers.setField(run, "server", server)
+        org.mockito.Mockito.doAnswer {
+            (it.arguments[0] as Runnable).run()
+            null
+        }.`when`(worker).execute(org.mockito.Mockito.any(Runnable::class.java))
+        try {
+            controller.start().resume()
+            assertNull(native.get())
+            assertNull(caps.get().nativeHdrAvailable)
+            attached = first
+            activity.onAttachedToWindow()
+            assertEquals(true, native.get())
+            assertEquals(true, caps.get().nativeHdrAvailable)
+            assertNull(org.robolectric.util.ReflectionHelpers.getField<Any?>(activity, "listenerRun"))
+            org.robolectric.util.ReflectionHelpers.setField(activity, "listenerRun", run)
+            org.robolectric.util.ReflectionHelpers.setField(activity, "worker", worker)
+            val periodic = org.robolectric.util.ReflectionHelpers.getField<Runnable>(activity, "refresh")
+            attached = second
+            periodic.run()
+            assertEquals(false, native.get())
+            assertEquals(false, caps.get().nativeHdrAvailable)
+            assertEquals(1, org.mockito.Mockito.mockingDetails(worker).invocations.count { it.method.name == "execute" })
+            assertEquals(1, org.mockito.Mockito.mockingDetails(server).invocations.count { it.method.name == "displayCapabilitiesChanged" })
+            periodic.run()
+            org.robolectric.util.ReflectionHelpers.callInstanceMethod<org.screencopy.receiver.media.PlaybackDisplayMeasurements>(
+                activity, "refreshDisplayMeasurements")
+            assertEquals("Identical periodic measurements must not notify the server again", 1,
+                org.mockito.Mockito.mockingDetails(worker).invocations.count { it.method.name == "execute" })
+            assertEquals(1, org.mockito.Mockito.mockingDetails(server).invocations.count { it.method.name == "displayCapabilitiesChanged" })
+            shadowOf(second).setDisplayHdrCapabilities(secondId, 1000f, 500f, 0.01f,
+                android.view.Display.HdrCapabilities.HDR_TYPE_HDR10)
+            val listener = org.robolectric.util.ReflectionHelpers.getField<android.hardware.display.DisplayManager.DisplayListener>(
+                activity, "displayChanges")
+            listener.onDisplayChanged(secondId)
+            assertEquals(true, caps.get().nativeHdrAvailable)
+            assertEquals(2, org.mockito.Mockito.mockingDetails(server).invocations.count { it.method.name == "displayCapabilitiesChanged" })
+        } finally {
+            org.robolectric.util.ReflectionHelpers.setField(activity, "listenerRun", null)
+            org.robolectric.util.ReflectionHelpers.setField(activity, "worker", originalWorker)
+            controller.pause().stop()
+            attached = first
+            val listener = org.robolectric.util.ReflectionHelpers.getField<android.hardware.display.DisplayManager.DisplayListener>(
+                activity, "displayChanges")
+            listener.onDisplayChanged(first.displayId)
+            assertEquals(true, native.get())
+            org.robolectric.shadows.ShadowDisplayManager.removeDisplay(secondId)
+            controller.destroy()
+        }
+        await { activity.resourcesRetired }
+    }
+
     @Test fun acceptedSdrAndHdrUseSeparateStableSurfacesWithoutNativeChildOrHdrTextureFallback() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = controller.get()
@@ -1164,50 +1283,60 @@ class MainActivityTest {
         await { activity.resourcesRetired }
     }
 
-    @Test fun simulatedAndroid17DenialBlocksSocketsWithoutRequestingCaptureOrMic() {
-        org.robolectric.util.ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", 37)
-        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
-        val activity = controller.get()
+    @Test @Config(sdk = [34])
+    fun simulatedAndroid17DenialBlocksSocketsWithoutRequestingCaptureOrMic() {
+        val previousSdk = Build.VERSION.SDK_INT
         try {
-            surfaceReady(activity)
-            shadowOf(Looper.getMainLooper()).idle()
-            assertNull(activity.currentListeningPort)
-            assertNull(CastState.roles.role())
-            assertNotNull(shadowOf(activity).lastRequestedPermission)
-            assertOnlyLocalNetworkPrompt(activity)
-            activity.onRequestPermissionsResult(LocalNetworkPermission.REQUEST,
-                arrayOf(LocalNetworkPermission.NAME), intArrayOf(android.content.pm.PackageManager.PERMISSION_DENIED))
-            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(800))
-            assertNull(activity.currentListeningPort)
-            assertNull(shadowOf(activity).nextStartedActivityForResult)
-            assertTrue(buttons(activity.window.decorView).any {
-                it.tag == "local_network_permission" && it.visibility == View.VISIBLE && it.isFocusable })
-            assertNotEquals(android.content.pm.PackageManager.PERMISSION_GRANTED,
-                activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO))
+            org.robolectric.util.ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", 37)
+            val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+            val activity = controller.get()
+            try {
+                surfaceReady(activity)
+                shadowOf(Looper.getMainLooper()).idle()
+                assertNull(activity.currentListeningPort)
+                assertNull(CastState.roles.role())
+                assertNotNull(shadowOf(activity).lastRequestedPermission)
+                assertOnlyLocalNetworkPrompt(activity)
+                activity.onRequestPermissionsResult(LocalNetworkPermission.REQUEST,
+                    arrayOf(LocalNetworkPermission.NAME), intArrayOf(android.content.pm.PackageManager.PERMISSION_DENIED))
+                shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(800))
+                assertNull(activity.currentListeningPort)
+                assertNull(shadowOf(activity).nextStartedActivityForResult)
+                assertTrue(buttons(activity.window.decorView).any {
+                    it.tag == "local_network_permission" && it.visibility == View.VISIBLE && it.isFocusable })
+                assertNotEquals(android.content.pm.PackageManager.PERMISSION_GRANTED,
+                    activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO))
+            } finally {
+                controller.pause().stop().destroy()
+            }
         } finally {
-            controller.pause().stop().destroy()
-            org.robolectric.util.ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", 30)
+            org.robolectric.util.ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", previousSdk)
         }
     }
 
-    @Test fun simulatedAndroid17LanGrantResumesListeningWithoutCaptureConsent() {
-        org.robolectric.util.ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", 37)
-        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
-        val activity = controller.get()
+    @Test @Config(sdk = [34])
+    fun simulatedAndroid17LanGrantResumesListeningWithoutCaptureConsent() {
+        val previousSdk = Build.VERSION.SDK_INT
         try {
-            surfaceReady(activity)
-            shadowOf(Looper.getMainLooper()).idle()
-            assertNull(activity.currentListeningPort)
-            assertOnlyLocalNetworkPrompt(activity)
-            shadowOf(activity.application).grantPermissions(LocalNetworkPermission.NAME)
-            activity.onRequestPermissionsResult(LocalNetworkPermission.REQUEST,
-                arrayOf(LocalNetworkPermission.NAME), intArrayOf(android.content.pm.PackageManager.PERMISSION_GRANTED))
-            await { activity.currentListeningPort != null }
-            assertNull(shadowOf(activity).nextStartedActivityForResult)
-            assertNull(CastState.roles.role())
+            org.robolectric.util.ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", 37)
+            val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+            val activity = controller.get()
+            try {
+                surfaceReady(activity)
+                shadowOf(Looper.getMainLooper()).idle()
+                assertNull(activity.currentListeningPort)
+                assertOnlyLocalNetworkPrompt(activity)
+                shadowOf(activity.application).grantPermissions(LocalNetworkPermission.NAME)
+                activity.onRequestPermissionsResult(LocalNetworkPermission.REQUEST,
+                    arrayOf(LocalNetworkPermission.NAME), intArrayOf(android.content.pm.PackageManager.PERMISSION_GRANTED))
+                await { activity.currentListeningPort != null }
+                assertNull(shadowOf(activity).nextStartedActivityForResult)
+                assertNull(CastState.roles.role())
+            } finally {
+                controller.pause().stop().destroy()
+            }
         } finally {
-            controller.pause().stop().destroy()
-            org.robolectric.util.ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", 30)
+            org.robolectric.util.ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", previousSdk)
         }
     }
 
@@ -1487,7 +1616,7 @@ class MainActivityTest {
             context.applicationInfo.loadLabel(context.packageManager).toString())
         val info = context.packageManager.getPackageInfo(packageName, 0)
         assertEquals(BuildConfig.VERSION_NAME, info.versionName)
-        assertEquals(39L, info.longVersionCode)
+        assertEquals(40L, info.longVersionCode)
         val activity = context.packageManager.getActivityInfo(
             android.content.ComponentName(context, MainActivity::class.java), 0)
         assertEquals("dev.redrain.cast.MainActivity", activity.name)

@@ -32,7 +32,6 @@ data class PlaybackStatisticsInput(
 data class PlaybackStatisticsSnapshot(val input: PlaybackStatisticsInput, val rxFps: Double?,
     val decodedFps: Double?, val presentedFps: Double?, val videoMbps: Double?, val audioMbps: Double?,
     val recentSkippedPercent: Double?, val recentSilenceMs: Double?, val recentDiscardedMs: Double?,
-    val syncMs: Double?, val recentSyncPeakMs: Double?, val generationSyncPeakMs: Double?,
     val sampledAtMs: Long? = null) {
     fun forDisplay(nowMs: Long): PlaybackStatisticsSnapshot {
         val sampled = sampledAtMs ?: return this
@@ -45,95 +44,120 @@ data class PlaybackStatisticsSnapshot(val input: PlaybackStatisticsInput, val rx
             audioLastPacketAgeMs = input.audioLastPacketAgeMs?.plus(age)),
             rxFps = null, decodedFps = null, presentedFps = null, videoMbps = null, audioMbps = null,
             recentSkippedPercent = null, recentSilenceMs = null, recentDiscardedMs = null,
-            syncMs = null, recentSyncPeakMs = null)
+            sampledAtMs = sampled)
     }
 }
 
 /** One consumer samples typed counters at 1 Hz; native output is never queried by the UI. */
 class PlaybackStatisticsSampler {
-    private var previous: Pair<Long, PlaybackStatisticsInput>? = null
-    private var peak: Double? = null
-    @Synchronized fun reset() { previous = null; peak = null }
-    @Synchronized fun sample(nowMs: Long, input: PlaybackStatisticsInput): PlaybackStatisticsSnapshot {
-        val old = previous
-        val same = old != null && old.second.session == input.session &&
-            old.second.generation == input.generation && old.second.audioEpoch == input.audioEpoch &&
-            old.second.state == input.state && nowMs > old.first &&
-            input.receivedVideo >= old.second.receivedVideo && input.videoBytes >= old.second.videoBytes &&
-            input.audioBytes >= old.second.audioBytes &&
-            input.receivedAudio >= old.second.receivedAudio &&
-            (input.video?.decoded ?: 0) >= (old.second.video?.decoded ?: 0) &&
-            (input.video?.rendered ?: 0) >= (old.second.video?.rendered ?: 0) &&
-            (input.video?.scheduled ?: 0) >= (old.second.video?.scheduled ?: 0) &&
-            (input.video?.skipped ?: 0) >= (old.second.video?.skipped ?: 0) &&
-            (input.audio?.silenceMs ?: 0.0) >= (old.second.audio?.silenceMs ?: 0.0) &&
-            (input.audio?.discardedMs ?: 0.0) >= (old.second.audio?.discardedMs ?: 0.0) &&
-            (input.audio?.devicePlayedMs ?: 0.0) >= (old.second.audio?.devicePlayedMs ?: 0.0)
-        if (!same) peak = null
-        val prior = if (same) old?.second else null
-        val seconds = if (same) (nowMs - checkNotNull(old).first) / 1000.0 else null
-        fun rate(value: Long, before: Long?): Double? =
-            if (seconds != null && before != null && value >= before) (value - before) / seconds else null
-        val sync = comparableSkew(nowMs, input.video, input.audio)
-        val recentPeak = sync?.let { kotlin.math.abs(it) }
-        if (sync != null) peak = maxOf(peak ?: 0.0, kotlin.math.abs(sync))
-        previous = nowMs to input
-        val skipped = input.video?.let { video -> prior?.video?.let { before ->
-            val rendered = video.rendered
-            val previousRendered = before.rendered
-            val discarded = video.skipped - before.skipped
-            val total = if (rendered != null && previousRendered != null)
-                rendered - previousRendered + discarded else 0
-            if (total > 0) discarded * 100.0 / total else null
-        } }
-        return PlaybackStatisticsSnapshot(input,
-            if (input.videoEnabled) rate(input.receivedVideo, prior?.receivedVideo) else null,
-            if (input.videoEnabled) input.video?.let { rate(it.decoded, prior?.video?.decoded) } else null,
-            if (input.videoEnabled) input.video?.rendered?.let { rate(it, prior?.video?.rendered) } else null,
-            if (input.videoEnabled) rate(input.videoBytes, prior?.videoBytes)?.times(8.0 / 1_000_000) else null,
-            if (input.audioCodec == null) null else rate(input.audioBytes, prior?.audioBytes)?.times(8.0 / 1_000_000),
-            skipped, input.audio?.let { a -> prior?.audio?.let { (a.silenceMs - it.silenceMs).coerceAtLeast(0.0) } },
-            input.audio?.let { a -> prior?.audio?.let { (a.discardedMs - it.discardedMs).coerceAtLeast(0.0) } },
-            sync, recentPeak, peak, nowMs)
+    private data class Baseline(val atMs: Long, val input: PlaybackStatisticsInput)
+    private var session: Long? = null
+    private var videoTransport: Baseline? = null
+    private var videoOutput: Baseline? = null
+    private var audioTransport: Baseline? = null
+    private var audioOutput: Baseline? = null
+    @Synchronized fun reset() {
+        session = null
+        videoTransport = null
+        videoOutput = null
+        audioTransport = null
+        audioOutput = null
     }
 
-    private fun comparableSkew(nowMs: Long, video: VideoStatistics?, audio: AudioStatistics?): Double? {
-        val videoPts = video?.renderedPtsUs ?: return null
-        val audioPts = audio?.playedSourcePtsUs ?: return null
-        val videoAt = video.renderedAtNs ?: return null
-        val audioAt = audio.playedSourceObservedAtNs ?: return null
-        val videoMs = Math.floorDiv(videoAt, 1_000_000L)
-        val audioMs = Math.floorDiv(audioAt, 1_000_000L)
-        // Compare observations, never extrapolate source PTS across gaps or clock corrections.
-        if (videoMs > nowMs || audioMs > nowMs || nowMs - videoMs > 250 ||
-            nowMs - audioMs > 250) return null
-        if (kotlin.math.abs(videoAt - audioAt) > 10_000_000L) return null
-        return (videoPts - audioPts) / 1000.0
+    @Synchronized fun sample(nowMs: Long, input: PlaybackStatisticsInput): PlaybackStatisticsSnapshot {
+        if (session != input.session) reset()
+        session = input.session
+        fun videoTransportValid(old: PlaybackStatisticsInput): Boolean =
+            old.generation == input.generation && old.videoEnabled == input.videoEnabled &&
+                input.receivedVideo >= old.receivedVideo && input.videoBytes >= old.videoBytes
+        fun videoOutputValid(old: PlaybackStatisticsInput): Boolean {
+            val current = input.video ?: return false
+            val previous = old.video ?: return false
+            return old.generation == input.generation && old.videoEnabled == input.videoEnabled &&
+                current.decoded >= previous.decoded && (current.rendered ?: 0) >= (previous.rendered ?: 0) &&
+                current.scheduled >= previous.scheduled && current.skipped >= previous.skipped
+        }
+        fun audioTransportValid(old: PlaybackStatisticsInput): Boolean =
+            old.audioEpoch == input.audioEpoch && old.audioCodec == input.audioCodec &&
+                input.receivedAudio >= old.receivedAudio && input.audioBytes >= old.audioBytes
+        fun audioOutputValid(old: PlaybackStatisticsInput): Boolean {
+            val current = input.audio ?: return false
+            val previous = old.audio ?: return false
+            return old.audioEpoch == input.audioEpoch && old.audioCodec == input.audioCodec &&
+                current.silenceMs >= previous.silenceMs && current.discardedMs >= previous.discardedMs &&
+                current.devicePlayedMs >= previous.devicePlayedMs
+        }
+        fun seconds(old: Baseline?) = old?.takeIf { nowMs > it.atMs }?.let { (nowMs - it.atMs) / 1000.0 }
+        fun rate(value: Long, before: Long?, elapsed: Double?): Double? =
+            if (elapsed != null && before != null && value >= before) (value - before) / elapsed else null
+
+        val priorVideoTransport = videoTransport?.takeIf { videoTransportValid(it.input) }
+        val priorVideoOutput = videoOutput?.takeIf { videoOutputValid(it.input) }
+        val priorAudioTransport = audioTransport?.takeIf { audioTransportValid(it.input) }
+        val priorAudioOutput = audioOutput?.takeIf { audioOutputValid(it.input) }
+        val videoTransportSeconds = seconds(priorVideoTransport)
+        val videoOutputSeconds = seconds(priorVideoOutput)
+        val audioTransportSeconds = seconds(priorAudioTransport)
+        val audioOutputSeconds = seconds(priorAudioOutput)
+        videoTransport = input.takeIf { it.videoEnabled }?.let { Baseline(nowMs, it) }
+        if (input.video != null) videoOutput = Baseline(nowMs, input)
+        else if (videoOutput?.input?.generation != input.generation ||
+            videoOutput?.input?.videoEnabled != input.videoEnabled) videoOutput = null
+        audioTransport = input.takeIf { it.audioCodec != null }?.let { Baseline(nowMs, it) }
+        if (input.audio != null) audioOutput = Baseline(nowMs, input)
+        else if (audioOutput?.input?.audioEpoch != input.audioEpoch ||
+            audioOutput?.input?.audioCodec != input.audioCodec) audioOutput = null
+        return PlaybackStatisticsSnapshot(input,
+            if (input.videoEnabled) rate(input.receivedVideo, priorVideoTransport?.input?.receivedVideo,
+                videoTransportSeconds) else null,
+            if (input.videoEnabled) input.video?.let {
+                rate(it.decoded, priorVideoOutput?.input?.video?.decoded, videoOutputSeconds)
+            } else null,
+            if (input.videoEnabled) input.video?.rendered?.let {
+                rate(it, priorVideoOutput?.input?.video?.rendered, videoOutputSeconds)
+            } else null,
+            if (input.videoEnabled) rate(input.videoBytes, priorVideoTransport?.input?.videoBytes, videoTransportSeconds)
+                ?.times(8.0 / 1_000_000) else null,
+            if (input.audioCodec == null) null else rate(input.audioBytes,
+                priorAudioTransport?.input?.audioBytes, audioTransportSeconds)?.times(8.0 / 1_000_000),
+            input.video?.let { current -> priorVideoOutput?.input?.video?.let { before ->
+                val rendered = current.rendered
+                val previousRendered = before.rendered
+                val discarded = current.skipped - before.skipped
+                val total = if (rendered != null && previousRendered != null)
+                    rendered - previousRendered + discarded else 0
+                if (total > 0) discarded * 100.0 / total else null
+            } },
+            input.audio?.let { current -> priorAudioOutput?.input?.audio?.let {
+                (current.silenceMs - it.silenceMs).coerceAtLeast(0.0)
+            } },
+            input.audio?.let { current -> priorAudioOutput?.input?.audio?.let {
+                (current.discardedMs - it.discardedMs).coerceAtLeast(0.0)
+            } }, nowMs)
     }
 }
 
 data class StatisticsField(val id: String, val label: String, val value: String)
 data class StatisticsConnection(val id: String, val channel: String, val queued: String,
-    val span: String, val lastActivity: String, val rtt: String)
+    val span: String, val limits: String, val lastActivity: String, val rtt: String)
 data class PixelDimensions(val width: Int, val height: Int) {
     init { require(width > 0 && height > 0) }
     fun format() = "$width × $height px"
 }
 data class PlaybackDisplayMeasurements(
     val renderTarget: PixelDimensions? = null,
-    val displayOutput: PixelDimensions? = null
+    val displayOutput: PixelDimensions? = null,
+    val displayRefreshHz: Float? = null
 )
 data class PlaybackStatisticsDisplay(
     val header: String, val kpis: List<StatisticsField>, val totals: List<StatisticsField>,
     val video: List<StatisticsField>, val audio: List<StatisticsField>,
     val connections: List<StatisticsConnection>, val footer: List<StatisticsField>,
-    val details: List<StatisticsField>, val diagnostics: List<StatisticsField> = emptyList()
+    val diagnostics: List<StatisticsField> = emptyList()
 ) {
-    val connectionHeaders = listOf("Channel", "Queued", "Span", "Last activity", "RTT")
-    val notes = listOf("Silence/discard: total (+recent)", "Positive skew = video ahead",
-        "Source timestamps · not end-to-end latency")
-    val queueCaption = "Encoded queues: waiting packets"
-    val peakCaption = "Skew sampled 1 Hz"
+    val connectionHeaders = listOf("Channel", "Queued", "Span", "Safety caps", "Last activity", "RTT")
+    val notes = listOf("Silence/discard: total (+recent)", "Queue span is packet-start PTS range")
+    val queueCaption = "Encoded queues: waiting packets · other limits may also apply"
     val totalsCaption = "Current generation totals · renderer skips, not network loss"
 }
 
@@ -186,12 +210,15 @@ object PlaybackStatisticsText {
         fun total(value: Long?) = value?.toString() ?: "N/A"
         fun change(value: Double?, recent: Double?): String =
             if (value == null) "N/A" else "${number(value)} (+${number(recent)}) ms"
+        fun bytes(value: Int): String =
+            if (value > 0 && value < 102.4) "<0.1 KiB" else "${number(value / 1024.0)} KiB"
         fun connection(id: String, label: String, queue: EncodedQueueStatistics?, activity: Long?) =
             StatisticsConnection(id, label,
-                queue?.let { "${it.entries} packets · ${it.bytes} B" } ?: "N/A",
-                number(queue?.spanUs?.div(1000.0), " ms"), age(activity), "—")
+                queue?.let { "${it.entries} packets · ${bytes(it.bytes)}" } ?: "N/A",
+                queue?.let { "${number(it.spanUs / 1000.0)} / ${number(it.maximumSpanUs / 1000.0)} ms" } ?: "N/A",
+                queue?.let { "${it.maximumEntries} packets · ${bytes(it.maximumBytes)}" } ?: "N/A",
+                age(activity), "—")
         val orientation = s.orientation.replaceFirstChar { it.uppercase() }
-        val skew = snapshot.syncMs?.let { String.format(Locale.ROOT, "%+.1f ms", it) } ?: "N/A"
         fun videoValue(value: String) = if (s.videoEnabled) value else "N/A"
         return PlaybackStatisticsDisplay("Playback statistics",
             listOf(
@@ -211,11 +238,15 @@ object PlaybackStatisticsText {
                     "${s.encodedWidth} × ${s.encodedHeight}" else "N/A"),
                 field("captureLimit", "Capture limit", if (!s.videoEnabled) "N/A" else if (s.requestedFps == 0) "Uncapped" else "${s.requestedFps} FPS"),
                 field("displayOutput", "Display mode", measurements.displayOutput?.format() ?: "N/A"),
+                field("displayRefreshHz", "Display refresh", measurements.displayRefreshHz
+                    ?.takeIf { it.isFinite() && it > 0f }
+                    ?.let { String.format(Locale.ROOT, "%.2f Hz", it) } ?: "N/A"),
                 field("rotation", "Rotation", if (s.videoEnabled) "${s.rotation}° · $orientation" else "N/A"),
                 field("videoBitrate", "Video bitrate", videoValue(number(snapshot.videoMbps, " Mbps"))),
                 field("configuredBitrate", "Configured bitrate",
                     videoValue(number(s.configuredVideoBps.takeIf { it > 0 }?.div(1_000_000.0), " Mbps"))),
-                field("networkLoss", "Network loss", "N/A")),
+                field("generation", "Video generation", s.generation.toString()),
+                field("scheduledFrames", "Scheduled frames", total(video?.scheduled))),
             listOf(
                 field("audioFormat", "Audio format", codec(s.audioCodec)),
                 field("audioBitrate", "Audio bitrate", number(snapshot.audioMbps, " Mbps")),
@@ -224,17 +255,12 @@ object PlaybackStatisticsText {
                 field("devicePadding", "Device padding", number(audio?.paddingMs, " ms")),
                 field("insertedSilence", "Inserted silence", change(audio?.silenceMs, snapshot.recentSilenceMs)),
                 field("discardedPcm", "Discarded PCM", change(audio?.discardedMs, snapshot.recentDiscardedMs)),
-                field("avSkew", "A/V skew", skew),
-                field("peakObservedSkew", "Peak observed skew", number(snapshot.generationSyncPeakMs, " ms"))),
+                field("audioEpoch", "Audio instance", s.audioEpoch.takeIf { it > 0 }?.toString() ?: "N/A"),
+                field("devicePlayed", "Device played", number(audio?.devicePlayedMs?.div(1000.0), " s"))),
             listOf(connection("video", "Video", s.videoQueue, s.videoLastPacketAgeMs),
                 connection("audio", "Audio", s.audioQueue, s.audioLastPacketAgeMs),
-                StatisticsConnection("control", "Control", "—", "—", age(s.controlAgeMs), age(s.rttMs))),
-            listOf(field("state", "State", s.state), field("generation", "Generation", s.generation.toString()),
-                field("playbackEpoch", "Playback epoch", total(s.playbackEpoch)),
-                field("occluded", "Occluded", s.occluded?.let { if (it) "Yes" else "No" } ?: "N/A")),
-            listOf(field("scheduledFrames", "Scheduled frames", total(video?.scheduled)),
-                field("audioEpoch", "Audio epoch", s.audioEpoch.takeIf { it > 0 }?.toString() ?: "N/A"),
-                field("devicePlayed", "Device played", number(audio?.devicePlayedMs, " ms"))),
+                StatisticsConnection("control", "Control", "—", "—", "—", age(s.controlAgeMs), age(s.rttMs))),
+            listOf(field("state", "State", s.state)),
             listOf(
                 field("receiverCanvas", "App view size", if (canvasWidth > 0 && canvasHeight > 0)
                     "$canvasWidth × $canvasHeight px" else "N/A"),
@@ -250,11 +276,11 @@ object PlaybackStatisticsText {
         val model = display(snapshot, canvasWidth, canvasHeight, measurements)
         fun fields(values: List<StatisticsField>) = values.joinToString("\n") { "${it.label}: ${it.value}" }
         return listOf(model.header, fields(model.kpis), model.totalsCaption, fields(model.totals),
-            "VIDEO STREAM", fields(model.video), "AUDIO & SYNC", fields(model.audio),
-            model.peakCaption, model.notes.joinToString("\n"), "CONNECTIONS & QUEUES",
+            "VIDEO STREAM", fields(model.video), "AUDIO", fields(model.audio),
+            model.notes.joinToString("\n"), "CONNECTIONS & QUEUES",
             model.connectionHeaders.joinToString(" | "), model.connections.joinToString("\n") {
-                "${it.channel} | ${it.queued} | ${it.span} | ${it.lastActivity} | ${it.rtt}"
-            }, model.queueCaption, fields(model.footer), "Android details", fields(model.details),
+                "${it.channel} | ${it.queued} | ${it.span} | ${it.limits} | ${it.lastActivity} | ${it.rtt}"
+            }, model.queueCaption, fields(model.footer),
             "Display diagnostics", fields(model.diagnostics)).joinToString("\n")
     }
 }

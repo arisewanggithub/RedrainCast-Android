@@ -990,18 +990,22 @@ class ReceiverServerTest {
         val response = read(peer)
         assertEquals(Type.HELLO, response.type)
         assertEquals(0L, response.session)
-        assertEquals(setOf("role", "versions", "name", "uncappedFps"), response.json().keys().asSequence().toSet())
+        assertEquals(setOf("role", "versions", "name", "uncappedFps", "receiverOptions"),
+            response.json().keys().asSequence().toSet())
         assertEquals("receiver", response.json().string("role"))
         assertEquals(3, response.json().array("versions").getInt(0))
         return response
     }
-    private fun helloPayload() = JSONObject().put("role", "sender").put("versions", JSONArray().put(3)).put("name", "Phone")
+    private fun helloPayload() = JSONObject().put("role", "sender").put("versions", JSONArray().put(3))
+        .put("name", "Phone").put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())
     private fun send(peer: Socket, type: Type, json: JSONObject, session: Long = 0) = Wire.write(peer.outputStream, Message.json(type, json, session))
     private fun read(peer: Socket) = Wire.read(peer.inputStream)
     private fun hex(text: String) = text.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
     private fun settings() = StrictJson.decode(
         """{"video":{"codec":"h264","encoder":"","bitrate":8000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":false,"codec":"opus","encoder":"","bitrate":192000,"source":"output","codecOptions":""}}""".toByteArray()
-    )
+    ).also {
+        ReceiverOptionProtocol.apply(it, ReceiverOptions(videoQueueLimitMs = 250), videoEnabled = true, audioEnabled = false)
+    }
     private fun await(condition: () -> Boolean) {
         val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
         while (!condition() && System.nanoTime() < end) Thread.sleep(1)

@@ -13,6 +13,14 @@ class ProtocolTest {
         checkNotNull(javaClass.classLoader?.getResourceAsStream(name)).use { it.readBytes() }
     private fun hex(text: String) = text.trim().chunked(2).map { it.toInt(16).toByte() }.toByteArray()
     private fun json(text: String) = StrictJson.decode(text.toByteArray())
+    private fun withQueueLimits(root: JSONObject): JSONObject {
+        val video = !root.obj("video").has("enabled") || root.obj("video").boolean("enabled")
+        val audio = root.obj("audio").boolean("enabled")
+        ReceiverOptionProtocol.apply(root,
+            ReceiverOptions(videoQueueLimitMs = 250.takeIf { video }, audioQueueLimitMs = 250.takeIf { audio }),
+            videoEnabled = video, audioEnabled = audio)
+        return VideoClockProtocol.apply(root, negotiated = true, video = video, audio = audio)
+    }
 
     @Test fun receivedCallbackPrecedesJsonValidationButFollowsCompletePayload() {
         val bytes = ByteArrayOutputStream().also {
@@ -137,7 +145,8 @@ class ProtocolTest {
         for (fps in listOf(0, 1, 15, 60, 120, 240)) {
             val settings = dev.screencopy.sender.Settings().apply { maxFps = fps }
             settings.validate()
-            val request = Request.parse(json(settings.request().toString()))
+            val request = Request.parse(withQueueLimits(json(settings.request().toString())),
+                negotiated = ReceiverOptionProtocol.IMPLEMENTED, videoClockNegotiated = true)
             assertEquals(fps, request.fps)
             assertEquals(fps == 0, request.summary.contains("uncapped capture FPS"))
             val format = Configuration.video(JSONObject().put("codec", "h264").put("width", 640).put("height", 360)
@@ -147,7 +156,10 @@ class ProtocolTest {
         for (invalid in listOf(-1, 241, 0.5, "0", false, JSONObject.NULL)) {
             val request = dev.screencopy.sender.Settings().request()
             request.getJSONObject("video").put("maxFps", invalid)
-            assertThrows(ProtocolException::class.java) { Request.parse(json(request.toString())) }
+            assertThrows(ProtocolException::class.java) {
+                Request.parse(withQueueLimits(json(request.toString())),
+                    negotiated = ReceiverOptionProtocol.IMPLEMENTED, videoClockNegotiated = true)
+            }
         }
     }
 
@@ -156,27 +168,29 @@ class ProtocolTest {
             video = false
             audio = true
         }
-        val requestJson = json(settings.request().toString())
+        val requestJson = withQueueLimits(json(settings.request().toString()))
         val unsupported = assertThrows(ProtocolException::class.java) {
-            Request.parse(requestJson)
+            Request.parse(requestJson, negotiated = ReceiverOptionProtocol.IMPLEMENTED)
         }
         assertEquals("UNSUPPORTED_CONFIG", unsupported.code)
-        val request = Request.parse(requestJson, audioOnlyNegotiated = true)
+        val request = Request.parse(requestJson, negotiated = ReceiverOptionProtocol.IMPLEMENTED, audioOnlyNegotiated = true)
         assertFalse(request.videoEnabled)
         assertEquals(listOf(2), request.tracks)
         assertTrue(request.summary.contains("Video disabled"))
         assertThrows(ProtocolException::class.java) {
             Configuration.video(json("""{"codec":"h264","width":640,"height":360,"csd":["AAAAAWdC"]}"""), request)
         }
+        val invalidVideoEnabled = withQueueLimits(json(settings.request().toString())).apply {
+            getJSONObject("video").put("enabled", JSONObject.NULL)
+        }
         assertThrows(ProtocolException::class.java) {
-            Request.parse(json(settings.request().apply {
-                getJSONObject("video").put("enabled", JSONObject.NULL)
-            }.toString()), audioOnlyNegotiated = true)
+            Request.parse(invalidVideoEnabled, negotiated = ReceiverOptionProtocol.IMPLEMENTED, audioOnlyNegotiated = true)
         }
         val oldRequest = JSONObject(settings.request().toString()).apply {
             getJSONObject("video").remove("enabled")
         }
-        assertTrue(Request.parse(json(oldRequest.toString())).videoEnabled)
+        assertTrue(Request.parse(withQueueLimits(json(oldRequest.toString())),
+            negotiated = ReceiverOptionProtocol.IMPLEMENTED, videoClockNegotiated = true).videoEnabled)
     }
 
     @Test fun enabledTrackSetsRejectNoTracksAndAudioOnlyWithoutAudio() {
@@ -184,11 +198,11 @@ class ProtocolTest {
         val audioOnly = JSONObject(base.toString()).apply {
             getJSONObject("video").put("enabled", false)
         }
-        val noTracks = JSONObject(audioOnly.toString()).apply {
+        val noTracks = withQueueLimits(JSONObject(audioOnly.toString()).apply {
             getJSONObject("audio").put("enabled", false)
-        }
+        })
         assertThrows(ProtocolException::class.java) {
-            Request.parse(json(noTracks.toString()), audioOnlyNegotiated = true)
+            Request.parse(json(noTracks.toString()), negotiated = ReceiverOptionProtocol.IMPLEMENTED, audioOnlyNegotiated = true)
         }
     }
 
@@ -282,7 +296,8 @@ class ProtocolTest {
     }
 
     @Test fun settingsAreAcceptedWithoutReceiverCropOrCodecSubstitution() {
-        val requested = Request.parse(json("""{"video":{"codec":"h265","encoder":"","bitrate":8000000,"maxSize":0,"maxFps":60,"displayId":0,"orientation":"@90","crop":{"width":1280,"height":720,"x":10,"y":20},"codecOptions":""},"audio":{"enabled":false,"codec":"opus","encoder":"","bitrate":192000,"source":"output","codecOptions":""}}"""))
+        val requested = Request.parse(withQueueLimits(json("""{"video":{"codec":"h265","encoder":"","bitrate":8000000,"maxSize":0,"maxFps":60,"displayId":0,"orientation":"@90","crop":{"width":1280,"height":720,"x":10,"y":20},"codecOptions":""},"audio":{"enabled":false,"codec":"opus","encoder":"","bitrate":192000,"source":"output","codecOptions":""}}""")),
+            negotiated = ReceiverOptionProtocol.IMPLEMENTED)
         assertEquals(listOf(1), requested.tracks)
         val actual = Configuration.video(json("""{"codec":"h265","width":720,"height":1280,"csd":["AAAAAUAB"]}"""), requested)
         assertEquals(720, actual.width)

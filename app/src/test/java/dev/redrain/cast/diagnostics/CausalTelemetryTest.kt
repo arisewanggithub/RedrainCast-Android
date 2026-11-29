@@ -216,7 +216,6 @@ class CausalTelemetryTest {
         input.admitted(100_000_000, 1_000_000)
         input.arrival(120_000_000, 1_020_000, 20_000)
         input.arrival(121_000_000, 1_200_000, 20_000)
-        collector.causal.freeze(1, 900_000_000)
         collector.event(pressure(), pressure = true)
         val discarded = collector.publish()
         assertTrue(discarded.size <= 8192)
@@ -263,6 +262,8 @@ class CausalTelemetryTest {
         assertEquals(1L, arrivals.detail[9])
         val accounting = batch.events.single { it.kind == CausalEvidence.KIND &&
             it.stage == CausalEvidence.Stage.CAPTURE.ordinal }
+        assertEquals(1, accounting.generation)
+        assertEquals(900_000_000L, accounting.atNs)
         assertTrue(accounting.detail[2] > 0)
         assertTrue(accounting.detail[2] <= accounting.detail[3])
         val later = batch.events.filter { it.kind == CausalEvidence.KIND && it.value == 2L }

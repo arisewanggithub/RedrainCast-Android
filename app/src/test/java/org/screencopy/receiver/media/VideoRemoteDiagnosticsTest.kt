@@ -10,9 +10,10 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 class VideoRemoteDiagnosticsTest {
-    @Test fun audioDeadlineAndItsDiagnosticSnapshotAreIdenticalWithRecordingOnOrOff() {
+    @Test fun independentVideoDeadlineAndSnapshotAreIdenticalWithRecordingOnOrOff() {
         val recorder = RemoteDiagnostics.recorder
         val deadlines = ArrayList<Long>()
+        val releaseTimes = ArrayList<Long>()
         try {
             for (enabled in listOf(false, true)) {
                 recorder.revoke()
@@ -36,6 +37,7 @@ class VideoRemoteDiagnosticsTest {
                     override fun releaseOutput(index: Int, renderAtNs: Long?) {
                         if (renderAtNs != null) {
                             deadlines.add(renderAtNs)
+                            releaseTimes.add(now.get())
                             released.incrementAndGet()
                         }
                     }
@@ -45,7 +47,7 @@ class VideoRemoteDiagnosticsTest {
                     onRotation = { now.addAndGet(7_000_000) })
                 player.diagnosticSession = 970
                 player.diagnosticGeneration = 1
-                player.onDecoded = { pts -> now.set((pts - 1_280_000) * 1000) }
+                player.onDecoded = { pts -> now.set((pts - 1_300_000) * 500) }
                 player.onPlaybackStep = {
                     if (released.get() == 2) {
                         completed.countDown()
@@ -59,9 +61,10 @@ class VideoRemoteDiagnosticsTest {
                     player.start()
                     assertTrue(completed.await(3, TimeUnit.SECONDS))
                     player.halt()
-                    assertEquals("Time spent after the clock read cannot inflate an absolute deadline",
-                        320_000_000L, deadlines.last())
-                    assertEquals(300_000_000L, deadlines[deadlines.size - 2])
+                    assertEquals(20_000_000L, deadlines.last())
+                    assertEquals("The 7 ms rotation callback must not inflate the first deadline",
+                        0L, deadlines[deadlines.size - 2])
+                    assertEquals(7_000_000L, releaseTimes[releaseTimes.size - 2])
                     assertEquals(1_005_000L, clock.currentUs())
                     if (capture != null) {
                         recorder.end(capture)
@@ -69,9 +72,13 @@ class VideoRemoteDiagnosticsTest {
                             it.optJSONObject("data")?.optJSONObject("metrics")?.optString("schema") == "video_frame_timing"
                         }.getJSONObject("data").getJSONObject("metrics").getJSONObject("latestSchedulingExample")
                         val snapshot = scheduling.getJSONObject("clock")
-                        assertEquals("40000000", scheduling.getString("scheduleAtNs"))
+                        assertEquals("10000000", scheduling.getString("scheduleAtNs"))
                         assertEquals(scheduling.getString("scheduleAtNs"), snapshot.getString("readAtNs"))
-                        assertEquals("1040000", snapshot.getString("sourcePositionUs"))
+                        assertEquals("1310000", snapshot.getString("positionUs"))
+                        assertEquals("10000", snapshot.getString("delayUs"))
+                        assertEquals("0", snapshot.getString("mappingRevision"))
+                        assertFalse(snapshot.has("sourcePositionUs"))
+                        assertFalse(snapshot.has("audioObservation"))
                         assertEquals(deadlines.last(), scheduling.getString("deadlineNs").toLong())
                         assertEquals(deadlines.last(), scheduling.getString("scheduleAtNs").toLong() +
                             snapshot.getString("delayUs").toLong() * 1000)

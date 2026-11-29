@@ -29,7 +29,7 @@ class ResamplerFailureTest {
     private fun failure(code: String, stage: String, convert: () -> ShortArray) {
         val time = AtomicLong(1_000_000_000)
         val clock = PlaybackClock(time::get) { time.addAndGet(it * 1_000_000) }
-            .apply { audioExpected = true; anchorVideo(1_000_000) }
+            .apply { audioExpected = true }
         val output = Output()
         val errors = ConcurrentLinkedQueue<String>()
         var closed = false

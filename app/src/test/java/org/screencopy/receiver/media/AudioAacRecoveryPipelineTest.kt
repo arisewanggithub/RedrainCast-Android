@@ -122,7 +122,7 @@ class AudioAacRecoveryPipelineTest {
             enteredStart.countDown()
             check(releaseStart.await(3, TimeUnit.SECONDS))
         }.apply {
-            anchorVideo(1_000_000)
+            audioExpected = true
             beginAudioRecovery()
         }
         val player = testAudioPlayer(AudioFormat("aac", 48000, 2, byteArrayOf(1)), clock,
@@ -142,9 +142,9 @@ class AudioAacRecoveryPipelineTest {
         try {
             player.start()
             assertNull(player.tryOffer(AccessUnit(4_000_000, byteArrayOf(0))))
-            assertTrue(enteredStart.await(3, TimeUnit.SECONDS))
+            assertTrue("AAC recovery startup did not begin: $errors", enteredStart.await(3, TimeUnit.SECONDS))
             assertNull(player.tryOffer(AccessUnit(4_020_000, byteArrayOf(1))))
-            now.set(3_000_000_000)
+            now.set(50_000_000)
             releaseStart.countDown()
             assertTrue(firstSubmitted.await(3, TimeUnit.SECONDS))
             assertTrue(inputBlocked.await(3, TimeUnit.SECONDS))

@@ -15,8 +15,8 @@ internal fun aacPastRecoveryBoundary(boundaryUs: Long, ptsUs: Long, rate: Int): 
     return ptsUs > boundaryUs && ptsUs - boundaryUs > guardUs
 }
 
-const val DEFAULT_AUDIO_QUEUE_SPAN_US = 1_000_000L
-// Allows a one-second span of 5 ms packets while still bounding tiny-packet overhead.
+const val DEFAULT_AUDIO_QUEUE_SPAN_US = 250_000L
+// Packet count and byte caps remain independent safety bounds.
 private const val AUDIO_QUEUE_MAX_PACKETS = 256
 
 internal class AudioCausalStartGate {
@@ -306,9 +306,9 @@ class AudioPlayer(
             android.util.Log.w("ScreenCopyReceiver", "event=VIRTUAL_AUDIO_EXPERIMENT mode=2 physical_playback=false pcm=discarded")
         else if ((output as? PlatformAudioOutput)?.nativeAndroid == true && dev.redrain.cast.BuildConfig.DEBUG &&
             dev.redrain.cast.BuildConfig.HYBRID_AUDIO_EXPERIMENT)
-            android.util.Log.w("ScreenCopyReceiver", "event=HYBRID_AUDIO_EXPERIMENT mode=3 output=AudioTrack video_clock=virtual physical_progress=native")
+            android.util.Log.w("ScreenCopyReceiver", "event=HYBRID_AUDIO_EXPERIMENT mode=3 output=AudioTrack video_timeline=independent physical_progress=native")
         else if ((output as? PlatformAudioOutput)?.nativeAndroid == true && dev.redrain.cast.BuildConfig.DEBUG)
-            android.util.Log.i("ScreenCopyReceiver", "event=AUDIO_MODE mode=1 output=AudioTrack video_clock=native")
+            android.util.Log.i("ScreenCopyReceiver", "event=AUDIO_MODE mode=1 output=AudioTrack video_timeline=independent")
         (output as? AudioTimingDiagnostic)?.timingCheckpoint = ::outputCheckpoint
         var createdResampler: PcmResampler? = null
         var createdOpus: OpusPacketDecoder? = null

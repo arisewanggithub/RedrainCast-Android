@@ -27,7 +27,7 @@ class LowLatencyGapPipelineTest {
         val errors = ConcurrentLinkedQueue<String>()
         val events = ConcurrentLinkedQueue<AudioRegulationDiagnostic>()
         val clock = PlaybackClock(now::get) { now.addAndGet(it * 1_000_000) }
-            .apply { audioExpected = true; anchorVideo(1_000_000) }
+            .apply { audioExpected = true }
         val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), clock,
             { code, detail -> errors.add("$code $detail") }, { output }, onRegulation = events::add)
         val delayed = ArrayDeque<AccessUnit>()
@@ -48,7 +48,6 @@ class LowLatencyGapPipelineTest {
                 }
                 Thread.sleep(3)
                 assertTrue(errors.toString(), errors.isEmpty())
-                assertEquals(0L, clock.videoDelayUs(9_000_000))
             }
             assertTrue(events.toString(), events.any { it.silenceFrames > 24000 && it.recoveries > 3 && it.droppedFrames > 0 })
             assertTrue(events.all { it.bufferedFrames <= 5520 && it.speed in 0.98f..1.02f })

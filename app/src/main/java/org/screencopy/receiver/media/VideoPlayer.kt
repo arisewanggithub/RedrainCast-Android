@@ -22,23 +22,29 @@ class VideoPlayer private constructor(
     private val onRotation: (Int) -> Unit,
     private val outputAvailable: () -> Boolean = { true },
     prepareThread: () -> Unit = {},
-    internal var videoTimeline: VideoSchedulingTimeline? = null,
-    private val prepareRotation: ((Int, () -> Boolean, () -> Unit) -> Unit)? = null
-) : TrackWorker("ScreenCopy-video", 8 * 1024 * 1024, failure, track = 1, prepareThread = prepareThread) {
+    private val videoTimeline: VideoSchedulingTimeline = VideoSchedulingTimeline(clock::monotonicNs),
+    private val prepareRotation: ((Int, () -> Boolean, () -> Unit) -> Unit)? = null,
+    videoQueueSpanUs: Long = 250_000
+) : TrackWorker("ScreenCopy-video", 8 * 1024 * 1024, failure, track = 1, prepareThread = prepareThread,
+    maxSpanUs = videoQueueSpanUs) {
     constructor(format: VideoFormat, surface: Surface, clock: PlaybackClock, report: (String) -> Unit,
         failure: (String, String) -> Unit, onPresented: () -> Unit = {}, generation: Long = 1,
         onRotation: (Int) -> Unit = {}, outputAvailable: () -> Boolean = { true },
-        prepareRotation: ((Int, () -> Boolean, () -> Unit) -> Unit)? = null) :
+        prepareRotation: ((Int, () -> Boolean, () -> Unit) -> Unit)? = null,
+        videoQueueSpanUs: Long = 250_000) :
         this(format, clock, report, failure, onPresented, { selected, presented -> AndroidVideoDecoder(selected, surface, presented) },
             generation, { android.util.Log.i("ScreenCopyReceiver", "event=VIDEO_PRESENTATION ${it.logMessage()}") }, onRotation,
-            outputAvailable, { MediaThreadDiagnostic.report(MediaThreadRole.VIDEO) }, prepareRotation = prepareRotation)
+            outputAvailable, { MediaThreadDiagnostic.report(MediaThreadRole.VIDEO) },
+            prepareRotation = prepareRotation, videoQueueSpanUs = videoQueueSpanUs)
 
     internal constructor(format: VideoFormat, clock: PlaybackClock, failure: (String, String) -> Unit, decoder: VideoDecoder,
         generation: Long = 1, onPresentation: (VideoDiagnostic) -> Unit = {}, onRotation: (Int) -> Unit = {},
-        outputAvailable: () -> Boolean = { true }, videoTimeline: VideoSchedulingTimeline? = null,
-        prepareRotation: ((Int, () -> Boolean, () -> Unit) -> Unit)? = null) :
+        outputAvailable: () -> Boolean = { true },
+        videoTimeline: VideoSchedulingTimeline = VideoSchedulingTimeline(clock::monotonicNs),
+        prepareRotation: ((Int, () -> Boolean, () -> Unit) -> Unit)? = null,
+        videoQueueSpanUs: Long = 250_000) :
         this(format, clock, {}, failure, {}, { _, _ -> decoder }, generation, onPresentation, onRotation, outputAvailable,
-            videoTimeline = videoTimeline, prepareRotation = prepareRotation)
+            videoTimeline = videoTimeline, prepareRotation = prepareRotation, videoQueueSpanUs = videoQueueSpanUs)
 
     internal constructor(format: VideoFormat, clock: PlaybackClock, failure: (String, String) -> Unit,
         factory: (VideoFormat, () -> Unit) -> VideoDecoder, generation: Long = 1) :
@@ -71,7 +77,6 @@ class VideoPlayer private constructor(
     private var outputBytes = 0
     private var outputFlags = 0
     private var lastInputPtsUs: Long? = null
-    private val scheduledAudioLedFrames = ArrayDeque<Long>()
     private var lastOutputPtsUs: Long? = null
     private var queuedFrames = 0L
     @Volatile private var decodedFrames = 0L
@@ -99,14 +104,22 @@ class VideoPlayer private constructor(
     private var lastPresentationEventNs: Long? = null
     private var lastReportedSkipped = 0L
     private var lastReportedLate = 0L
+    private var staleSinceNs: Long? = null
+    private var lastStalePtsUs: Long? = null
+    private var stalePictures = 0
+    private var presentLateOutput = false
     internal var onDecoded: (Long) -> Unit = {}
     internal var onPlaybackStep: () -> Unit = {}
-    internal var onAudioRefresh: (VideoRefreshClaim) -> Unit = {}
     @Volatile internal var discardOutputBeforePts: Long? = null
     @Volatile internal var dropStaleOutput = false
-    private fun schedulingClock(ptsUs: Long): VideoSchedulingClock =
-        videoTimeline?.schedule(ptsUs) ?: clock.videoSchedulingClock(ptsUs)
-    private fun mappingRevision(): Long = videoTimeline?.revision() ?: clock.mappingRevision()
+    @Volatile private var decodedOutputIndex = -1
+    @Volatile private var decodedOutputPtsUs = -1L
+    @Volatile private var protectedRecoveryPictureIndex = -1
+    internal fun protectRecoveryPicture(ptsUs: Long) {
+        if (decodedOutputPtsUs == ptsUs) protectedRecoveryPictureIndex = decodedOutputIndex
+    }
+    private fun schedulingClock(ptsUs: Long): VideoSchedulingClock = videoTimeline.schedule(ptsUs)
+    private fun mappingRevision(): Long = videoTimeline.revision()
 
     init {
         require(format.width in 1..8192 && format.height in 1..8192 && format.frameRate in 0..240 &&
@@ -140,7 +153,6 @@ class VideoPlayer private constructor(
     }
 
     override fun step() {
-        val videoTimeline = videoTimeline
         val diagnostics = RemoteDiagnostics.recorder
         if (diagnostics.enabled("receiver", diagnosticSession, DiagnosticKind.VIDEO_PROGRESS) &&
             diagnosticConfigurationCapture != diagnostics.captureIdentity) {
@@ -149,27 +161,14 @@ class VideoPlayer private constructor(
                     DiagnosticCodec.from(format.mime), format.width, format.height, format.frameRate, supportsRenderedStatistics))
         }
         onPlaybackStep()
-        videoTimeline?.claimRefresh()?.let(onAudioRefresh)
-        if (heldOutput >= 0 && videoTimeline != null) {
-            val initial = videoTimeline.schedule(heldPtsUs)
-            if (videoTimeline.holdOutput() || initial.positionUs == null || !videoTimeline.isCurrent(initial.audioEpoch)) {
-                decoder.releaseOutput(heldOutput, null)
-                videoTimeline.discardedWhileHeld()
-                diagnosticVideo(DiagnosticVideoStage.SKIPPED, heldPtsUs, reason = DiagnosticReason.STALE)
-                decodedSkipped++
-                heldOutput = -1
-                rotationAcknowledgement.cancel()
-            }
-        }
         if (heldOutput >= 0) {
             stage = VideoStage.CLOCK
-            if (videoTimeline == null) clock.checkStartup()
             // Only decoded pictures are replaceable; keep admitting every compressed dependency.
             for (index in 0 until 8) {
                 if (!running.get()) return
                 stage = VideoStage.CLOCK
                 delayUs = schedulingClock(heldPtsUs).delayUs
-                if (delayUs?.let { it < 0 } != true) break
+                if (delayUs?.let { it < 0 } != true || protectedRecoveryPictureIndex == heldOutput) break
                 val newer = dequeuePicture() ?: break
                 if (!running.get()) return
                 stage = VideoStage.OUTPUT_RELEASE
@@ -182,38 +181,33 @@ class VideoPlayer private constructor(
             stage = VideoStage.CLOCK
             val timing = diagnostics.videoTiming(diagnosticSession, diagnosticGeneration)
             val schedulingClock = schedulingClock(heldPtsUs)
+            // Sustained lateness permits immediate output, not a shifted timeline that retains delay.
+            if (dropStaleOutput && schedulingClock.delayUs?.let { it < -250_000 } == true &&
+                protectedRecoveryPictureIndex != heldOutput) {
+                if (staleSinceNs == null) staleSinceNs = schedulingClock.readAtNs
+                if (lastStalePtsUs?.let { heldPtsUs > it } != false) {
+                    stalePictures = (stalePictures + 1).coerceAtMost(3)
+                    lastStalePtsUs = heldPtsUs
+                }
+                if ((stalePictures >= 3 &&
+                    elapsedNs(schedulingClock.readAtNs, checkNotNull(staleSinceNs))?.let { it >= 500_000_000L } == true) ||
+                    elapsedNs(schedulingClock.readAtNs, heldAtNs)?.let { it >= 500_000_000L } == true) {
+                    presentLateOutput = true
+                }
+            } else {
+                resetStaleRun()
+                presentLateOutput = false
+            }
             val mappingBefore = schedulingClock.mappingRevision
             delayUs = schedulingClock.delayUs
-            if (videoTimeline != null && (videoTimeline.holdOutput() || delayUs == null ||
-                    !videoTimeline.isCurrent(schedulingClock.audioEpoch))) {
-                decoder.releaseOutput(heldOutput, null)
-                videoTimeline.discardedWhileHeld()
-                diagnosticVideo(DiagnosticVideoStage.SKIPPED, heldPtsUs, reason = DiagnosticReason.STALE)
-                decodedSkipped++
-                heldOutput = -1
-                rotationAcknowledgement.cancel()
-                return
-            }
-            if (dropStaleOutput && delayUs?.let { it < -250_000 } == true &&
-                videoTimeline?.awaitingRecoveredPicture() != true) {
-                decoder.releaseOutput(heldOutput, null)
-                diagnosticVideo(DiagnosticVideoStage.SKIPPED, heldPtsUs, reason = DiagnosticReason.STALE)
-                decodedSkipped++
-                heldOutput = -1
-                rotationAcknowledgement.cancel()
-                return
-            }
-            val audioLed = videoTimeline?.audioLed == true
+            // Retain a possibly final static-screen update, but keep admitting codec dependencies.
+            val waitingForLatest = dropStaleOutput && delayUs?.let { it < -250_000 } == true &&
+                protectedRecoveryPictureIndex != heldOutput && !presentLateOutput
             val scheduleNowNs = schedulingClock.readAtNs
-            if (audioLed) {
-                while (scheduledAudioLedFrames.firstOrNull()?.let { it <= scheduleNowNs } == true)
-                    scheduledAudioLedFrames.removeFirst()
-            }
             val rotationReady = presentedRotation == -1 || heldRotation == presentedRotation ||
-                (delayUs?.let { it <= 0 } == true && scheduledAudioLedFrames.isEmpty() &&
+                (delayUs?.let { it <= 0 } == true &&
                     scheduleNowNs >= lastSubmittedAtNs)
-            if (rotationReady && (!audioLed || (checkNotNull(delayUs) <= MAX_AUDIO_LED_AHEAD_US &&
-                    scheduledAudioLedFrames.size < MAX_AUDIO_LED_SCHEDULED))) {
+            if (!waitingForLatest && rotationReady) {
                 if (delayUs?.let { it < -250_000 } == true) lateRendered++
                 stage = VideoStage.OUTPUT_RELEASE
                 requireSupportedRotation(format.videoColor != null, heldRotation)
@@ -250,8 +244,7 @@ class VideoPlayer private constructor(
                     decoder.releaseOutput(heldOutput, renderAtNs)
                     releaseSucceeded = true
                     lastSubmittedAtNs = renderAtNs
-                    videoTimeline?.submitted(schedulingClock.audioEpoch)
-                    if (audioLed && renderAtNs > scheduleAtNs) scheduledAudioLedFrames.addLast(renderAtNs)
+                    if (protectedRecoveryPictureIndex == heldOutput) protectedRecoveryPictureIndex = -1
                 } finally {
                     timing?.finish(token, releaseSucceeded)
                 }
@@ -259,8 +252,6 @@ class VideoPlayer private constructor(
                 diagnosticVideo(DiagnosticVideoStage.RELEASED, heldPtsUs, sourceAtNs = renderAtNs, delayUs = delayUs,
                     heldNs = callAtNs?.let { elapsedNs(it, heldAtNs) },
                     releaseCallNs = if (returnedAtNs != null && callAtNs != null) elapsedNs(returnedAtNs, callAtNs) else null)
-                if (videoTimeline == null)
-                    clock.videoPresented(heldPtsUs, renderAtNs, schedulingClock.mode == "VIRTUAL_SYNC")
                 renderSubmitted++
                 heldOutput = -1
                 reportPresentation()
@@ -277,9 +268,7 @@ class VideoPlayer private constructor(
             inputKeyFrame = packet.keyFrame
             inputCapacity = 0
             stage = VideoStage.CLOCK
-            delayUs = if (packet.ptsUs >= 0)
-                if (videoTimeline != null) videoTimeline.schedule(packet.ptsUs).delayUs else clock.delayUs(packet.ptsUs)
-            else null
+            delayUs = if (packet.ptsUs >= 0) videoTimeline.schedule(packet.ptsUs).delayUs else null
             stage = VideoStage.INPUT_KEYFRAME
             if (!firstKeyFrame && !packet.keyFrame) fail(VideoFault.FIRST_KEYFRAME)
             if (packet.ptsUs < 0 || lastInputPtsUs?.let { packet.ptsUs < it } == true) fail(VideoFault.INPUT_PTS)
@@ -297,7 +286,7 @@ class VideoPlayer private constructor(
                 if (inputCapacity < packet.bytes.size) fail(VideoFault.INPUT_CAPACITY)
                 input.clear()
                 input.put(packet.bytes)
-                if (videoTimeline != null) videoTimeline.anchorVideo(packet.ptsUs) else clock.anchorVideo(packet.ptsUs)
+                videoTimeline.anchorVideo(packet.ptsUs)
                 stage = VideoStage.INPUT_QUEUE
                 decoder.queueInput(index, packet.bytes.size, packet.ptsUs, packet.keyFrame)
                 diagnosticVideo(DiagnosticVideoStage.DECODER_INPUT, packet.ptsUs, packet.bytes.size.toLong(),
@@ -321,6 +310,12 @@ class VideoPlayer private constructor(
     private fun elapsedNs(end: Long, start: Long): Long? {
         if (end < start) return null
         return try { Math.subtractExact(end, start) } catch (_: ArithmeticException) { Long.MAX_VALUE }
+    }
+
+    private fun resetStaleRun() {
+        staleSinceNs = null
+        lastStalePtsUs = null
+        stalePictures = 0
     }
 
     private fun dequeuePicture(): VideoOutput? {
@@ -357,6 +352,8 @@ class VideoPlayer private constructor(
                 lastOutputPtsUs = output.ptsUs
                 if (statisticsEnabled) pathStatistics.decoded(output.path)
                 decodedFrames++
+                decodedOutputIndex = output.index
+                decodedOutputPtsUs = output.ptsUs
                 onDecoded(output.ptsUs)
                 // A codec may omit an earlier picture; latest output PTS, not 1:1 counts, proves progress.
                 pendingOutputAtNs = if (lastInputPtsUs?.let { output.ptsUs >= it } != false) null else clock.monotonicNs()
@@ -438,10 +435,6 @@ class VideoPlayer private constructor(
     }
 
     companion object {
-        // Surface buffers cannot be recalled after release; cap both their lead and count.
-        private const val MAX_AUDIO_LED_AHEAD_US = 500_000L
-        private const val MAX_AUDIO_LED_SCHEDULED = 8
-
         internal fun requireSupportedRotation(hdr: Boolean, rotation: Int) {
             require(rotation in listOf(0, 90, 180, 270))
             if (hdr && rotation != 0) {

@@ -194,24 +194,23 @@ class TrackWorkerSchedulingTest {
         val recorder = RemoteDiagnostics.recorder
         recorder.revoke()
         recorder.unrestricted()
-        val owner = java.util.concurrent.atomic.AtomicBoolean(true)
-        val id = recorder.startAdmittedReceiver(138, setOf("audio.timing"),
-            System.nanoTime() + 10_000_000_000L, 100, owner).getString("captureId")
         val worker = object : TrackWorker("timing-reservation", 1, { _, _ -> fail("not started") }, 2) {
             fun reserve(bytes: Int) = reserveInputBytes(bytes)
             override fun step() {}
             override fun release() {}
         }.also { it.diagnosticSession = 138; it.diagnosticGeneration = 4 }
         try {
+            recorder.grantConsent()
+            recorder.sessionStarted("receiver", 138)
+            recorder.start("receiver", 138, setOf("audio.timing"), 10000, 100)
             assertFalse(worker.reserve(2))
             val marker = checkNotNull(recorder.audioTiming(138)?.firstPressure())
             assertEquals(DiagnosticAudioTiming.RESERVATION_BYTES, marker.reason)
             assertEquals(4, marker.generation)
         } finally {
-            worker.close()
-            recorder.finishAdmittedReceiver(id, "test")
-            recorder.discardAdmittedReceiver(id)
-            recorder.revoke()
+            try { worker.close() } finally {
+                try { recorder.revoke() } finally { recorder.sessionEnded("receiver", 138) }
+            }
         }
     }
 

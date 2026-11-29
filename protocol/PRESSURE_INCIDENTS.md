@@ -283,8 +283,11 @@ decode their codes. Detail counts for stages 0 through 8 are respectively
 * CAPTURE: layout revision, available-stage mask, omitted later transitions,
   later-transition sequence, trigger track (-1 before freezing). The CAPTURE
   row's generation belongs to that trigger track, not necessarily audio.
-  Track failure captures retain the originating track generation, while the
-  legacy SESSION FAILED event continues to use generation zero.
+  If a terminal track failure creates the initial freeze, CAPTURE retains the
+  failing track's originating generation. If pressure or recovery froze an
+  earlier bundle, CAPTURE remains that immutable first-fault bundle even when
+  a later track failure occurs at another generation. The legacy SESSION
+  FAILED event continues to use generation zero.
   Missing bits and -1 fields explicitly mean unavailable.
 
 All rows still satisfy 512 bytes/20 numeric details. The first bundle, later
@@ -317,11 +320,11 @@ Flags are bits 1 audio expected, 2 audio started, 4 resuming audio, 8 recovering
 audio. Output clock source uses the existing `audioClockSources` dictionary.
 Unknown values are -1 except signed `delayUs`, whose unknown marker is signed
 int64 minimum. Unknown delay is not an enormous real clock difference.
-`releasedVideoPtsUs` is the latest decoder render-enabled release known to the
-clock, not a frame-rendered callback or physical-display observation.
-For audio-led initial startup, either video timestamp may be unavailable when
-audio is ready or playing; it is not evidence that audio is waiting for video.
-Older captures can reflect the former first-video gate.
+`releasedVideoPtsUs` is retained for compatibility and is null in current
+independent-clock builds; it is not a frame-rendered callback or
+physical-display observation. These fields do not represent an audio/video
+startup gate. Older captures may contain values from the former coupled-clock
+behavior.
 
 The clock snapshots while the wait is blocked, at most once per second unless
 decision, clock mode or mapping revision changes, and emits an exit decision.

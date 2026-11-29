@@ -16,8 +16,6 @@ import org.screencopy.receiver.media.QueuePressure
 import org.screencopy.receiver.media.AudioOutputPreparationException
 import org.screencopy.receiver.media.OutputPreparationDiagnostic
 import org.screencopy.receiver.media.VideoPlayer
-import org.screencopy.receiver.media.VideoSchedulingTimeline
-import org.screencopy.receiver.media.VideoRefreshClaim
 import org.screencopy.receiver.media.TrackWorker
 import org.screencopy.receiver.media.TrackStoppedException
 import org.screencopy.receiver.media.VideoPlaybackException
@@ -27,7 +25,6 @@ import org.screencopy.receiver.media.PlaybackStatisticsInput
 import org.screencopy.receiver.media.PlaybackStatisticsSampler
 import org.screencopy.receiver.media.PlaybackStatisticsSnapshot
 import org.screencopy.receiver.media.ControlStatistics
-import org.screencopy.receiver.media.SourceTimestampObservation
 import org.screencopy.receiver.protocol.*
 import org.screencopy.receiver.ui.ReceiverScreenEvent
 import org.screencopy.receiver.ui.FailureDiagnostic
@@ -77,6 +74,8 @@ class ReceiverServer private constructor(
     private val onPresentationStart: (ReceiverOrientation) -> AutoCloseable,
     private val videoFactory: ((VideoFormat, PlaybackClock, (String, String) -> Unit, Long) -> VideoPlayer)?,
     private val audioFactory: ((AudioFormat, PlaybackClock, (String, String) -> Unit) -> AudioPlayer)? = null,
+    private val videoFactoryWithQueueLimit: ((VideoFormat, PlaybackClock, (String, String) -> Unit, Long, Long) -> VideoPlayer)? = null,
+    private val audioFactoryWithQueueLimit: ((AudioFormat, PlaybackClock, (String, String) -> Unit, Long) -> AudioPlayer)? = null,
     private val clockFactory: () -> PlaybackClock = ::PlaybackClock,
     private val onDiscoveryDiagnostic: (String) -> Unit = {},
     private val onVideoRotation: (Int, () -> Boolean) -> Unit = { _, _ -> },
@@ -114,9 +113,7 @@ class ReceiverServer private constructor(
 ) : AutoCloseable {
     private fun now() = timeMilliseconds()
     private data class ProxyRetirement(val reason: String, val succeeded: Boolean, val fenceNs: Long)
-    private data class VideoProofCandidate(
-        val generation: Long, val ptsUs: Long, val audioObservation: SourceTimestampObservation?
-    )
+    private data class VideoProofCandidate(val generation: Long, val ptsUs: Long)
     private data class MediaValidationSnapshot(
         val settings: Request, val worker: TrackWorker?, val generation: Long,
         val audioEpoch: Long, val videoFormat: VideoFormat?, val timing: AudioPacketTiming?,
@@ -483,7 +480,6 @@ class ReceiverServer private constructor(
         })
         private var controlWriteOperation = 0L
         private var playbackClock: PlaybackClock? = null
-        private var videoTimeline: VideoSchedulingTimeline? = null
         private val clock: PlaybackClock get() = withPlaybackLock {
             playbackClock ?: clockFactory().also {
                 it.diagnosticSession = session
@@ -560,7 +556,6 @@ class ReceiverServer private constructor(
         private var recoveryFormat: AudioFormat? = null
         @Volatile private var activeVideoFormat: VideoFormat? = null
         @Volatile private var recoveryKeyPts: Long? = null
-        @Volatile private var pendingVideoProof: VideoProofCandidate? = null
         private var audioRecoveryAdmitted = false
         private var audioRecoveryCutoff = 0L
         private var keyProvedGeneration = 0L
@@ -1184,9 +1179,6 @@ class ReceiverServer private constructor(
                 if (message.type == Type.VIDEO_FRAME && state.settings.videoCodec != "av1" &&
                     (!streamRecovery || !state.recovering || state.awaitingKey && packet.keyFrame))
                     protocolRequire(Configuration.annexB(message.payload), "Expected Annex B video access unit")
-                if (!videoClockNegotiated && streamRecovery && message.type == Type.AUDIO_PACKET && state.recovering && !state.audioAdmitted &&
-                    message.generation > state.retiredAudioGeneration)
-                    state.clock.refreshAudioObservation()
                 audioEnd to duration
             }.onFailure { if (it !is Exception) throw it } }
             var audioDurationUs = -1L
@@ -1208,15 +1200,13 @@ class ReceiverServer private constructor(
                     videoRecovering = false
                     awaitingRecoveryKey = false
                     recoveryKeyPts = packet.ptsUs
-                    pendingVideoProof = null
                     checkNotNull(video).discardOutputBeforePts = packet.ptsUs
                     recoveryKeyAccepted = true
                 }
                 if (streamRecovery && message.type == Type.AUDIO_PACKET && audioRecovering) {
                     if (message.generation <= retiredAudioGeneration) return@withPlaybackLock null
                     if (!audioRecoveryAdmitted) {
-                        val position = if (videoClockNegotiated) state.clock.recoveryTrimPositionUs()
-                            else state.clock.currentUsCached()
+                        val position = state.clock.recoveryTrimPositionUs()
                         val cutoff = maxOf(audioRecoveryCutoff, position ?: audioRecoveryCutoff)
                         if (checkNotNull(audioEnd) <= checkNotNull(audioPacketTiming).windowStart(cutoff))
                             return@withPlaybackLock null
@@ -1225,7 +1215,6 @@ class ReceiverServer private constructor(
                     }
                 }
                 if (message.type == Type.VIDEO_FRAME) {
-                    if (!videoClockNegotiated) state.clock.anchorVideo(packet.ptsUs)
                     checkNotNull(video)
                 } else checkNotNull(audio).also { admissionEpoch = audioEpoch }
             }
@@ -1292,44 +1281,6 @@ class ReceiverServer private constructor(
             requestRecoveryIfCurrent(pressure, if (pressure.track == 2) audioEpoch else null, worker, generation)
         }
 
-        private fun requestVideoRefresh(worker: VideoPlayer, generation: Long,
-                                        timeline: VideoSchedulingTimeline, claim: VideoRefreshClaim) {
-            try {
-                recoveryExecutor.execute {
-                    var requested = false
-                    try {
-                        requested = withPlaybackLock {
-                            if (!accepted || stopping.get() || active.get() !== this || video !== worker ||
-                                videoGeneration != generation || generation <= retiredVideoThrough ||
-                                videoRecovering || videoRecoveryAt != 0L || !timeline.isCurrent(claim.epoch))
-                                return@withPlaybackLock false
-                            videoRecovering = true
-                            retiredVideoThrough = maxOf(retiredVideoThrough, generation)
-                            awaitingRecoveryKey = false
-                            videoRecoveryAt = now()
-                            recoveryKeyPts = null
-                            pendingVideoProof = null
-                            phase = if (!tracksReady) "Initializing tracks" else "Recovering"
-                            playbackStatistics = null
-                            timeline.finishRefresh(claim, true)
-                            send(Type.STATUS, JSONObject().put("state", "stream-recovery-request")
-                                .put("message", "Audio resumed; refreshing held video")
-                                .put("track", 1).put("generation", generation.toInt()))
-                            true
-                        }
-                        if (requested) onDiscoveryDiagnostic(
-                            "event=STREAM_RECOVERY_REQUEST track=1 generation=$generation reason=audio-resumed")
-                    } catch (error: Exception) {
-                        if (accepted && !stopping.get()) terminateMediaFailure(error)
-                    } finally {
-                        if (!requested) timeline.finishRefresh(claim, false)
-                    }
-                }
-            } catch (_: java.util.concurrent.RejectedExecutionException) {
-                timeline.finishRefresh(claim, false)
-            }
-        }
-
         private fun requestRecoveryIfCurrent(pressure: QueuePressure, expectedAudioEpoch: Long?,
                                              expectedWorker: TrackWorker?, expectedGeneration: Long?) {
             val track = pressure.track
@@ -1348,11 +1299,9 @@ class ReceiverServer private constructor(
                     awaitingRecoveryKey = false
                     if (videoRecoveryAt == 0L) videoRecoveryAt = now()
                     recoveryKeyPts = null
-                    pendingVideoProof = null
                 } else {
                     if (audioRecovering && audioGeneration <= retiredAudioGeneration) return
                     TelemetryRegistry.freezeReceiver(session, audioGeneration.toInt())
-                    if (!videoClockNegotiated) clock.beginAudioRecovery()
                     audioRecovering = true
                     retiredAudioThrough = audioEpoch
                     retiredAudioGeneration = audioGeneration
@@ -1363,7 +1312,7 @@ class ReceiverServer private constructor(
                 playbackStatistics = null
                 if (track == 1) videoGeneration else audioGeneration
             }
-            if (track == 2 && videoClockNegotiated)
+            if (track == 2)
                 clock.beginAudioRecovery(generation * 2 + 1)
             onDiscoveryDiagnostic("event=STREAM_RECOVERY_REQUEST track=$track generation=$generation ${pressure.logMessage()}")
             recordTelemetryPressure(pressure, generation.toInt())
@@ -1555,7 +1504,7 @@ class ReceiverServer private constructor(
                 protocolRequire(audioOnlyOffer == null || audioOnlyOffer > 0, "Invalid audioOnlyVersion")
                 audioOnlyNegotiated = audioOnlyOffer == 1 && !virtualAudio
                 negotiatedOptions = ReceiverOptionProtocol.capabilities(h).intersect(
-                    ReceiverOptionCapabilities(supportsPlaybackStatistics && !virtualAudio))
+                    ReceiverOptionCapabilities(supportsPlaybackStatistics && !virtualAudio, true, true))
                 helloValidatedNs = System.nanoTime()
                 controlStatistics.validControl(now())
                 val response = JSONObject().put("role", "receiver").put("versions", JSONArray().put(Wire.VERSION)).put("name", name)
@@ -1564,7 +1513,9 @@ class ReceiverServer private constructor(
                 if (streamRecovery) response.put("streamRecovery", true).put("streamRecoveryVersion", StreamRecoveryProtocol.VERSION)
                 if (videoClockNegotiated) VideoClockProtocol.offer(response, implemented = true)
                 if (audioOnlyNegotiated) response.put("audioOnlyVersion", 1)
-                if (negotiatedOptions.playbackStats) response.put("receiverOptions", negotiatedOptions.wireValue())
+                if (negotiatedOptions.playbackStats || negotiatedOptions.videoQueueLimitMs ||
+                    negotiatedOptions.audioQueueLimitMs)
+                    response.put("receiverOptions", negotiatedOptions.wireValue())
                 if (hdrVideoVersion == 1) response.put("receiveCapabilities", receiveCapabilities().json())
                 if (diagnosticsNegotiated) response.put("diagnostics",
                     org.screencopy.receiver.protocol.DiagnosticDelegation.capability())
@@ -1624,8 +1575,6 @@ class ReceiverServer private constructor(
                 tracks = TrackState(settings.tracks, trackLocalStartup = videoClockNegotiated)
                 clock.audioExpected = settings.audioCodec != null
                 clock.audioOwnsPlayback = videoClockNegotiated && settings.audioCodec != null
-                if (videoClockNegotiated && settings.videoEnabled)
-                    videoTimeline = clock.videoTimeline(settings.videoClockMode == VideoClockMode.AUDIO)
                 phase = "Initializing tracks"
                 phaseAt = now()
                 onStatus(phase, "$senderName\n$requestSummary")
@@ -1652,6 +1601,8 @@ class ReceiverServer private constructor(
                 }
                 synchronized(mediaLock) { accepted = true; sessionAccepted = true }
                 send(Type.SESSION_ACCEPT, JSONObject().put("tracks", JSONArray(settings.tracks)).put("mediaToken", mediaToken).apply {
+                    put("receiverOptions", ReceiverOptionProtocol.apply(JSONObject(), settings.receiverOptions,
+                        settings.videoEnabled, settings.audioCodec != null).getJSONObject("receiverOptions"))
                     settings.videoColor?.let { put("videoColor", it.json()) }
                     if (settings.diagnosticRequested) put("diagnostic",
                         org.screencopy.receiver.protocol.DiagnosticDelegation.result(
@@ -1946,7 +1897,6 @@ class ReceiverServer private constructor(
                 checkNotNull(tracks).configure(message.track, message.generation, codec?.takeIf { json.opt("codec") == it })
                 startPresentation = message.track == 1 && presentation == null
                 if (message.track == 1) {
-                    if (!videoClockNegotiated && message.generation > 1) shared.endVideoPreroll()
                     retiredVideoThrough = maxOf(retiredVideoThrough, videoGeneration)
                     videoGeneration = message.generation
                     (video to null).also { video = null }
@@ -2023,7 +1973,7 @@ class ReceiverServer private constructor(
                 if (message.track == 1) videoOutput.whileOpen { installIfCurrent() }
                 else installIfCurrent()
                 if (playing && current())
-                    onStatus("Playing: $senderName", "$requestSummary\n$actualVideo\n$decoderDescription\n$actualAudio\nSurface ready; bounded synchronized playback active.")
+                    onStatus("Playing: $senderName", "$requestSummary\n$actualVideo\n$decoderDescription\n$actualAudio\nSurface ready; independent track playback active.")
             } finally {
                 if (!installed) {
                     onDiscoveryDiagnostic("event=RETIRED_TRACK_CONFIGURATION track=${message.track} generation=${message.generation}")
@@ -2066,6 +2016,10 @@ class ReceiverServer private constructor(
 
         private fun configureRecovery(message: Message) {
             val track = message.track
+            if (track == 1 && videoOutput.isClosed) {
+                onDiscoveryDiagnostic("event=RETIRED_TRACK_CONFIGURATION track=$track generation=${message.generation}")
+                return
+            }
             if (track == 1) lastVideoPacketAt = null else lastAudioPacketAt = null
             val (settings, originalAudioFormat) = withPlaybackLock {
                 if (stopping.get()) return
@@ -2103,13 +2057,11 @@ class ReceiverServer private constructor(
                     videoRecovering = true
                     awaitingRecoveryKey = false
                     recoveryKeyPts = null
-                    pendingVideoProof = null
                     if (videoRecoveryAt == 0L) videoRecoveryAt = now()
                     retiredVideoThrough = maxOf(retiredVideoThrough, videoGeneration)
                     videoGeneration = message.generation
                 } else {
                     TelemetryRegistry.freezeReceiver(session, audioGeneration.toInt())
-                    if (!videoClockNegotiated) clock.beginAudioRecovery()
                     audioRecovering = true
                     audioRecoveryAdmitted = false
                     if (audioRecoveryAt == 0L) audioRecoveryAt = now()
@@ -2119,7 +2071,7 @@ class ReceiverServer private constructor(
                 }
                 phase = if (videoClockNegotiated && !tracksReady) "Initializing tracks" else "Recovering"
             }
-            if (track == 2 && videoClockNegotiated)
+            if (track == 2)
                 clock.beginAudioRecovery(message.generation * 2)
             fun current() = accepted && !stopping.get() && active.get() === this &&
                 (track != 1 || !videoOutput.isClosed) &&
@@ -2127,7 +2079,11 @@ class ReceiverServer private constructor(
             recoveryScheduler.schedule(track, message.generation.toInt(), ::current) {
                 try {
                     synchronized(trackPlaybackOperations[track]) operations@ {
-                        if (!current()) return@operations
+                        if (!current()) {
+                            if (track == 1 && videoOutput.isClosed)
+                                onDiscoveryDiagnostic("event=RETIRED_TRACK_CONFIGURATION track=$track generation=${message.generation}")
+                            return@operations
+                        }
                         val retired: Pair<VideoPlayer?, AudioPlayer?> = withPlaybackLock {
                             if (track == 1) (video to null).also { video = null }
                             else (null to audio).also { audio = null }
@@ -2227,7 +2183,9 @@ class ReceiverServer private constructor(
                         playbackFailed(code, detail, FailureOrigin.VIDEO, generation)
                     else onDiscoveryDiagnostic("event=RETIRED_VIDEO_FAILURE generation=$generation code=$code")
                 }
-                (videoFactory?.invoke(format, shared, failed, generation) ?: VideoPlayer(format,
+                val queueSpanUs = checkNotNull(request?.receiverOptions?.videoQueueLimitMs) * 1000L
+                (videoFactoryWithQueueLimit?.invoke(format, shared, failed, generation, queueSpanUs)
+                    ?: videoFactory?.invoke(format, shared, failed, generation) ?: VideoPlayer(format,
                     videoSurface?.invoke(format) ?: checkNotNull(surface), shared,
                     { diagnostic ->
                         decoderDescription = diagnostic
@@ -2257,17 +2215,12 @@ class ReceiverServer private constructor(
                                 prepareVideoRotation.invoke(rotation, current, applied)
                             else applied()
                         }
-                    })).also {
+                    }, videoQueueSpanUs = queueSpanUs)).also {
                     it.diagnosticSession = session
                     it.diagnosticGeneration = generation.toInt()
                     it.statisticsEnabled = request?.receiverOptions?.playbackStats == true
-                    it.videoTimeline = videoTimeline
                     it.dropStaleOutput = streamRecovery
                     it.onDecoded = { pts -> proveVideoKey(generation, pts) }
-                    it.onPlaybackStep = { if (!videoClockNegotiated) retryVideoKey(generation) }
-                    videoTimeline?.let { timeline ->
-                        it.onAudioRefresh = { claim -> requestVideoRefresh(it, generation, timeline, claim) }
-                    }
                     it.start()
                 }
             }
@@ -2284,12 +2237,15 @@ class ReceiverServer private constructor(
             // Reports can outlive the player; the callback captures only this immutable label
             // and uses process-lifetime Android logging, not connection or player resources.
             val diagnosticLabel = "session=$session audio_epoch=$epoch"
-            return (audioFactory?.invoke(format, shared, failed) ?: AudioPlayer(format, shared, failed,
+            val queueSpanUs = checkNotNull(request?.receiverOptions?.audioQueueLimitMs) * 1000L
+            return (audioFactoryWithQueueLimit?.invoke(format, shared, failed, queueSpanUs)
+                ?: audioFactory?.invoke(format, shared, failed) ?: AudioPlayer(format, shared, failed,
                 onClockCorrection = { android.util.Log.i("ScreenCopyReceiver", it.logMessage()) },
                 onOutputTiming = { android.util.Log.i("ScreenCopyReceiver", "event=AUDIO_OUTPUT_CLOCK stage=PCM_COMPENSATION ${it.logMessage()}") },
                 onUnderrunRecovery = { android.util.Log.w("ScreenCopyReceiver", it.logMessage()) },
                 onRegulation = { android.util.Log.i("ScreenCopyReceiver", it.logMessage()) },
-                onServiceDiagnostic = { android.util.Log.i("ScreenCopyReceiver", "$diagnosticLabel $it") })).also {
+                onServiceDiagnostic = { android.util.Log.i("ScreenCopyReceiver", "$diagnosticLabel $it") },
+                audioQueueSpanUs = queueSpanUs)).also {
                 it.diagnosticSession = session
                 it.diagnosticGeneration = generation.toInt()
                 shared.diagnosticGeneration = generation.toInt()
@@ -2321,22 +2277,13 @@ class ReceiverServer private constructor(
                 val key = recoveryKeyPts ?: return@withPlaybackLock null
                 if (!accepted || stopping.get() || generation != videoGeneration ||
                     generation <= retiredVideoThrough || decodedPts < key || keyProvedGeneration == generation) return@withPlaybackLock null
-                val candidate = VideoProofCandidate(generation, decodedPts,
-                    if (videoClockNegotiated) null else clock.cachedPlayedAudioObservation())
-                pendingVideoProof = candidate
-                tryVideoProof(candidate)
+                tryVideoProof(VideoProofCandidate(generation, decodedPts))
             }
-            completed?.let { reportRecoveryComplete(1, it) }
-        }
-
-        private fun retryVideoKey(generation: Long) {
-            val candidate = pendingVideoProof ?: return
-            if (candidate.generation != generation) return
-            val completed = withPlaybackLock {
-                if (pendingVideoProof !== candidate) return@withPlaybackLock null
-                tryVideoProof(candidate)
+            completed?.let {
+                video?.takeIf { it.diagnosticGeneration.toLong() == generation }
+                    ?.protectRecoveryPicture(decodedPts)
+                reportRecoveryComplete(1, it)
             }
-            completed?.let { reportRecoveryComplete(1, it) }
         }
 
         private fun tryVideoProof(candidate: VideoProofCandidate): Long? {
@@ -2344,12 +2291,8 @@ class ReceiverServer private constructor(
             val generation = candidate.generation
             if (!accepted || stopping.get() || generation != videoGeneration ||
                 generation <= retiredVideoThrough || candidate.ptsUs < key || keyProvedGeneration == generation) return null
-            if (!videoClockNegotiated && !clock.canProveVideo(candidate.ptsUs, candidate.audioObservation)) return null
-            if (dev.redrain.cast.BuildConfig.DEBUG && dev.redrain.cast.BuildConfig.VIRTUAL_AUDIO_EXPERIMENT)
-                android.util.Log.w("ScreenCopyReceiver", "event=VIRTUAL_AUDIO_VIDEO_PROOF physical_playback=false generation=$generation pts_us=${candidate.ptsUs}")
             send(Type.STATUS, StreamRecoveryProtocol.status(StreamRecoveryProtocol.KEY, 1, generation, key))
             keyProvedGeneration = generation
-            pendingVideoProof = null
             return completeRecovery(1, key)
         }
 
@@ -2367,7 +2310,7 @@ class ReceiverServer private constructor(
                     android.os.Debug::threadCpuTimeNanos,
                     around = { action -> observePlaybackOwner { action() } }) { completeLocked() }
             completed?.let {
-                if (videoClockNegotiated) clock.endAudioRecovery(generation * 2)
+                clock.endAudioRecovery(generation * 2)
                 if (dev.redrain.cast.BuildConfig.DEBUG && dev.redrain.cast.BuildConfig.VIRTUAL_AUDIO_EXPERIMENT)
                     android.util.Log.w("ScreenCopyReceiver", "event=VIRTUAL_AUDIO_RECOVERY_PROOF physical_playback=false generation=$it pts_us=$pts")
                 reportRecoveryComplete(2, it)
@@ -2383,12 +2326,11 @@ class ReceiverServer private constructor(
                 completedGeneration = generation
                 videoRecoveryAt = 0
                 clock.recoveryStartup = false
-                videoTimeline?.recoveryCompleted()
             } else {
                 completedAudioEpoch = audioEpoch
                 audioRecoveryAt = 0
                 audioRecovering = false
-                if (!videoClockNegotiated) clock.endAudioRecovery()
+                clock.endAudioRecovery()
             }
             phase = if (videoClockNegotiated && !tracksReady) "Initializing tracks"
                 else if (recovering) "Recovering" else "Playing"
@@ -2922,7 +2864,7 @@ class ReceiverServer private constructor(
                             if (videoRecovering) 1L else 0L, if (audioRecovering) 1L else 0L,
                             if (awaitingRecoveryKey) 1L else 0L, if (audioRecoveryAdmitted) 1L else 0L,
                             audioRecoveryCutoff, keyProvedGeneration, completedGeneration,
-                            if (pendingVideoProof != null) 1L else 0L), failure = true)
+                            0L), failure = true)
                     val detail = "Track $track recovery produced no usable fresh media within 10 seconds"
                     if (sessionAccepted && telemetryNegotiated) {
                         terminateMediaFailure(ProtocolException("TIMEOUT", detail), detail)
@@ -3015,6 +2957,8 @@ class ReceiverServer private constructor(
             onPresentationStart: (ReceiverOrientation) -> AutoCloseable = { AutoCloseable {} },
             videoFactory: ((VideoFormat, PlaybackClock, (String, String) -> Unit, Long) -> VideoPlayer)? = null,
             audioFactory: ((AudioFormat, PlaybackClock, (String, String) -> Unit) -> AudioPlayer)? = null,
+            videoFactoryWithQueueLimit: ((VideoFormat, PlaybackClock, (String, String) -> Unit, Long, Long) -> VideoPlayer)? = null,
+            audioFactoryWithQueueLimit: ((AudioFormat, PlaybackClock, (String, String) -> Unit, Long) -> AudioPlayer)? = null,
             clockFactory: () -> PlaybackClock = ::PlaybackClock,
             onVideoSize: (Int, Int) -> Unit = { _, _ -> },
             onVideoRotation: (Int, () -> Boolean) -> Unit = { _, _ -> },
@@ -3045,9 +2989,10 @@ class ReceiverServer private constructor(
             incidentSave: () -> ((String, JSONObject) -> Unit) = { { _, _ -> } },
             beforeMediaValidation: (Int) -> Unit = {},
             afterMediaAdmission: (Int) -> Unit = {},
-            videoClockImplementedForTests: Boolean = false) =
+            videoClockImplementedForTests: Boolean = true) =
             ReceiverServer(name, null, onStatus, onVideoSize, onListener, port, videoOutput, validateRequest, onScreenEvent,
-                onFailure, onPresentationStart, videoFactory, audioFactory, clockFactory, onVideoRotation = onVideoRotation,
+                onFailure, onPresentationStart, videoFactory, audioFactory,
+                videoFactoryWithQueueLimit, audioFactoryWithQueueLimit, clockFactory, onVideoRotation = onVideoRotation,
                 acquireSession = acquireSession, instanceId = instanceId, supportsPlaybackStatistics = supportsPlaybackStatistics,
                 receiveCapabilities = receiveCapabilities, timeMilliseconds = timeMilliseconds, controlWrite = controlWrite,
                 onDiscoveryDiagnostic = onDiscoveryDiagnostic, diagnosticDiscovery = diagnosticDiscovery,

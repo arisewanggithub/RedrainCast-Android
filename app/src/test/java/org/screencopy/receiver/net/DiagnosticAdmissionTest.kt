@@ -220,6 +220,7 @@ class DiagnosticAdmissionTest {
     private fun hello(peer: Socket, diagnostics: Any? = DiagnosticDelegation.capability(),
                       telemetry: Boolean = false): Message {
         val hello = JSONObject().put("role", "sender").put("versions", JSONArray().put(3)).put("name", "Phone")
+            .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())
         if (diagnostics != null) hello.put("diagnostics", diagnostics)
         if (telemetry) hello.put("sessionTelemetry", dev.redrain.cast.diagnostics.SessionTelemetryProtocol.capability())
         send(peer, Type.HELLO, hello)
@@ -227,7 +228,11 @@ class DiagnosticAdmissionTest {
     }
     private fun settings(enabled: Boolean? = true) = StrictJson.decode(
         """{"video":{"codec":"h264","encoder":"","bitrate":8000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":false,"codec":"opus","encoder":"","bitrate":192000,"source":"output","codecOptions":""}}""".toByteArray()
-    ).apply { enabled?.let { put("diagnostic", DiagnosticDelegation.request(it)) } }
+    ).apply {
+        enabled?.let { put("diagnostic", DiagnosticDelegation.request(it)) }
+        ReceiverOptionProtocol.apply(this, ReceiverOptions(videoQueueLimitMs = 250),
+            videoEnabled = true, audioEnabled = false)
+    }
 
     @Test fun capabilityRequestAndAdmissionAreAdditiveWithNoReceiverStatsNegotiation() {
         val access = Access()
@@ -270,7 +275,7 @@ class DiagnosticAdmissionTest {
                     send(peer, Type.HELLO, offer)
                     assertEquals(Type.HELLO, read(peer).type)
                     val request = settings(if (diagnostics) true else null)
-                    if (stats) request.put("receiverOptions", JSONObject().put("version", 1).put("playbackStats", true))
+                    if (stats) request.getJSONObject("receiverOptions").put("playbackStats", true)
                     send(peer, Type.SESSION_REQUEST, request, 77)
                     assertEquals(Type.SESSION_ACCEPT, read(peer).type)
                     if (diagnostics) assertEquals(Type.STATUS, read(peer).type)

@@ -223,7 +223,7 @@ class DiagnosticVideoTimingTest {
         assertEquals("10000", retired.getJSONObject("deadlineCadenceMinusPts").getString("maxNs"))
     }
 
-    @Test fun fullyPopulatedReceiverFetchRetainsClockCorrectionsWithinFrameBound() {
+    @Test fun receiverFetchReportsTheIndependentVideoSchedulingClock() {
         val recorder = DiagnosticRecorder { 1_000_000_000L }
         recorder.sessionStarted("receiver", 91)
         val id = recorder.start("receiver", 91, setOf("video.progress", "video.timing"), 1000, 100).getString("captureId")
@@ -232,14 +232,7 @@ class DiagnosticVideoTimingTest {
         for (n in 1..4) {
             val pts = n * 100L
             val now = 1_000_000_000L + n * 100_000
-            val c = VideoSchedulingClock(100, now - 100, 3, "CACHED_AUDIO", pts - 100, pts - 101,
-                n.toLong(), now - 10_000, AudioClockSource.TIMESTAMP, 10, 50,
-                AudioClockCorrection(2, 0, 100, 50), false,
-                audioObservation = org.screencopy.receiver.media.AudioClockObservation(
-                    n.toLong(), now - 10_000, 10, pts - 100,
-                    org.screencopy.receiver.media.AudioOutputTiming(48000, 4800, 100, 90, 80, 10,
-                        AudioClockSource.TIMESTAMP, timestampAtNs = now - 20_000, timestampFramePosition = 75),
-                    50))
+            val c = VideoSchedulingClock(100, now - 100, 3, pts - 101)
             t.decoded(pts, 0)
             val deadline = now + if (n % 2 == 0) 10_000 else 20_000
             val token = t.begin(pts, deadline, now, 3, clock = c, scheduleAtNs = now)
@@ -290,12 +283,8 @@ class DiagnosticVideoTimingTest {
                     assertEquals("91", DiagnosticProxyWire.validateSource(source, "receiver", "91", id, true))
                     org.screencopy.receiver.protocol.StrictJson.decode(reply.toString().toByteArray(),
                         maxDepth = DiagnosticProxyWire.FETCH_DEPTH, trackSizes = false)
-                    val correction = metrics.getJSONObject("minimumDeadlineCadenceExample")
-                        .getJSONObject("previous").getJSONObject("clock").getJSONObject("lastPacketCorrection")
-                    assertEquals("2", correction.getString("sequence"))
-                    assertEquals("75", metrics.getJSONObject("minimumDeadlineCadenceExample")
-                        .getJSONObject("previous").getJSONObject("clock").getJSONObject("audioObservation")
-                        .getString("nativeTimestampFrame"))
+                    assertFalse(metrics.getJSONObject("minimumDeadlineCadenceExample")
+                        .getJSONObject("previous").getJSONObject("clock").has("audioObservation"))
                     populated = reply
                 }
             }
@@ -406,16 +395,7 @@ class DiagnosticVideoTimingTest {
         for (n in 1..4) {
             val pts = 1_000_000_000_000_000L + n * 100
             val now = base + n * 100_000
-            val c = VideoSchedulingClock(100, now - 100, Long.MAX_VALUE, "CACHED_AUDIO", pts - 100, pts - 101,
-                Long.MAX_VALUE, 7_000_000_000_000_000_000L, AudioClockSource.TIMESTAMP, Long.MAX_VALUE,
-                Long.MIN_VALUE, AudioClockCorrection(Long.MAX_VALUE, 3_000_000_000_000_000_000L,
-                    4_000_000_000_000_000_000L, Long.MIN_VALUE), true,
-                audioObservation = org.screencopy.receiver.media.AudioClockObservation(
-                    Long.MAX_VALUE, base, Long.MAX_VALUE, Long.MAX_VALUE,
-                    org.screencopy.receiver.media.AudioOutputTiming(48000, 4800, Long.MAX_VALUE,
-                        Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE, AudioClockSource.TIMESTAMP,
-                        timestampAtNs = Long.MAX_VALUE, timestampFramePosition = Long.MAX_VALUE),
-                    Long.MIN_VALUE))
+            val c = VideoSchedulingClock(100, now - 100, Long.MAX_VALUE, pts - 101)
             t.decoded(pts, 0)
             val deadline = now + if (n % 2 == 0) 10_000 else 20_000
             val token = t.begin(pts, deadline, now, Long.MAX_VALUE, clock = c, scheduleAtNs = now)
@@ -426,7 +406,7 @@ class DiagnosticVideoTimingTest {
         val json = t.snapshot(false).json()
         assertTrue(json.toString().toByteArray(Charsets.UTF_8).size + 512 < DiagnosticRecorder.MAX_VIDEO_TIMING_RECORD_BYTES)
         assertEquals("${Long.MAX_VALUE}", json.getJSONObject("latestSchedulingExample").getJSONObject("clock")
-            .getString("audioObservationSequence"))
+            .getString("mappingRevision"))
         val token = t.begin(2_000_000_000_000_000, base, base, 2, mappingStable = false)
         t.finish(token, true)
         t.decoded(2_000_000_000_000_001, null)
@@ -434,30 +414,27 @@ class DiagnosticVideoTimingTest {
         assertFalse(unstable.getBoolean("mappingStable"))
         assertTrue(unstable.isNull("deadlineNs"))
         val noClock = t.begin(2_000_000_000_000_001, null, base, 2,
-            clock = VideoSchedulingClock(null, base, 2, "UNAVAILABLE", null, null, null, null,
-                null, null, null, null, false))
+            clock = VideoSchedulingClock(null, base, 2, null))
         t.finish(noClock, true)
         t.decoded(2_000_000_000_000_002, null)
         val unknown = t.snapshot(false).json().getJSONObject("latestSchedulingExample").getJSONObject("clock")
         assertTrue(unknown.isNull("positionUs"))
-        assertTrue(unknown.isNull("audioObservationAgeNs"))
-        assertTrue(unknown.isNull("lastPacketCorrection"))
+        assertFalse(unknown.has("audioObservationAgeNs"))
+        assertFalse(unknown.has("lastPacketCorrection"))
     }
 
-    @Test fun schedulingPairsExposeStaleObservationAndReadLatencyWithoutNeedingCallbacks() {
+    @Test fun schedulingPairsExposeOnlyIndependentClockReadLatencyWithoutCallbacks() {
         val t = DiagnosticVideoTiming(1)
-        fun schedule(pts: Long, now: Long, position: Long, observation: Long?, sequence: Long?, mapping: Long = 1) {
+        fun schedule(pts: Long, now: Long, position: Long, mapping: Long = 1) {
             t.decoded(pts, 0)
-            val clock = VideoSchedulingClock(pts - position, now - 100, mapping,
-                if (observation == null) "MONOTONIC" else "CACHED_AUDIO", position, position,
-                sequence, observation, null, null, null, null, false)
+            val clock = VideoSchedulingClock(pts - position, now - 100, mapping, position)
             val token = t.begin(pts, now + (pts - position) * 1000, now, mapping, clock = clock, scheduleAtNs = now)
             t.finish(token, true)
         }
         t.decoded(0, 0)
-        schedule(10, 100_000, 10, 100_000, 7)
-        schedule(20, 120_000, 10, 100_000, 7)
-        schedule(30, 125_000, 30, 125_000, 8)
+        schedule(10, 100_000, 10)
+        schedule(20, 120_000, 10)
+        schedule(30, 125_000, 30)
         t.decoded(40, 0)
         val frozen = t.snapshot(false)
         val json = frozen.json()
@@ -467,16 +444,15 @@ class DiagnosticVideoTimingTest {
         val pair = json.getJSONObject("maximumDeadlineCadenceExample")
         val before = pair.getJSONObject("previous").getJSONObject("clock")
         val after = pair.getJSONObject("current").getJSONObject("clock")
-        assertEquals(before.getString("audioObservationSequence"), after.getString("audioObservationSequence"))
-        assertEquals("20000", after.getString("audioObservationAgeNs"))
-        assertTrue(after.isNull("audioOutputSource"))
+        assertFalse(before.has("audioObservationSequence"))
+        assertFalse(after.has("audioOutputSource"))
         assertEquals("100", json.getJSONObject("clockReadToSchedule").getString("minNs"))
-        schedule(40, 130_000, 40, null, null, mapping = 2)
-        schedule(50, 140_000, 50, null, null, mapping = 3)
+        schedule(40, 130_000, 40, mapping = 3)
+        schedule(50, 140_000, 50, mapping = 4)
         t.decoded(60, 0)
         assertEquals("2", t.snapshot(false).json().getJSONObject("deadlineCadenceMinusPts").getString("count"))
-        assertTrue(t.snapshot(false).json().getJSONObject("latestSchedulingExample").getJSONObject("clock")
-            .isNull("audioObservationAgeNs"))
+        assertFalse(t.snapshot(false).json().getJSONObject("latestSchedulingExample").getJSONObject("clock")
+            .has("audioObservationAgeNs"))
         t.snapshot(true)
         assertEquals(json.toString(), frozen.json().toString())
     }

@@ -105,14 +105,272 @@ class VideoCatchupTest {
         }
     }
 
-    @Test fun absentClockDoesNotAuthorizeReplacingPictures() {
-        Fixture(listOf(0, 20_000), anchored = false).use { fixture ->
-            fixture.clock.audioExpected = true
+    @Test fun absentAudioClockDoesNotDelayVideoPresentation() {
+        Fixture(listOf(0, 20_000)).use { fixture ->
             fixture.decode()
             repeat(2) { fixture.step() }
             assertEquals(listOf(0, 1), fixture.decoder.rendered)
-            assertEquals(listOf(1_000_000_000L, 1_000_000_000L), fixture.decoder.renderTimes)
+            assertEquals(listOf(1_000_000_000L, 1_020_000_000L), fixture.decoder.renderTimes)
             assertTrue(fixture.decoder.skipped.isEmpty())
+        }
+    }
+
+    @Test fun recoveredPictureSurvivesCatchupAndStaleDropUntilReleased() {
+        Fixture(listOf(0, 400_000), listOf(0, 0)).use { fixture ->
+            fixture.player.dropStaleOutput = true
+            fixture.player.onDecoded = { pts ->
+                if (pts == 8_000_000_000L) fixture.player.protectRecoveryPicture(pts)
+            }
+            fixture.decode()
+            fixture.now.addAndGet(800_000_000)
+
+            fixture.step()
+            assertEquals(listOf(0), fixture.decoder.rendered)
+            assertEquals(listOf(1_800_000_000L), fixture.decoder.renderTimes)
+            assertTrue(fixture.decoder.skipped.isEmpty())
+
+            fixture.step()
+            assertEquals(listOf(0), fixture.decoder.rendered)
+            assertTrue(fixture.decoder.skipped.isEmpty())
+            assertEquals(1L, fixture.player.videoStatistics().scheduled)
+            fixture.now.addAndGet(500_000_000)
+            fixture.step()
+            assertEquals(listOf(0, 0), fixture.decoder.rendered)
+            assertEquals(2L, fixture.player.videoStatistics().scheduled)
+            assertEquals(0L, fixture.player.videoStatistics().skipped)
+        }
+    }
+
+    @Test fun persistentLatePicturesResumeImmediateVideoWithoutChangingAudioOrTimeline() {
+        Fixture(listOf(0)).use { fixture ->
+            val audio = fixture.clock.anchorObservedAudio(2_000_000, 48_000)
+            fixture.clock.audioWritten(2_000_000)
+            fixture.decode()
+            fixture.step()
+            fixture.player.dropStaleOutput = true
+            fixture.now.addAndGet(300_000_000)
+
+            for (index in 0..5) {
+                if (index > 0) fixture.now.addAndGet(100_000_000)
+                val pts = 8_000_020_000L + index * 100_000L
+                fixture.clock.observeAudio(audio, 300_000L + index * 100_000L, fixture.now.get())
+                val audioBefore = fixture.clock.currentUs()
+                fixture.offerAndDecode(pts)
+                fixture.step()
+                assertEquals(audioBefore, fixture.clock.currentUs())
+                if (index < 5) assertEquals(0L, fixture.timeline.revision())
+            }
+            assertEquals(0L, fixture.timeline.revision())
+            assertEquals(4, fixture.decoder.skipped.size)
+            assertEquals(3, fixture.decoder.rendered.size)
+            assertEquals(fixture.now.get(), fixture.decoder.renderTimes.last())
+
+            fixture.now.addAndGet(100_000_000)
+            fixture.offerAndDecode(8_000_620_000L)
+            fixture.step()
+            assertEquals(4, fixture.decoder.rendered.size)
+            assertEquals(0L, fixture.timeline.revision())
+            assertTrue(fixture.errors.isEmpty())
+        }
+    }
+
+    @Test fun isolatedLateStaticScreenUpdateIsPresentedAfterBoundedGrace() {
+        Fixture(listOf(0)).use { fixture ->
+            fixture.decode()
+            fixture.step()
+            fixture.player.dropStaleOutput = true
+            fixture.now.addAndGet(300_000_000)
+            fixture.offerAndDecode(8_000_020_000L)
+            fixture.step()
+            assertEquals(1, fixture.decoder.rendered.size)
+            assertTrue(fixture.decoder.skipped.isEmpty())
+
+            fixture.now.addAndGet(499_000_000)
+            fixture.step()
+            assertEquals(1, fixture.decoder.rendered.size)
+            fixture.now.addAndGet(1_000_000)
+            fixture.step()
+            assertEquals(listOf(1_000_000_000L, 1_800_000_000L), fixture.decoder.renderTimes)
+            assertTrue(fixture.decoder.skipped.isEmpty())
+            repeat(3) { fixture.step() }
+            assertEquals(2, fixture.decoder.rendered.size)
+            assertEquals(0L, fixture.timeline.revision())
+        }
+    }
+
+    @Test fun recoveredDeliveryAndFollowingFramesDoNotRetainTransientDelay() {
+        for (withAudio in listOf(false, true)) {
+            Fixture(listOf(0)).use { fixture ->
+                val audio = if (withAudio) fixture.clock.anchorObservedAudio(2_000_000, 48_000) else null
+                if (audio != null) {
+                    fixture.clock.audioWritten(2_000_000)
+                    fixture.clock.observeAudio(audio, 0, fixture.now.get())
+                }
+                fixture.decode()
+                fixture.step()
+                fixture.player.dropStaleOutput = true
+                fixture.now.addAndGet(300_000_000)
+                for (index in 0..5) {
+                    if (index > 0) fixture.now.addAndGet(100_000_000)
+                    fixture.offerAndDecode(8_000_020_000L + index * 100_000L)
+                    fixture.step()
+                }
+                assertEquals(3, fixture.decoder.rendered.size)
+                assertEquals(fixture.now.get(), fixture.decoder.renderTimes.last())
+
+                // Delivery catches up to the original mapping, then resumes normal cadence.
+                for (index in 0..4) {
+                    fixture.now.addAndGet(20_000_000)
+                    if (audio != null) fixture.clock.observeAudio(audio, index * 10_000L, fixture.now.get())
+                    val audioBefore = fixture.clock.currentUs()
+                    if (audio != null) assertNotNull(audioBefore)
+                    fixture.offerAndDecode(8_000_820_000L + index * 20_000L)
+                    fixture.step()
+                    assertEquals(fixture.now.get(), fixture.decoder.renderTimes.last())
+                    assertEquals(audioBefore, fixture.clock.currentUs())
+                }
+                assertEquals(8, fixture.decoder.rendered.size)
+                assertEquals(4, fixture.decoder.skipped.size)
+                assertEquals(12, fixture.decoder.inputs.size)
+                assertEquals(0L, fixture.timeline.revision())
+                assertTrue(fixture.decoder.renderTimes.zipWithNext().all { (a, b) -> b >= a })
+                assertTrue(fixture.errors.isEmpty())
+            }
+        }
+    }
+
+    @Test fun lateFallbackEndsAfterRecoveredDeliveryAndRequiresFreshEvidenceOrGrace() {
+        Fixture(listOf(0)).use { fixture ->
+            fixture.decode()
+            fixture.step()
+            fixture.player.dropStaleOutput = true
+            fixture.now.addAndGet(300_000_000)
+            for (index in 0..5) {
+                if (index > 0) fixture.now.addAndGet(100_000_000)
+                fixture.offerAndDecode(8_000_020_000L + index * 100_000L)
+                fixture.step()
+            }
+            fixture.now.addAndGet(20_000_000)
+            fixture.offerAndDecode(8_000_820_000L)
+            fixture.step()
+            fixture.now.addAndGet(300_000_000)
+            fixture.offerAndDecode(8_000_840_000L)
+            fixture.step()
+            assertEquals(4, fixture.decoder.rendered.size)
+            assertEquals(4, fixture.decoder.skipped.size)
+            fixture.now.addAndGet(499_000_000)
+            fixture.step()
+            assertEquals(4, fixture.decoder.rendered.size)
+            fixture.now.addAndGet(1_000_000)
+            fixture.step()
+            assertEquals(5, fixture.decoder.rendered.size)
+            assertEquals(0L, fixture.timeline.revision())
+        }
+    }
+
+    @Test fun isolatedLowRatePicturesKeepTheirOriginalPacingAfterLateFallback() {
+        Fixture(listOf(0)).use { fixture ->
+            fixture.decode()
+            fixture.step()
+            fixture.player.dropStaleOutput = true
+            for (index in 1..3) {
+                fixture.now.set(1_300_000_000L + index * 1_000_000_000L)
+                fixture.offerAndDecode(8_000_000_000L + index * 1_000_000L)
+                fixture.step()
+            }
+            assertEquals(listOf(1_000_000_000L, 3_300_000_000L, 3_300_000_000L, 4_300_000_000L),
+                fixture.decoder.renderTimes)
+            fixture.now.set(6_000_000_000L)
+            fixture.offerAndDecode(8_005_000_000L)
+            fixture.step()
+            repeat(3) { fixture.step() }
+            fixture.now.set(11_000_000_000L)
+            fixture.offerAndDecode(8_010_000_000L)
+            fixture.step()
+            assertEquals(listOf(1_000_000_000L, 3_300_000_000L, 3_300_000_000L, 4_300_000_000L,
+                6_000_000_000L, 11_000_000_000L),
+                fixture.decoder.renderTimes)
+            assertTrue(fixture.decoder.skipped.isEmpty())
+            assertEquals(0L, fixture.timeline.revision())
+        }
+    }
+
+    @Test fun protectedRecoveryPictureEndsLateFallbackWithoutLosingProtection() {
+        Fixture(listOf(0)).use { fixture ->
+            fixture.decode()
+            fixture.step()
+            fixture.player.dropStaleOutput = true
+            fixture.now.addAndGet(300_000_000)
+            for (index in 0..5) {
+                if (index > 0) fixture.now.addAndGet(100_000_000)
+                fixture.offerAndDecode(8_000_020_000L + index * 100_000L)
+                fixture.step()
+            }
+            fixture.player.onDecoded = { fixture.player.protectRecoveryPicture(it) }
+            fixture.offerAndDecode(8_000_540_000L)
+            fixture.step()
+            assertEquals(4, fixture.decoder.rendered.size)
+            assertEquals(fixture.now.get(), fixture.decoder.renderTimes.last())
+            fixture.player.onDecoded = {}
+            fixture.offerAndDecode(8_000_545_000L)
+            fixture.step()
+            assertEquals(4, fixture.decoder.rendered.size)
+            assertEquals(4, fixture.decoder.skipped.size)
+            fixture.now.addAndGet(500_000_000)
+            fixture.step()
+            assertEquals(5, fixture.decoder.rendered.size)
+            assertEquals(0L, fixture.timeline.revision())
+        }
+    }
+
+    @Test fun briefStaleRunAndOrdinaryLagDoNotReanchor() {
+        Fixture(listOf(0)).use { fixture ->
+            fixture.decode()
+            fixture.step()
+            fixture.player.dropStaleOutput = true
+            fixture.now.addAndGet(300_000_000)
+            fixture.offerAndDecode(8_000_020_000L)
+            fixture.step()
+            fixture.now.addAndGet(100_000_000)
+            fixture.offerAndDecode(8_000_120_000L)
+            fixture.step()
+            fixture.now.addAndGet(500_000_000)
+            fixture.offerAndDecode(8_000_700_000L)
+            fixture.step()
+            assertEquals(0L, fixture.timeline.revision())
+            assertEquals(1, fixture.decoder.skipped.size)
+            assertEquals(3, fixture.decoder.rendered.size)
+            assertEquals(fixture.now.get(), fixture.decoder.renderTimes.last())
+        }
+    }
+
+    @Test fun protectedRecoveryPictureResetsStaleEvidenceWithoutReanchoring() {
+        Fixture(listOf(0)).use { fixture ->
+            fixture.decode()
+            fixture.step()
+            fixture.player.dropStaleOutput = true
+            fixture.now.addAndGet(300_000_000)
+            fixture.offerAndDecode(8_000_020_000L)
+            fixture.step()
+            fixture.now.addAndGet(100_000_000)
+            fixture.offerAndDecode(8_000_120_000L)
+            fixture.step()
+            fixture.player.onDecoded = { fixture.player.protectRecoveryPicture(it) }
+            fixture.now.addAndGet(500_000_000)
+            fixture.offerAndDecode(8_000_620_000L)
+            fixture.step()
+            assertEquals(0L, fixture.timeline.revision())
+            assertEquals(3, fixture.decoder.rendered.size)
+            fixture.player.onDecoded = {}
+            fixture.now.addAndGet(100_000_000)
+            fixture.offerAndDecode(8_000_720_000L)
+            fixture.step()
+            fixture.now.addAndGet(100_000_000)
+            fixture.offerAndDecode(8_000_820_000L)
+            fixture.step()
+            assertEquals(0L, fixture.timeline.revision())
+            assertEquals(2, fixture.decoder.skipped.size)
+            assertEquals(3, fixture.decoder.rendered.size)
         }
     }
 
@@ -174,30 +432,37 @@ class VideoCatchupTest {
         }
     }
 
-    private class Fixture(offsets: List<Long>, anchored: Boolean = true) : AutoCloseable {
+    private class Fixture(offsets: List<Long>, indices: List<Int> = offsets.indices.toList()) : AutoCloseable {
         val now = AtomicLong(1_000_000_000)
-        val clock = PlaybackClock(now::get).apply { if (anchored) anchorVideo(8_000_000_000) }
-        val decoder = Decoder(offsets)
+        val clock = PlaybackClock(now::get)
+        val timeline = VideoSchedulingTimeline(now::get)
+        val decoder = Decoder(offsets, indices)
         val errors = mutableListOf<String>()
         var onFailure: () -> Unit = {}
         val player = VideoPlayer(VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), 50),
-            clock, { code, detail -> errors.add("$code: $detail"); onFailure() }, decoder)
+            clock, { code, detail -> errors.add("$code: $detail"); onFailure() }, decoder, videoTimeline = timeline)
         private val step = VideoPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
         fun decode() {
             player.offer(AccessUnit(8_000_000_000, byteArrayOf(1), true))
+            step()
+        }
+        fun offerAndDecode(ptsUs: Long) {
+            player.offer(AccessUnit(ptsUs, byteArrayOf(1)))
             step()
         }
         fun step() { step.invoke(player) }
         override fun close() = player.close()
     }
 
-    private class Decoder(private val offsets: List<Long>) : VideoDecoder {
+    private class Decoder(private val offsets: List<Long>, private val indices: List<Int>) : VideoDecoder {
         override val description = "Catch-up test decoder"
         val inputs = mutableListOf<Long>()
         val rendered = mutableListOf<Int>()
         val renderTimes = mutableListOf<Long>()
         val skipped = mutableListOf<Int>()
         private val outputs = ArrayDeque<VideoOutput>()
+        private val labelsByBuffer = mutableMapOf<Int, Int>()
+        private var nextBufferIndex = 0
         private var outstanding = 0
         var maximumOutstanding = 0
         var closed = false
@@ -206,7 +471,9 @@ class VideoCatchupTest {
         override fun queueInput(index: Int, size: Int, ptsUs: Long, keyFrame: Boolean) {
             inputs.add(ptsUs)
             offsets.forEachIndexed { picture, offset ->
-                outputs.addLast(VideoOutput(picture, ptsUs + offset, 1, 0))
+                val bufferIndex = nextBufferIndex++
+                outputs.addLast(VideoOutput(bufferIndex, ptsUs + offset, 1, 0))
+                labelsByBuffer[bufferIndex] = indices[picture]
             }
         }
         override fun dequeueOutput(): VideoOutput? = outputs.removeFirstOrNull()?.also {
@@ -214,8 +481,9 @@ class VideoCatchupTest {
             maximumOutstanding = maxOf(maximumOutstanding, outstanding)
         }
         override fun releaseOutput(index: Int, renderAtNs: Long?) {
-            if (renderAtNs == null) skipped.add(index) else {
-                rendered.add(index)
+            val label = checkNotNull(labelsByBuffer.remove(index))
+            if (renderAtNs == null) skipped.add(label) else {
+                rendered.add(label)
                 renderTimes.add(renderAtNs)
             }
             outstanding--

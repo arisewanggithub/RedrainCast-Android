@@ -164,6 +164,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
     private var statisticsDetails: PlaybackStatisticsDetails? = null
     private var statisticsDialog: AlertDialog? = null
     private var displayOutput: PixelDimensions? = null
+    private var displayRefreshHz: Float? = null
+    private var displayId: Int? = null
+    private var displayModeId: Int? = null
+    private var attachedDisplay: () -> android.view.Display? = {
+        window.decorView.takeIf { it.isAttachedToWindow }?.display
+    }
     private var observingDisplay = false
     private val displayChanges = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = updateDisplayOutput()
@@ -175,8 +181,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
             val server = listenerRun?.server
             val visible = foreground && server?.playbackStatisticsRequested == true
             server?.showPlaybackStatistics(visible)
-            val measurements = PlaybackDisplayMeasurements(displayOutput = displayOutput)
             if (visible && server != null) {
+                val measurements = refreshDisplayMeasurements()
                 inlineStatisticsHost.start(videoBox.width, videoBox.height, measurements,
                     { server.playbackStatisticsRequested }) { server.playbackStatistics }
                 statisticsDetails?.start({ server.playbackStatistics }, videoBox.width, videoBox.height, measurements,
@@ -224,6 +230,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
     private var windowFocused = false
     private val refresh = object : Runnable {
         override fun run() {
+            updateDisplayOutput(onlyIfChanged = true)
             reconcile()
             showUpdateIfIdle()
             main.postDelayed(this, 400)
@@ -331,13 +338,31 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
 
-    private fun updateDisplayOutput() {
-        if (!observingDisplay) { displayOutput = null; return }
-        val attached = window.decorView.display
-        displayOutput = if (attached?.isValid == true) {
-            val mode = attached.mode
-            PixelDimensions(mode.physicalWidth, mode.physicalHeight)
-        } else null
+    private fun refreshDisplayMeasurements(): PlaybackDisplayMeasurements {
+        updateDisplayOutput(onlyIfChanged = true)
+        return PlaybackDisplayMeasurements(displayOutput = displayOutput, displayRefreshHz = displayRefreshHz)
+    }
+
+    private fun updateDisplayOutput(onlyIfChanged: Boolean = false) {
+        if (!observingDisplay) {
+            displayOutput = null
+            displayRefreshHz = null
+            displayId = null
+            displayModeId = null
+            return
+        }
+        val attached = attachedDisplay()?.takeIf { it.isValid }
+        val mode = attached?.mode
+        val dimensions = mode?.takeIf { it.physicalWidth > 0 && it.physicalHeight > 0 }
+            ?.let { PixelDimensions(it.physicalWidth, it.physicalHeight) }
+        val rate = mode?.refreshRate?.takeIf { it.isFinite() && it > 0f }
+        val id = attached?.displayId
+        if (onlyIfChanged && displayId == id && displayModeId == mode?.modeId &&
+            displayOutput == dimensions && displayRefreshHz == rate) return
+        displayId = id
+        displayModeId = mode?.modeId
+        displayOutput = dimensions
+        displayRefreshHz = rate
         val nativeHdr = if (attached?.isValid == true) {
             @Suppress("DEPRECATION")
             val effective = attached.hdrCapabilities?.supportedHdrTypes
@@ -824,7 +849,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
             if (statisticsDialog === prompt && resumed)
                 listenerRun?.server?.takeIf { it.playbackStatisticsRequested }?.let { server ->
                     content.start({ server.playbackStatistics }, videoBox.width, videoBox.height,
-                        PlaybackDisplayMeasurements(displayOutput = displayOutput),
+                        refreshDisplayMeasurements(),
                         selected = { server.playbackStatisticsRequested })
                 }
         }
@@ -1033,6 +1058,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
         fitVideo()
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        updateDisplayOutput(onlyIfChanged = true)
+    }
+
     override fun onResume() {
         super.onResume()
         updateDisplayOutput()
@@ -1147,6 +1177,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
             observingDisplay = false
         }
         displayOutput = null
+        displayRefreshHz = null
+        displayId = null
+        displayModeId = null
         main.removeCallbacks(refresh)
         dialog?.dismiss(); dialog = null
         settingsDialog?.dismiss(); settingsDialog = null

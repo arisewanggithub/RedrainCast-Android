@@ -29,7 +29,7 @@ class AudioUnderrunRecoveryTest {
         }
         val errors = ConcurrentLinkedQueue<String>()
         val clock = PlaybackClock(now::get) { now.addAndGet(it * 1_000_000) }
-            .apply { audioExpected = true; anchorVideo(8_000_000_000) }
+            .apply { audioExpected = true }
         val diagnostics = ConcurrentLinkedQueue<AudioUnderrunDiagnostic>()
         val regulation = ConcurrentLinkedQueue<AudioRegulationDiagnostic>()
         val player = testAudioPlayer(format, clock, { code, detail -> errors.add("$code: $detail") },
@@ -81,7 +81,6 @@ class AudioUnderrunRecoveryTest {
                         val before = checkNotNull(clock.currentUs())
                         audioPtsAtVideoReplacement = before
                         renderer?.close()
-                        clock.endVideoPreroll()
                         renderer = video(2)
                         assertSame("Video replacement cannot clear or replace the audio source observation",
                             observed, clock.cachedPlayedAudioObservation())
@@ -140,7 +139,7 @@ class AudioUnderrunRecoveryTest {
             val errors = ConcurrentLinkedQueue<String>()
             val format = AudioFormat("pcm", 48000, 2, byteArrayOf())
             val clock = PlaybackClock(now::get) { now.addAndGet(it * 1_000_000) }
-                .apply { audioExpected = true; anchorVideo(8_000_000_000) }
+                .apply { audioExpected = true }
             val player = testAudioPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, { native })
             try {
                 player.start()

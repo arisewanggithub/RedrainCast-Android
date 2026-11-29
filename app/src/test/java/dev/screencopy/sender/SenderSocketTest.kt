@@ -19,7 +19,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 class SenderSocketTest {
-    @Test fun gatedVideoClockRejectsUncheckedDualTrackAndLeavesSingleTracksAlone() {
+    @Test fun independentVideoClockRejectsUnnegotiatedDualTrackAndLeavesSingleTracksAlone() {
         ServerSocket(0).use { server ->
             val peer = CompletableFuture.runAsync {
                 server.accept().use { socket ->
@@ -31,7 +31,7 @@ class SenderSocketTest {
             }
             ReceiverLink(ReceiverTarget("127.0.0.1", server.localPort)).use { link ->
                 link.connect()
-                val settings = Settings().apply { syncVideoToAudio = false }
+                val settings = Settings()
                 val error = assertThrows(IOException::class.java) { link.requireVideoClock(settings) }
                 assertTrue(checkNotNull(error.message).contains("UNSUPPORTED_CONFIG"))
                 settings.audio = false
@@ -40,8 +40,7 @@ class SenderSocketTest {
                 settings.video = false
                 link.requireVideoClock(settings)
                 settings.video = true
-                settings.syncVideoToAudio = true
-                link.requireVideoClock(settings)
+                assertThrows(IOException::class.java) { link.requireVideoClock(settings) }
             }
             peer.get(3, TimeUnit.SECONDS)
         }
@@ -158,12 +157,17 @@ class SenderSocketTest {
     private val session = 71L
     private val token = "aB".repeat(32)
     private fun hello(rotation: Boolean? = true, uncapped: Boolean? = null) = Wire.control(Wire.HELLO, 0,
-        Wire.obj("role" to "receiver", "versions" to JSONArray().put(3), "name" to "Fixture").apply {
+        Wire.obj("role" to "receiver", "versions" to JSONArray().put(3), "name" to "Fixture",
+            "receiverOptions" to org.screencopy.receiver.protocol.ReceiverOptionProtocol.IMPLEMENTED.wireValue()).apply {
             if (rotation != null) put("videoRotation", rotation)
             if (uncapped != null) put("uncappedFps", uncapped)
         })
     private fun accepted(audio: Boolean, value: String = token) = Wire.control(Wire.SESSION_ACCEPT, session,
-        Wire.obj("tracks" to JSONArray().put(1).apply { if (audio) put(2) }, "mediaToken" to value))
+        Wire.obj("tracks" to JSONArray().put(1).apply { if (audio) put(2) }, "mediaToken" to value,
+            "receiverOptions" to org.screencopy.receiver.protocol.ReceiverOptionProtocol.apply(
+                org.json.JSONObject(), org.screencopy.receiver.protocol.ReceiverOptions(
+                    videoQueueLimitMs = 250, audioQueueLimitMs = 250.takeIf { audio }),
+                videoEnabled = true, audioEnabled = audio).getJSONObject("receiverOptions")))
     private fun ready(track: Int) = Wire.Message(Wire.STREAM_READY, 0, session, track, 1, -1,
         Wire.obj("ok" to true).toString().toByteArray())
     private fun frame(track: Int) = Wire.Message(if (track == 1) Wire.VIDEO_FRAME else Wire.AUDIO_PACKET,
@@ -182,11 +186,13 @@ class SenderSocketTest {
         assertEquals(2, proxy.getInt("version"))
         assertFalse(proxy.has("offer"))
         assertFalse(request.json().has("diagnostics"))
-        val response = hello()
-        if (recovery) Wire.write(control.outputStream, Wire.control(Wire.HELLO, 0,
-            response.json().put("streamRecovery", true).put("streamRecoveryVersion",
-                org.screencopy.receiver.protocol.StreamRecoveryProtocol.VERSION)))
-        else Wire.write(control.outputStream, response)
+        val response = hello().json()
+        if (recovery) {
+            response.put("streamRecovery", true).put("streamRecoveryVersion",
+                org.screencopy.receiver.protocol.StreamRecoveryProtocol.VERSION)
+            org.screencopy.receiver.protocol.VideoClockProtocol.offer(response)
+        }
+        Wire.write(control.outputStream, Wire.control(Wire.HELLO, 0, response))
         return control
     }
 
@@ -205,7 +211,11 @@ class SenderSocketTest {
     private fun negotiate(link: ReceiverLink, audio: Boolean) {
         link.connect()
         link.requireVideoRotation()
-        link.send(Wire.control(Wire.SESSION_REQUEST, session, Settings().apply { this.audio = audio }.request()))
+        val settings = Settings().apply { this.audio = audio }
+        val request = settings.request()
+        link.selectReceiverOptions(request, settings, playbackStats = false)
+        link.selectVideoClock(request, settings)
+        link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
         link.attach(session, link.receive(), audio)
     }
 
@@ -300,8 +310,10 @@ class SenderSocketTest {
                 ReceiverLink(ReceiverTarget("127.0.0.1", server.localPort)).use { link ->
                     link.connect()
                     assertEquals(selected, link.sessionTelemetry)
-                    val request = Settings().apply { audio = false }.request()
+                    val settings = Settings().apply { audio = false }
+                    val request = settings.request()
                     link.selectSessionTelemetry(request)
+                    link.selectReceiverOptions(request, settings, playbackStats = false)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     assertEquals(selected, link.acceptedSessionTelemetry(link.receive().json()))
                 }
@@ -346,8 +358,10 @@ class SenderSocketTest {
             ReceiverLink(ReceiverTarget("127.0.0.1", server.localPort)).use { link ->
                 link.connect()
                 assertFalse(link.sessionTelemetry)
-                val request = Settings().apply { audio = false }.request()
+                val settings = Settings().apply { audio = false }
+                val request = settings.request()
                 link.selectSessionTelemetry(request)
+                link.selectReceiverOptions(request, settings, playbackStats = false)
                 assertFalse(request.has("sessionTelemetry"))
                 link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                 val acceptance = link.receive()
@@ -421,7 +435,7 @@ class SenderSocketTest {
     @Test fun attachesBothSocketsAndRoutesConfigsMediaReadinessAndStopToTheirOwnLanes() {
         for (audio in listOf(false, true)) ServerSocket(0).use { server ->
             val peer = CompletableFuture.runAsync {
-                controlHello(server).use { control ->
+                controlHello(server, recovery = audio).use { control ->
                     val request = Wire.read(control.inputStream)
                     assertEquals(Wire.SESSION_REQUEST, request.type)
                     assertEquals(audio, request.json().getJSONObject("audio").getBoolean("enabled"))
@@ -520,7 +534,11 @@ class SenderSocketTest {
             try {
                 ReceiverLink(ReceiverTarget("127.0.0.1", server.localPort)).use { link ->
                     link.connect()
-                    link.send(Wire.control(Wire.SESSION_REQUEST, session, Settings().request()))
+                    val settings = Settings().apply { audio = false }
+                    val request = settings.request()
+                    link.selectReceiverOptions(request, settings, playbackStats = false)
+                    link.selectVideoClock(request, settings)
+                    link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     val acceptance = link.receive()
                     val attachment = CompletableFuture.runAsync {
                         link.attach(session, acceptance, false) {
@@ -592,7 +610,11 @@ class SenderSocketTest {
             }
             ReceiverLink(ReceiverTarget("127.0.0.1", server.localPort)).use { link ->
                 link.connect()
-                link.send(Wire.control(Wire.SESSION_REQUEST, session, Settings().apply { audio = false }.request()))
+                val settings = Settings().apply { audio = false }
+                val request = settings.request()
+                link.selectReceiverOptions(request, settings, playbackStats = false)
+                link.selectVideoClock(request, settings)
+                link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                 val acceptance = link.receive()
                 var validated = false
                 assertThrows(Exception::class.java) {

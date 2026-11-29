@@ -119,27 +119,33 @@ by periodic maintenance, so a late request cannot win a timer race.
 This additive v3 extension matches Windows `ReceiverOptions.cs`; it does not
 change framing, flags, mandatory settings or the three TCP connections.
 Sender HELLO may offer
-`"receiverOptions":{"version":1,"supported":["playbackStats"]}`.
+`"receiverOptions":{"version":1,"supported":["playbackStats","videoQueueLimitMs","audioQueueLimitMs"]}`.
 An implementing receiver acknowledges only the intersection of offered and
 actually implemented names with the same shape. An empty intersection omits
 the entire member; old senders receive no acknowledgement.
 
-Only a checked sender preference and a mutual acknowledgement produce
-`"receiverOptions":{"version":1,"playbackStats":true}` in SESSION_REQUEST.
-Otherwise the whole member is omitted. A requested but unavailable option
-produces a bounded nonfatal sender notice retained with Streaming. The saved
-`ShowPlaybackStatistics` Boolean defaults false and is not implicitly serialized
-by Settings.request(). Selection is immutable per session, including native
-reconfiguration, and never enables a future session.
+Playback statistics are optional: only a checked sender preference and mutual
+acknowledgement include `"playbackStats":true` in SESSION_REQUEST. Queue limits
+are required for each enabled track and are selected independently with exact
+integer values 250, 500, 750, or 1000 ms in `videoQueueLimitMs` and
+`audioQueueLimitMs`. SESSION_ACCEPT must echo the exact selected limits for
+enabled tracks and omit disabled-track selections before media sockets attach.
+The limits remain immutable for a session, including native recovery
+reconfiguration. Missing queue-limit support is an explicit upgrade error, not
+a coupled-clock or default-buffer fallback. The per-track settings default to
+250 ms and persist independently; playback statistics remain default-off.
+Selections are per cast and do not change a future session's preferences.
 
 Version is an exact positive signed-int32 JSON integer token (not `1.0`, `1e0`,
 a string, zero, negative or overflow). Supported is a required array in capability
 envelopes, with at most 16 distinct strings of 1..64 non-control characters.
 Envelopes are at most 2048 original UTF-8 bytes and 16 distinct members, whose
 names are also 1..64 non-control characters. Duplicate envelopes/members/names
-are protocol errors. Known selection fields require actual JSON Booleans even
-when unnegotiated or on a future revision. Unknown bounded names/members are
-ignored; unknown positive revisions negotiate none and preserve legacy casting.
+are protocol errors. `playbackStats` requires a JSON Boolean; queue-limit
+selections require exact integer tokens from the supported enumeration.
+Unknown bounded names/members are
+ignored; unknown positive revisions negotiate no options, so enabled tracks fail
+with an explicit queue-limit upgrade error. Playback statistics remain optional.
 Raw strict parsing preserves duplicate, number-token and whitespace byte bounds.
 The portable raw fixture is `fixtures/receiver-options.json`.
 
@@ -147,16 +153,12 @@ The Android display reads immutable typed caches at 1 Hz, not diagnostic strings
 or UI-thread native queries. Actual presented counts/PTS come from MediaCodec's
 frame-rendered callback; scheduled releases are labeled separately. Audio source
 PTS maps actual played source content through compensation/filter delay and
-silence, not the device frame count. Sync is signed last rendered video PTS minus
-played source-audio PTS, positive for video ahead, not end-to-end latency.
-Each PTS carries its original monotonic observation time: MediaCodec's rendered
-event timestamp for video, and the existing source-clock observation timestamp
-for audio (not its later statistics-publication time). Compare only pairs within
-10 ms, both no older than 250 ms; unknown, stale, future or noncomparable pairs
-yield N/A without entering the peak. No source-clock extrapolation or new native
-query is introduced. A valid comparison has up to 10 ms observation separation.
+silence, not the device frame count. Video scheduling uses its own monotonic
+timeline and never waits on or follows audio-clock observations. Statistics
+remain per-track; no combined synchronization estimate is reported.
 First rates, unknown metrics and disabled audio are N/A; a later idle delta can
-legitimately be zero. Encoded queue bounds are not decoded PCM/native padding.
+legitimately be zero. Queue spans describe waiting packet-start PTS ranges, not
+decoded PCM or native output padding.
 Recent renderer skipped percentage is skipped / (actual presented + skipped);
 an empty or unavailable denominator is N/A, not receive-minus-decode loss.
 Encoded waiting queues exclude packets already dequeued into codec work.
@@ -166,8 +168,9 @@ It is N/A before a packet arrives and does not reuse oldest queue admission age.
 Media RTT and control Queued/Span are not applicable (an em dash), not zero.
 RTT uses only a matching locally generated heartbeat nonce and monotonic send
 time; peer PING is not an RTT sample and no new probes are generated.
-Session, generation, epoch, counter regression, recovery and hidden/background
-transitions reset rolling baselines. Stop, failure and retirement clear the view.
+New sessions reset both tracks' rolling baselines. A track's generation, epoch,
+counter regression or recovery resets only that track; hidden/background
+transitions reset the display baselines. Stop, failure and retirement clear the view.
 Default-off and hidden sessions do not run a recurring statistics UI timer.
 The top-left translucent overlay takes no focus/touch and uses 16sp normal or
 10sp dense diagnostic text, still honoring Android font scaling. This replaces
@@ -176,7 +179,10 @@ The overlay draws cached snapshots on its own renderer thread and Surface, outsi
 the player/activity view traversal. A stalled track or paused main-thread UI can
 therefore leave stale values visible without blocking redraw; the display marks
 samples stale instead of querying or locking the player.
-No network, codec, quality, buffer or audio-rate limit changes.
+The selected input queue limits bound the queued packet-start timestamp span;
+existing byte/packet safety caps also apply. This is separate from audio decoded
+PCM and native output buffering. Sender queue caps and normal playback/stale
+output handling are unchanged by the receiver selections.
 The full aligned layout uses four equal KPI cells, generation totals, actual
 label/value grids and a five-column connection table. A phone-sized viewport
 retains every metric with shorter labels, content-measured label widths and
@@ -203,14 +209,19 @@ verified compositor-target dimensions; the current TextureView/SurfaceView paths
 have no such measurement and report N/A. Neither STREAM_CONFIG size,
 TextureView/SurfaceView bounds nor display mode is a
 valid fallback for that field. Display mode uses the attached display's
-active `Display.Mode.physicalWidth/physicalHeight`, cached on display/lifecycle
-events rather than queried by the statistics refresh. These are Android-reported
+active `Display.Mode.physicalWidth/physicalHeight` and its nominal refresh rate
+(Display refresh, or Display Hz compact). Display/lifecycle events and the
+existing foreground and visible statistics refreshes update the attached-display
+measurement, including when playback statistics are disabled.
+The reported Hz is not instantaneous VRR, physical scanout, or video FPS.
+These are Android-reported
 mode dimensions in their mode orientation, not a native-imager/optical-resolution
 or scanout guarantee. Full display diagnostics retain App view size separately.
-Footer headers and values occupy the same four grid columns; values are
-start-aligned directly beneath State, Generation, Playback epoch and Occluded.
-The supplemental Scheduled frames / Audio epoch / Device played row uses the
-same stacked-grid mechanism with three equal columns and start-aligned values.
+The session-wide State remains in the footer. Android places Video generation
+and Scheduled frames in Video stream, and Audio instance and Device played in
+Audio. Audio instance is the local audio counter, not a protocol generation.
+The empty supplemental row and unmeasured Playback epoch and Occluded fields
+are absent from the Android panel; the Windows comparison remains unchanged.
 
 The display-only golden manifest `fixtures/playback-statistics-display.json`
 uses local `displayContractVersion: 2`, `wireContractChanged: false`. The
@@ -232,11 +243,18 @@ Within that panel, video and audio receive column shares of 1.35 and 1.25.
 Connections and queues occupy a full-width table below them rather than a
 narrow third column. Shared content-sized columns align all channel rows and
 headers as live queue sizes change, without reducing text size or removing units.
+Android shows both queued payload and safety byte caps in KiB to one decimal;
+zero is `0.0 KiB`, and positive values below 0.1 KiB are `<0.1 KiB`.
+Compact queue counts and byte values use a spaced slash, e.g. `0 / 0.0 KiB`.
+Queued counts waiting encoded packets only; a byte cap can also include retained
+input or decoded data, so it is not necessarily a direct limit on Queued alone.
 When larger accessibility fonts exceed the available width, the shared columns
 shrink and cells wrap rather than clipping the rightmost metrics.
-Compact landscape preserves both two-row summary grids side by side, and puts
-the unchanged source-skew explanation under audio to use the shorter column's
-space rather than growing the full panel.
+At large font scales the compact track columns also use condensed text and
+weighted widths to keep captions and values legible. The non-scrolling inline
+panel can still exceed the viewport at 2× font size; Full playback diagnostics
+is scrollable.
+Compact landscape preserves both two-row summary grids side by side.
 
 Incoming HDR10 is validated independently of presentation; PQ/BT.709 comes
 from actual decoder output color metadata. Missing SDR metadata remains N/A.
@@ -271,21 +289,17 @@ display changes.
 | Item | Aligned meaning | Honest platform difference |
 |---|---|---|
 | Presented FPS / Presented | Source-picture presentation progress, separate from decoded/scheduled | Android counts MediaCodec frame-rendered callbacks. Windows counts successful presentation API calls, not physical scanout. |
-| Queued / Span | Waiting encoded packets only, excluding dequeued/in-flight codec work | Platform admission byte/count/span bounds remain unchanged and need not be equal. Windows' existing diagnostic Snapshot may still include in-flight work; the aligned overlay needs its waiting-only view. |
+| Queued / Span | Waiting encoded packets and their actual packet-start PTS span, excluding dequeued/in-flight codec work | Android also shows each track's selected maximum timestamp span (250/500/750/1000 ms); existing byte/packet safety caps still apply. |
 | Last activity | Age since last received media packet / valid control message | Not oldest queued-packet age, source freshness or a health verdict. |
-| A/V skew | Last presented source video PTS minus actually played source audio PTS | Android's played-source position is read from existing typed clock observations; no extra native output query. |
-| Peak observed skew | Absolute maximum of the overlay's 1 Hz samples since its baseline | Not a render-thread/per-frame maximum. Any higher-frequency Windows diagnostic peak remains a separate measurement. |
-| Playback epoch | Equivalent native playback-instance lifetime, if available | Android reports N/A; audio epoch is not renamed as a full playback epoch. |
-| Occluded | Cached platform occlusion status, if available | Android reports N/A, not false. |
+| Playback epoch | Equivalent native playback-instance lifetime, if available | Not displayed on Android; Audio instance is not a full playback epoch. |
+| Occluded | Cached platform occlusion status, if available | Not displayed on Android. |
 | Display mode / diagnostic Render target | Reported active mode dimensions / verified compositor buffer in full diagnostics only | Video target is N/A unless measured, not inferred from view size. Android mode dimensions do not establish optical projection resolution. |
-| Android details | Scheduled frames, Audio epoch, Device played, full display diagnostics | Device played includes silence and is not source content time. App view size is diagnostic-only, not rendered pixel resolution. |
+| Android track fields | Video generation, Scheduled frames, Audio instance, Device played | Device played is cumulative device duration in seconds (one decimal), includes silence and is not source content time. App view size is diagnostic-only, not rendered pixel resolution. |
 
 Common video codec labels are H.264, H.265 (HEVC), AV1; audio labels are PCM,
-Opus, AAC, Off. Network loss remains N/A until measured. Recent silence/discard
+Opus, AAC, Off. Android does not display unmeasured network loss; renderer
+skips are not network loss. Recent silence/discard
 values are sample-frame-derived milliseconds; renderer Skipped is not loss.
-There is one visible Peak observed skew, labeled "sampled 1 Hz"; the latest
-pair of samples is not presented as a true interval maximum.
-
 ## Connections and lifecycle
 
 UDP 27183 advertisements are JSON objects with `protocol:"screencopy"`,
@@ -301,16 +315,14 @@ TCP listener ports are dynamic; 27184 is not an implicit receiver endpoint.
    and version mismatches are rejected. A missing `video.enabled` remains
    video-enabled for older senders. A receiver without the acknowledgement
    rejects audio-only explicitly; video is never silently enabled as fallback.
-   The optional redesigned clock capability is integer `videoClockVersion:1`,
-   offered only with `streamRecovery:true` and `streamRecoveryVersion:2`, and
-   acknowledged only when that recovery version is negotiated. A dual-track
-   sender that receives the
-   acknowledgement selects `videoClock:{"version":1,"mode":"audio"}` or
-   `{"version":1,"mode":"independent"}` in SESSION_REQUEST. The selection is
-   omitted for single-track casts and cannot be sent without negotiation. Missing
-   capability preserves legacy behavior for the default setting; an explicitly
-   requested independent dual-track cast must fail rather than fall back.
-   Updated Android endpoints advertise this capability; older endpoints do not.
+   The independent video-clock capability is integer `videoClockVersion:1`,
+   offered with `streamRecovery:true` and `streamRecoveryVersion:2`, and
+   acknowledged only when that recovery version is negotiated. Every dual-track
+   SESSION_REQUEST selects `videoClock:{"version":1,"mode":"independent"}`.
+   The selection is omitted for single-track casts and cannot be sent without
+   negotiation. `mode:"audio"` is rejected; a peer without the required
+   capability cannot accept a dual-track cast, and the sender reports an explicit
+   upgrade error rather than falling back to coupled playback.
 2. Sender sends SESSION_REQUEST (type 3) with a positive session ID and explicit
    video/audio settings. Receiver replies SESSION_ACCEPT (4), exact enabled
    `tracks:[1]`, `[2]`, or `[1,2]`, and a fresh 64-hex-character `mediaToken`.
@@ -325,9 +337,10 @@ TCP listener ports are dynamic; 27184 is not an implicit receiver endpoint.
    configuration, media, or recovery. Readiness (7), status, heartbeat,
    stop, error, and session-end use only the control connection.
 5. Receiver configures the requested decoder/output before STREAM_READY
-   (`ok:true`, matching track/generation). Media transmission waits for readiness
-   of every enabled track; audio-only has no video decoder, video deadline, or
-   key-frame startup barrier. A codec/output failure is not readiness.
+   (`ok:true`, matching track/generation). Media transmission waits for each
+   track's own readiness; dual-track startup has no all-tracks barrier.
+   Audio-only has no video decoder, video deadline, or key-frame startup barrier.
+   A codec/output failure is not readiness.
 6. Independent 2-second PING/PONG liveness and bounded startup/write deadlines
    remain active during media congestion. STOP (14, `reason`) is acknowledged by
    SESSION_END (15) after retirement. Fatal ERROR (11, `code`, `message`, `fatal`)
@@ -466,9 +479,9 @@ lifecycle lock and are serialized only against work for the same track. Video
 installation and READY require the current session, generation and an open
 Surface lifetime; audio installation and READY require the current session and
 generation but do not acquire the video Surface lifetime gate. Rejected workers
-and presentation leases retire outside the lifecycle lock. The initial
-all-tracks-READY barrier remains in force, so independent audio configuration
-does not start media before every requested track is ready.
+and presentation leases retire outside the lifecycle lock. Each track starts
+media after its own READY; an accepted dual-track cast has no all-tracks-READY
+barrier.
 Surface closure publishes retirement intent before waiting for in-flight video
 decoder construction, preventing that construction from acknowledging a retired
 Surface.
@@ -509,64 +522,57 @@ PCM uses the same decoded trimming path. Played-audio trimming removes only
 whole proved source frames (all channels), before resampling and source-unit accounting.
 The TRIM reason `PLAYED_AUDIO` reports the discarded source range from the
 before/after audible PTS and frame counts. Existing source-clock slew is unchanged.
-The A/V synchronization/statistics position still uses its existing phase slew,
-timestamp estimates and monotonic playback-head fallback; it is not destructive
-trim authority and may be ahead of the unslewed DAC-confirmed cutoff. No new wire
-field is required: `PLAYED_AUDIO`'s cutoff is the separate proved source boundary.
+Audio statistics use audio's own phase slew, timestamp estimates and monotonic
+playback-head fallback; these are not destructive trim authority and may be
+ahead of the unslewed DAC-confirmed cutoff. No new wire field is required:
+`PLAYED_AUDIO`'s cutoff is the separate proved source boundary.
 
-The receiver's default one-second audio admission span always counts the raw minimum/maximum PTS
-of every queued dependency and the incoming packet, even with qualified played
-coverage. An earlier FIFO Opus decode can invalidate that coverage before a
+Each track's receiver queue limit counts the raw minimum/maximum PTS of every
+queued packet and the incoming packet, including reordered and duplicate
+timestamps. An earlier FIFO Opus decode can invalidate played coverage before a
 later stale dependency is serviced, so admission never exempts or clamps it.
-This deliberately limits backlog relief: proved stale dependencies can still
-cause ordinary PTS pressure before reaching safe post-decode trimming. They are
-not silently evicted or reported as admitted. Negotiated peers use the existing
-track recovery path; legacy admission retains its 250 ms wait and congestion
-failure semantics. Audio has 256 packet slots; its 512 KiB shared encoded/reservation
+Stale dependencies can therefore cause ordinary PTS pressure before safe
+post-decode trimming; they are not silently evicted or reported as admitted.
+Each track's selected limit is immutable for the session, including recovery
+reconfiguration. Audio has 256 packet slots; its 512 KiB shared encoded/reservation
 cap and 120 ms decoded-output bound remain unchanged. A one-second span of 20 ms
-48 kHz stereo PCM packet start timestamps needs 51 slots and 195,840 bytes;
+48 kHz stereo PCM packet-start timestamps needs 51 slots and 195,840 bytes;
 smaller packets, larger payloads or retained decoded input can hit another cap
-first. The span is a local receiver setting (`DEFAULT_AUDIO_QUEUE_SPAN_US`),
-not negotiated on the wire. Video remains at 48 slots and 250 ms. Recovery cutoffs,
-preservation and READY/COMPLETE proofs are unchanged. Queue statistics report
-the raw queued span; PTS rejection reports the attempted raw span.
-This cannot clear an ordinary newer-than-played queue while audio is stalled,
-and is not a fix for a capture whose stale status cannot be independently proved.
-Reducing that backlog would require a separate justified live-latency clock policy.
+first. Both tracks default to a 250 ms span and support 500, 750 and 1000 ms
+choices. These are maximum queued timestamp spans, not playback delays; existing
+byte and packet caps still apply. Recovery cutoffs, preservation and READY/COMPLETE
+proofs are unchanged. Queue statistics report the actual queued span; PTS
+rejection reports the attempted raw span.
 
-Native audio timing is sampled only by the audio worker and its joined cleanup,
-not by video, admission, recovery proofs or shared-clock readers. Each output
-service publishes the actually presented source-sample mapping and its original
-monotonic observation time, including during encoded-input gaps. Attached audio
-remains sample-master; reads do not refresh stalled observations or advance
-actually presented source positions. For video deadlines only, a qualified DAC
-timestamp projects device presentation from its original `System.nanoTime`
-observation to the single scheduling-clock read. Projection uses the output's
-actual playback speed and sample rate, not a guessed source rate or an
-observation-to-observation slope. It stops at the already-consumed device-frame
-count. The timestamp-derived estimate is projected before applying the existing
-monotonic presentation floor: after head fallback, a returning DAC estimate
-behind that floor must catch up before scheduling positions advance.
-Projection also requires the native timestamp to remain within its existing
-100 ms validity; it never assumes queued but unconsumed PCM will play.
-An immutable copy of the existing bounded presentation-span history maps these
-frames through actual resampler source/output ratios and underrun silence.
-A non-mutating preview of the source clock applies the existing packet anchors
-and 1/50 phase-slew bound. Neither history, slew credit nor actual audio/statistics
-observations are advanced by video. Unavailable/warming/stale/invalid timestamps,
-missing native time/mapping evidence and recovery use the observed position;
-a separate video monotonic guard prevents rewinds when prediction stops.
-Recovery transitions, detach and replacement invalidate prediction, and retired
-outputs cannot publish into a new epoch. The absolute deadline and diagnostic
-snapshot always use the same scheduling read/time, with recording on or off.
-This removes observation-age-induced app deadlines, not proof of physical-display
-smoothness. Video recovery requires a new attached-audio observation after its
-decoded proof candidate; the video worker retries that candidate during idle
-steps, without requiring another compressed picture or blocking the audio worker.
-The existing 250 ms picture lateness check and recovery deadline still apply.
-Detachment preserves the last observed
-position before switching to the monotonic clock, and retired source identities
-cannot publish into or detach a replacement. Capability callbacks, decoder-name
+Native audio timing is sampled by the audio worker and its joined cleanup.
+Audio publishes its own presented source-sample mapping and original monotonic
+observation time, including during encoded-input gaps. Audio regulation,
+resampling and recovery retain their audio-owned timing; video never reads,
+projects or waits for those observations. Retired audio source identities cannot
+publish into or detach a replacement.
+
+Video anchors its first input PTS to its own monotonic timeline. Scheduling
+and diagnostic deadlines use the same scheduling read/time; output submission
+deadlines never move behind an earlier successful submission. With stale
+dropping enabled, at least three advancing decoded pictures more than 250 ms
+late over at least 500 ms enable immediate presentation after bounded decoded
+catch-up. This does not re-anchor the timeline or retain an added delay.
+Before that fallback, the newest stale decoded picture remains held while
+compressed-input admission continues. A newer decoded picture can replace it;
+if it remains held for 500 ms, it is presented even without further input.
+This bounded grace preserves an isolated late static-screen update.
+A picture no more than 250 ms late, or a protected recovery picture, ends that
+fallback and clears its evidence. Normal PTS pacing resumes when delivery
+catches up; a later stale run needs fresh evidence. No timer manufactures frames
+for static screens and no frame-rate estimate is needed. Video timestamps and
+local availability alone do not establish network delay or a perfect live edge.
+Already submitted Surface deadlines cannot be withdrawn.
+
+Video recovery proof uses usable decoded output in the current video generation,
+not an audio observation. Its validated recovery picture remains protected from
+stale dropping and catch-up replacement until successful release or retirement.
+The existing freshness checks and recovery deadline still apply.
+Capability callbacks, decoder-name
 queries and discovery logging run outside playback-state transactions; proof,
 READY and terminal enqueue ordering remain inside them.
 
@@ -762,7 +768,9 @@ that lane's completing old packet. The other lane's queued/in-flight packets,
 generation, decoder and output remain unchanged. Each lane's TCP ordering is its
 own retirement barrier. The receiver reconstructs only the affected output on
 its playback worker and sends READY after real initialization from valid CSD.
-Both tracks retain the same PlaybackClock. There is no shared reset path.
+Workers retain their session lifecycle, while video scheduling uses a separate
+video-owned monotonic timeline. Video operations do not anchor, trim or reset
+audio timing.
 Reset construction/retirement is serialized per track. The one-second reset
 cooldown is scheduled, not slept on a shared worker: neither a cooling track nor
 a slow native reset blocks the other track's recovery. Superseded pending resets
@@ -770,34 +778,14 @@ are cancelled and still check the live session/generation before touching output
 Stop cancels pending cooldowns, halts installed workers and waits for both track
 operations before final retirement; native joins stay outside the playback state
 lock and video lifetime gate.
-Without `videoClockVersion:1`, the initial barrier is distinct from recovery: neither track activates until
-all initial requested tracks are READY. Initial audio retains bounded latest
-preroll while waiting, instead of overflowing into an early generation reset.
-Its first release trims the obsolete prefix and preserves compressed admission
-order. If initial compressed priming has been retired and cannot be safely
-released at the initial boundary, restart only audio after both tracks are READY
-so the receiver can apply its explicit recovery cutoff. Later track recoveries
-do not reintroduce this initial all-tracks barrier.
-With that capability negotiated, each initialized track admits its own media and
-recovery without waiting for the other track's initial READY. Initial audio
-still retains bounded codec preroll and the existing per-track and session
-deadlines apply, including when a requested track never becomes ready. Video
-KEY/COMPLETE proves the current video generation without reading or waiting for
-an audio observation. In audio mode video waits for a current audio observation,
-discarding decoded output while continuing bounded dependency decoding when
-audio is unavailable. Audio return requests a video recovery if output was lost;
-an already submitted Surface buffer may still render. Independent mode uses a
-video-owned monotonic clock. Neither mode makes audio wait for video.
-
-In legacy recovery after that barrier, the first usable audio slice starts without waiting for a
-video packet. Its audible source PTS establishes the initial clock; once output
-is attached, observed audio presentation drives video scheduling. A first video
-packet, whether earlier or later, does not re-anchor or retrim audio. Before an
-audio clock is available, video can still be presented without waiting for it.
-The ordinary three-second audio-start check and independent decoder failures
-remain in force; an already-started audio track does not time out for missing
-video under that audio-start check. Negotiated video recovery still has its
-independent ten-second deadline for usable video, including initial startup.
+Every accepted dual-track cast has negotiated independent video timing. Each
+track may initialize and admit media without waiting for the other track's
+initial READY; there is no all-tracks startup barrier. Initial audio retains
+bounded codec preroll, and the existing per-track and session deadlines apply.
+Video KEY/COMPLETE proves the current video generation without reading or
+waiting for an audio observation. Audio startup and recovery use their own
+source/output timing; audio availability or recovery never gates video
+presentation. A single-track cast has no other enabled track to wait for.
 
 After video is READY, request a hardware sync frame, retrying no
 faster than every 500 ms. Suppress stale/dependent video until a verified fresh
@@ -809,23 +797,23 @@ change fails. An announced encoder configuration change is serialized as another
 sequential generation, retaining the same unresolved deadline. Decoder-reported
 visible raster, including alignment crop, must match that configuration.
 Picture PTS and rotation remain associated unchanged through decode/presentation.
-In legacy and independent modes future decoded pictures are released with their
-PTS-derived deadline mapped onto the receiver's monotonic clock; pictures already
-due remain immediate. Audio mode holds a decoded picture until its audio-derived
-deadline and may discard newer decoded pictures to keep ownership bounded.
+Future decoded pictures are released at their video-PTS deadline on the
+video-owned monotonic timeline; pictures already due remain immediate.
 Catch-up replaces a held decoded picture only while its deadline is strictly
-past, checking the clock again for each replacement. Future and exactly-due
+past, checking the timeline again for each replacement. Future and exactly-due
 pictures are scheduled rather than replaced. Each worker step replaces at most
 eight pictures; timed Surface release does not wait for presentation or enlarge
-the existing compressed queue or decoded-picture ownership bounds.
+the existing compressed queue or decoded-picture ownership bounds. A validated
+decoded recovery picture is protected from stale dropping and catch-up replacement
+until its successful output release; later pictures follow ordinary stale policy.
 
 Allow dependent video after the verified key so the decoder can produce output.
 KEY acknowledges usable decoded output at/after that key, not merely admission.
-Pictures more than 250 ms behind the continuing source clock are discarded only
-after decode; compressed dependencies are still consumed. A late decoded key
-can be followed by usable dependent output without resetting healthy audio. The
-first picture after an audio-triggered refresh may render late so a static screen
-is not lost or repeatedly reset while waiting for a newer picture.
+Catch-up discards replaceable pictures only after decode; compressed dependencies
+are still consumed. The newest stale decoded picture has the bounded presentation
+grace described above, and validated recovery pictures retain release protection.
+A late decoded key
+can be followed by usable dependent output without resetting healthy audio.
 KEY proof is validated by the live generation and exact sent key PTS, not its
 wall-clock age at sender receipt. Legitimate network/decode/control-return delay
 does not invalidate a key that met source freshness at admission. KEY and
@@ -838,16 +826,10 @@ Its cached STREAM_CONFIG additionally requires canonical int64-string
 `recoveryPtsUs`: the sender's current source time plus codec preroll. The format
 must match the accepted audio configuration; a format change requires a new
 session. Initial configuration has no recovery cutoff.
-New native audio gets a fresh decoder/resampler/output epoch, but not a new
-PlaybackClock. For legacy recovery, audio detach snapshots the presented source position and keeps
-it advancing monotonically until the resumed output takes ownership.
-While audio is actually detached during recovery, presented video can advance
-that source clock (never rewind it), including after an earlier audio epoch had
-already become master. Attached healthy or resumed audio remains master even
-while recovery completion is pending.
-With `videoClockVersion:1`, video never advances audio's recovery anchor or
-affects its startup: trimming uses the sender cutoff and the last actually
-presented source-audio position, and audio does not wait for video.
+New native audio gets a fresh decoder/resampler/output epoch while preserving
+audio's own source/output accounting. Video never advances or rewrites the audio
+recovery anchor, and audio recovery does not wait for video. Recovery trimming
+uses the sender cutoff and audio-owned presentation evidence.
 Original packet PTS/bytes are never retimed. Opus pre-skip is initial-only.
 Only recovering audio is held in its bounded mux while awaiting audio READY
 and its own preroll coverage. Healthy audio is never held for a video proof.
@@ -944,6 +926,12 @@ Audio COMPLETE proves actual source-audio sample submission (not inserted
 silence), with its sample-aligned original `audioPtsUs` at/after the audio cutoff.
 There is no key-relative 250 ms A/V failure rule. Temporary offsets are resolved
 by stale decoded-data trimming and source-time scheduling, not shared resets.
+With stale dropping enabled, at least three advancing decoded pictures more than
+250 ms late across 500 ms, or one stale picture held for 500 ms, enable immediate
+presentation after bounded catch-up without shifting the original video timeline. The
+fallback ends when delivery is no more than 250 ms late or a protected recovery
+picture is presented. Recovery pictures retain their release protection;
+audio timing and track deadlines are unchanged.
 The sender clears only that track's unresolved deadline after its matching proof.
 This is admission/startup resynchronization, not permission to skip compressed
 dependencies within a retained epoch. Long-idle/no-fresh-media recovery still
@@ -959,11 +947,9 @@ Recovery is excluded from the generic absolute setup-phase deadline; its
 track-local deadlines and control-read/write liveness checks still apply.
 Audio recovery before first playback explicitly uses its own recovery startup
 state: video completion cannot restore the initial three-second timeout, and
-fresh audio is not compared to an obsolete first-video timestamp. The common
-clock remains continuous; ordinary non-recovery startup uses the audio-led rules above.
-Before any audio has played, fresh submitted video can advance this bootstrap
-clock so audio does not wait behind an obsolete initial video-arrival delay.
-Once audio takes clock ownership, video presentation does not re-anchor it.
+fresh audio is governed by its own cutoff and source/output measurements. Video
+continues on its independent monotonic timeline and cannot advance or re-anchor
+audio timing. Neither track's completion changes the other's deadline.
 Native resets are spaced at least one second apart per track;
 sync requests at least 500 ms apart. These are rate limits, not new deadlines.
 Track generation exhaustion at signed-int32 maximum is fatal, never wraparound.

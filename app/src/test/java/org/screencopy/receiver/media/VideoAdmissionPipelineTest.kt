@@ -50,11 +50,11 @@ class VideoAdmissionPipelineTest {
                     fun expect(type: Type) = Wire.read(peer.inputStream).also {
                         assertEquals("Unexpected peer reply: ${it.type}; $errors", type, it.type)
                     }
-                    control(Type.HELLO, JSONObject().put("role", "sender").put("versions", JSONArray().put(3))
-                        .put("name", "Phone"))
+                    control(Type.HELLO, senderHello(audioEnabled = false))
                     expect(Type.HELLO)
-                    control(Type.SESSION_REQUEST, StrictJson.decode(
-                        """{"video":{"codec":"h265","encoder":"","bitrate":8000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":false,"codec":"opus","encoder":"","bitrate":192000,"source":"playback","codecOptions":""}}""".toByteArray()))
+                    control(Type.SESSION_REQUEST, sessionRequest(StrictJson.decode(
+                        """{"video":{"codec":"h265","encoder":"","bitrate":8000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":false,"codec":"opus","encoder":"","bitrate":192000,"source":"playback","codecOptions":""}}""".toByteArray()),
+                        audioEnabled = false))
                     MediaSockets.attach(server, expect(Type.SESSION_ACCEPT)).use { media ->
                         fun configure(generation: Long) {
                             Wire.write(media.video.outputStream, Message.json(Type.STREAM_CONFIG,
@@ -131,10 +131,11 @@ class VideoAdmissionPipelineTest {
                 fun expect(type: Type): Message = Wire.read(peer.inputStream).also {
                     assertEquals("Unexpected peer reply: ${it.type}; $errors", type, it.type)
                 }
-                control(Type.HELLO, JSONObject().put("role", "sender").put("versions", JSONArray().put(3)).put("name", "Phone"))
+                control(Type.HELLO, senderHello(audioEnabled = true))
                 expect(Type.HELLO)
-                control(Type.SESSION_REQUEST, StrictJson.decode(
-                    """{"video":{"codec":"h265","encoder":"","bitrate":20000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":true,"codec":"opus","encoder":"","bitrate":192000,"source":"playback","codecOptions":""}}""".toByteArray()))
+                control(Type.SESSION_REQUEST, sessionRequest(StrictJson.decode(
+                    """{"video":{"codec":"h265","encoder":"","bitrate":20000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":true,"codec":"opus","encoder":"","bitrate":192000,"source":"playback","codecOptions":""}}""".toByteArray()),
+                    audioEnabled = true))
                 MediaSockets.attach(server, expect(Type.SESSION_ACCEPT)).use { media ->
                     Wire.write(media.video.outputStream, Message.json(Type.STREAM_CONFIG,
                         JSONObject().put("codec", "h265").put("width", 1080).put("height", 1920)
@@ -156,7 +157,8 @@ class VideoAdmissionPipelineTest {
                         Wire.write(media.output(blockedTrack), if (blockedTrack == 1) videoPacket else audioPacket)
                         await {
                             Thread.getAllStackTraces().values.any { stack ->
-                                stack.any { it.className == TrackWorker::class.java.name && it.methodName == "offer" }
+                                stack.any { it.className == TrackWorker::class.java.name &&
+                                    it.methodName in setOf("offer", "tryOffer") }
                             }
                         }
                         Wire.write(media.output(3 - blockedTrack), if (blockedTrack == 1) audioPacket else videoPacket)
@@ -164,6 +166,8 @@ class VideoAdmissionPipelineTest {
                         assertTrue("Track ${3 - blockedTrack} must progress while track $blockedTrack admission is blocked",
                             otherTrackProgress.await(1, TimeUnit.SECONDS))
                     }
+                    assertTrue(decodedVideo.await(1, TimeUnit.SECONDS))
+                    expectVideoRecoveryProof(peer, 1L)
                     control(Type.STOP, JSONObject().put("reason", "test complete"))
                     expect(Type.SESSION_END)
                 }
@@ -196,11 +200,11 @@ class VideoAdmissionPipelineTest {
                     assertEquals("Unexpected peer reply: ${response.type}; $errors", type, response.type)
                     return response
                 }
-                control(Type.HELLO, JSONObject().put("role", "sender").put("versions", JSONArray().put(3))
-                    .put("name", "Phone").put("videoRotation", true))
+                control(Type.HELLO, senderHello(audioEnabled = false, videoRotation = true))
                 assertTrue(expect(Type.HELLO).json().getBoolean("videoRotation"))
-                control(Type.SESSION_REQUEST, StrictJson.decode(
-                    """{"video":{"codec":"h265","encoder":"","bitrate":20000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":false,"codec":"opus","encoder":"","bitrate":192000,"source":"output","codecOptions":""}}""".toByteArray()))
+                control(Type.SESSION_REQUEST, sessionRequest(StrictJson.decode(
+                    """{"video":{"codec":"h265","encoder":"","bitrate":20000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":false,"codec":"opus","encoder":"","bitrate":192000,"source":"output","codecOptions":""}}""".toByteArray()),
+                    audioEnabled = false))
                 media = MediaSockets.attach(server, expect(Type.SESSION_ACCEPT))
                 media.use {
                 control(Type.STREAM_CONFIG, JSONObject().put("codec", "h265").put("width", 1080).put("height", 1920)
@@ -340,10 +344,11 @@ class VideoAdmissionPipelineTest {
                     assertEquals("Unexpected peer response: ${if (result.type == Type.ERROR) result.json() else result.type}; $errors", type, result.type)
                     return result
                 }
-                control(Type.HELLO, JSONObject().put("role", "sender").put("versions", JSONArray().put(3)).put("name", "Phone"))
+                control(Type.HELLO, senderHello(audioEnabled = true))
                 expect(Type.HELLO)
-                val settings = StrictJson.decode(
-                    """{"video":{"codec":"h265","encoder":"","bitrate":20000000,"maxSize":0,"maxFps":$fps,"displayId":0,"orientation":"0","crop":{"width":1080,"height":1920,"x":0,"y":228},"codecOptions":""},"audio":{"enabled":true,"codec":"opus","encoder":"","bitrate":192000,"source":"output","codecOptions":""},"receiverOrientation":"landscape"}""".toByteArray())
+                val settings = sessionRequest(StrictJson.decode(
+                    """{"video":{"codec":"h265","encoder":"","bitrate":20000000,"maxSize":0,"maxFps":$fps,"displayId":0,"orientation":"0","crop":{"width":1080,"height":1920,"x":0,"y":228},"codecOptions":""},"audio":{"enabled":true,"codec":"opus","encoder":"","bitrate":192000,"source":"output","codecOptions":""},"receiverOrientation":"landscape"}""".toByteArray()),
+                    audioEnabled = true, videoQueueLimitMs = if (transitUs > 250_000) 500 else 250)
                 control(Type.SESSION_REQUEST, settings)
                 media = MediaSockets.attach(server, expect(Type.SESSION_ACCEPT))
                 media.use {
@@ -390,7 +395,11 @@ class VideoAdmissionPipelineTest {
                             assertTrue("Failure must not be a startup-only scenario", decoders.single().rendered.get() > fps / 2)
                             decoders.single().outputReadyAt.set(now() + 100_000_000)
                         }
-                        val payload = ByteArray(20_000_000 / 8 / fps).apply { this[3] = 1 }
+                        val payload = ByteArray(20_000_000 / 8 / fps).apply {
+                            this[3] = 1
+                            this[4] = 0x26
+                            this[5] = 0x01
+                        }
                         // A static screen before rotation lets the prior generation finish naturally.
                         if (index < fps * 10 || index in fps * 11 until fps * 13) {
                             Wire.write(checkNotNull(media).video.outputStream, Message(Type.VIDEO_FRAME, 41, 1, generation, pts,
@@ -400,6 +409,7 @@ class VideoAdmissionPipelineTest {
                         // Opus refreshes source phase independently of the continuous decoded sample timeline.
                         val phase = if (index < fps * 3) 0 else -149_651
                         Wire.write(checkNotNull(media).audio.outputStream, Message(Type.AUDIO_PACKET, 41, 2, 1, pts + phase, payload = byteArrayOf(1)))
+                        if (index == 0 || index == fps * 11) expectVideoRecoveryProof(peer, generation)
                         control(Type.PING, JSONObject().put("nonce", index))
                         expect(Type.PONG)
                         sourceFrames += pcmFrames
@@ -429,10 +439,43 @@ class VideoAdmissionPipelineTest {
         assertTrue(output.closed)
     }
 
+    private fun senderHello(audioEnabled: Boolean, videoRotation: Boolean = false) =
+        JSONObject().put("role", "sender").put("versions", JSONArray().put(3)).put("name", "Phone")
+            .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue()).apply {
+                if (videoRotation) put("videoRotation", true)
+                if (audioEnabled) {
+                    put("streamRecovery", true).put("streamRecoveryVersion", StreamRecoveryProtocol.VERSION)
+                    VideoClockProtocol.offer(this)
+                }
+            }
+
+    private fun sessionRequest(request: JSONObject, audioEnabled: Boolean,
+                               videoQueueLimitMs: Int = 250, audioQueueLimitMs: Int = 250): JSONObject {
+        ReceiverOptionProtocol.apply(request, ReceiverOptions(
+            videoQueueLimitMs = videoQueueLimitMs,
+            audioQueueLimitMs = audioQueueLimitMs.takeIf { audioEnabled }),
+            videoEnabled = true, audioEnabled = audioEnabled)
+        VideoClockProtocol.apply(request, audioEnabled, video = true, audio = audioEnabled)
+        return request
+    }
+
     private fun await(condition: () -> Boolean) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
         while (!condition() && System.nanoTime() < deadline) Thread.sleep(1)
         assertTrue("Production playback stopped progressing", condition())
+    }
+
+    private fun expectVideoRecoveryProof(peer: Socket, generation: Long) {
+        val key = Wire.read(peer.inputStream)
+        assertEquals(Type.STATUS, key.type)
+        assertEquals(StreamRecoveryProtocol.KEY, key.json().getString("state"))
+        assertEquals(1, key.json().getInt("track"))
+        assertEquals(generation, key.json().getLong("generation"))
+        val complete = Wire.read(peer.inputStream)
+        assertEquals(Type.STATUS, complete.type)
+        assertEquals(StreamRecoveryProtocol.COMPLETE, complete.json().getString("state"))
+        assertEquals(1, complete.json().getInt("track"))
+        assertEquals(generation, complete.json().getLong("generation"))
     }
 
     private fun paceCapture(start: Long, index: Int, fps: Int, now: () -> Long, sleep: (Long) -> Unit) {

@@ -24,10 +24,12 @@
     {"id":"encodedSize","label":"Encoded size","unit":"pixels"},
     {"id":"captureLimit","label":"Capture limit","unit":"requested frames/s"},
     {"id":"displayOutput","label":"Display mode","unit":"Android active mode physical pixel dimensions or unavailable"},
+    {"id":"displayRefreshHz","label":"Display refresh","unit":"Hz, Android active mode nominal refresh rate or unavailable; not instantaneous VRR or video FPS"},
     {"id":"rotation","label":"Rotation","unit":"degrees and requested orientation"},
     {"id":"videoBitrate","label":"Video bitrate","unit":"payload Mbps"},
     {"id":"configuredBitrate","label":"Configured bitrate","unit":"configured video Mbps"},
-    {"id":"networkLoss","label":"Network loss","unit":"unmeasured"}
+    {"id":"generation","label":"Video generation","unit":"video track generation"},
+    {"id":"scheduledFrames","label":"Scheduled frames","unit":"frames released for scheduling, distinct from presented"}
   ],
   "audio": [
     {"id":"audioFormat","label":"Audio format","unit":"text"},
@@ -36,16 +38,13 @@
     {"id":"devicePadding","label":"Device padding","unit":"ms"},
     {"id":"insertedSilence","label":"Inserted silence","unit":"total ms and recent ms"},
     {"id":"discardedPcm","label":"Discarded PCM","unit":"total ms and recent ms"},
-    {"id":"avSkew","label":"A/V skew","unit":"signed source ms"},
-    {"id":"peakObservedSkew","label":"Peak observed skew","unit":"absolute source ms sampled at 1 Hz"}
+    {"id":"audioEpoch","label":"Audio instance","unit":"local audio instance counter; not protocol generation"},
+    {"id":"devicePlayed","label":"Device played","unit":"cumulative device seconds, including silence"}
   ],
-  "connectionHeaders": ["Channel","Queued","Span","Last activity","RTT"],
+  "connectionHeaders": ["Channel","Queued","Span","Safety caps","Last activity","RTT"],
   "channels": ["Video","Audio","Control"],
   "footer": [
-    {"id":"state","label":"State","unit":"text"},
-    {"id":"generation","label":"Generation","unit":"generation"},
-    {"id":"playbackEpoch","label":"Playback epoch","unit":"epoch or unavailable"},
-    {"id":"occluded","label":"Occluded","unit":"boolean or unavailable"}
+    {"id":"state","label":"State","unit":"session-wide status"}
   ],
   "diagnostics": [
     {"id":"receiverCanvas","label":"App view size","unit":"app view pixels or unavailable"},
@@ -55,19 +54,20 @@
   ],
   "semantics": {
     "queues": "Encoded queues: waiting packets; excludes dequeued codec work.",
+    "queueByteDisplay": "Android displays queued payload and safety byte caps in KiB with one decimal; zero is 0.0 KiB and positive values below 0.1 KiB are <0.1 KiB. Compact count / size uses spaces around the slash. Caps may also cover retained input or decoded data excluded from Queued.",
     "lastActivity": "Monotonic age since last fully received valid media packet; control uses last valid control message, not oldest queue age.",
     "rtt": "Only Control has matching-own-nonce RTT; Video and Audio are not applicable.",
     "skippedRecent": "recent skipped / (recent actual presented + recent skipped); unavailable or empty denominator is N/A.",
-    "peak": "Maximum absolute A/V skew observed by 1 Hz overlay sampler since current baseline; not a per-frame or interval maximum.",
+    "queueSpan": "Actual packet-start timestamp span / selected per-track maximum; safety byte and packet caps may also apply.",
     "audioDeltaFormat": "total (+recent) ms; both values use the same sample-frame-derived millisecond unit.",
     "androidPresented": "MediaCodec frame-rendered callback; scheduled releases are separate.",
     "windowsPresented": "Successful platform presentation submission; not actual scanout.",
-    "androidPlaybackEpoch": "N/A; audio epoch is a separate Android detail.",
-    "androidOccluded": "N/A; no DXGI-equivalent cached visibility signal.",
+    "androidPlaybackEpoch": "Not displayed; audio instance is not a full playback epoch.",
+    "androidOccluded": "Not displayed; no DXGI-equivalent cached visibility signal.",
     "renderTarget": "Full diagnostics only: a verified compositor/render-target measurement, never inferred from encoded size, app view bounds or display mode.",
     "presentationOutput": "HDR output describes validated BT2020/PQ/limited decoder output rendered to the direct Surface, not physical HDR emission/OEM state. Optional tone-map requests alone do not prove mapping and remain N/A.",
     "displayOutput": "Android's reported active Display.Mode dimensions in its mode orientation; not optical projection resolution or proof of native scanout.",
     "receiverCanvas": "App view coordinates, available only in full display diagnostics. Not physical video-buffer resolution.",
-    "notes": ["Positive skew = video ahead","Source timestamps · not end-to-end latency"]
+    "notes": ["Queue span is packet-start PTS range","Silence/discard: total (+recent)"]
   }
 }

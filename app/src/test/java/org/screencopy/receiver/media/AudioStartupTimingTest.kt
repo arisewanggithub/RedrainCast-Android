@@ -22,7 +22,6 @@ import java.lang.reflect.InvocationTargetException
 class AudioStartupTimingTest {
     @Test fun startupSeparatesPreparationGateCpuResamplingAndFirstWrite() {
         Fixture().use { f ->
-            f.clock.anchorVideo(1_000_000)
             f.clock.mappingObserved = { values, _, _ ->
                 if (values[0] == CausalEvidence.Mapping.PREPARE.ordinal.toLong()) f.advance(6, 1)
             }
@@ -79,71 +78,19 @@ class AudioStartupTimingTest {
         }
     }
 
-    @Test fun videoDuringAudioStartDoesNotResetThePreparedClock() {
+    @Test fun videoCanSubmitOutputBeforeAnyAudioClockExists() {
         Fixture().use { f ->
-            f.clock.mappingObserved = { values, _, _ ->
-                if (values[0] == CausalEvidence.Mapping.PREPARE.ordinal.toLong()) {
-                    val revision = f.clock.mappingRevision()
-                    f.clock.anchorVideo(9_000_000)
-                    assertEquals(revision, f.clock.mappingRevision())
-                }
-            }
-            f.write(7)
-            assertEquals(1, f.played)
-            assertEquals(1_000_000L, f.clock.currentUs())
-        }
-    }
-
-    @Test fun lateVideoUsesAudioClockForStaleAndFuturePicturesAndReplacement() {
-        for (pts in listOf(500_000L, 5_000_000L)) Fixture().use { f ->
-            f.write(7)
-            val before = f.clock.currentUs()
-            val revision = f.clock.mappingRevision()
-            val decoder = VideoDecoderForStartup()
-            val step = VideoPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
-            fun player(generation: Long) = VideoPlayer(
-                VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), 50),
-                f.clock, { code, detail -> fail("$code: $detail") }, decoder, generation)
-            player(1).use { video ->
-                video.offer(AccessUnit(pts, byteArrayOf(1), true))
-                step.invoke(video)
-                step.invoke(video)
-            }
-            assertEquals(before, f.clock.currentUs())
-            assertEquals(revision, f.clock.mappingRevision())
-            assertEquals(if (pts < 1_000_000) f.now() else f.now() + 4_000_000_000,
-                decoder.renderTimes.single())
-            val replacement = VideoDecoderForStartup()
-            VideoPlayer(VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), 50),
-                f.clock, { code, detail -> fail("$code: $detail") }, replacement, 2).use { video ->
-                video.offer(AccessUnit(pts + 20_000, byteArrayOf(1), true))
-                step.invoke(video)
-                step.invoke(video)
-            }
-            assertEquals(before, f.clock.currentUs())
-            assertEquals(revision, f.clock.mappingRevision())
-            assertEquals(1, f.played)
-        }
-    }
-
-    @Test fun negotiatedRecoveryDiscardsStaleDecodedVideoWithoutResettingAudio() {
-        Fixture().use { f ->
-            f.write(7)
-            val revision = f.clock.mappingRevision()
             val decoder = VideoDecoderForStartup()
             val step = VideoPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
             VideoPlayer(VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), 50),
                 f.clock, { code, detail -> fail("$code: $detail") }, decoder).use { video ->
-                video.dropStaleOutput = true
-                video.offer(AccessUnit(500_000, byteArrayOf(1), true))
+                video.offer(AccessUnit(5_000_000, byteArrayOf(1), true))
                 step.invoke(video)
                 step.invoke(video)
-                assertTrue(decoder.renderTimes.isEmpty())
-                assertEquals(1L, video.videoStatistics().skipped)
+                assertEquals(listOf(f.now()), decoder.renderTimes)
+                assertEquals(1L, video.videoStatistics().scheduled)
             }
-            assertEquals(1, f.played)
-            assertEquals(1_000_000L, f.clock.currentUs())
-            assertEquals(revision, f.clock.mappingRevision())
+            assertNull(f.clock.currentUs())
         }
     }
 
@@ -163,7 +110,6 @@ class AudioStartupTimingTest {
 
     @Test fun resamplerFailureClosesNestedWorkAsFailedWithoutPlayingOrWriting() {
         Fixture(failResample = true).use { f ->
-            f.clock.anchorVideo(1_000_000)
             try {
                 f.write(7)
                 fail("resampler should fail")
@@ -181,7 +127,6 @@ class AudioStartupTimingTest {
 
     @Test fun cancelledGateClosesNormallyWithoutClaimingPlaybackStarted() {
         Fixture().use { f ->
-            f.clock.anchorVideo(1_000_000)
             f.clock.mappingObserved = { values, _, _ ->
                 if (values[0] == CausalEvidence.Mapping.PREPARE.ordinal.toLong()) f.player.halt()
             }
@@ -196,7 +141,6 @@ class AudioStartupTimingTest {
 
     @Test fun disabledTimingDoesNotReadWorkerCpuClock() {
         Fixture(enabled = false).use { f ->
-            f.clock.anchorVideo(1_000_000)
             f.write(0)
             f.pump()
             assertEquals(1, f.played)
@@ -206,7 +150,6 @@ class AudioStartupTimingTest {
 
     @Test fun legacyAudioTimingDoesNotSampleCpuOrEmitWorkEvenDuringStartup() {
         Fixture(work = false).use { f ->
-            f.clock.anchorVideo(1_000_000)
             f.write(7)
             f.pump()
             val events = f.events()
@@ -219,7 +162,6 @@ class AudioStartupTimingTest {
 
     @Test fun closingCallerDoesNotEmitWorkerCpuBoundaries() {
         Fixture(serviceCallback = {}).use { f ->
-            f.clock.anchorVideo(1_000_000)
             f.write(7)
             f.events()
             f.closePlayer()

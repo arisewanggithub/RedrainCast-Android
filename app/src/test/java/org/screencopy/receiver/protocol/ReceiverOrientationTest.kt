@@ -27,14 +27,20 @@ class ReceiverOrientationTest {
             val case = cases.getJSONObject(index)
             val json = StrictJson.decode(fixture.obj("baseRequest").toString().toByteArray())
             if (case.boolean("present")) json.put("receiverOrientation", case.get("value"))
+            ReceiverOptionProtocol.apply(json, ReceiverOptions(videoQueueLimitMs = 250, audioQueueLimitMs = 250),
+                videoEnabled = true, audioEnabled = true)
+            VideoClockProtocol.apply(json, negotiated = true, video = true, audio = true)
             if (case.boolean("valid")) {
-                val parsed = Request.parse(json)
+                val parsed = Request.parse(json, negotiated = ReceiverOptionProtocol.IMPLEMENTED,
+                    videoClockNegotiated = true)
                 assertEquals(case.string("expected"), parsed.receiverOrientation.wireValue)
                 assertEquals("0", json.obj("video").string("orientation"))
                 assertEquals("h264", parsed.videoCodec)
             } else {
                 assertEquals("UNSUPPORTED_CONFIG",
-                    assertThrows(ProtocolException::class.java) { Request.parse(json) }.code)
+                    assertThrows(ProtocolException::class.java) {
+                        Request.parse(json, negotiated = ReceiverOptionProtocol.IMPLEMENTED, videoClockNegotiated = true)
+                    }.code)
             }
         }
     }
@@ -137,13 +143,18 @@ class ReceiverOrientationTest {
         }
     }
 
-    private fun request() = fixture().obj("baseRequest").also { it.obj("audio").put("enabled", false) }
+    private fun request() = fixture().obj("baseRequest").also {
+        it.obj("audio").put("enabled", false)
+        ReceiverOptionProtocol.apply(it, ReceiverOptions(videoQueueLimitMs = 250),
+            videoEnabled = true, audioEnabled = false)
+    }
     private fun connect(server: ReceiverServer) = Socket(InetAddress.getLoopbackAddress(), server.listeningPort).apply { soTimeout = 3000 }
     private fun send(peer: Socket, type: Type, json: JSONObject) =
         Wire.write(peer.outputStream, Message.json(type, json, 47))
     private fun hello(peer: Socket) {
         Wire.write(peer.outputStream, Message.json(Type.HELLO,
-            JSONObject().put("role", "sender").put("versions", org.json.JSONArray().put(3)).put("name", "Test")))
+            JSONObject().put("role", "sender").put("versions", org.json.JSONArray().put(3)).put("name", "Test")
+                .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())))
         assertEquals(Type.HELLO, Wire.read(peer.inputStream).type)
     }
     private fun configure(peer: Socket, video: Socket, generation: Long, awaitReady: Boolean = true) {

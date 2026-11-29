@@ -3,18 +3,34 @@ package org.screencopy.receiver.protocol
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class ReceiverOptions(val playbackStats: Boolean = false)
+data class ReceiverOptions(
+    val playbackStats: Boolean = false,
+    val videoQueueLimitMs: Int? = null,
+    val audioQueueLimitMs: Int? = null
+)
 
-data class ReceiverOptionCapabilities(val playbackStats: Boolean = false) {
-    fun intersect(other: ReceiverOptionCapabilities) = ReceiverOptionCapabilities(playbackStats && other.playbackStats)
+data class ReceiverOptionCapabilities(
+    val playbackStats: Boolean = false,
+    val videoQueueLimitMs: Boolean = false,
+    val audioQueueLimitMs: Boolean = false
+) {
+    fun intersect(other: ReceiverOptionCapabilities) = ReceiverOptionCapabilities(
+        playbackStats && other.playbackStats,
+        videoQueueLimitMs && other.videoQueueLimitMs,
+        audioQueueLimitMs && other.audioQueueLimitMs
+    )
     fun select(enabled: Boolean) = ReceiverOptions(playbackStats && enabled)
     fun wireValue(): JSONObject = JSONObject().put("version", 1)
-        .put("supported", JSONArray().apply { if (playbackStats) put("playbackStats") })
+        .put("supported", JSONArray().apply {
+            if (playbackStats) put("playbackStats")
+            if (videoQueueLimitMs) put("videoQueueLimitMs")
+            if (audioQueueLimitMs) put("audioQueueLimitMs")
+        })
 }
 
 object ReceiverOptionProtocol {
     const val MAXIMUM_BYTES = 2048
-    val IMPLEMENTED = ReceiverOptionCapabilities(true)
+    val IMPLEMENTED = ReceiverOptionCapabilities(true, true, true)
 
     private fun envelope(root: JSONObject): JSONObject? {
         if (!root.has("receiverOptions")) return null
@@ -41,17 +57,72 @@ object ReceiverOptionProtocol {
             protocolRequire(name is String && name.length in 1..64 && name.none(Char::isISOControl) &&
                 names.add(name), "Invalid or duplicate receiver option name")
         }
-        return ReceiverOptionCapabilities(version == 1 && "playbackStats" in names)
+        return ReceiverOptionCapabilities(version == 1 && "playbackStats" in names,
+            version == 1 && "videoQueueLimitMs" in names,
+            version == 1 && "audioQueueLimitMs" in names)
     }
 
-    fun selection(root: JSONObject, negotiated: ReceiverOptionCapabilities): ReceiverOptions {
-        val value = envelope(root) ?: return ReceiverOptions()
+    fun selection(root: JSONObject, negotiated: ReceiverOptionCapabilities,
+                  videoEnabled: Boolean = false, audioEnabled: Boolean = false): ReceiverOptions {
+        val value = envelope(root) ?: run {
+            protocolRequire(!videoEnabled && !audioEnabled,
+                "Input queue limits are not supported by this sender; update the sender", "UNSUPPORTED_CONFIG")
+            return ReceiverOptions()
+        }
         val version = revision(value)
         val enabled = if (value.has("playbackStats")) value.boolean("playbackStats") else false
-        return ReceiverOptions(version == 1 && negotiated.playbackStats && enabled)
+        val videoLimit = if (value.has("videoQueueLimitMs")) {
+            protocolRequire(videoEnabled, "videoQueueLimitMs is only valid when video is enabled")
+            protocolRequire(negotiated.videoQueueLimitMs, "Receiver does not support a video input queue limit; update the receiver",
+                "UNSUPPORTED_CONFIG")
+            queueLimit(value.integer("videoQueueLimitMs"))
+        } else null
+        val audioLimit = if (value.has("audioQueueLimitMs")) {
+            protocolRequire(audioEnabled, "audioQueueLimitMs is only valid when audio is enabled")
+            protocolRequire(negotiated.audioQueueLimitMs, "Receiver does not support an audio input queue limit; update the receiver",
+                "UNSUPPORTED_CONFIG")
+            queueLimit(value.integer("audioQueueLimitMs"))
+        } else null
+        if (videoEnabled)
+            protocolRequire(version == 1 && negotiated.videoQueueLimitMs && videoLimit != null,
+                "Receiver does not support a video input queue limit; update the receiver", "UNSUPPORTED_CONFIG")
+        if (audioEnabled)
+            protocolRequire(version == 1 && negotiated.audioQueueLimitMs && audioLimit != null,
+                "Receiver does not support an audio input queue limit; update the receiver", "UNSUPPORTED_CONFIG")
+        return ReceiverOptions(version == 1 && negotiated.playbackStats && enabled, videoLimit, audioLimit)
     }
 
-    fun apply(root: JSONObject, options: ReceiverOptions): JSONObject = root.apply {
-        if (options.playbackStats) put("receiverOptions", JSONObject().put("version", 1).put("playbackStats", true))
+    fun apply(root: JSONObject, options: ReceiverOptions,
+              videoEnabled: Boolean = options.videoQueueLimitMs != null,
+              audioEnabled: Boolean = options.audioQueueLimitMs != null): JSONObject = root.apply {
+        if (!options.playbackStats && !videoEnabled && !audioEnabled) return@apply
+        put("receiverOptions", JSONObject().put("version", 1).apply {
+            if (videoEnabled) put("videoQueueLimitMs", queueLimit(options.videoQueueLimitMs))
+            if (audioEnabled) put("audioQueueLimitMs", queueLimit(options.audioQueueLimitMs))
+            if (options.playbackStats) put("playbackStats", true)
+        })
     }
+
+    fun accepted(root: JSONObject, options: ReceiverOptions, videoEnabled: Boolean, audioEnabled: Boolean) {
+        val value = envelope(root) ?: throw ProtocolException("PROTOCOL", "SESSION_ACCEPT omitted receiverOptions")
+        protocolRequire(revision(value) == 1, "SESSION_ACCEPT receiverOptions revision mismatch")
+        fun verify(key: String, enabled: Boolean, expected: Int?) {
+            if (enabled) {
+                protocolRequire(expected != null && value.has(key) && value.integer(key) == expected,
+                    "SESSION_ACCEPT $key confirmation mismatch")
+            } else protocolRequire(!value.has(key), "SESSION_ACCEPT selected a disabled track queue limit")
+        }
+        verify("videoQueueLimitMs", videoEnabled, options.videoQueueLimitMs)
+        verify("audioQueueLimitMs", audioEnabled, options.audioQueueLimitMs)
+        protocolRequire((value.has("playbackStats") && value.boolean("playbackStats")) == options.playbackStats,
+            "SESSION_ACCEPT playbackStats confirmation mismatch")
+    }
+
+    private fun queueLimit(value: Int?): Int {
+        protocolRequire(value != null && value in QUEUE_LIMITS,
+            "Input queue limit must be one of 250, 500, 750, or 1000 ms")
+        return checkNotNull(value)
+    }
+
+    private val QUEUE_LIMITS = setOf(250, 500, 750, 1000)
 }
