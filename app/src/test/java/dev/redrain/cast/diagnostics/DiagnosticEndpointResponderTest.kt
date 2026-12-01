@@ -122,10 +122,24 @@ class DiagnosticEndpointResponderTest {
     }
 
     @Test fun closingProcessOwnedResponderReleasesPortForNewConsentingProcess() {
-        val first = DiagnosticEndpointResponder(address, 0, { DiagnosticDiscovery(41234) })
+        val previousThreads = Thread.getAllStackTraces().keys.toSet()
+        // Keep this outside the OS ephemeral pool: unrelated port-zero binds must not
+        // claim the released port between the two process owners.
+        val first = DiagnosticEndpointResponder(address, DiagnosticEndpointResponder.PORT,
+            { DiagnosticDiscovery(41234) })
         val port = first.localPort
-        first.close()
+        val receiveThread = try {
+            Thread.getAllStackTraces().keys.single {
+                it.name == "diagnostic-endpoint-discovery" && it !in previousThreads
+            }
+        } finally {
+            first.close()
+        }
         assertEquals(-1, first.localPort)
+        // JDK close may defer native socket release until the in-flight receive exits.
+        // Await the old simulated process only in this test, never in production close.
+        receiveThread.join(5000)
+        assertFalse("Closed responder receive thread did not exit", receiveThread.isAlive)
         DiagnosticEndpointResponder(address, port, { null }).use { replacement ->
             DatagramSocket().use { client ->
                 client.soTimeout = 200

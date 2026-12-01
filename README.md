@@ -330,8 +330,9 @@ statistics.
   or inserted silence.
   New video settings default to uncapped H.264 capture at 8 Mbps with a
   1920-pixel maximum size; existing saved codec, bitrate and FPS selections
-  are preserved. Audio defaults and encoding behavior are unchanged: raw PCM,
-  with the existing 192 kbps encoded-audio setting. Uncapped capture requires a receiver advertising
+  are preserved. New audio settings default to Opus at 192 kbps; saved AAC and
+  raw PCM choices remain unchanged. Opus requires a compatible encoder, with no
+  automatic codec fallback. Uncapped capture requires a receiver advertising
   `uncappedFps:true` in HELLO. Older Android/Windows receivers need an explicit
   FPS cap until updated; unsupported uncapped selections fail clearly without
   silently imposing a cap.
