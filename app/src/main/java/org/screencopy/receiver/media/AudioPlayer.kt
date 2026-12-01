@@ -8,6 +8,7 @@ import dev.redrain.cast.MediaThreadRole
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import dev.redrain.cast.diagnostics.*
 
@@ -71,6 +72,149 @@ class AudioPlayer(
     audioQueueSpanUs: Long = DEFAULT_AUDIO_QUEUE_SPAN_US
 ) : TrackWorker("ScreenCopy-audio", 512 * 1024, { code, detail -> failure(if (code == "DECODER_FAILED") "AUDIO_FAILED" else code, detail) },
     track = 2, prepareThread = prepareThread, maxPackets = AUDIO_QUEUE_MAX_PACKETS, maxSpanUs = audioQueueSpanUs) {
+    internal enum class IsolationMode { NORMAL, RECEIVE_DROP, QUEUE_DROP, DECODE_DROP }
+    private data class IsolationRequest(val mode: IsolationMode, val order: Long,
+        val current: () -> Boolean, val applied: (Boolean) -> Unit)
+    private val isolationRequest = AtomicReference<IsolationRequest?>()
+    @Volatile private var isolationMode = IsolationMode.NORMAL
+    @Volatile internal var isolationIngress: AudioIsolationIngress? = null
+        private set
+    @Volatile internal var isolationWorkerFaulted = false
+        private set
+    @Volatile internal var onIsolationAppliedForTests: ((IsolationMode) -> Unit)? = null
+    @Volatile private var isolationSnapshotRequested = false
+    @Volatile private var isolationPublished: AudioIsolationSnapshot? = null
+    private var isolationEpoch = 0L
+    private var isolationDequeued = 0L
+    private var isolationDequeuedBytes = 0L
+    private var isolationFirstDequeuedPts = -1L
+    private var isolationLastDequeuedPts = -1L
+    private var isolationLastDequeueNs = 0L
+    private var isolationMaxDequeueGapNs = 0L
+    private var isolationDecoded = 0L
+    private var isolationDecodedBytes = 0L
+    private var isolationFirstDecodedPts = -1L
+    private var isolationLastDecodedPts = -1L
+    private var isolationLastDecodedNs = 0L
+    private var isolationMaxDecodedGapNs = 0L
+    private var isolationAacOutputs = 0L
+    private var isolationAacConfiguration = 0L
+    private var isolationAacEmpty = 0L
+    private var isolationAacReleaseAttempts = 0L
+    private var isolationAacReleaseSuccesses = 0L
+    private var isolationAacReleaseFailures = 0L
+    private var isolationBoundaryQueue = 0
+    private var isolationBoundaryHeld = false
+    private var isolationSnapshotAt = Long.MIN_VALUE
+
+    internal fun supportsCompressedIsolation(): Boolean = format.codec == "aac" || format.codec == "opus"
+    internal val isolationCodec: String get() = format.codec
+    internal fun isolationActive(): Boolean = isolationMode != IsolationMode.NORMAL
+    internal fun receiveIsolationCurrent(ingress: AudioIsolationIngress): Boolean =
+        running.get() && !workerRetirementStarted && isolationMode == IsolationMode.RECEIVE_DROP &&
+            isolationIngress === ingress
+    internal fun isolationSnapshot(): AudioIsolationSnapshot? {
+        isolationSnapshotRequested = true
+        return isolationPublished
+    }
+    internal fun requestIsolationMode(mode: IsolationMode, current: () -> Boolean, order: Long,
+                                      applied: (Boolean) -> Unit): Boolean {
+        if (!running.get()) return false
+        val request = IsolationRequest(mode, order, current, applied)
+        while (true) {
+            val old = isolationRequest.get()
+            if (old != null && old.order > order) return false
+            if (isolationRequest.compareAndSet(old, request)) {
+                old?.applied?.invoke(false)
+                return true
+            }
+        }
+    }
+    private fun publishIsolationSnapshot(force: Boolean = false) {
+        if (!force && !isolationSnapshotRequested) return
+        val at = clock.monotonicNs()
+        if (!force && isolationSnapshotAt != Long.MIN_VALUE && at - isolationSnapshotAt < 1_000_000_000L) return
+        isolationPublished = AudioIsolationSnapshot(isolationEpoch, at, isolationMode.name,
+            isolationDequeued, isolationDequeuedBytes,
+            isolationFirstDequeuedPts.takeIf { it >= 0 }, isolationLastDequeuedPts.takeIf { it >= 0 },
+            isolationLastDequeueNs.takeIf { isolationDequeued > 0 }, isolationMaxDequeueGapNs,
+            isolationDecoded, isolationDecodedBytes,
+            isolationFirstDecodedPts.takeIf { it >= 0 }, isolationLastDecodedPts.takeIf { it >= 0 },
+            isolationLastDecodedNs.takeIf { isolationDecoded > 0 }, isolationMaxDecodedGapNs,
+            isolationAacOutputs, isolationAacConfiguration, isolationAacEmpty,
+            isolationAacReleaseAttempts, isolationAacReleaseSuccesses, isolationAacReleaseFailures,
+            isolationBoundaryQueue, isolationBoundaryHeld, queuedPackets())
+        isolationSnapshotAt = at
+        isolationSnapshotRequested = false
+    }
+    private fun applyIsolationAtBoundary() {
+        val request = isolationRequest.get() ?: return
+        if (request.mode != IsolationMode.NORMAL && (firstPtsUs == null || preservingRecovery)) return
+        if (!isolationRequest.compareAndSet(request, null)) return
+        val applied = running.get() && try { request.current() } catch (_: Exception) { false }
+        if (applied) {
+            if (request.mode == IsolationMode.NORMAL && isolationActive()) {
+                publishIsolationSnapshot(force = true)
+                // Preserve the last audio source floor before release detaches the clock.
+                clock.beginAudioRecovery(diagnosticGeneration.toLong() * 2 + 1)
+                retireAtWorkerBoundary()
+                request.applied(true)
+                return
+            }
+            if (request.mode != IsolationMode.NORMAL) {
+                isolationWorkerFaulted = false
+                isolationEpoch = request.order
+                isolationDequeued = 0
+                isolationDequeuedBytes = 0
+                isolationFirstDequeuedPts = -1
+                isolationLastDequeuedPts = -1
+                isolationLastDequeueNs = 0
+                isolationMaxDequeueGapNs = 0
+                isolationDecoded = 0
+                isolationDecodedBytes = 0
+                isolationFirstDecodedPts = -1
+                isolationLastDecodedPts = -1
+                isolationLastDecodedNs = 0
+                isolationMaxDecodedGapNs = 0
+                isolationAacOutputs = 0
+                isolationAacConfiguration = 0
+                isolationAacEmpty = 0
+                isolationAacReleaseAttempts = 0
+                isolationAacReleaseSuccesses = 0
+                isolationAacReleaseFailures = 0
+                isolationBoundaryQueue = queuedPackets()
+                isolationBoundaryHeld = waiting != null || pending != null || recoveryAudio.isNotEmpty() ||
+                    regulator.bufferedFrames > 0
+                isolationSnapshotAt = Long.MIN_VALUE
+                isolationSnapshotRequested = true
+                isolationIngress = AudioIsolationIngress(request.order, request.mode)
+            }
+            isolationMode = request.mode
+        }
+        request.applied(applied)
+        if (applied) onIsolationAppliedForTests?.invoke(request.mode)
+    }
+    private fun discardQueuedIsolationPacket() {
+        val packet = next() ?: return
+        val at = clock.monotonicNs()
+        if (isolationDequeued == 0L) isolationFirstDequeuedPts = packet.ptsUs
+        else isolationMaxDequeueGapNs = maxOf(isolationMaxDequeueGapNs,
+            (at - isolationLastDequeueNs).coerceAtLeast(0))
+        isolationDequeued++
+        isolationDequeuedBytes += packet.bytes.size
+        isolationLastDequeuedPts = packet.ptsUs
+        isolationLastDequeueNs = at
+    }
+    private fun discardDecodedIsolation(samples: Int, ptsUs: Long) {
+        val at = clock.monotonicNs()
+        if (isolationDecoded == 0L) isolationFirstDecodedPts = ptsUs
+        else isolationMaxDecodedGapNs = maxOf(isolationMaxDecodedGapNs,
+            (at - isolationLastDecodedNs).coerceAtLeast(0))
+        isolationDecoded++
+        isolationDecodedBytes += samples.toLong() * 2
+        isolationLastDecodedPts = ptsUs
+        isolationLastDecodedNs = at
+    }
     private val output: AudioOutput
     internal fun supportsAudibleProof(): Boolean = output !is VirtualDiscardAudioOutput
     private val opus: OpusPacketDecoder?
@@ -353,12 +497,28 @@ class AudioPlayer(
     }
 
     override fun step() {
-        measured("step") { serviceStep() }
-        reportService()
-        val requestId = cumulativeAudio.pendingRequest()
-        val now = clock.monotonicNs()
-        if (cumulativeAudio.due(now, requestId)) {
-            cumulativeAudio.publish(clock.monotonicNs(), diagnosticGeneration, requestId)
+        try {
+            applyIsolationAtBoundary()
+            if (!running.get()) return
+            if (isolationMode == IsolationMode.RECEIVE_DROP || isolationMode == IsolationMode.QUEUE_DROP) {
+                discardQueuedIsolationPacket()
+                return
+            }
+            measured("step") { serviceStep() }
+            reportService()
+            val requestId = cumulativeAudio.pendingRequest()
+            val now = clock.monotonicNs()
+            if (cumulativeAudio.due(now, requestId)) {
+                cumulativeAudio.publish(clock.monotonicNs(), diagnosticGeneration, requestId)
+            }
+        } catch (error: Exception) {
+            if (isolationActive()) {
+                isolationWorkerFaulted = true
+                publishIsolationSnapshot(force = true)
+            }
+            throw error
+        } finally {
+            if (isolationActive()) publishIsolationSnapshot()
         }
     }
     override fun causalNowNs(): Long = clock.monotonicNs()
@@ -560,6 +720,12 @@ class AudioPlayer(
             ) { "AAC decoder changed requested PCM output format" }
         } else if (index >= 0) {
             stage = "AAC_OUTPUT"
+            val isolationOutput = isolationMode == IsolationMode.DECODE_DROP
+            if (isolationOutput) {
+                isolationAacOutputs++
+                if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) isolationAacConfiguration++
+                else if (info.size == 0) isolationAacEmpty++
+            }
             try {
                 if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
                     validatePcmLength(info.size)
@@ -588,7 +754,16 @@ class AudioPlayer(
                     eventHistory?.record(clock.monotonicNs(), "decode_end", info.presentationTimeUs,
                         regulator.bufferedFrames.toLong())
                 }
-            } finally { decoder.releaseOutputBuffer(index, false) }
+            } finally {
+                if (isolationOutput) isolationAacReleaseAttempts++
+                try {
+                    decoder.releaseOutputBuffer(index, false)
+                    if (isolationOutput) isolationAacReleaseSuccesses++
+                } catch (error: Exception) {
+                    if (isolationOutput) isolationAacReleaseFailures++
+                    throw error
+                }
+            }
         }
     }
 
@@ -598,6 +773,11 @@ class AudioPlayer(
         if (format.codec != "opus" && lastDecodedPtsUs?.let { ptsUs < it } == true)
             throw PlaybackException("Decoded audio PTS decreased within a generation")
         lastDecodedPtsUs = ptsUs
+        if (isolationMode == IsolationMode.DECODE_DROP) {
+            require(samples.size % format.channels == 0) { "PCM packet is not frame aligned" }
+            discardDecodedIsolation(samples.size, ptsUs)
+            return
+        }
         clock.noteAudioPacket()
         require(samples.size % format.channels == 0) { "PCM packet is not frame aligned" }
         var slice = startup.apply(samples.size / format.channels, ptsUs)

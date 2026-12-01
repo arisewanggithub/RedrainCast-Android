@@ -1,5 +1,6 @@
 package dev.redrain.cast.diagnostics
 
+import dev.screencopy.sender.SenderCongestionException
 import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
@@ -17,7 +18,11 @@ internal class SenderLiveDiagnosticBridge(
     private val prearm: LiveSenderPrearm? = null
 ) {
     private data class Request(val after: Long, val sequence: Long?, val offset: Int, val id: String,
-                               var sentAt: Long = Long.MIN_VALUE, var response: JSONObject? = null)
+                               var sentAt: Long = Long.MIN_VALUE, var response: JSONObject? = null,
+                               @Volatile var admissionRejected: Boolean = false)
+    private data class ModeRequest(val sequence: Long, val track: Int, val cut: String, val id: String,
+                                   var sentAt: Long = Long.MIN_VALUE, var response: JSONObject? = null,
+                                   @Volatile var admissionRejected: Boolean = false)
     private val run = UUID.randomUUID().toString().replace("-", "")
     private val open = AtomicBoolean(true)
     private val worker = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(1),
@@ -25,6 +30,7 @@ internal class SenderLiveDiagnosticBridge(
         ThreadPoolExecutor.AbortPolicy())
     private var serial = 0L
     private var pending: Request? = null
+    private var modeRequest: ModeRequest? = null
     private var captureId: String? = null
     private var clockId: String? = null
     @Volatile private var transportError: String? = null
@@ -32,6 +38,54 @@ internal class SenderLiveDiagnosticBridge(
     fun current(): Boolean = open.get() && current.invoke()
     fun ownedBy(arm: LiveSenderPrearm): Boolean = prearm === arm
     fun transportFailed(code: String) { transportError = code }
+
+    @Synchronized fun setMode(sequence: Long, track: Int, cut: String): JSONObject {
+        if (!open.get() || !current()) throw DiagnosticError("SESSION_ENDED")
+        transportError?.let { throw DiagnosticError(it) }
+        require(sequence > 0 && track in 1..2 &&
+            cut in setOf("NORMAL", "RECEIVE_DROP", "QUEUE_DROP", "DECODE_DROP"))
+        var request = modeRequest
+        if (request == null) {
+            if (serial == Long.MAX_VALUE) throw DiagnosticError("STATE_UNAVAILABLE")
+            request = ModeRequest(sequence, track, cut, "i${++serial}")
+            modeRequest = request
+        } else if (request.sequence != sequence || request.track != track || request.cut != cut) {
+            if (sequence <= request.sequence) throw DiagnosticError("STALE_SEQUENCE")
+            if (request.response?.optBoolean("pending", false) != false) throw DiagnosticError("BUSY")
+            if (serial == Long.MAX_VALUE) throw DiagnosticError("STATE_UNAVAILABLE")
+            request = ModeRequest(sequence, track, cut, "i${++serial}")
+            modeRequest = request
+        }
+        val completed = request.response?.let { JSONObject(it.toString()) }
+        val admissionRejected = request.admissionRejected
+        val now = clock()
+        if (request.sentAt == Long.MIN_VALUE || now - request.sentAt >= 1_000_000_000L) {
+            val selected = request
+            try {
+                worker.execute {
+                    if (open.get() && current()) try {
+                        send(JSONObject().put("state", "live-diagnostic-request").put("message", "metadata")
+                            .put("run", run).put("requestId", selected.id).put("after", "0")
+                            .put("sequence", JSONObject.NULL).put("offset", 0)
+                            .put("setMode", JSONObject().put("session", session.toString())
+                                .put("sequence", selected.sequence.toString()).put("track", selected.track)
+                                .put("cut", selected.cut)))
+                        selected.admissionRejected = false
+                    } catch (_: SenderCongestionException) {
+                        // Admission failed before enqueue; the existing cadence may retry this command.
+                        selected.admissionRejected = true
+                    } catch (_: Exception) { transportError = "TAIL_TRANSPORT_FAILED" }
+                }
+                request.sentAt = now
+                request.response = null
+            } catch (_: RejectedExecutionException) { }
+        }
+        if (completed == null && admissionRejected) throw DiagnosticError("BUSY")
+        return completed
+            ?: JSONObject().put("status", "pending").put("session", session.toString())
+                .put("sequence", sequence.toString()).put("track", track).put("cut", cut)
+                .put("effectiveMode", JSONObject.NULL).put("pending", true)
+    }
 
     @Synchronized fun fetch(after: Long, sequence: Long?, offset: Int): JSONObject {
         if (!open.get() || !current()) throw DiagnosticError("SESSION_ENDED")
@@ -52,6 +106,10 @@ internal class SenderLiveDiagnosticBridge(
             return it
         }
         transportError?.let { throw DiagnosticError(it) }
+        if (request.admissionRejected) {
+            pending = null
+            throw DiagnosticError("BUSY")
+        }
         val now = clock()
         if (request.sentAt == Long.MIN_VALUE || now - request.sentAt >= 1_000_000_000L) {
             val selected = request
@@ -62,7 +120,9 @@ internal class SenderLiveDiagnosticBridge(
                             .put("run", run).put("requestId", selected.id).put("after", selected.after.toString())
                             .put("sequence", selected.sequence?.toString() ?: JSONObject.NULL)
                             .put("offset", selected.offset))
-                    } catch (_: Exception) { }
+                    } catch (_: SenderCongestionException) {
+                        selected.admissionRejected = true
+                    } catch (_: Exception) { transportError = "TAIL_TRANSPORT_FAILED" }
                 }
                 request.sentAt = now
             } catch (_: RejectedExecutionException) { }
@@ -72,6 +132,47 @@ internal class SenderLiveDiagnosticBridge(
 
     @Synchronized fun accept(frame: JSONObject): Boolean {
         if (!open.get() || !current() || !open.get() || frame.opt("run") != run) return false
+        val mode = modeRequest
+        if (mode != null && frame.opt("requestId") == mode.id &&
+            frame.opt("state") == "session-live-diagnostic" && frame.opt("message") == "metadata" &&
+            frame.keys().asSequence().toSet() == setOf("state", "message", "run", "requestId", "result")) {
+            val result = frame.opt("result") as? JSONObject ?: return false
+            try {
+                if (result.opt("status") == "error") {
+                    val keys = result.keys().asSequence().toSet()
+                    if (keys != setOf("status", "code") &&
+                        keys != setOf("status", "code", "nextSequence") ||
+                        (result.opt("code") as? String)?.matches(Regex("[A-Z_]{1,64}")) != true) return false
+                    if (result.has("nextSequence") &&
+                        LiveSummaryWire.positive(result.opt("nextSequence")) <= mode.sequence) return false
+                } else {
+                    val keys = setOf("status", "session", "sequence", "track", "cut",
+                        "effectiveMode", "pending") +
+                        (if (result.has("detail")) setOf("detail") else emptySet()) +
+                        (if (result.has("metrics")) setOf("metrics") else emptySet())
+                    if (result.keys().asSequence().toSet() != keys ||
+                        LiveSummaryWire.positive(result.opt("session")) != session ||
+                        LiveSummaryWire.positive(result.opt("sequence")) != mode.sequence ||
+                        result.opt("track") != mode.track || result.opt("cut") != mode.cut ||
+                        result.opt("effectiveMode") !in setOf("NORMAL", "RECEIVE_DROP", "QUEUE_DROP", "DECODE_DROP", "UNKNOWN") &&
+                            result.opt("effectiveMode") !== JSONObject.NULL ||
+                        result.opt("pending") !is Boolean ||
+                        result.opt("status") !in setOf("accepted", "unsupported"))
+                        return false
+                    if (result.has("metrics")) {
+                        val metrics = result.opt("metrics") as? JSONObject ?: return false
+                        if (LiveSummaryWire.positive(metrics.opt("session")) != session ||
+                            metrics.opt("coverage") !in setOf("unknown", "video_decode_input_output",
+                                "video_validated_receive", "video_validated_receive_queue",
+                                "audio_timing_validated_receive", "audio_timing_validated_receive_queue",
+                                "audio_decoder_output")) return false
+                    }
+                }
+            } catch (_: Exception) { return false }
+            if (!current() || !open.get()) return false
+            mode.response = JSONObject(result.toString())
+            return true
+        }
         val request = pending ?: return false
         if (frame.opt("requestId") != request.id || frame.opt("state") != "session-live-diagnostic" ||
             frame.opt("message") != "metadata" || frame.keys().asSequence().toSet() !=
@@ -135,9 +236,15 @@ internal class SenderLiveDiagnosticBridge(
                 try {
                     send(JSONObject().put("state", "live-diagnostic-stop").put("message", "metadata")
                         .put("run", run))
-                } catch (_: Exception) { }
+                } catch (error: Exception) {
+                    transportError = "TAIL_TRANSPORT_FAILED"
+                    android.util.Log.w("LiveDiagnosticBridge", "Scoped cleanup transport failed", error)
+                }
             }
-        } catch (_: RejectedExecutionException) { }
+        } catch (error: RejectedExecutionException) {
+            transportError = "TAIL_TRANSPORT_FAILED"
+            android.util.Log.w("LiveDiagnosticBridge", "Scoped cleanup was not queued", error)
+        }
         worker.shutdown()
     }
 }

@@ -337,7 +337,7 @@ class SenderSession internal constructor(
                 status: (String) -> Unit, finished: () -> Unit) :
         this(context, settings, receiver, status, finished, {
             android.util.Log.i("ScreenCopySender", it)
-            try { SenderFailureStore.recordDiagnostic(context, it) }
+            try { SenderFailureStore.enqueue(context, it) }
             catch (e: Exception) { android.util.Log.w("ScreenCopySender", "diagnostic_store=${e.javaClass.simpleName}") }
         })
     private var settings = Settings.from(settings.saved(), validate = false)
@@ -351,7 +351,10 @@ class SenderSession internal constructor(
             synchronized(streamingPublication) {
                 if (recovery?.isStreaming() != true) {
                     playing = false
-                    if (!stopping && !closing && outcome.failure == null) status("Recovering stream")
+                    // Completion may have skipped publication while playing was still true.
+                    // Once cleared, later completion publishers must enter this monitor.
+                    if (recovery?.isStreaming() == true) publishStreaming()
+                    else if (!stopping && !closing && outcome.failure == null) status("Recovering stream")
                 }
             }
         }
@@ -1312,17 +1315,20 @@ class SenderSession internal constructor(
         if (current == null) publishStreaming() else current.whenStreaming { publishStreaming() }
     }
 
-    private fun publishStreaming() = synchronized(streamingPublication) {
-        val tracks = v4Tracks
-        val active = if (tracks != null) tracks.isActive(primaryTrack)
-            else mux.allReady() && mux.allForwarding() && (recovery == null || recovery?.isStreaming() == true)
-        if (!playing && !stopping && !closing && outcome.failure == null &&
-            active) {
-            playing = true
-            established = true
-            phaseDeadline = 0
-            trace.phase(SessionStopTrace.Phase.STREAMING)
-            streamingStatus("Streaming")
+    private fun publishStreaming() {
+        if (playing) return
+        synchronized(streamingPublication) {
+            val tracks = v4Tracks
+            val active = if (tracks != null) tracks.isActive(primaryTrack)
+                else mux.allReady() && mux.allForwarding() && (recovery == null || recovery?.isStreaming() == true)
+            if (!playing && !stopping && !closing && outcome.failure == null &&
+                active) {
+                playing = true
+                established = true
+                phaseDeadline = 0
+                trace.phase(SessionStopTrace.Phase.STREAMING)
+                streamingStatus("Streaming")
+            }
         }
     }
 

@@ -159,6 +159,18 @@ class SenderSessionTeardownTest {
             assertEquals(0, statuses.count { it == "Streaming" })
             finish(2)
             assertEquals(1, statuses.count { it == "Streaming" })
+            val publication = field("streamingPublication").get(sender)
+            val publish = SenderSession::class.java.getDeclaredMethod("publishStreaming").apply { isAccessible = true }
+            val completed = CountDownLatch(1)
+            synchronized(publication) {
+                val writer = thread {
+                    publish.invoke(sender)
+                    completed.countDown()
+                }
+                assertTrue("already-playing publication must not acquire the monitor",
+                    completed.await(2, TimeUnit.SECONDS))
+                writer.join(2000)
+            }
             recovery.packet(audio(1_020_000)); finish(2)
             recovery.packet(video(1_020_000)); finish(1)
             assertEquals(1, statuses.count { it == "Streaming" })
@@ -182,8 +194,89 @@ class SenderSessionTeardownTest {
             assertEquals("Streaming", statuses.last())
             recovery.packet(video(1_040_000)); finish(1)
             assertEquals(2, statuses.count { it == "Streaming" })
+            synchronized(publication) { field("playing").setBoolean(sender, false) }
+            val start = CountDownLatch(1)
+            val writers = (1..2).map {
+                CompletableFuture.runAsync {
+                    check(start.await(2, TimeUnit.SECONDS))
+                    publish.invoke(sender)
+                }
+            }
+            start.countDown()
+            writers.forEach { it.get(2, TimeUnit.SECONDS) }
+            assertEquals(3, statuses.count { it == "Streaming" })
         } finally {
             (field("timer").get(sender) as java.util.concurrent.ScheduledExecutorService).shutdownNow()
+        }
+    }
+
+    @Test(timeout = 15_000) fun recoveryCompletionBetweenBeginCheckAndPlayingClearIsPublished() {
+        val statuses = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val sender = SenderSession(Mockito.mock(Context::class.java), Settings().apply { audio = false },
+            ReceiverTarget("127.0.0.1", 7007), statuses::add, {}, {})
+        fun field(name: String) = SenderSession::class.java.getDeclaredField(name).apply { isAccessible = true }
+        val stateChanged = SenderSession::class.java.getDeclaredMethod("recoveryStateChanged", String::class.java)
+            .apply { isAccessible = true }
+        val written = SenderSession::class.java.getDeclaredMethod("writeCompleted", Wire.Message::class.java)
+            .apply { isAccessible = true }
+        val mux = field("mux").get(sender) as MediaBudget
+        val recovery = Mockito.spy(StreamRecoverySender(ID, mux, { 1_000_000_000L }, withAudio = false,
+            stateChanged = { stateChanged.invoke(sender, it) }))
+        val pauseBegin = java.util.concurrent.atomic.AtomicBoolean()
+        val checkedInactive = CountDownLatch(1)
+        val releaseBegin = CountDownLatch(1)
+        Mockito.doAnswer { invocation ->
+            val streaming = invocation.callRealMethod() as Boolean
+            if (pauseBegin.compareAndSet(true, false)) {
+                check(!streaming)
+                checkedInactive.countDown()
+                check(releaseBegin.await(5, TimeUnit.SECONDS))
+            }
+            streaming
+        }.`when`(recovery).isStreaming()
+        field("session").setLong(sender, ID)
+        field("recovery").set(sender, recovery)
+        fun finish() {
+            val message = checkNotNull(mux.pollLane(1, 1))
+            mux.beginWrite(message)
+            written.invoke(sender, message)
+            mux.endWrite(message)
+        }
+        fun video(pts: Long) = Wire.Message(Wire.VIDEO_FRAME, 1, ID, 1, 1, pts,
+            byteArrayOf(0, 0, 0, 1, 0x65, 1))
+        var begin: CompletableFuture<Void>? = null
+        try {
+            recovery.config(1, 1, Wire.obj("codec" to "h264"))
+            finish(); mux.ready(1, 1); recovery.ready()
+            recovery.packet(video(1_000_000)); finish()
+            recovery.keyProved(1, 1_000_000)
+            recovery.completed(1, 1, 1_000_000)
+            assertEquals("Streaming", statuses.last())
+            val recoveringBefore = statuses.count { it == "Recovering stream" }
+
+            pauseBegin.set(true)
+            begin = CompletableFuture.runAsync { recovery.request(1, 1) }
+            assertTrue(checkedInactive.await(3, TimeUnit.SECONDS))
+            finish(); mux.ready(1, 2); recovery.ready()
+            recovery.packet(video(1_030_000)); finish()
+            recovery.keyProved(2, 1_030_000)
+            recovery.completed(1, 2, 1_030_000)
+            assertTrue(recovery.isStreaming())
+            assertTrue(field("playing").getBoolean(sender))
+            assertEquals(1, statuses.count { it == "Streaming" })
+
+            releaseBegin.countDown()
+            begin.get(3, TimeUnit.SECONDS)
+            assertEquals("Streaming", statuses.last())
+            assertTrue(field("playing").getBoolean(sender))
+            assertEquals(recoveringBefore, statuses.count { it == "Recovering stream" })
+            assertEquals(2, statuses.count { it == "Streaming" })
+        } finally {
+            releaseBegin.countDown()
+            try { begin?.get(3, TimeUnit.SECONDS) }
+            finally {
+                (field("timer").get(sender) as java.util.concurrent.ScheduledExecutorService).shutdownNow()
+            }
         }
     }
 

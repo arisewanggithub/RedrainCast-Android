@@ -2132,6 +2132,38 @@ async def collect_live_telemetry(address, duration, output=sys.stdout):
         client.close()
 
 
+def isolation_sender_evidence(event, session):
+    record = event.get("record", {})
+    if event.get("role") != "sender" or record.get("kind") != "LIVE_SUMMARY":
+        return None
+    video = record.get("data", {}).get("video")
+    if not isinstance(video, dict) or not isinstance(video.get("stages"), dict):
+        return None
+    complete = video.get("partial") is False and video.get("concurrentGenerationChange") is False and \
+        video.get("contentionDrops") == "0" and video.get("counterOverflow") == "0" and \
+        not video.get("generationCoverageUnknown", False)
+    def stage(name):
+        value = video["stages"].get(name, "0" if complete else None)
+        try:
+            exact_long(value)
+            return value
+        except DiagnosticError:
+            return None
+    admitted, rejected = stage("queued"), stage("rejected")
+    completed = int(admitted) + int(rejected) if admitted is not None and rejected is not None else None
+    return {"type": "live-isolation-sender-evidence", "session": session,
+            "generation": video.get("generation"), "recordSequence": record.get("seq"),
+            "encodedUnits": stage("encoded"), "acceptedQueueOffers": admitted,
+            "rejectedQueueOffers": rejected,
+            "completedQueueOffers": str(completed) if completed is not None and completed <= MAX_INT64 else None,
+            "wholeMessageSentUnits": stage("written"),
+            "inFlightOffers": None, "offeredLoadCompleteness": "unknown",
+            "sourceWindow": {key: video.get(key) for key in
+                             ("baselineFromNs", "baselineThroughNs", "sampledFromNs", "sampledThroughNs")},
+            "phaseAlignment": "unknown", "comparison": "unknown",
+            "reason": "receiver windows, warmup, source content and offered load are not aligned"}
+
+
 class LiveRecordAssembler:
     def __init__(self, session, role):
         self.session, self.role = session, role
@@ -2255,7 +2287,11 @@ class LiveRecordAssembler:
         return self.record_event(record, result["watermarks"])
 
 
-async def collect_live_records(address, duration, output=sys.stdout, wait=180):
+async def collect_live_records(address, duration, output=sys.stdout, wait=180, video_cut=None, audio_cut=None):
+    if video_cut is not None and audio_cut is not None:
+        raise DiagnosticError("Only one track may be isolated")
+    cut = audio_cut if audio_cut is not None else video_cut
+    track = 2 if audio_cut is not None else 1
     client, hello = await Client.connect_lan(address)
     sources = {}
     announced = set()
@@ -2294,12 +2330,133 @@ async def collect_live_records(address, duration, output=sys.stdout, wait=180):
                           "senderPrearmed": arm["status"] == "armed",
                           "tailUnknown": True}, separators=(",", ":")), file=output, flush=True)
         deadline = loop.time() + duration
+        experiment_start = loop.time()
+        cut_requested = cut_complete = normal_requested = normal_complete = False
+        cut_requested_at = None
+        initial_normal_confirmed = False
+        mode_sequence = 1
+        cut_sequence = None
+        next_mode_poll = experiment_start
         tail_deadline = None
+
+        async def request_mode(sequence, cut):
+            nonlocal tail_deadline, deadline
+            try:
+                result = await client.request("LIVE_SET_MODE", {
+                    "session": session, "sequence": str(sequence), "track": track, "cut": cut})
+            except DiagnosticError as error:
+                if error.code not in ("BUSY", "SESSION_ENDED"):
+                    raise
+                result = {"status": "error", "code": error.code, "pending": True}
+            if result.get("code") == "SESSION_ENDED" and tail_deadline is None:
+                tail_deadline = loop.time() + 10
+                deadline = tail_deadline
+            return result
+
         sources = {role: LiveRecordAssembler(session, role) for role in ("sender", "receiver")}
         last_contact = {role: loop.time() for role in sources}
         receiver_start = None
         next_request_at = loop.time()
+        if cut is not None:
+            print(json.dumps({"type": "live-isolation-phase", "phase": "A1", "mode": "UNKNOWN",
+                              "effective": False,
+                              "session": session, "comparison": "unknown",
+                              "reason": "initial receiver mode and matched source load are not established"},
+                             separators=(",", ":")), file=output, flush=True)
         while loop.time() < deadline:
+            now = loop.time()
+            if cut is not None and tail_deadline is None:
+                if not initial_normal_confirmed and not cut_requested and now >= next_mode_poll:
+                    initial_mode = await request_mode(mode_sequence, "NORMAL")
+                    if initial_mode.get("code") == "STALE_SEQUENCE" and initial_mode.get("nextSequence") is not None:
+                        mode_sequence = exact_long(initial_mode["nextSequence"])
+                    initial_normal_confirmed = initial_mode.get("effectiveMode") == "NORMAL" and \
+                        initial_mode.get("pending") is False and \
+                        initial_mode.get("metrics", {}).get("normalRecoveryConfirmed") is True
+                    next_mode_poll = loop.time() + .25
+                    if initial_normal_confirmed:
+                        print(json.dumps({"type": "live-isolation-phase", "phase": "A1", "mode": "NORMAL",
+                                          "effective": True, "session": session, "comparison": "unknown",
+                                          "reason": "warmup and unmatched offered load excluded from comparison"},
+                                         separators=(",", ":")), file=output, flush=True)
+                cut_at = experiment_start + duration / 3
+                normal_at = experiment_start + duration * 2 / 3
+                if tail_deadline is None and now >= cut_at and not cut_requested and initial_normal_confirmed:
+                    mode_sequence += 1
+                    cut_requested = True
+                    cut_requested_at = loop.time()
+                    next_mode_poll = now
+                if tail_deadline is None and cut_requested and not normal_requested and now >= next_mode_poll:
+                    mode_result = await request_mode(mode_sequence, cut)
+                    print(json.dumps({"type": "live-isolation", "phase": "B", "session": session,
+                                      "sequence": str(mode_sequence), "track": track, "cut": cut,
+                                      "result": mode_result, "comparison": "unknown"},
+                                     separators=(",", ":")), file=output, flush=True)
+                    cut_stale = mode_result.get("code") == "STALE_SEQUENCE"
+                    if cut_stale and mode_result.get("nextSequence") is not None:
+                        mode_sequence = exact_long(mode_result["nextSequence"])
+                    next_mode_poll = loop.time() + .25
+                    if cut_stale:
+                        next_mode_poll = loop.time()
+                    was_complete = cut_complete
+                    if mode_result.get("pending") is not True and not cut_stale and \
+                            mode_result.get("status") != "error":
+                        cut_complete = True
+                    if cut_complete and not was_complete:
+                        effective = mode_result.get("effectiveMode") == cut
+                        print(json.dumps({"type": "live-isolation-phase", "phase": "B",
+                                          "mode": mode_result.get("effectiveMode", "UNKNOWN"),
+                                          "requestedMode": cut, "effective": effective,
+                                          "session": session,
+                                          "comparison": "unknown",
+                                          "reason": "transition warmup and matched-load proof are unavailable"
+                                          if effective else "cut did not become effective or was unsupported"},
+                                         separators=(",", ":")), file=output, flush=True)
+                    elif cut_complete and mode_result.get("pending") is not True and \
+                            mode_result.get("status") != "error" and \
+                            mode_result.get("effectiveMode") != cut:
+                        print(json.dumps({"type": "live-isolation-phase", "phase": "B",
+                                          "mode": mode_result.get("effectiveMode", "UNKNOWN"),
+                                          "effective": False, "session": session, "comparison": "unknown",
+                                          "reason": "cut expired, was blocked, or is no longer effective"},
+                                         separators=(",", ":")), file=output, flush=True)
+                        normal_at = loop.time()
+                restore_at = min(normal_at, cut_requested_at + 20) if cut_requested_at is not None else normal_at
+                if tail_deadline is None and cut_requested and loop.time() >= restore_at and not normal_requested:
+                    cut_sequence = mode_sequence
+                    mode_sequence += 1
+                    normal_requested = True
+                    next_mode_poll = now
+                if tail_deadline is None and normal_requested and not normal_complete and loop.time() >= next_mode_poll:
+                    mode_result = await request_mode(mode_sequence, "NORMAL")
+                    # Only sender rejection is synthesized as pending; receiver BUSY has
+                    # already advanced the sender cache and must retry this NORMAL instead.
+                    if mode_result.get("code") == "BUSY" and mode_result.get("pending") is True and \
+                            tail_deadline is None:
+                        outstanding = await request_mode(cut_sequence, cut)
+                        if outstanding.get("code") == "STALE_SEQUENCE" and outstanding.get("nextSequence") is not None:
+                            mode_sequence = max(mode_sequence, exact_long(outstanding["nextSequence"]))
+                    print(json.dumps({"type": "live-isolation", "phase": "A2", "session": session,
+                                      "sequence": str(mode_sequence), "track": track, "cut": "NORMAL",
+                                      "result": mode_result, "comparison": "unknown"},
+                                     separators=(",", ":")), file=output, flush=True)
+                    normal_stale = mode_result.get("code") == "STALE_SEQUENCE"
+                    if normal_stale and mode_result.get("nextSequence") is not None:
+                        mode_sequence = exact_long(mode_result["nextSequence"])
+                    next_mode_poll = loop.time() + .25
+                    if normal_stale:
+                        next_mode_poll = loop.time()
+                    normal_complete = mode_result.get("pending") is False and not normal_stale and \
+                        mode_result.get("effectiveMode") == "NORMAL" and \
+                        mode_result.get("metrics", {}).get("normalRecoveryConfirmed") is True
+                    if normal_complete:
+                        print(json.dumps({"type": "live-isolation-phase", "phase": "A2",
+                                          "mode": mode_result.get("effectiveMode", "UNKNOWN"),
+                                          "effective": mode_result.get("effectiveMode") == "NORMAL",
+                                          "session": session,
+                                          "comparison": "unknown",
+                                          "reason": "transition warmup and matched-load proof are unavailable"},
+                                         separators=(",", ":")), file=output, flush=True)
             had_available = False
             for role, source in sources.items():
                 if role in tail_status:
@@ -2318,6 +2475,10 @@ async def collect_live_records(address, duration, output=sys.stdout, wait=180):
                 except DiagnosticError as error:
                     if error.code is not None:
                         pending_requests.discard(role)
+                    if error.code == "BUSY":
+                        if loop.time() - last_contact[role] > 10:
+                            raise DiagnosticError(role + " live record source timed out")
+                        continue
                     if error.code in ("TAIL_TRUNCATED", "TAIL_TIMEOUT", "TAIL_TRANSPORT_FAILED"):
                         tail_status[role] = {"TAIL_TRUNCATED": "truncated", "TAIL_TIMEOUT": "timeout",
                                              "TAIL_TRANSPORT_FAILED": "transport_failed"}[error.code]
@@ -2388,6 +2549,10 @@ async def collect_live_records(address, duration, output=sys.stdout, wait=180):
                     raise DiagnosticError(role + " live record source timed out")
                 for record in records:
                     print(json.dumps(record, separators=(",", ":")), file=output, flush=True)
+                    if video_cut is not None:
+                        evidence = isolation_sender_evidence(record, session)
+                        if evidence is not None:
+                            print(json.dumps(evidence, separators=(",", ":")), file=output, flush=True)
             if len(tail_status) == len(sources):
                 end_reason = "session_ended"
                 break
@@ -2445,6 +2610,11 @@ def main(argv=None):
                         help="current-cast lossy telemetry to stdout; not live-summary v1")
     parser.add_argument("--live-records", action="store_true",
                         help="wait for a cast, then collect sender and receiver records to stdout")
+    cuts = parser.add_mutually_exclusive_group()
+    cuts.add_argument("--video-cut", choices=("RECEIVE_DROP", "QUEUE_DROP", "DECODE_DROP"),
+                      help="run a live-records NORMAL/cut/NORMAL video isolation experiment")
+    cuts.add_argument("--audio-cut", choices=("RECEIVE_DROP", "QUEUE_DROP", "DECODE_DROP"),
+                      help="run a live-records NORMAL/cut/NORMAL audio isolation experiment")
     parser.add_argument("--expected-identity", type=Path,
                         help="private JSON identity independently confirmed on both Android test phones")
     parser.add_argument("--confirmed-test-pair", action="store_true",
@@ -2460,7 +2630,10 @@ def main(argv=None):
         print("WARNING: unauthenticated plaintext; stdout may contain sensitive diagnostic metadata. "
               "Late-attach and tail coverage are incomplete.", file=sys.stderr)
         try:
-            asyncio.run(collect_live_records(options.sender, options.duration, wait=wait))
+            if (options.video_cut is not None or options.audio_cut is not None) and options.duration < 3:
+                parser.error("--video-cut or --audio-cut requires --duration of at least 3 seconds")
+            asyncio.run(collect_live_records(options.sender, options.duration, wait=wait,
+                                             video_cut=options.video_cut, audio_cut=options.audio_cut))
             return 0
         except (DiagnosticError, OSError, asyncio.TimeoutError) as error:
             print("Live records unavailable: " + str(error), file=sys.stderr)
@@ -2469,6 +2642,10 @@ def main(argv=None):
             return 130
     if options.wait is not None:
         parser.error("--wait requires --live-records")
+    if options.video_cut is not None:
+        parser.error("--video-cut requires --live-records")
+    if options.audio_cut is not None:
+        parser.error("--audio-cut requires --live-records")
     if options.live_telemetry:
         if options.live or options.discover_sender or options.output or options.sender_flags or \
                 options.receiver_flags or options.expected_identity or options.confirmed_test_pair:

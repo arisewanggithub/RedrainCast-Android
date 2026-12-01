@@ -420,6 +420,10 @@ class ReceiverServer private constructor(
             onDiscoveryDiagnostic("event=LIVE_RECEIVER_UNAVAILABLE stage=$stage error=${error.javaClass.simpleName} nonfatal=true")
         }
         private fun retireLive() {
+            if (video?.isWorkerThread() != true && audio?.isWorkerThread() != true) {
+                videoIsolation.get()?.restore()
+                audioIsolation.get()?.restore()
+            }
             val control = liveControl.getAndSet(null) ?: return
             try { control.retire() }
             catch (error: Exception) { liveFailure("RETIRE", error) }
@@ -477,6 +481,9 @@ class ReceiverServer private constructor(
         private val liveTailReserved = AtomicBoolean()
         @Volatile private var liveTailDetached = false
         @Volatile private var liveDiagnosticBridge: ReceiverLiveDiagnosticBridge? = null
+        private val videoIsolation = AtomicReference<ReceiverVideoIsolation?>()
+        private val audioIsolation = AtomicReference<ReceiverAudioIsolation?>()
+        private val isolationCoordinator = AtomicReference<ReceiverIsolationCoordinator?>()
         private val livePrearmOpen = AtomicBoolean(true)
         private val livePrearmLock = Any()
         private var livePrearm: DiagnosticRecorder.PreparedReceiver? = null
@@ -658,6 +665,12 @@ class ReceiverServer private constructor(
             active.get() === this && sessionAccepted && accepted && !stopping.get() &&
                 !terminalError && firstFailure.get() == null && !socket.isClosed
 
+        private fun isolationWorkerCurrent(owner: VideoPlayer): Boolean =
+            active.get() === this && sessionAccepted && accepted && !stopping.get() &&
+                !terminalError && firstFailure.get() == null && video === owner &&
+                videoGeneration == owner.generation && owner.diagnosticGeneration.toLong() == videoGeneration &&
+                liveDiagnosticBridge?.isOpen() == true
+
         private fun liveRecordCurrent(): Boolean =
             liveCastCurrent() || liveTailReserved.get() && !terminalError && !socket.isClosed &&
                 (active.get() === this || liveTailDetached && active.get() == null &&
@@ -671,6 +684,60 @@ class ReceiverServer private constructor(
         private fun createLiveDiagnosticBridge(prepared: DiagnosticRecorder.PreparedReceiver?):
             ReceiverLiveDiagnosticBridge {
             lateinit var created: ReceiverLiveDiagnosticBridge
+            val ownedIsolation = AtomicReference<Pair<Int, Long>?>()
+            fun videoController(): ReceiverVideoIsolation =
+                checkNotNull(videoIsolation.updateAndGet { existing -> existing ?: ReceiverVideoIsolation(
+                    session, ::liveCastCurrent, { liveWorker(1) as? VideoPlayer }, ::isolationWorkerCurrent,
+                    recover = ::recoverIsolationVideo,
+                    recovered = { previous ->
+                        withTrackLock(1) {
+                            liveCastCurrent() && videoGeneration > previous && video?.generation == videoGeneration &&
+                                !videoRecovering && videoRecoveryAt == 0L && keyProvedGeneration == videoGeneration
+                        }
+                    },
+                    predecodeSupported = { streamRecovery && !videoRecovering && videoRecoveryAt == 0L },
+                    normalReady = {
+                        withTrackLock(1) {
+                            liveCastCurrent() && video != null && tracksReady &&
+                                !videoRecovering && videoRecoveryAt == 0L
+                        }
+                    }, reportFailure = { line ->
+                        try { recoveryExecutor.execute { onDiscoveryDiagnostic(line) } }
+                        catch (_: java.util.concurrent.RejectedExecutionException) { }
+                    }) })
+            fun audioController(): ReceiverAudioIsolation =
+                checkNotNull(audioIsolation.updateAndGet { existing -> existing ?: ReceiverAudioIsolation(
+                    session, ::liveCastCurrent, { liveWorker(2) as? AudioPlayer },
+                    workerCurrent = { owner, epoch ->
+                        liveCastCurrent() && audio === owner && audioEpoch == epoch &&
+                            owner.diagnosticGeneration.toLong() == audioGeneration &&
+                            liveDiagnosticBridge?.isOpen() == true
+                    }, epoch = { audioEpoch },
+                    supported = { streamRecovery && videoClockNegotiated && !audioRecovering && audioRecoveryAt == 0L },
+                    normalReady = {
+                        withTrackLock(2) {
+                            liveCastCurrent() && audio != null && trackInitiallyReady(2) &&
+                                !audioRecovering && audioRecoveryAt == 0L
+                        }
+                    }, recover = ::recoverIsolationAudio,
+                    recovered = { previousGeneration, previousEpoch ->
+                        withTrackLock(2) {
+                            liveCastCurrent() && audioGeneration > previousGeneration && audioEpoch > previousEpoch &&
+                                audio != null && !audioRecovering && audioRecoveryAt == 0L &&
+                                completedAudioEpoch == audioEpoch
+                        }
+                    }) })
+            val isolation = checkNotNull(isolationCoordinator.updateAndGet { existing ->
+                existing ?: ReceiverIsolationCoordinator(session, ::liveCastCurrent,
+                setVideo = { command ->
+                    videoController().setMode(command)
+                }, videoStatus = { videoController().status() },
+                restoreVideo = { videoController().restore(it) },
+                setAudio = { command ->
+                    audioController().setMode(command)
+                }, audioStatus = { audioController().status() },
+                restoreAudio = { audioController().restore(it) })
+            })
             created = ReceiverLiveDiagnosticBridge(
                 { liveDiagnosticBridge === created && liveRecordCurrent() },
                 {
@@ -700,7 +767,24 @@ class ReceiverServer private constructor(
                 initialFence = { prepared?.owner?.set(false) },
                 initialCleanup = {
                     prepared?.let { RemoteDiagnostics.recorder.retireLiveCapture(it.capture.id, it.owner) }
-                }, prearmed = prepared != null)
+                }, prearmed = prepared != null,
+                setVideoMode = { command ->
+                    if (protocolVersion != Wire.VERSION) JSONObject().put("status", "error")
+                        .put("code", "UNSUPPORTED")
+                    else {
+                        val result = isolation.setMode(command)
+                        if (result.opt("status") == "accepted" && command.opt("cut") != "NORMAL") {
+                            val track = command.opt("track") as? Int
+                            val sequence = (command.opt("sequence") as? String)?.toLongOrNull()
+                            if (track != null && sequence != null) {
+                                ownedIsolation.set(track to sequence)
+                                if (!created.isOpen()) isolation.restore(track, sequence)
+                            }
+                        }
+                        result
+                    }
+                },
+                restoreVideoMode = { ownedIsolation.get()?.let { isolation.restore(it.first, it.second) } })
             liveDiagnosticBridge = created
             return created
         }
@@ -1489,6 +1573,11 @@ class ReceiverServer private constructor(
             TelemetryRegistry.evidence("receiver", session, message.track, message.generation.toInt(),
                 IncidentEvidence.Stage.ADMISSION_BEGIN, message.ptsUs, message.payload.size.toLong())
             var admitted = false
+            val ingressAtReceive = if (message.track == 1) video?.takeIf {
+                it.generation == message.generation && videoGeneration == message.generation
+            }?.isolationIngress else null
+            val audioIngressAtReceive = if (message.track == 2 && audioGeneration == message.generation)
+                audio?.isolationIngress else null
             try {
             if (message.track == 1) RemoteDiagnostics.recorder.video("receiver", session,
                 message.generation.toInt(), DiagnosticVideoStage.RECEIVED, message.ptsUs,
@@ -1604,6 +1693,8 @@ class ReceiverServer private constructor(
             if (recoveryKeyAccepted && lane?.mediaLaneLease != null &&
                 lane.mediaV4Proof?.acceptedVideoKey(packet.ptsUs) != true) return
             if (target == null) {
+                ingressAtReceive?.stale()
+                audioIngressAtReceive?.stale()
                 if (message.track == 1) RemoteDiagnostics.recorder.video("receiver", session,
                     message.generation.toInt(), DiagnosticVideoStage.REJECTED, message.ptsUs,
                     message.payload.size.toLong(), reason = DiagnosticReason.STALE)
@@ -1616,11 +1707,62 @@ class ReceiverServer private constructor(
                 return
             }
             if (target is AudioPlayer) target.packetReceived(packet.ptsUs, packet.bytes.size)
+            val ingress = (target as? VideoPlayer)?.isolationIngress
+            val audioIngress = (target as? AudioPlayer)?.isolationIngress
+            fun overlap(value: org.screencopy.receiver.media.VideoIsolationIngress) {
+                val controller = videoIsolation.get()
+                if (controller != null) controller.ingressOverlap(value) else value.overlap()
+            }
+            if (ingress != null && ingress !== ingressAtReceive) overlap(ingress)
+            if (audioIngress != null && audioIngress !== audioIngressAtReceive) audioIngress.overlap()
+            if (target.workerRetirementStarted) return
+            if (ingress?.mode == VideoPlayer.IsolationMode.RECEIVE_DROP) {
+                val receiver = target as VideoPlayer
+                if (receiver.receiveIsolationCurrent(ingress)) {
+                    ingress.validate(packet)
+                    if (receiver.receiveIsolationCurrent(ingress) && video === target &&
+                        videoGeneration == message.generation && liveCastCurrent()) {
+                        ingress.validated(packet)
+                        ingress.completed(admission = null, intentional = true)
+                        return
+                    }
+                }
+                overlap(ingress)
+            }
+            if (audioIngress?.mode == AudioPlayer.IsolationMode.RECEIVE_DROP) {
+                val receiver = target as AudioPlayer
+                if (receiver.receiveIsolationCurrent(audioIngress) && audio === target &&
+                    audioGeneration == message.generation && audioEpoch == admissionEpoch && liveCastCurrent()) {
+                    audioIngress.validated(packet)
+                    audioIngress.completed(admission = null, intentional = true)
+                    return
+                }
+                audioIngress.overlap()
+            }
             // Admission may wait; never hold the other media lane behind a full track.
+            var offerCompleted = false
             try {
-                val pressure = if (!streamRecovery) { target.offer(packet, audioDurationUs); null }
+                ingress?.validated(packet)
+                audioIngress?.validated(packet)
+                val pressure = try {
+                    if (!streamRecovery) { target.offer(packet, audioDurationUs); null }
                     else target.tryOffer(packet, audioDurationUs)
+                } finally {
+                    val after = (target as? VideoPlayer)?.isolationIngress
+                    if (after !== ingress) {
+                        if (ingress != null) overlap(ingress)
+                        if (after != null) overlap(after)
+                    }
+                    val audioAfter = (target as? AudioPlayer)?.isolationIngress
+                    if (audioAfter !== audioIngress) {
+                        audioIngress?.overlap()
+                        audioAfter?.overlap()
+                    }
+                }
+                offerCompleted = true
                 admitted = pressure == null
+                ingress?.completed(admission = pressure == null, intentional = false)
+                audioIngress?.completed(admission = pressure == null, intentional = false)
                 if (message.track == 1) RemoteDiagnostics.recorder.video("receiver", session,
                     message.generation.toInt(), if (pressure == null) DiagnosticVideoStage.ADMITTED else DiagnosticVideoStage.REJECTED,
                     message.ptsUs, message.payload.size.toLong(), keyFrame = packet.keyFrame,
@@ -1634,11 +1776,16 @@ class ReceiverServer private constructor(
                     2, message.generation.toInt(), pts = message.ptsUs, bytes = message.payload.size.toLong(),
                     reason = if (pressure == null) DiagnosticReason.NONE else DiagnosticReason.CAPACITY)
             } catch (pressure: QueueCongestionException) {
+                if (!offerCompleted) ingress?.completed(admission = false, intentional = false)
+                if (!offerCompleted) audioIngress?.completed(admission = false, intentional = false)
                 if (message.track == 1) RemoteDiagnostics.recorder.video("receiver", session,
                     message.generation.toInt(), DiagnosticVideoStage.REJECTED, message.ptsUs,
                     message.payload.size.toLong(), reason = DiagnosticReason.CAPACITY)
                 throw pressure
             } catch (retired: TrackStoppedException) {
+                if (!offerCompleted) ingress?.completed(admission = null, intentional = false, stale = true)
+                if (!offerCompleted) audioIngress?.completed(admission = null, intentional = false, staleUnit = true)
+                if (target.workerRetirementStarted) return
                 val oldEpoch = withTrackLock(message.track) {
                     if (message.track == 1) video !== target || message.generation <= retiredVideoThrough
                     else audio !== target || admissionEpoch <= retiredAudioThrough
@@ -1649,6 +1796,18 @@ class ReceiverServer private constructor(
                     message.payload.size.toLong(), reason = DiagnosticReason.STALE)
                 onDiscoveryDiagnostic("event=RETIRED_MEDIA_ADMISSION track=${message.track}")
             }
+            } catch (error: Exception) {
+                val failedIngress = ingressAtReceive ?: if (message.track == 1) video?.takeIf {
+                    it.generation == message.generation && videoGeneration == message.generation
+                }?.isolationIngress?.also {
+                    val controller = videoIsolation.get()
+                    if (controller != null) controller.ingressOverlap(it) else it.overlap()
+                } else null
+                failedIngress?.failed()
+                val failedAudioIngress = audioIngressAtReceive ?: if (message.track == 2 &&
+                    audioGeneration == message.generation) audio?.isolationIngress?.also { it.overlap() } else null
+                failedAudioIngress?.failed()
+                throw error
             } finally {
                 if (admitted) TelemetryRegistry.evidence("receiver", session, message.track, message.generation.toInt(),
                     IncidentEvidence.Stage.ADMISSION_END)
@@ -1660,6 +1819,62 @@ class ReceiverServer private constructor(
 
         private fun requestRecovery(pressure: QueuePressure, expectedAudioEpoch: Long? = null) {
             requestRecoveryIfCurrent(pressure, expectedAudioEpoch, null, null)
+        }
+
+        private fun recoverIsolationVideo(owner: VideoPlayer): Boolean {
+            val generation = owner.generation
+            val status = Message.json(Type.STATUS, JSONObject().put("state", "stream-recovery-request")
+                .put("message", "Receiver is restoring video dependencies after diagnostic isolation")
+                .put("track", 1).put("generation", generation.toInt()), session)
+            var publish = false
+            val admitted = withTrackLock(1) {
+                if (!liveCastCurrent() || video !== owner || videoGeneration != generation ||
+                    !owner.workerRetirementComplete || !streamRecovery) return@withTrackLock false
+                if (!videoRecovering) {
+                    videoRecovering = true
+                    retiredVideoThrough = maxOf(retiredVideoThrough, generation)
+                    awaitingRecoveryKey = false
+                    recoveryKeyPts = null
+                    if (videoRecoveryAt == 0L) videoRecoveryAt = now()
+                    phase = "Recovering"
+                    publish = true
+                }
+                true
+            }
+            if (admitted && publish) publishTrackControl(status, 1, generation)
+            return admitted
+        }
+
+        private fun recoverIsolationAudio(owner: AudioPlayer, generation: Long, epoch: Long): Boolean {
+            val status = Message.json(Type.STATUS, JSONObject().put("state", "stream-recovery-request")
+                .put("message", "Receiver is restoring audio dependencies after diagnostic isolation")
+                .put("track", 2).put("generation", generation.toInt()), session)
+            var publish = false
+            val admitted = withTrackLock(2) {
+                if (!liveCastCurrent() || audio !== owner || audioGeneration != generation || audioEpoch != epoch ||
+                    !owner.workerRetirementComplete || !streamRecovery || !videoClockNegotiated)
+                    return@withTrackLock false
+                if (!audioRecovering) {
+                    audioRecovering = true
+                    retiredAudioThrough = maxOf(retiredAudioThrough, epoch)
+                    retiredAudioGeneration = maxOf(retiredAudioGeneration, generation)
+                    audioRecoveryAdmitted = false
+                    if (audioRecoveryAt == 0L) audioRecoveryAt = now()
+                    phase = "Recovering"
+                    statisticsPublication = null
+                    publish = true
+                }
+                true
+            }
+            if (admitted && publish) {
+                clock.beginAudioRecovery(generation * 2 + 1)
+                withTrackLock(2) {
+                    if (liveCastCurrent() && audio === owner && audioGeneration == generation &&
+                        audioEpoch == epoch && audioRecovering && retiredAudioGeneration == generation)
+                        publishTrackControl(status, 2, generation)
+                }
+            }
+            return admitted
         }
 
         private fun requestRecoveryFromAdmission(pressure: QueuePressure, worker: TrackWorker,
@@ -2701,6 +2916,7 @@ class ReceiverServer private constructor(
             TelemetryRegistry.trackConfiguration("receiver", session, track, message.generation.toInt(),
                 if (track == 1) settings.videoCodec else audioFormat?.codec.orEmpty(),
                 videoFormat?.width ?: 0, videoFormat?.height ?: 0, audioFormat?.sampleRate ?: 0, audioFormat?.channels ?: 0)
+            if (track == 1) videoIsolation.get()?.restore() else audioIsolation.get()?.restore()
             withTrackLock(track) {
                 if (stopping.get()) return
                 protocolRequire(accepted && active.get() === this && request === settings &&
@@ -3670,6 +3886,9 @@ class ReceiverServer private constructor(
                 session, epochs.first, epochs.second, when {
                     recovering -> "Recovering"
                     !tracksReady -> "Preparing"
+                    players.second?.isolationActive() == true && audioObservation == null ->
+                        "$phase · audio isolated · audio unavailable/stale"
+                    players.second?.isolationActive() == true -> "$phase · audio isolated"
                     settings.audioCodec != null && audioObservation == null -> "$phase · audio unavailable/stale"
                     else -> phase
                 },

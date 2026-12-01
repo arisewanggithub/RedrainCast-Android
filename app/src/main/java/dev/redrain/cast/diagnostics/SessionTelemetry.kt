@@ -87,6 +87,58 @@ internal data class ReceiverQueueSnapshot(
     }
 }
 
+/** One lane-locked producer; telemetry reads without waiting for the producer. */
+internal class SenderQueueState(val track: Int) : TelemetryState {
+    @Volatile private var version = 0L
+    @Volatile private var generation = 0
+    @Volatile private var count = 0
+    @Volatile private var bytes = 0
+    @Volatile private var span = 0L
+    @Volatile private var oldest = -1L
+    @Volatile private var ageMs = -1L
+    @Volatile private var ready = false
+    @Volatile private var writing = false
+    @Volatile private var writerBytes = 0
+    @Volatile private var writeBegin = -1L
+    @Volatile private var writerMs = -1L
+    @Volatile private var lastWriteMs = 0L
+    @Volatile private var byteLimit = 0
+    @Volatile private var atNs = 0L
+
+    fun update(generation: Int, count: Int, bytes: Int, span: Long, oldest: Long, ageMs: Long,
+               ready: Boolean, writing: Boolean, writerBytes: Int, writeBegin: Long, writerMs: Long,
+               lastWriteMs: Long, byteLimit: Int) {
+        version++
+        this.generation = generation; this.count = count; this.bytes = bytes; this.span = span
+        this.oldest = oldest; this.ageMs = ageMs; this.ready = ready; this.writing = writing
+        this.writerBytes = writerBytes; this.writeBegin = writeBegin; this.writerMs = writerMs
+        this.lastWriteMs = lastWriteMs; this.byteLimit = byteLimit
+        atNs = System.nanoTime().coerceAtLeast(0)
+        version++
+    }
+
+    fun row(slot: Int): TelemetryRow? {
+        val before = version
+        if (before and 1L != 0L) return null
+        val generation = generation; val count = count; val bytes = bytes; val span = span
+        val oldest = oldest; val ageMs = ageMs; val ready = ready; val writing = writing
+        val writerBytes = writerBytes; val writeBegin = writeBegin; val writerMs = writerMs
+        val lastWriteMs = lastWriteMs; val byteLimit = byteLimit; val atNs = atNs
+        if (before != version) return null
+        return if (slot == 48 + track) TelemetryRow(
+            TelemetryRow.EVIDENCE_KIND, IncidentEvidence.Stage.QUEUE_STATE.ordinal, track, generation, atNs, 0,
+            listOf(count.toLong(), bytes.toLong(), span, oldest, if (ready) 1L else 0L,
+                if (writing) writeBegin else -1L, lastWriteMs))
+        else {
+            check(slot == 60 + track)
+            TelemetryRow(DiagnosticKind.entries.size + 1, DiagnosticStage.SAMPLE.ordinal,
+                track, generation, atNs, span,
+                listOf(count.toLong(), 1024L, bytes.toLong(), byteLimit.toLong(), ageMs,
+                    if (ready) 1L else 0L, if (writing) 1L else 0L, writerBytes.toLong(), writerMs, lastWriteMs))
+        }
+    }
+}
+
 internal data class ReceiverQueueObservation(
     val stage: DiagnosticStage, val generation: Int, val atNs: Long, val pts: Long,
     val bytes: Int, val reason: DiagnosticReason
@@ -262,6 +314,7 @@ internal class SessionTelemetryCollector(private val clock: () -> Long = System:
     val causal = CausalEvidence.Cache()
     private data class Operation(val row: TelemetryRow, val unknownGeneration: Boolean)
     private val states = AtomicReferenceArray<TelemetryState?>(66)
+    private val lastSenderQueueRows = arrayOfNulls<TelemetryRow>(66)
     private val operations = AtomicReferenceArray<Operation?>(16)
     private val ingress = AtomicReferenceArray<TelemetryRow?>(128)
     private val next = AtomicLong()
@@ -288,6 +341,11 @@ internal class SessionTelemetryCollector(private val clock: () -> Long = System:
         if (states.getAndSet(60 + snapshot.track, snapshot) != null) coalesced.incrementAndGet()
     }
 
+    fun senderQueueState(state: SenderQueueState) {
+        if (states.getAndSet(48 + state.track, state) != null) coalesced.incrementAndGet()
+        if (states.getAndSet(60 + state.track, state) != null) coalesced.incrementAndGet()
+    }
+
     fun receiverQueueObservation(snapshot: ReceiverQueueObservation) {
         if (states.getAndSet(33, snapshot) != null) coalesced.incrementAndGet()
     }
@@ -299,6 +357,7 @@ internal class SessionTelemetryCollector(private val clock: () -> Long = System:
             beforeQueueRowForTest?.invoke()
             state.row(slot)
         }
+        is SenderQueueState -> state.row(slot)?.also { lastSenderQueueRows[slot] = it } ?: lastSenderQueueRows[slot]
         is ReceiverQueueObservation -> state.row()
     }
 

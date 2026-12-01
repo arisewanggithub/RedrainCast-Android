@@ -9,6 +9,7 @@ import dev.redrain.cast.diagnostics.*
 import dev.redrain.cast.MediaThreadDiagnostic
 import dev.redrain.cast.MediaThreadRole
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicReference
 
 class VideoPlayer private constructor(
     internal val format: VideoFormat,
@@ -114,6 +115,357 @@ class VideoPlayer private constructor(
     @Volatile private var decodedOutputIndex = -1
     @Volatile private var decodedOutputPtsUs = -1L
     @Volatile private var protectedRecoveryPictureIndex = -1
+    internal enum class IsolationMode { NORMAL, RECEIVE_DROP, QUEUE_DROP, DECODE_DROP }
+    internal fun predecodeIsolation(): Boolean =
+        isolationMode == IsolationMode.RECEIVE_DROP || isolationMode == IsolationMode.QUEUE_DROP
+    internal fun receiveIsolationCurrent(ingress: VideoIsolationIngress): Boolean =
+        running.get() && !workerRetirementStarted && isolationMode == IsolationMode.RECEIVE_DROP &&
+            isolationIngress === ingress
+    private var isolationValidatedKey = false
+    private var isolationValidatedPtsUs = -1L
+    private fun validatePredecodePacket(packet: AccessUnit) {
+        stage = VideoStage.INPUT_KEYFRAME
+        if (!isolationValidatedKey && !packet.keyFrame) fail(VideoFault.FIRST_KEYFRAME)
+        if (packet.ptsUs < 0 || packet.ptsUs < isolationValidatedPtsUs) fail(VideoFault.INPUT_PTS)
+        requireSupportedRotation(format.videoColor != null, packet.rotation)
+        hdrAdmission?.validate(packet.bytes)
+        isolationValidatedKey = true
+        isolationValidatedPtsUs = packet.ptsUs
+    }
+    internal data class IsolationSnapshot(
+        val mode: IsolationMode,
+        val epoch: Long,
+        val capturedAtNs: Long,
+        val inputBuffers: Long,
+        val inputBytes: Long,
+        val maxInputBytes: Int,
+        val inputKeyFrames: Long,
+        val firstInputPtsUs: Long?,
+        val lastInputPtsUs: Long?,
+        val maxInputPtsGapUs: Long,
+        val lastInputProgressAtNs: Long?,
+        val maxInputProgressGapNs: Long,
+        val outputBuffers: Long,
+        val pictures: Long,
+        val discardedPictures: Long,
+        val outputBytes: Long,
+        val maxOutputBytes: Int,
+        val firstPtsUs: Long?,
+        val lastPtsUs: Long?,
+        val maxPtsGapUs: Long,
+        val configBuffers: Long,
+        val emptyBuffers: Long,
+        val invalidOutputs: Long,
+        val staleOutputs: Long,
+        val lastProgressAtNs: Long?,
+        val maxOutputProgressGapNs: Long,
+        val nonRenderReleaseAttempts: Long,
+        val nonRenderReleaseSuccesses: Long,
+        val releaseFailures: Long,
+        val boundaryHeldPictures: Long,
+        val dequeuedUnits: Long,
+        val dequeuedBytes: Long,
+        val predecodeDiscards: Long,
+        val boundaryWaitingDiscards: Long,
+        val boundaryQueuedUnits: Int,
+        val firstDequeuedPtsUs: Long?,
+        val lastDequeuedPtsUs: Long?,
+        val maxDequeuedPtsGapUs: Long,
+        val lastDequeuedAtNs: Long?,
+        val maxDequeueGapNs: Long,
+        val pendingQueueUnits: Int,
+        val waitingAccessUnits: Int
+    )
+    private data class IsolationRequest(
+        val mode: IsolationMode,
+        val order: Long,
+        val current: () -> Boolean,
+        val applied: (Boolean) -> Unit
+    )
+    private val isolationRequest = AtomicReference<IsolationRequest?>()
+    @Volatile private var isolationMode = IsolationMode.NORMAL
+    @Volatile internal var isolationIngress: VideoIsolationIngress? = null
+        private set
+    @Volatile internal var isolationWorkerFaulted = false
+        private set
+    @Volatile private var isolationSnapshotRequested = false
+    @Volatile private var isolationPublished: IsolationSnapshot? = null
+    private var isolationLastSnapshotAtNs = 0L
+    private var isolationHasSnapshot = false
+    private var isolationEpoch = 0L
+    private var isolationInputBuffers = 0L
+    private var isolationInputBytes = 0L
+    private var isolationMaxInputBytes = 0
+    private var isolationInputKeyFrames = 0L
+    private var isolationFirstInputPtsUs = -1L
+    private var isolationLastInputPtsUs = -1L
+    private var isolationMaxInputPtsGapUs = 0L
+    private var isolationLastInputProgressAtNs = 0L
+    private var isolationHasInputProgress = false
+    private var isolationMaxInputProgressGapNs = 0L
+    private var isolationOutputBuffers = 0L
+    private var isolationPictures = 0L
+    private var isolationDiscardedPictures = 0L
+    private var isolationOutputBytes = 0L
+    private var isolationMaxOutputBytes = 0
+    private var isolationFirstPtsUs = -1L
+    private var isolationLastPtsUs = -1L
+    private var isolationMaxPtsGapUs = 0L
+    private var isolationConfigBuffers = 0L
+    private var isolationEmptyBuffers = 0L
+    private var isolationInvalidOutputs = 0L
+    private var isolationStaleOutputs = 0L
+    private var isolationLastProgressAtNs = 0L
+    private var isolationHasOutputProgress = false
+    private var isolationMaxOutputProgressGapNs = 0L
+    private var isolationReleaseFailures = 0L
+    private var isolationReleaseAttempts = 0L
+    private var isolationReleaseSuccesses = 0L
+    private var isolationBoundaryHeldPictures = 0L
+    private var isolationDequeuedUnits = 0L
+    private var isolationDequeuedBytes = 0L
+    private var isolationPredecodeDiscards = 0L
+    private var isolationBoundaryWaitingDiscards = 0L
+    private var isolationBoundaryQueuedUnits = 0
+    private var isolationFirstDequeuedPtsUs = -1L
+    private var isolationLastDequeuedPtsUs = -1L
+    private var isolationMaxDequeuedPtsGapUs = 0L
+    private var isolationLastDequeuedAtNs = 0L
+    private var isolationMaxDequeueGapNs = 0L
+
+    private fun nextVideoPacket(): AccessUnit? {
+        val packet = next() ?: return null
+        if (isolationMode != IsolationMode.NORMAL) {
+            val now = clock.monotonicNs()
+            if (isolationDequeuedUnits > 0) {
+                isolationMaxDequeuedPtsGapUs = maxOf(isolationMaxDequeuedPtsGapUs,
+                    packet.ptsUs - isolationLastDequeuedPtsUs)
+                isolationMaxDequeueGapNs = maxOf(isolationMaxDequeueGapNs,
+                    (now - isolationLastDequeuedAtNs).coerceAtLeast(0))
+            } else isolationFirstDequeuedPtsUs = packet.ptsUs
+            isolationLastDequeuedPtsUs = packet.ptsUs
+            isolationLastDequeuedAtNs = now
+            isolationDequeuedUnits++
+            isolationDequeuedBytes += packet.bytes.size
+        }
+        return packet
+    }
+
+    internal fun requestIsolationMode(mode: IsolationMode, current: () -> Boolean,
+                                      replacePending: Boolean = false,
+                                      order: Long = 0,
+                                      applied: (Boolean) -> Unit): Boolean {
+        if (!running.get()) return false
+        val request = IsolationRequest(mode, order, current, applied)
+        if (replacePending) {
+            while (true) {
+                val old = isolationRequest.get()
+                if (old != null && old.order > order) return false
+                if (isolationRequest.compareAndSet(old, request)) {
+                    old?.applied?.invoke(false)
+                    return true
+                }
+            }
+        }
+        return isolationRequest.compareAndSet(null, request)
+    }
+
+    internal fun isolationSnapshot(): IsolationSnapshot? {
+        isolationSnapshotRequested = true
+        return isolationPublished
+    }
+
+    private fun publishIsolationSnapshot(now: Long = clock.monotonicNs()) {
+        isolationSnapshotRequested = false
+        isolationLastSnapshotAtNs = now
+        isolationHasSnapshot = true
+        isolationPublished = IsolationSnapshot(isolationMode, isolationEpoch, now,
+            isolationInputBuffers, isolationInputBytes, isolationMaxInputBytes, isolationInputKeyFrames,
+            isolationFirstInputPtsUs.takeIf { it >= 0 }, isolationLastInputPtsUs.takeIf { it >= 0 },
+            isolationMaxInputPtsGapUs, if (isolationHasInputProgress) isolationLastInputProgressAtNs else null,
+            isolationMaxInputProgressGapNs,
+            isolationOutputBuffers, isolationPictures, isolationDiscardedPictures, isolationOutputBytes,
+            isolationMaxOutputBytes, isolationFirstPtsUs.takeIf { it >= 0 }, isolationLastPtsUs.takeIf { it >= 0 },
+            isolationMaxPtsGapUs, isolationConfigBuffers, isolationEmptyBuffers, isolationInvalidOutputs,
+            isolationStaleOutputs, if (isolationHasOutputProgress) isolationLastProgressAtNs else null,
+            isolationMaxOutputProgressGapNs, isolationReleaseAttempts, isolationReleaseSuccesses,
+            isolationReleaseFailures,
+            isolationBoundaryHeldPictures, isolationDequeuedUnits, isolationDequeuedBytes,
+            isolationPredecodeDiscards, isolationBoundaryWaitingDiscards, isolationBoundaryQueuedUnits,
+            isolationFirstDequeuedPtsUs.takeIf { it >= 0 }, isolationLastDequeuedPtsUs.takeIf { it >= 0 },
+            isolationMaxDequeuedPtsGapUs, isolationLastDequeuedAtNs.takeIf { isolationDequeuedUnits > 0 },
+            isolationMaxDequeueGapNs, queuedPackets(), if (waiting == null) 0 else 1)
+    }
+
+    private fun publishRequestedIsolationSnapshot() {
+        if (isolationMode == IsolationMode.NORMAL || !isolationSnapshotRequested) return
+        val now = clock.monotonicNs()
+        if (!isolationHasSnapshot || now >= isolationLastSnapshotAtNs &&
+            saturatedGap(now, isolationLastSnapshotAtNs) >= 1_000_000_000L)
+            publishIsolationSnapshot(now)
+    }
+
+    private fun applyIsolationAtBoundary() {
+        val request = isolationRequest.get() ?: return
+        // Seed the receive-lane validator only after the worker accepts the startup key.
+        if (request.mode == IsolationMode.RECEIVE_DROP &&
+            isolationMode == IsolationMode.NORMAL && !firstKeyFrame) return
+        if (!isolationRequest.compareAndSet(request, null)) return
+        val applied = running.get() && try { request.current() } catch (_: Exception) { false }
+        if (applied) {
+            if (request.mode != IsolationMode.NORMAL && isolationMode == IsolationMode.NORMAL) {
+                isolationWorkerFaulted = false
+                isolationEpoch = request.order
+                isolationValidatedKey = firstKeyFrame
+                isolationValidatedPtsUs = lastInputPtsUs ?: -1
+                isolationIngress = VideoIsolationIngress(request.order, request.mode, format,
+                    firstKeyFrame, lastInputPtsUs ?: -1)
+                isolationInputBuffers = 0
+                isolationInputBytes = 0
+                isolationMaxInputBytes = 0
+                isolationInputKeyFrames = 0
+                isolationFirstInputPtsUs = -1
+                isolationLastInputPtsUs = -1
+                isolationMaxInputPtsGapUs = 0
+                isolationHasInputProgress = false
+                isolationMaxInputProgressGapNs = 0
+                isolationOutputBuffers = 0
+                isolationPictures = 0
+                isolationDiscardedPictures = 0
+                isolationOutputBytes = 0
+                isolationMaxOutputBytes = 0
+                isolationFirstPtsUs = -1
+                isolationLastPtsUs = -1
+                isolationMaxPtsGapUs = 0
+                isolationConfigBuffers = 0
+                isolationEmptyBuffers = 0
+                isolationInvalidOutputs = 0
+                isolationStaleOutputs = 0
+                isolationHasOutputProgress = false
+                isolationMaxOutputProgressGapNs = 0
+                isolationReleaseFailures = 0
+                isolationReleaseAttempts = 0
+                isolationReleaseSuccesses = 0
+                isolationBoundaryHeldPictures = 0
+                isolationDequeuedUnits = 0
+                isolationDequeuedBytes = 0
+                isolationPredecodeDiscards = 0
+                isolationBoundaryWaitingDiscards = 0
+                isolationBoundaryQueuedUnits = queuedPackets()
+                isolationFirstDequeuedPtsUs = -1
+                isolationLastDequeuedPtsUs = -1
+                isolationMaxDequeuedPtsGapUs = 0
+                isolationMaxDequeueGapNs = 0
+                isolationHasSnapshot = false
+                isolationSnapshotRequested = true
+            }
+            if (request.mode == IsolationMode.NORMAL && isolationMode != IsolationMode.NORMAL)
+                publishIsolationSnapshot()
+            if (request.mode == IsolationMode.NORMAL && predecodeIsolation()) {
+                // Native retirement is owned by this worker, never close/join from SET_MODE.
+                retireAtWorkerBoundary()
+                request.applied(true)
+                return
+            }
+            isolationMode = request.mode
+            if (request.mode == IsolationMode.NORMAL) isolationIngress = null
+            if (request.mode != IsolationMode.NORMAL && heldOutput >= 0) {
+                val held = VideoOutput(heldOutput, heldPtsUs, outputBytes, outputFlags, heldPath)
+                observeIsolationBuffer(held)
+                observeIsolationPicture(held)
+                isolationBoundaryHeldPictures++
+                val index = heldOutput
+                heldOutput = -1
+                stage = VideoStage.OUTPUT_RELEASE
+                try {
+                    releaseWithoutRender(index)
+                } catch (error: Exception) {
+                    isolationWorkerFaulted = true
+                    publishIsolationSnapshot()
+                    isolationMode = IsolationMode.NORMAL
+                    request.applied(false)
+                    throw error
+                }
+                isolationDiscardedPictures++
+                decodedSkipped++
+                if (protectedRecoveryPictureIndex == index) protectedRecoveryPictureIndex = -1
+            }
+        }
+        request.applied(applied)
+    }
+
+    private fun releaseWithoutRender(index: Int) {
+        val observing = isolationMode != IsolationMode.NORMAL
+        if (observing) isolationReleaseAttempts++
+        try {
+            decoder.releaseOutput(index, null)
+            if (observing) isolationReleaseSuccesses++
+        } catch (error: Exception) {
+            if (observing) isolationReleaseFailures++
+            throw error
+        }
+    }
+
+    private fun observeIsolationBuffer(output: VideoOutput) {
+        if (isolationMode == IsolationMode.NORMAL) return
+        isolationOutputBuffers++
+        val bytes = output.size.coerceAtLeast(0).toLong()
+        isolationOutputBytes = if (Long.MAX_VALUE - isolationOutputBytes < bytes)
+            Long.MAX_VALUE else isolationOutputBytes + bytes
+        isolationMaxOutputBytes = maxOf(isolationMaxOutputBytes, output.size.coerceAtLeast(0))
+        if (output.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) isolationConfigBuffers++
+        if (output.size == 0) isolationEmptyBuffers++
+        val now = clock.monotonicNs()
+        if (isolationHasOutputProgress && now >= isolationLastProgressAtNs)
+            isolationMaxOutputProgressGapNs = maxOf(isolationMaxOutputProgressGapNs,
+                saturatedGap(now, isolationLastProgressAtNs))
+        isolationLastProgressAtNs = now
+        isolationHasOutputProgress = true
+    }
+
+    private fun observeIsolationPicture(output: VideoOutput) {
+        if (isolationMode == IsolationMode.NORMAL) return
+        isolationPictures++
+        val previous = isolationLastPtsUs
+        if (previous >= 0 && output.ptsUs >= previous)
+            isolationMaxPtsGapUs = maxOf(isolationMaxPtsGapUs, output.ptsUs - previous)
+        if (isolationFirstPtsUs < 0) isolationFirstPtsUs = output.ptsUs
+        isolationLastPtsUs = output.ptsUs
+    }
+
+    private fun observeIsolationInput(packet: AccessUnit) {
+        if (isolationMode == IsolationMode.NORMAL) return
+        isolationInputBuffers++
+        val bytes = packet.bytes.size.toLong()
+        isolationInputBytes = if (Long.MAX_VALUE - isolationInputBytes < bytes)
+            Long.MAX_VALUE else isolationInputBytes + bytes
+        isolationMaxInputBytes = maxOf(isolationMaxInputBytes, packet.bytes.size)
+        if (packet.keyFrame) isolationInputKeyFrames++
+        if (isolationLastInputPtsUs >= 0)
+            isolationMaxInputPtsGapUs = maxOf(isolationMaxInputPtsGapUs, packet.ptsUs - isolationLastInputPtsUs)
+        if (isolationFirstInputPtsUs < 0) isolationFirstInputPtsUs = packet.ptsUs
+        isolationLastInputPtsUs = packet.ptsUs
+        val now = clock.monotonicNs()
+        if (isolationHasInputProgress && now >= isolationLastInputProgressAtNs)
+            isolationMaxInputProgressGapNs = maxOf(isolationMaxInputProgressGapNs,
+                saturatedGap(now, isolationLastInputProgressAtNs))
+        isolationLastInputProgressAtNs = now
+        isolationHasInputProgress = true
+    }
+
+    private fun saturatedGap(end: Long, start: Long): Long {
+        val gap = end - start
+        return if (gap < 0) Long.MAX_VALUE else gap
+    }
+
+    private fun invalidIsolationOutput() {
+        if (isolationMode != IsolationMode.NORMAL) isolationInvalidOutputs++
+    }
+
+    private fun staleIsolationOutput() {
+        if (isolationMode != IsolationMode.NORMAL) isolationStaleOutputs++
+    }
+
     internal fun protectRecoveryPicture(ptsUs: Long): Boolean {
         if (decodedOutputPtsUs != ptsUs || decodedOutputIndex < 0) return false
         protectedRecoveryPictureIndex = decodedOutputIndex
@@ -157,6 +509,34 @@ class VideoPlayer private constructor(
     }
 
     override fun step() {
+        try {
+            stepVideo()
+        } catch (error: Exception) {
+            if (isolationMode != IsolationMode.NORMAL) {
+                isolationWorkerFaulted = true
+                publishIsolationSnapshot()
+            }
+            throw error
+        } finally {
+            publishRequestedIsolationSnapshot()
+        }
+    }
+
+    private fun stepVideo() {
+        applyIsolationAtBoundary()
+        if (!running.get()) return
+        if (predecodeIsolation()) {
+            onPlaybackStep()
+            val boundaryWaiting = waiting != null
+            val packet = waiting ?: nextVideoPacket()
+            waiting = null
+            if (packet != null) {
+                validatePredecodePacket(packet)
+                if (boundaryWaiting) isolationBoundaryWaitingDiscards++
+                else isolationPredecodeDiscards++
+            }
+            return
+        }
         applyDueRotation(clock.monotonicNs())
         val diagnostics = RemoteDiagnostics.recorder
         if (diagnostics.enabled("receiver", diagnosticSession, DiagnosticKind.VIDEO_PROGRESS) &&
@@ -177,7 +557,7 @@ class VideoPlayer private constructor(
                 val newer = dequeuePicture() ?: break
                 if (!running.get()) return
                 stage = VideoStage.OUTPUT_RELEASE
-                decoder.releaseOutput(heldOutput, null)
+                releaseWithoutRender(heldOutput)
                 diagnosticVideo(DiagnosticVideoStage.SKIPPED, heldPtsUs, reason = DiagnosticReason.REPLACED)
                 decodedSkipped++
                 hold(newer)
@@ -265,7 +645,7 @@ class VideoPlayer private constructor(
         }
 
         if (waiting == null) {
-            waiting = next()
+            waiting = nextVideoPacket()
             waitingAtNs = clock.monotonicNs()
         }
         val packet = waiting
@@ -295,6 +675,7 @@ class VideoPlayer private constructor(
                 videoTimeline.anchorVideo(packet.ptsUs)
                 stage = VideoStage.INPUT_QUEUE
                 decoder.queueInput(index, packet.bytes.size, packet.ptsUs, packet.keyFrame)
+                observeIsolationInput(packet)
                 diagnosticVideo(DiagnosticVideoStage.DECODER_INPUT, packet.ptsUs, packet.bytes.size.toLong(),
                     keyFrame = packet.keyFrame)
                 rotations.offer(packet.ptsUs, packet.rotation)
@@ -335,21 +716,32 @@ class VideoPlayer private constructor(
         stage = VideoStage.OUTPUT_DEQUEUE
         val output = decoder.dequeueOutput()
         if (output != null) {
+            observeIsolationBuffer(output)
             stage = VideoStage.OUTPUT_VALIDATE
             outputBytes = output.size
             outputFlags = output.flags
-            if (output.size < 0 || output.index == heldOutput) fail(VideoFault.OUTPUT_METADATA)
-            if (output.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) fail(VideoFault.END_OF_STREAM)
+            if (output.size < 0 || output.index < 0 || output.index == heldOutput) {
+                invalidIsolationOutput()
+                if (isolationMode == IsolationMode.DECODE_DROP && output.index >= 0 && output.index != heldOutput)
+                    releaseWithoutRender(output.index)
+                fail(VideoFault.OUTPUT_METADATA)
+            }
+            if (output.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
+                if (isolationMode == IsolationMode.DECODE_DROP && output.index >= 0)
+                    releaseWithoutRender(output.index)
+                fail(VideoFault.END_OF_STREAM)
+            }
             if (output.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0 || output.size == 0) {
                 stage = VideoStage.OUTPUT_RELEASE
-                decoder.releaseOutput(output.index, null)
+                releaseWithoutRender(output.index)
             } else {
                 diagnosticVideo(DiagnosticVideoStage.DECODED, output.ptsUs, output.size.toLong())
                 if (discardOutputBeforePts?.let { output.ptsUs < it } == true) {
+                    staleIsolationOutput()
                     if (output.ptsUs >= 0 && lastOutputPtsUs?.let { output.ptsUs < it } != true)
                         RemoteDiagnostics.recorder.videoTiming(diagnosticSession, diagnosticGeneration)
                             ?.decoded(output.ptsUs, null, hasAvailability = false)
-                    decoder.releaseOutput(output.index, null)
+                    releaseWithoutRender(output.index)
                     diagnosticVideo(DiagnosticVideoStage.SKIPPED, output.ptsUs, reason = DiagnosticReason.STALE)
                     decodedSkipped++
                     return null
@@ -360,7 +752,13 @@ class VideoPlayer private constructor(
                 val mappingBefore = schedulingClock?.mappingRevision ?: 0L
                 delayUs = schedulingClock?.delayUs
                 stage = VideoStage.OUTPUT_VALIDATE
-                if (output.ptsUs < 0 || lastOutputPtsUs?.let { output.ptsUs < it } == true) fail(VideoFault.OUTPUT_PTS)
+                if (output.ptsUs < 0 || lastOutputPtsUs?.let { output.ptsUs < it } == true) {
+                    invalidIsolationOutput()
+                    if (isolationMode == IsolationMode.DECODE_DROP && output.index >= 0)
+                        releaseWithoutRender(output.index)
+                    fail(VideoFault.OUTPUT_PTS)
+                }
+                observeIsolationPicture(output)
                 timing?.decoded(output.ptsUs, delayUs, mappingBefore == mappingRevision(), mapping = mappingBefore)
                 lastOutputPtsUs = output.ptsUs
                 val statisticsEpoch = statisticsEpoch()
@@ -371,6 +769,13 @@ class VideoPlayer private constructor(
                 onDecoded(output.ptsUs)
                 // A codec may omit an earlier picture; latest output PTS, not 1:1 counts, proves progress.
                 pendingOutputAtNs = if (lastInputPtsUs?.let { output.ptsUs >= it } != false) null else clock.monotonicNs()
+                if (isolationMode == IsolationMode.DECODE_DROP) {
+                    stage = VideoStage.OUTPUT_RELEASE
+                    releaseWithoutRender(output.index)
+                    isolationDiscardedPictures++
+                    decodedSkipped++
+                    return null
+                }
                 return output
             }
         }
@@ -443,7 +848,13 @@ class VideoPlayer private constructor(
             DiagnosticStage.RESET, 1, diagnosticGeneration, pts = lastOutputPtsUs ?: -1, reason = DiagnosticReason.STOPPED)
         stage = VideoStage.CLOSE
         pathStatistics.close()
-        try { decoder.close() } catch (e: Exception) { throw failure(e) }
+        try { decoder.close() } catch (e: Exception) {
+            if (isolationMode != IsolationMode.NORMAL) {
+                isolationWorkerFaulted = true
+                publishIsolationSnapshot()
+            }
+            throw failure(e)
+        }
     }
 
     companion object {

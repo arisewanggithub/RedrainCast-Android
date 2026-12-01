@@ -204,6 +204,14 @@ internal object TelemetryRegistry {
 
     fun has(role: String, session: Long): Boolean = find(role, session) != null
 
+    fun senderQueueState(session: Long, state: SenderQueueState, generation: Int, count: Int, bytes: Int,
+                         span: Long, oldest: Long, ageMs: Long, ready: Boolean, writing: Boolean,
+                         writerBytes: Int, writeBegin: Long, writerMs: Long, lastWriteMs: Long, byteLimit: Int) {
+        val owner = sender.get()?.takeIf { it.session == session }?.owner as? SenderTelemetrySession ?: return
+        owner.senderQueueState(state, generation, count, bytes, span, oldest, ageMs, ready, writing,
+            writerBytes, writeBegin, writerMs, lastWriteMs, byteLimit)
+    }
+
     fun evidence(role: String, session: Long, track: Int, generation: Int,
                  stage: IncidentEvidence.Stage, vararg values: Long) {
         val stateIndex = when (stage) {

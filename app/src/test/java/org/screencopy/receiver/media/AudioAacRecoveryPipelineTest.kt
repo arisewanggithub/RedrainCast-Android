@@ -1,6 +1,7 @@
 package org.screencopy.receiver.media
 
 import android.media.MediaCodec
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -11,10 +12,12 @@ import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mock
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.screencopy.receiver.net.ReceiverAudioIsolation
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -23,6 +26,79 @@ import java.util.concurrent.atomic.AtomicLong
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [31])
 class AudioAacRecoveryPipelineTest {
+    @Test fun decodeDropReleasesEachAacOutputOnceAndReportsReleaseFailure() {
+        for (failRelease in listOf(false, true)) {
+            val codec = mock(MediaCodec::class.java)
+            val releases = AtomicInteger()
+            val produced = AtomicBoolean()
+            doAnswer { 0 }.`when`(codec).dequeueInputBuffer(anyLong())
+            doAnswer { ByteBuffer.allocate(16) }.`when`(codec).getInputBuffer(anyInt())
+            doAnswer { null }.`when`(codec).queueInputBuffer(anyInt(), anyInt(), anyInt(), anyLong(), anyInt())
+            doAnswer { invocation ->
+                if (produced.compareAndSet(false, true)) {
+                    invocation.getArgument<MediaCodec.BufferInfo>(0).set(0, 4, 1_000_000, 0)
+                    0
+                } else MediaCodec.INFO_TRY_AGAIN_LATER
+            }.`when`(codec).dequeueOutputBuffer(any(MediaCodec.BufferInfo::class.java), anyLong())
+            doAnswer { ByteBuffer.wrap(byteArrayOf(1, 0, 1, 0)) }.`when`(codec).getOutputBuffer(anyInt())
+            doAnswer {
+                releases.incrementAndGet()
+                if (failRelease) throw IllegalStateException("release failed")
+                null
+            }.`when`(codec).releaseOutputBuffer(anyInt(), org.mockito.ArgumentMatchers.anyBoolean())
+            val frames = AtomicLong()
+            val output = object : AudioOutput {
+                override val underrunCount = 0
+                override fun play() {}
+                override fun pause() {}
+                override fun write(samples: ShortArray, offset: Int, count: Int): Int {
+                    frames.addAndGet(count / 2L)
+                    return count
+                }
+                override fun timing(): AudioOutputTiming {
+                    val n = frames.get()
+                    return AudioOutputTiming(48000, 5760, n, n, n, null, AudioClockSource.HEAD_UNAVAILABLE)
+                }
+                override fun setSpeed(speed: Float) {}
+                override fun close() {}
+            }
+            val player = testAudioPlayer(AudioFormat("aac", 48000, 2, byteArrayOf(1)), PlaybackClock(),
+                { code, detail -> fail("$code: $detail") }, { output }, aacFactory = { codec })
+                .apply { diagnosticGeneration = 1 }
+            val timer = ScheduledThreadPoolExecutor(1)
+            val controller = ReceiverAudioIsolation(9, { true }, { player }, { worker, _ -> worker === player },
+                { 1 }, { true }, { true }, { _, _, _ -> true }, { _, _ -> false }, timer)
+            try {
+                AudioPlayer::class.java.getDeclaredField("firstPtsUs").apply { isAccessible = true }.set(player, 1L)
+                assertEquals("accepted", controller.setMode(JSONObject().put("session", "9").put("sequence", "1")
+                    .put("track", 2).put("cut", "DECODE_DROP")).getString("status"))
+                assertNull(player.tryOffer(AccessUnit(1_000_000, byteArrayOf(1))))
+                val step = AudioPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
+                if (failRelease) {
+                    try { step.invoke(player); fail("release failure was hidden") }
+                    catch (error: java.lang.reflect.InvocationTargetException) {
+                        assertEquals("release failed", error.cause?.message)
+                    }
+                } else step.invoke(player)
+                val snapshot = checkNotNull(player.isolationSnapshot())
+                assertEquals(1, releases.get())
+                assertEquals(1L, snapshot.decoded)
+                assertEquals(1L, snapshot.aacReleaseAttempts)
+                assertEquals(if (failRelease) 0L else 1L, snapshot.aacReleaseSuccesses)
+                assertEquals(if (failRelease) 1L else 0L, snapshot.aacReleaseFailures)
+                assertEquals(failRelease, player.isolationWorkerFaulted)
+                val status = controller.status()
+                assertEquals(1L, status.getLong("aacReleaseAttempts"))
+                assertEquals(if (failRelease) 0L else 1L, status.getLong("aacReleaseSuccesses"))
+                assertEquals(if (failRelease) 1L else 0L, status.getLong("aacReleaseFailures"))
+                assertTrue(status.isNull("queueDequeuedUnits"))
+            } finally {
+                timer.shutdownNow()
+                player.close()
+            }
+        }
+    }
+
     @Test fun lowRateAacNeedsMoreThanOneFullAccessUnitBeyondTheBoundary() {
         assertFalse(aacPastRecoveryBoundary(4_000_000, 4_125_000, 8000))
         assertFalse(aacPastRecoveryBoundary(4_000_000, 4_128_000, 8000))

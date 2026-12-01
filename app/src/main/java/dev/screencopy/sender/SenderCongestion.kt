@@ -2,6 +2,9 @@ package dev.screencopy.sender
 
 import android.content.Context
 import java.io.IOException
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 internal enum class SenderQueue { CONTROL, VIDEO, AUDIO }
 internal enum class SenderLimit { CONTROL_COUNT, CONTROL_BYTES, TRACK_COUNT, MEDIA_BYTES, PTS_SPAN }
@@ -25,6 +28,40 @@ internal class SenderCongestionException(val snapshot: SenderQueueFailure) : IOE
         "attempted span ${snapshot.attemptedSpanUs}/500000 us, age ${snapshot.ageMs} ms, writer ${snapshot.writerMs} ms."
 )
 
+/** Bounded asynchronous FIFO, retaining at most one rejected session start for the next admission. */
+internal class SenderDiagnosticWriter(
+    private val write: (Context, String) -> Unit,
+    private val report: (String) -> Unit,
+    capacity: Int = 64
+) {
+    // Keep the worker alive: a replacement worker's firstTask can overtake queued records.
+    private val worker = ThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS,
+        ArrayBlockingQueue(capacity), { action -> Thread(action, "sender-failure-store").apply { isDaemon = true } })
+    private var pendingStart: Pair<Context, String>? = null
+
+    @Synchronized
+    fun submit(context: Context, line: String) {
+        val start = pendingStart
+        try {
+            worker.execute {
+                try {
+                    if (start != null) write(start.first, start.second)
+                    write(context, line)
+                }
+                catch (e: Exception) { report("diagnostic_store=${e.javaClass.simpleName}") }
+            }
+            pendingStart = null
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // One overflow slot retains the prerequisite, not arbitrary rejected failures.
+            // Admission and this slot move together; storage never holds the admission lock.
+            if (line.startsWith("sender_session_started ")) pendingStart = context to line
+            report("diagnostic_store=QUEUE_FULL")
+        }
+    }
+
+    internal fun shutdown() { worker.shutdown() }
+}
+
 /** Only controlled failure fields are persisted, never arbitrary exception/peer/media text. */
 internal object SenderFailureStore {
     private const val PREFIX = "sender_queue_failure "
@@ -32,6 +69,15 @@ internal object SenderFailureStore {
     private const val STARTUP = "sender_startup_failure "
     private const val SESSION = "sender_session_failure "
     private const val STARTED = "sender_session_started "
+    private val writer = SenderDiagnosticWriter(::recordDiagnostic, {
+        android.util.Log.w("ScreenCopySender", it)
+    })
+
+    fun enqueue(context: Context, line: String) {
+        if (line.startsWith(PREFIX) || line.startsWith(CAPTURE) || line.startsWith(STARTUP) ||
+            line.startsWith(SESSION) || line.startsWith(STARTED))
+            writer.submit(context.applicationContext ?: context, line)
+    }
     // Android JSONObject.getLong coerces decimal strings through Double and rounds session IDs.
     internal fun exactLong(json: org.json.JSONObject, key: String): Long = when (val value = json.opt(key)) {
         is String -> value.takeIf { it.matches(Regex("-?(0|[1-9][0-9]*)")) }?.toLongOrNull()

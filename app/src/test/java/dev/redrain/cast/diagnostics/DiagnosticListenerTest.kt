@@ -394,6 +394,44 @@ class DiagnosticListenerTest {
         }
     }
 
+    @Test fun modeRetirementBeforeWriteReturnsErrorAndPreservesTail() {
+        val recorder = DiagnosticRecorder { 10L }
+        recorder.sessionStarted("sender", 928)
+        val sender = SenderTelemetrySession(true, {})
+        sender.configureLiveDiagnostics({}, LiveTrackApplicability("enabled", "disabled")) { null }
+        TelemetryRegistry.beginSender(928, sender)
+        val protocol = DiagnosticProtocol(recorder)
+        fun request(id: String, op: String, args: JSONObject = JSONObject()) =
+            protocol.handle(JSONObject().put("v", 2).put("id", id).put("op", op).put("args", args)
+                .toString().toByteArray())
+        val fetchArgs = JSONObject().put("session", "928").put("role", "sender").put("afterSeq", "0")
+            .put("sequence", JSONObject.NULL).put("offset", 0)
+        val modeArgs = JSONObject().put("session", "928").put("sequence", "1")
+            .put("track", 1).put("cut", "NORMAL")
+        try {
+            request("a", "HELLO")
+            request("b", "LIVE_INSPECT")
+            assertTrue(request("c", "LIVE_RECORD_FETCH", fetchArgs).getBoolean("ok"))
+            val response = request("d", "LIVE_SET_MODE", modeArgs)
+            assertTrue(response.getBoolean("ok"))
+            recorder.sessionEnded("sender", 928)
+            TelemetryRegistry.end("sender", sender)
+            sender.finish()
+            assertTrue(protocol.beforeWrite(response))
+            assertEquals("SESSION_ENDED", response.getJSONObject("error").getString("code"))
+            assertEquals("SESSION_ENDED", request("e", "LIVE_SET_MODE", modeArgs)
+                .getJSONObject("error").getString("code"))
+            val tail = request("f", "LIVE_RECORD_FETCH", fetchArgs)
+            assertTrue(tail.getBoolean("ok"))
+            assertEquals("draining", tail.getJSONObject("result").getString("tailState"))
+            assertTrue(protocol.beforeWrite(tail))
+        } finally {
+            protocol.closeLiveRecords()
+            TelemetryRegistry.end("sender", sender)
+            sender.finish()
+        }
+    }
+
     @Test fun queuedRetiredTailIsFencedBeforeWriteOnReplacementOrCancellation() {
         val recorder = DiagnosticRecorder { 10L }
         recorder.sessionStarted("sender", 929)

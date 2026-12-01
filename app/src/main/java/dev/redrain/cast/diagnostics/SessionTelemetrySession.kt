@@ -249,6 +249,13 @@ internal class SenderTelemetrySession(
     }
 
     fun state(slot: Int, row: TelemetryRow) = produce { collector.state(slot, row) }
+    fun senderQueueState(state: SenderQueueState, generation: Int, count: Int, bytes: Int, span: Long,
+                         oldest: Long, ageMs: Long, ready: Boolean, writing: Boolean, writerBytes: Int,
+                         writeBegin: Long, writerMs: Long, lastWriteMs: Long, byteLimit: Int) = produce {
+        state.update(generation, count, bytes, span, oldest, ageMs, ready, writing, writerBytes,
+            writeBegin, writerMs, lastWriteMs, byteLimit)
+        collector.senderQueueState(state)
+    }
     fun operation(slot: Int, row: TelemetryRow, unknownGeneration: Boolean) =
         produce { collector.operation(slot, row, unknownGeneration) }
 

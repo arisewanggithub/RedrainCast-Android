@@ -19,6 +19,42 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 class MediaBudgetTest {
+    @Test fun shuffledDuplicateOpusExtremaRemainAccurateAfterDequeueAndFlush() {
+        val mux = MediaBudget(false, true) { 1_000_000_000L }
+        configure(mux, 2, 1)
+        mux.endWrite(checkNotNull(mux.pollLane(2, 1)))
+        mux.ready(2, 1)
+        val packets = listOf(300_000L, 100_000L, 300_000L, 200_000L).mapIndexed { index, pts ->
+            frame(2, 1, pts, index + 1).also(mux::offer)
+        }
+        assertEquals(200_000L, mux.queuedSpanUs(2))
+        assertEquals(10, mux.queuedBytes())
+        val pressure = checkNotNull(mux.tryOfferMedia(frame(2, 1, 700_001, 3)))
+        assertEquals(200_000L, pressure.queuedSpanUs)
+        assertEquals(600_001L, pressure.attemptedSpanUs)
+        assertEquals(10, pressure.trackBytes)
+        for ((index, span) in listOf(200_000L, 100_000L, 0L).withIndex()) {
+            assertSame(packets[index], mux.pollLane(2, 1))
+            mux.endWrite(packets[index])
+            assertEquals(span, mux.queuedSpanUs(2))
+        }
+        assertSame(packets.last(), mux.pollLane(2, 1))
+        mux.beginWrite(packets.last())
+        mux.offer(frame(2, 1, 150_000, 5))
+        mux.offer(frame(2, 1, 250_000, 6))
+        mux.discardMediaForRecovery(2)
+        assertEquals(0, mux.queuedBytes())
+        assertEquals(0L, mux.queuedSpanUs(2))
+        assertTrue(mux.isCurrentWrite(packets.last()))
+        mux.endWrite(packets.last())
+        configure(mux, 2, 2)
+        mux.offer(frame(2, 2, 900_000, 7))
+        assertEquals(7, mux.queuedBytes())
+        mux.finish(Wire.control(Wire.STOP, 1, Wire.obj("reason" to "user")))
+        assertEquals(0, mux.queuedBytes())
+        assertEquals(0L, mux.queuedSpanUs(2))
+    }
+
     @Test fun v4LaneReplayFencesStaleReadyAndWriteCompletion() {
         val mux = MediaBudget(true, { 1_000_000_000L }, 1)
         mux.enableV4()

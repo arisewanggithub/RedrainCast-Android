@@ -630,6 +630,438 @@ class LiveTelemetryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LiveRecordTests(unittest.IsolatedAsyncioTestCase):
+    async def test_admission_busy_retries_same_mode_and_fetch_cursor_without_extending_deadlines(self):
+        for sustained in (False, True):
+            with self.subTest(sustained=sustained):
+                class Clock:
+                    now = 0.0
+                    def time(clock):
+                        return clock.now
+                    async def sleep(clock, seconds):
+                        clock.now += seconds
+                clock = Clock()
+                calls = []
+                fetches = []
+                watermark = ["live1", "0", "0", "0", "0", [["0", None, None] for _ in range(5)],
+                             [["0", None, None, False] for _ in range(3)]]
+
+                class FakeClient:
+                    rejected_mode = False
+                    rejected_fetch = False
+                    async def request(client, op, args=None):
+                        if op == "LIVE_ARM":
+                            return dict(status="armed")
+                        if op == "LIVE_INSPECT":
+                            return dict(session="93")
+                        if op == "LIVE_SET_MODE":
+                            calls.append((args["sequence"], args["cut"]))
+                            if args["cut"] == "QUEUE_DROP" and not client.rejected_mode:
+                                client.rejected_mode = True
+                                raise collector.DiagnosticError("admission rejected", code="BUSY")
+                            return dict(status="accepted", pending=False, effectiveMode=args["cut"],
+                                        metrics=dict(normalRecoveryConfirmed=args["cut"] == "NORMAL"))
+                        if op != "LIVE_RECORD_FETCH":
+                            raise AssertionError("Unexpected operation " + op)
+                        role = args["role"]
+                        if role == "receiver":
+                            fetches.append(args.copy())
+                            if sustained or not client.rejected_fetch:
+                                client.rejected_fetch = True
+                                raise collector.DiagnosticError("admission rejected", code="BUSY")
+                        result = dict(status="pending", session="93", captureId=role + "-capture",
+                                      clockId=role + "-clock", watermarks=watermark)
+                        if role == "receiver":
+                            result["startCoverage"] = "prearmed"
+                        return result
+                    def close(client):
+                        pass
+
+                output = io.StringIO()
+                with mock.patch.object(collector.Client, "connect_lan",
+                                       new=mock.AsyncMock(return_value=(FakeClient(), dict(liveRecordProxy=1)))), \
+                     mock.patch.object(collector.asyncio, "get_running_loop", return_value=clock), \
+                     mock.patch.object(collector.asyncio, "sleep", new=clock.sleep):
+                    if sustained:
+                        with self.assertRaisesRegex(collector.DiagnosticError,
+                                                    "receiver live record source timed out"):
+                            await collector.collect_live_records(("localhost", 1), 20, output,
+                                                                 video_cut="QUEUE_DROP")
+                        self.assertLess(clock.now, 11)
+                    else:
+                        await collector.collect_live_records(("localhost", 1), 6, output,
+                                                             video_cut="QUEUE_DROP")
+                        cut_at = calls.index(("2", "QUEUE_DROP"))
+                        self.assertEqual([("2", "QUEUE_DROP")] * 2, calls[cut_at:cut_at + 2])
+                        self.assertIn(("3", "NORMAL"), calls)
+                        events = list(map(json.loads, output.getvalue().splitlines()))
+                        self.assertTrue(any(event.get("phase") == "A2" and event.get("effective")
+                                            for event in events))
+                        self.assertEqual("duration", events[-1]["reason"])
+                        self.assertEqual({"sender": "unknown", "receiver": "unknown"},
+                                         events[-1]["tailStatus"])
+                        self.assertLess(clock.now, 6.1)
+                self.assertGreater(len(fetches), 1)
+                self.assertTrue(all(fetch == fetches[0] for fetch in fetches))
+
+    async def test_audio_cut_selects_audio_for_normal_cut_and_restore(self):
+        class Clock:
+            now = 0.0
+            def time(clock):
+                return clock.now
+            async def sleep(clock, seconds):
+                clock.now += seconds
+        clock = Clock()
+        calls = []
+        watermark = ["live1", "0", "0", "0", "0", [["0", None, None] for _ in range(5)],
+                     [["0", None, None, False] for _ in range(3)]]
+        class FakeClient:
+            async def request(client, op, args=None):
+                if op == "LIVE_ARM":
+                    return dict(status="armed")
+                if op == "LIVE_INSPECT":
+                    return dict(session="93")
+                if op == "LIVE_SET_MODE":
+                    calls.append((args["track"], args["cut"]))
+                    return dict(status="accepted", pending=False, effectiveMode=args["cut"],
+                                metrics=dict(normalRecoveryConfirmed=args["cut"] == "NORMAL"))
+                role = args["role"]
+                result = dict(status="pending", session="93", captureId=role + "-capture",
+                              clockId=role + "-clock", watermarks=watermark)
+                if role == "receiver":
+                    result["startCoverage"] = "prearmed"
+                return result
+            def close(client):
+                pass
+        output = io.StringIO()
+        with mock.patch.object(collector.Client, "connect_lan",
+                               new=mock.AsyncMock(return_value=(FakeClient(), dict(liveRecordProxy=1)))), \
+             mock.patch.object(collector.asyncio, "get_running_loop", return_value=clock), \
+             mock.patch.object(collector.asyncio, "sleep", new=clock.sleep):
+            await collector.collect_live_records(("localhost", 1), 6, output, audio_cut="QUEUE_DROP")
+        self.assertIn((2, "NORMAL"), calls)
+        self.assertIn((2, "QUEUE_DROP"), calls)
+        self.assertTrue(all(track == 2 for track, _ in calls))
+        events = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertTrue(any(event.get("phase") == "A2" and event.get("effective") is True for event in events))
+
+    async def test_restore_retries_current_normal_after_receiver_busy_and_drains_tail(self):
+        class Clock:
+            now = 0.0
+            def time(clock):
+                return clock.now
+            async def sleep(clock, seconds):
+                clock.now += seconds
+        clock = Clock()
+        calls = []
+        watermark = ["live1", "0", "0", "0", "0", [["0", None, None] for _ in range(5)],
+                     [["0", None, None, False] for _ in range(3)]]
+
+        class FakeClient:
+            latest_sequence = 0
+            normal_polls = 0
+            recovered = False
+            tail_fetches = {"sender": 0, "receiver": 0}
+            async def request(client, op, args=None):
+                if op == "LIVE_ARM":
+                    return dict(status="armed")
+                if op == "LIVE_INSPECT":
+                    return dict(session="93")
+                if op == "LIVE_SET_MODE":
+                    calls.append((args["sequence"], args["cut"]))
+                    sequence = int(args["sequence"])
+                    if sequence < client.latest_sequence:
+                        raise collector.DiagnosticError("old sender request", code="STALE_SEQUENCE")
+                    client.latest_sequence = sequence
+                    if sequence == 3:
+                        client.normal_polls += 1
+                        if client.normal_polls == 1:
+                            return dict(status="pending", pending=True, effectiveMode=None)
+                        if client.normal_polls == 2:
+                            return dict(status="error", code="BUSY")
+                        client.recovered = client.normal_polls >= 4
+                        return dict(status="accepted", pending=not client.recovered,
+                                    effectiveMode="NORMAL" if client.recovered else "UNKNOWN",
+                                    metrics=dict(normalRecoveryConfirmed=client.recovered))
+                    return dict(status="accepted", pending=False, effectiveMode=args["cut"],
+                                metrics=dict(normalRecoveryConfirmed=args["cut"] == "NORMAL"))
+                if op != "LIVE_RECORD_FETCH":
+                    raise AssertionError("Unexpected operation " + op)
+                role = args["role"]
+                result = dict(status="pending", session="93", captureId=role + "-capture",
+                              clockId=role + "-clock", watermarks=watermark)
+                if client.recovered:
+                    client.tail_fetches[role] += 1
+                    result["tailState"] = "draining"
+                    if client.tail_fetches[role] >= 2:
+                        result["status"] = "ended"
+                if role == "receiver":
+                    result["startCoverage"] = "prearmed"
+                return result
+            def close(client):
+                pass
+
+        client = FakeClient()
+        output = io.StringIO()
+        with mock.patch.object(collector.Client, "connect_lan",
+                               new=mock.AsyncMock(return_value=(client, dict(liveRecordProxy=1)))), \
+             mock.patch.object(collector.asyncio, "get_running_loop", return_value=clock), \
+             mock.patch.object(collector.asyncio, "sleep", new=clock.sleep):
+            await collector.collect_live_records(("localhost", 1), 6, output, video_cut="DECODE_DROP")
+        first_restore = calls.index(("3", "NORMAL"))
+        self.assertIn(("2", "DECODE_DROP"), calls[:first_restore])
+        self.assertEqual([("3", "NORMAL")] * 4, calls[first_restore:])
+        events = list(map(json.loads, output.getvalue().splitlines()))
+        results = [event["result"] for event in events
+                   if event["type"] == "live-isolation" and event["phase"] == "A2"]
+        self.assertEqual(dict(status="error", code="BUSY"), results[1])
+        self.assertTrue(results[2]["pending"])
+        self.assertFalse(results[2]["metrics"]["normalRecoveryConfirmed"])
+        self.assertFalse(results[3]["pending"])
+        self.assertTrue(results[3]["metrics"]["normalRecoveryConfirmed"])
+        self.assertTrue(any(event.get("phase") == "A2" and event.get("effective") is True
+                            for event in events))
+        self.assertEqual({"sender": 2, "receiver": 2}, client.tail_fetches)
+        self.assertEqual("session_ended", events[-1]["reason"])
+        self.assertEqual({"sender": "drained", "receiver": "drained"}, events[-1]["tailStatus"])
+
+    async def test_restore_refreshes_pending_cut_when_normal_is_busy(self):
+        class Clock:
+            now = 0.0
+            def time(clock):
+                return clock.now
+            async def sleep(clock, seconds):
+                clock.now += seconds
+        clock = Clock()
+        calls = []
+        watermark = ["live1", "0", "0", "0", "0", [["0", None, None] for _ in range(5)],
+                     [["0", None, None, False] for _ in range(3)]]
+        class FakeClient:
+            cut_complete = False
+            busy_seen = False
+            async def request(client, op, args=None):
+                if op == "LIVE_ARM":
+                    return dict(status="armed")
+                if op == "LIVE_INSPECT":
+                    return dict(session="93")
+                if op == "LIVE_SET_MODE":
+                    calls.append((args["sequence"], args["cut"]))
+                    if args["cut"] == "DECODE_DROP":
+                        if client.busy_seen:
+                            client.cut_complete = True
+                        return dict(status="accepted", pending=not client.cut_complete,
+                                    effectiveMode="DECODE_DROP" if client.cut_complete else "UNKNOWN")
+                    if args["sequence"] != "1" and not client.cut_complete:
+                        client.busy_seen = True
+                        raise collector.DiagnosticError("busy", code="BUSY")
+                    return dict(status="accepted", pending=False, effectiveMode="NORMAL",
+                                metrics=dict(normalRecoveryConfirmed=True))
+                role = args["role"]
+                result = dict(status="pending", session="93", captureId=role + "-capture",
+                              clockId=role + "-clock", watermarks=watermark)
+                if role == "receiver":
+                    result["startCoverage"] = "prearmed"
+                return result
+            def close(client):
+                pass
+        output = io.StringIO()
+        with mock.patch.object(collector.Client, "connect_lan",
+                               new=mock.AsyncMock(return_value=(FakeClient(), dict(liveRecordProxy=1)))), \
+             mock.patch.object(collector.asyncio, "get_running_loop", return_value=clock), \
+             mock.patch.object(collector.asyncio, "sleep", new=clock.sleep):
+            await collector.collect_live_records(("localhost", 1), 6, output, video_cut="DECODE_DROP")
+        first_restore = calls.index(("3", "NORMAL"))
+        self.assertEqual([("3", "NORMAL"), ("2", "DECODE_DROP"), ("3", "NORMAL")],
+                         calls[first_restore:first_restore + 3])
+        self.assertTrue(any(line.get("phase") == "A2" and line.get("effective") is True
+                            for line in map(json.loads, output.getvalue().splitlines())))
+
+    async def test_isolation_stops_mode_polling_and_drains_retired_tail(self):
+        watermark = ["live1", "0", "0", "0", "0", [["0", None, None] for _ in range(5)],
+                     [["0", None, None, False] for _ in range(3)]]
+        for mode_ended in (False, True):
+            class FakeClient:
+                modes = 0
+                fetches = {"sender": 0, "receiver": 0}
+                async def request(client, op, args=None):
+                    if op == "LIVE_ARM":
+                        return dict(status="armed")
+                    if op == "LIVE_INSPECT":
+                        return dict(session="93")
+                    if op == "LIVE_SET_MODE":
+                        client.modes += 1
+                        if mode_ended:
+                            raise collector.DiagnosticError("ended", code="SESSION_ENDED")
+                        return dict(status="accepted", pending=True, effectiveMode="UNKNOWN")
+                    role = args["role"]
+                    client.fetches[role] += 1
+                    result = dict(status="pending" if client.fetches[role] == 1 else "ended",
+                                  session="93", captureId=role + "-capture",
+                                  clockId=role + "-clock", watermarks=watermark, tailState="draining")
+                    if role == "receiver":
+                        result["startCoverage"] = "prearmed"
+                    return result
+                def close(client):
+                    pass
+            client = FakeClient()
+            output = io.StringIO()
+            with mock.patch.object(collector.Client, "connect_lan",
+                                   new=mock.AsyncMock(return_value=(client, dict(liveRecordProxy=1)))):
+                await collector.collect_live_records(("localhost", 1), 1, output, video_cut="DECODE_DROP")
+            self.assertEqual(1, client.modes)
+            self.assertEqual({"sender": 2, "receiver": 2}, client.fetches)
+            self.assertEqual({"sender": "drained", "receiver": "drained"},
+                             json.loads(output.getvalue().splitlines()[-1])["tailStatus"])
+
+    async def test_video_cut_never_starts_without_confirmed_normal_recovery(self):
+        class Clock:
+            now = 0.0
+            def time(clock):
+                return clock.now
+            async def sleep(clock, seconds):
+                clock.now += seconds
+        clock = Clock()
+        cuts = []
+        watermark = ["live1", "0", "0", "0", "0", [["0", None, None] for _ in range(5)],
+                     [["0", None, None, False] for _ in range(3)]]
+        class FakeClient:
+            async def request(client, op, args=None):
+                if op == "LIVE_ARM":
+                    return dict(status="armed")
+                if op == "LIVE_INSPECT":
+                    return dict(session="93")
+                if op == "LIVE_SET_MODE":
+                    cuts.append(args["cut"])
+                    return dict(status="accepted", pending=False, effectiveMode="NORMAL",
+                                metrics=dict(normalRecoveryConfirmed=False))
+                role = args["role"]
+                result = dict(status="pending", session="93", captureId=role + "-capture",
+                              clockId=role + "-clock", watermarks=watermark)
+                if role == "receiver":
+                    result["startCoverage"] = "prearmed"
+                return result
+            def close(client):
+                pass
+        with mock.patch.object(collector.Client, "connect_lan",
+                               new=mock.AsyncMock(return_value=(FakeClient(), dict(liveRecordProxy=1)))), \
+             mock.patch.object(collector.asyncio, "get_running_loop", return_value=clock), \
+             mock.patch.object(collector.asyncio, "sleep", new=clock.sleep):
+            await collector.collect_live_records(("localhost", 1), 3, io.StringIO(), video_cut="QUEUE_DROP")
+        self.assertTrue(cuts)
+        self.assertEqual({"NORMAL"}, set(cuts))
+
+    def test_isolation_compares_actual_sender_boundaries_without_inventing_alignment(self):
+        video = dict(generation=3, partial=False, concurrentGenerationChange=False,
+                     contentionDrops="0", counterOverflow="0",
+                     stages=dict(encoded="9", queued="8", rejected="1", written="7"))
+        event = dict(role="sender", record=dict(kind="LIVE_SUMMARY", seq="4", data=dict(video=video)))
+        result = collector.isolation_sender_evidence(event, "93")
+        self.assertEqual("9", result["encodedUnits"])
+        self.assertEqual("9", result["completedQueueOffers"])
+        self.assertEqual("7", result["wholeMessageSentUnits"])
+        self.assertEqual("unknown", result["comparison"])
+        self.assertIsNone(result["inFlightOffers"])
+        video["partial"] = True
+        video["stages"] = dict(encoded="9")
+        result = collector.isolation_sender_evidence(event, "93")
+        self.assertIsNone(result["completedQueueOffers"])
+        self.assertIsNone(result["wholeMessageSentUnits"])
+
+    async def test_video_cut_restores_before_fixed_lease_and_keeps_polling(self):
+        class Clock:
+            now = 0.0
+            def time(clock):
+                return clock.now
+            async def sleep(clock, seconds):
+                clock.now += seconds
+        clock = Clock()
+        mode_calls = []
+        watermark = ["live1", "0", "0", "0", "0", [["0", None, None] for _ in range(5)],
+                     [["0", None, None, False] for _ in range(3)]]
+
+        class FakeClient:
+            async def request(client, op, args=None):
+                if op == "LIVE_ARM":
+                    return dict(status="armed")
+                if op == "LIVE_INSPECT":
+                    return dict(session="93")
+                if op == "LIVE_SET_MODE":
+                    mode_calls.append((clock.now, args["cut"]))
+                    return dict(status="accepted", pending=False, effectiveMode=args["cut"],
+                                metrics=dict(normalRecoveryConfirmed=args["cut"] == "NORMAL"))
+                role = args["role"]
+                result = dict(status="pending", session="93", captureId=role + "-capture",
+                              clockId=role + "-clock", watermarks=watermark)
+                if role == "receiver":
+                    result["startCoverage"] = "prearmed"
+                return result
+            def close(client):
+                pass
+
+        output = io.StringIO()
+        with mock.patch.object(collector.Client, "connect_lan",
+                               new=mock.AsyncMock(return_value=(FakeClient(), dict(liveRecordProxy=1)))), \
+             mock.patch.object(collector.asyncio, "get_running_loop", return_value=clock), \
+             mock.patch.object(collector.asyncio, "sleep", new=clock.sleep):
+            await collector.collect_live_records(("localhost", 1), 180, output, video_cut="DECODE_DROP")
+        drop = [when for when, cut in mode_calls if cut == "DECODE_DROP"]
+        normal = [when for when, cut in mode_calls if cut == "NORMAL" and when > drop[0]]
+        self.assertGreater(len(drop), 1)
+        self.assertTrue(normal)
+        self.assertGreaterEqual(normal[0], drop[0] + 20)
+        self.assertLess(normal[0], drop[0] + 21)
+        phases = [json.loads(line) for line in output.getvalue().splitlines()
+                  if json.loads(line).get("type") == "live-isolation-phase"]
+        self.assertEqual("UNKNOWN", phases[0]["mode"])
+        self.assertTrue(all(phase["comparison"] == "unknown" for phase in phases))
+
+    async def test_video_cut_observed_expiry_requests_early_restore(self):
+        class Clock:
+            now = 0.0
+            def time(clock):
+                return clock.now
+            async def sleep(clock, seconds):
+                clock.now += seconds
+        clock = Clock()
+        calls = []
+        watermark = ["live1", "0", "0", "0", "0", [["0", None, None] for _ in range(5)],
+                     [["0", None, None, False] for _ in range(3)]]
+
+        class FakeClient:
+            async def request(client, op, args=None):
+                if op == "LIVE_ARM":
+                    return dict(status="armed")
+                if op == "LIVE_INSPECT":
+                    return dict(session="93")
+                if op == "LIVE_SET_MODE":
+                    calls.append((clock.now, args["cut"]))
+                    mode = args["cut"]
+                    if mode == "DECODE_DROP" and clock.now >= 62:
+                        mode = "UNKNOWN"
+                    return dict(status="accepted", pending=False, effectiveMode=mode,
+                                metrics=dict(normalRecoveryConfirmed=mode == "NORMAL"))
+                role = args["role"]
+                result = dict(status="pending", session="93", captureId=role + "-capture",
+                              clockId=role + "-clock", watermarks=watermark)
+                if role == "receiver":
+                    result["startCoverage"] = "prearmed"
+                return result
+            def close(client):
+                pass
+
+        output = io.StringIO()
+        with mock.patch.object(collector.Client, "connect_lan",
+                               new=mock.AsyncMock(return_value=(FakeClient(), dict(liveRecordProxy=1)))), \
+             mock.patch.object(collector.asyncio, "get_running_loop", return_value=clock), \
+             mock.patch.object(collector.asyncio, "sleep", new=clock.sleep):
+            await collector.collect_live_records(("localhost", 1), 180, output, video_cut="DECODE_DROP")
+        normal = [when for when, cut in calls if cut == "NORMAL" and when >= 60]
+        self.assertTrue(normal)
+        self.assertLess(normal[0], 63)
+        phases = [json.loads(line) for line in output.getvalue().splitlines()
+                  if json.loads(line).get("type") == "live-isolation-phase"]
+        self.assertTrue(any(phase["phase"] == "B" and phase["mode"] == "UNKNOWN" and
+                            not phase["effective"] for phase in phases))
+
     async def test_disconnect_after_first_chunk_preserves_latest_watermarks(self):
         watermark = ["live1", "7", "1", "7", "0", [["0", None, None] for _ in range(5)],
                      [["0", None, None, False] for _ in range(3)]]

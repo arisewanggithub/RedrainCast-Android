@@ -15,7 +15,11 @@ internal class ReceiverLiveDiagnosticBridge(
     private val send: (JSONObject, () -> Boolean) -> Unit,
     private val initialFence: () -> Unit = {},
     private val initialCleanup: () -> Unit = {},
-    private val prearmed: Boolean = false
+    private val prearmed: Boolean = false,
+    private val setVideoMode: (JSONObject) -> JSONObject = {
+        JSONObject().put("status", "error").put("code", "UNSUPPORTED")
+    },
+    private val restoreVideoMode: () -> Unit = {}
 ) {
     companion object {
         private val deadlines = java.util.concurrent.ScheduledThreadPoolExecutor(1) {
@@ -45,8 +49,10 @@ internal class ReceiverLiveDiagnosticBridge(
         } catch (_: IllegalArgumentException) { return false }
         val offset = command.opt("offset") as? Int ?: return false
         if (offset !in 0 until LiveDiagnosticChunks.RECORD_BYTES || expected == null && offset != 0) return false
-        if (command.keys().asSequence().toSet() != setOf("state", "message", "run", "requestId",
-                "after", "sequence", "offset")) return false
+        val mode = command.opt("setMode") as? JSONObject
+        val expectedKeys = setOf("state", "message", "run", "requestId", "after", "sequence", "offset") +
+            if (mode != null) setOf("setMode") else emptySet()
+        if (command.keys().asSequence().toSet() != expectedKeys) return false
         synchronized(this) {
             if (!open.get() || run != null && run != runId) return false
             run = runId
@@ -61,6 +67,7 @@ internal class ReceiverLiveDiagnosticBridge(
                     }
                     val failure = tailError
                     if (failure != null) respond(runId, id, JSONObject().put("status", "error").put("code", failure))
+                    else if (mode != null) respond(runId, id, setVideoMode(mode))
                     else {
                         if (!tail) {
                             active.renew()
@@ -112,8 +119,8 @@ internal class ReceiverLiveDiagnosticBridge(
         lease = deadlines.schedule({ expire(generation) }, 60, TimeUnit.SECONDS)
     }
 
-    @Synchronized private fun expire(generation: Long) {
-        if (leaseGeneration.get() == generation) close()
+    private fun expire(generation: Long) {
+        close(generation)
     }
 
     private fun respond(run: String, requestId: String, result: JSONObject) {
@@ -127,12 +134,24 @@ internal class ReceiverLiveDiagnosticBridge(
         catch (_: Exception) { }
     }
 
-    @Synchronized fun close() {
-        if (!open.compareAndSet(true, false)) return
-        leaseGeneration.incrementAndGet()
-        lease?.cancel(false)
+    fun close() {
+        close(null)
+    }
+
+    private fun close(expectedLease: Long?) {
+        synchronized(this) {
+            if (expectedLease != null && leaseGeneration.get() != expectedLease) return
+            if (!open.compareAndSet(true, false)) return
+            leaseGeneration.incrementAndGet()
+            lease?.cancel(false)
+            lease = null
+        }
         initialFence()
         source?.fence()
+        try { restoreVideoMode() }
+        catch (error: Exception) {
+            android.util.Log.w("LiveDiagnosticBridge", "Scoped receiver restoration failed", error)
+        }
         try { worker.execute { cleanup() } }
         catch (_: RejectedExecutionException) { }
         worker.shutdown()
