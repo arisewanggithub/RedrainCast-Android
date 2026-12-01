@@ -631,10 +631,10 @@ same-repository publisher uses the ephemeral GitHub token. No production key
 material or in-app APK installer is included.
 Debug builds use application ID `dev.redrain.cast.debug`, launcher name
 **RedrainCast Debug**, and a version name such as
-`0.5.7-debug-2026-11-30-18-36-32`. The suffix contains the build machine's local
+`0.5.8-debug-2026-11-30-18-36-32`. The suffix contains the build machine's local
 wall-clock timestamp in `yyyy-MM-dd-HH-mm-ss` format, without a timezone marker
 or trailing hash, fixed in that APK. Release remains `dev.redrain.cast`,
-**RedrainCast**, version `0.5.7`, code `41`; both variants retain source
+**RedrainCast**, version `0.5.8`, code `42`; both variants retain source
 namespace `dev.redrain.cast`.
 The distinct IDs allow debug and release to be installed side by side, with
 separate app data, saved settings and permissions; installing debug does not
