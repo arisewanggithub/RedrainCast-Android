@@ -9,17 +9,29 @@ import android.widget.Spinner
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.mockito.Mockito
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
 import org.robolectric.annotation.GraphicsMode
+import java.nio.channels.DatagramChannel
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30])
 @GraphicsMode(GraphicsMode.Mode.LEGACY)
 @ConscryptMode(ConscryptMode.Mode.OFF)
 class LiveSummarySettingsTest {
+    @Test fun api30GlobalUdpBindingReportsUnavailableBeforeOpeningSocket() {
+        Mockito.mockStatic(DatagramChannel::class.java).use { channels ->
+            val result = LiveGlobalUdpBinding.open(27185, Long.MAX_VALUE)
+            assertTrue(result is LiveBindingResult.Unavailable)
+            assertEquals(LiveUnavailableReason.PACKET_METADATA_UNAVAILABLE,
+                (result as LiveBindingResult.Unavailable).reason)
+            channels.verifyNoInteractions()
+        }
+    }
+
     private val choice = LiveNetworkChoice(networkHandle = 1, interfaceName = "test", interfaceIndex = 1,
         localAddress = 0x0a000002L, networkGeneration = 1)
 
