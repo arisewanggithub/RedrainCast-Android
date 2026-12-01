@@ -4,6 +4,62 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackStatisticsTest {
+    @Test fun hiddenQueueObservationsAreNotRebuiltAndReopenRequiresNewAdmission() {
+        val demand = java.util.concurrent.atomic.AtomicLong(1)
+        val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), PlaybackClock(),
+            { _, _ -> fail("not started") }, { Output() }).apply { useStatisticsDemand(demand) }
+        val field = TrackWorker::class.java.getDeclaredField("queueObservation").apply { isAccessible = true }
+        try {
+            player.offer(AccessUnit(0, ByteArray(4)))
+            val initial = checkNotNull(field.get(player))
+            assertEquals(1, checkNotNull(player.panelQueueStatistics()).entries)
+            demand.set(2)
+            player.offer(AccessUnit(1000, ByteArray(4)))
+            assertSame(initial, field.get(player))
+            demand.set(3)
+            assertNull(player.panelQueueStatistics())
+            player.offer(AccessUnit(2000, ByteArray(4)))
+            assertNotSame(initial, field.get(player))
+            assertEquals(3, checkNotNull(player.panelQueueStatistics()).entries)
+        } finally { player.close() }
+    }
+
+    @Test fun panelDemandStopsAudioObservationsButNotPlaybackOrLiveSummaryAndReopenIsFresh() {
+        val now = java.util.concurrent.atomic.AtomicLong(1_000_000_000)
+        val demand = java.util.concurrent.atomic.AtomicLong(1)
+        val output = Output()
+        val clock = PlaybackClock(now::get) { now.addAndGet(it * 1_000_000) }
+            .apply { audioExpected = true }
+        val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), clock,
+            { code, detail -> fail("$code $detail") }, { output }).apply { useStatisticsDemand(demand) }
+        val step = AudioPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
+        val observation = AudioPlayer::class.java.getDeclaredField("audioObservation").apply { isAccessible = true }
+        fun feed(index: Int) {
+            player.offer(AccessUnit(1_000_000 + index * 20_000L, ByteArray(3840)))
+            step.invoke(player)
+            output.consume()
+            now.addAndGet(20_000_000)
+        }
+        try {
+            feed(0)
+            val visible = checkNotNull(observation.get(player))
+            assertNotNull(player.audioStatistics)
+            demand.set(2)
+            assertNull(player.audioStatistics)
+            val request = checkNotNull(player.requestAudioSummarySample())
+            repeat(10) { feed(it + 1) }
+            assertSame("Hidden playback must not allocate panel observations", visible, observation.get(player))
+            assertEquals(11 * 960L, player.sourceSubmittedFrames)
+            assertTrue(output.samples.isNotEmpty())
+            assertTrue(checkNotNull(player.latestAudioSummarySample()).requestId >= request)
+            demand.set(3)
+            assertNull("Reopening must not reuse the previous observation", player.audioStatistics)
+            feed(11)
+            assertNotSame(visible, observation.get(player))
+            assertNotNull(player.freshAudioStatistics(now.get() / 1_000_000))
+        } finally { player.close() }
+    }
+
     @Test fun audioQueueAccepts250msOfRealisticPcmAndReportsActualLimits() {
         for (packetMs in listOf(20, 5)) {
             val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), PlaybackClock(),
@@ -245,6 +301,20 @@ class PlaybackStatisticsTest {
         assertNull(sampler.sample(4000, input(generation = 2, epoch = 2, count = 1)).rxFps)
         sampler.reset()
         assertNull(sampler.sample(5000, input(count = 50)).rxFps)
+    }
+
+    @Test fun replacementWorkersDoNotReuseOutputBaselinesWithinTheSameGeneration() {
+        val sampler = PlaybackStatisticsSampler()
+        val video = Any()
+        val audio = Any()
+        sampler.sample(1000, input(count = 10), video, audio)
+        val replacement = sampler.sample(2000, input(count = 20), Any(), Any())
+        assertNull(replacement.decodedFps)
+        assertNull(replacement.presentedFps)
+        assertNull(replacement.recentSkippedPercent)
+        assertNull(replacement.recentSilenceMs)
+        assertNull(replacement.recentDiscardedMs)
+        assertEquals(10.0, checkNotNull(replacement.rxFps), 0.0)
     }
 
     @Test fun unavailableAudioAndRenderedCallbacksAreHonestAndLabelsDoNotClaimLatencyOrNetworkLoss() {

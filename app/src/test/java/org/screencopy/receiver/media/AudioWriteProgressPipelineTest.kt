@@ -6,9 +6,11 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicBoolean
 import dev.redrain.cast.diagnostics.*
 
 class AudioWriteProgressPipelineTest {
@@ -105,6 +107,33 @@ class AudioWriteProgressPipelineTest {
         assertEquals(0L, gate.take(2, waiting, 250_000_006, "new-capture"))
         assertNull(gate.take(2, waiting, 250_000_007, "new-capture"))
         assertEquals(1L, gate.take(2, waiting.copy(revision = 1), 250_000_008, "new-capture"))
+    }
+
+    @Test fun startupEvidenceResetDoesNotWaitForWorkerAndAppliesOnNextDecision() {
+        val gate = AudioStartEvidenceGate()
+        val waiting = AudioStartDecision(1, 1, 100, null, null, null, null, 0, 0, 0)
+        assertEquals(0L, gate.take(1, waiting, 0))
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val first = AtomicBoolean(true)
+        gate.afterResetReadForTest = {
+            if (first.compareAndSet(true, false)) {
+                entered.countDown()
+                check(release.await(3, TimeUnit.SECONDS))
+            }
+        }
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val decision = executor.submit<Long?> { gate.take(1, waiting, 1) }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            gate.reset()
+            release.countDown()
+            assertNull(decision.get(2, TimeUnit.SECONDS))
+            assertEquals(0L, checkNotNull(executor.submit<Long?> { gate.take(1, waiting, 2) }.get(2, TimeUnit.SECONDS)))
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+        }
     }
 
     @Test fun startupStepCpuIsCapturedBeforeAudioOutputStarts() {

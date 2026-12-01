@@ -6,12 +6,280 @@ import org.screencopy.receiver.protocol.ProtocolException
 import org.screencopy.receiver.protocol.StrictJson
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class SessionTelemetrySessionTest {
+    @Test fun receiverBridgeValidatesBatchesAndFencesQueuedBatchOnRevocation() {
+        val recorder = DiagnosticRecorder { 10L }
+        recorder.sessionStarted("receiver", 900)
+        val permitted = AtomicBoolean(true)
+        val source = AdmittedLiveDiagnosticSource.attach(recorder, 900, permitted::get,
+            setOf("audio.queue"), LiveTrackApplicability("enabled", "enabled"), null, null)
+        val requests = java.util.concurrent.LinkedBlockingQueue<org.json.JSONObject>()
+        val bridge = SenderLiveDiagnosticBridge(900, permitted::get, { requests.offer(it) })
+        try {
+            repeat(100) {
+                recorder.observe("receiver", 900, DiagnosticKind.AUDIO_QUEUE, DiagnosticStage.ADMITTED)
+            }
+            bridge.fetch(0, null, 0)
+            val request = checkNotNull(requests.poll(2, TimeUnit.SECONDS))
+            val result = source.page(0, null, 0)
+            val batch = result.getJSONObject("batch")
+            val count = batch.getInt("count")
+            val response = org.json.JSONObject().put("state", "session-live-diagnostic")
+                .put("message", "metadata").put("run", request.getString("run"))
+                .put("requestId", request.getString("requestId")).put("result", result)
+            batch.put("count", count + 1)
+            assertFalse(bridge.accept(response))
+            batch.put("count", count)
+            assertTrue(bridge.accept(response))
+            permitted.set(false)
+            assertEquals("SESSION_ENDED",
+                assertThrows(DiagnosticError::class.java) { bridge.fetch(0, null, 0) }.code)
+        } finally { bridge.close(); source.cleanup() }
+    }
+
+    @Test fun receiverBridgeValidatesAndDeliversSummaryCatchupLoss() {
+        var now = 10L
+        val recorder = DiagnosticRecorder { now }
+        recorder.sessionStarted("receiver", 901)
+        val source = AdmittedLiveDiagnosticSource.attach(recorder, 901, { true },
+            setOf("audio.queue"), LiveTrackApplicability("enabled", "enabled"), null, null)
+        val requests = java.util.concurrent.LinkedBlockingQueue<org.json.JSONObject>()
+        val bridge = SenderLiveDiagnosticBridge(901, { true }, { requests.offer(it) })
+        try {
+            repeat(100) {
+                recorder.observe("receiver", 901, DiagnosticKind.AUDIO_QUEUE, DiagnosticStage.ADMITTED)
+            }
+            now += 5_000_000_000L
+            assertEquals("pending", bridge.fetch(0, null, 0).getString("status"))
+            val request = checkNotNull(requests.poll(2, TimeUnit.SECONDS))
+            val result = source.chunk(0, null, 0)
+            val response = org.json.JSONObject().put("state", "session-live-diagnostic")
+                .put("message", "metadata").put("run", request.getString("run"))
+                .put("requestId", request.getString("requestId")).put("result", result)
+            val skipped = result.getString("selectionSkipped")
+            result.put("selectionSkipped", "9223372036854775807")
+            assertFalse(bridge.accept(response))
+            result.put("selectionSkipped", skipped)
+            assertTrue(bridge.accept(response))
+            assertEquals(skipped, bridge.fetch(0, null, 0).getString("selectionSkipped"))
+        } finally { bridge.close(); source.cleanup() }
+    }
+
+    @Test fun simultaneousPrearmAndCollectorAttachShareOneBridge() {
+        val sender = SenderTelemetrySession(true, {}, storageExecutor = Executor { it.run() })
+        val arm = LiveSenderPrearm()
+        val allowed = AtomicBoolean(true)
+        val barrier = java.util.concurrent.CyclicBarrier(2)
+        val executor = Executors.newFixedThreadPool(2)
+        sender.configureLiveDiagnostics({}, LiveTrackApplicability("enabled", "disabled"),
+            startCoverage = "prearmed") { null }
+        sender.bindLivePrearm(arm)
+        try {
+            val attempts = (1..2).map {
+                val firstCheck = AtomicBoolean(true)
+                executor.submit<SenderLiveDiagnosticBridge> {
+                    sender.openLiveDiagnostics(937, arm) {
+                        if (firstCheck.compareAndSet(true, false)) {
+                            barrier.await(3, TimeUnit.SECONDS)
+                        }
+                        allowed.get()
+                    }
+                }
+            }
+            val winner = attempts[0].get(3, TimeUnit.SECONDS)
+            assertSame(winner, attempts[1].get(3, TimeUnit.SECONDS))
+            allowed.set(false)
+            try {
+                sender.openLiveDiagnostics(937, arm) { false }
+                fail("Revoked collector must not reuse the bridge")
+            } catch (error: DiagnosticError) {
+                assertEquals("SESSION_ENDED", error.code)
+            }
+            try {
+                sender.openLiveDiagnostics(937, LiveSenderPrearm()) { true }
+                fail("A different arm must not reuse the bridge")
+            } catch (error: DiagnosticError) {
+                assertEquals("SESSION_ENDED", error.code)
+            }
+        } finally {
+            allowed.set(false)
+            arm.cancel()
+            executor.shutdownNow()
+            sender.finish()
+        }
+    }
+
+    @Test fun prearmDoesNotReuseAnUnrelatedBridge() {
+        val sender = SenderTelemetrySession(true, {}, storageExecutor = Executor { it.run() })
+        val arm = LiveSenderPrearm()
+        sender.configureLiveDiagnostics({}, LiveTrackApplicability("enabled", "disabled"),
+            startCoverage = "prearmed") { null }
+        sender.bindLivePrearm(arm)
+        try {
+            sender.openLiveDiagnostics(938) { true }
+            try {
+                sender.openLiveDiagnostics(938, arm) { true }
+                fail("An unarmed bridge must not be reused")
+            } catch (error: DiagnosticError) {
+                assertEquals("BUSY", error.code)
+            }
+        } finally {
+            arm.cancel()
+            sender.finish()
+        }
+    }
+
+    @Test fun replacementDuringPrearmAttachCannotPublishOldBridge() {
+        val sender = SenderTelemetrySession(true, {}, storageExecutor = Executor { it.run() })
+        val successor = SenderTelemetrySession(true, {}, storageExecutor = Executor { it.run() })
+        val arm = LiveSenderPrearm()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val executor = Executors.newSingleThreadExecutor()
+        sender.configureLiveDiagnostics({}, LiveTrackApplicability("enabled", "disabled"),
+            startCoverage = "prearmed") { null }
+        sender.bindLivePrearm(arm)
+        TelemetryRegistry.beginSender(939, sender)
+        try {
+            val handle = checkNotNull(TelemetryRegistry.liveSession(arm) { arm.owner.get() })
+            val attempt = executor.submit<String> {
+                try {
+                    sender.openLiveDiagnostics(939, arm) {
+                        entered.countDown()
+                        release.await(3, TimeUnit.SECONDS)
+                        handle.current()
+                    }
+                    "unexpected"
+                } catch (error: DiagnosticError) { error.code }
+            }
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            TelemetryRegistry.beginSender(940, successor)
+            release.countDown()
+            assertEquals("SESSION_ENDED", attempt.get(3, TimeUnit.SECONDS))
+            assertFalse(handle.current())
+            assertFalse(sender.liveDiagnosticsCurrent())
+        } finally {
+            release.countDown()
+            arm.cancel()
+            executor.shutdownNow()
+            TelemetryRegistry.end("sender", sender)
+            TelemetryRegistry.end("sender", successor)
+            sender.finish()
+            successor.finish()
+        }
+    }
+
+    @Test fun prearmAttachFinishingAfterRetirementPreservesOnlyAuthorizedTail() {
+        for (outcome in listOf("retained", "revoked", "replaced")) {
+            val sender = SenderTelemetrySession(true, {}, storageExecutor = Executor { it.run() })
+            val successor = SenderTelemetrySession(true, {}, storageExecutor = Executor { it.run() })
+            val arm = LiveSenderPrearm()
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val tailClosed = CountDownLatch(1)
+            val checks = java.util.concurrent.atomic.AtomicInteger()
+            val executor = Executors.newSingleThreadExecutor()
+            sender.configureLiveDiagnostics({}, LiveTrackApplicability("enabled", "disabled"),
+                startCoverage = "prearmed") { null }
+            sender.bindLivePrearm(arm)
+            TelemetryRegistry.beginSender(942, sender)
+            try {
+                val handle = checkNotNull(TelemetryRegistry.liveSession(arm) { arm.owner.get() })
+                val opening = executor.submit<SenderLiveDiagnosticBridge> {
+                    sender.openLiveDiagnostics(942, arm) {
+                        if (checks.incrementAndGet() == 2) {
+                            entered.countDown()
+                            release.await(3, TimeUnit.SECONDS)
+                        }
+                        handle.current()
+                    }
+                }
+                assertTrue(entered.await(3, TimeUnit.SECONDS))
+                val winner = handle.openRecords(arm)
+                assertTrue(sender.installLiveTail { tailClosed.countDown() })
+                TelemetryRegistry.end("sender", sender)
+                sender.finish()
+                when (outcome) {
+                    "revoked" -> arm.cancel()
+                    "replaced" -> TelemetryRegistry.beginSender(943, successor)
+                }
+                release.countDown()
+                if (outcome == "retained") {
+                    assertSame(winner, opening.get(3, TimeUnit.SECONDS))
+                    assertTrue(handle.current())
+                    assertEquals(1L, tailClosed.count)
+                    handle.closeRecords(winner)
+                    assertEquals(0L, tailClosed.count)
+                } else {
+                    try {
+                        opening.get(3, TimeUnit.SECONDS)
+                        fail("$outcome must fence the opening")
+                    } catch (error: java.util.concurrent.ExecutionException) {
+                        assertEquals("SESSION_ENDED", (error.cause as DiagnosticError).code)
+                    }
+                    assertFalse(handle.current())
+                }
+            } finally {
+                release.countDown()
+                arm.cancel()
+                executor.shutdownNow()
+                TelemetryRegistry.end("sender", sender)
+                TelemetryRegistry.end("sender", successor)
+                sender.finish()
+                successor.finish()
+            }
+        }
+    }
+
+    @Test fun receiverTailDeliversAcceptedChunkAndHonorsCancellation() {
+        val recorder = DiagnosticRecorder { 10L }
+        recorder.sessionStarted("receiver", 901)
+        val source = AdmittedLiveDiagnosticSource.attach(recorder, 901, { true },
+            setOf("session"), LiveTrackApplicability("disabled", "disabled"), null, null)
+        recorder.observe("receiver", 901, DiagnosticKind.SESSION, DiagnosticStage.ADMITTED)
+        val permitted = AtomicBoolean(true)
+        val requests = java.util.concurrent.LinkedBlockingQueue<org.json.JSONObject>()
+        val bridge = SenderLiveDiagnosticBridge(901, permitted::get, { requests.offer(it) })
+        try {
+            assertEquals("pending", bridge.fetch(0, null, 0).getString("status"))
+            val request = checkNotNull(requests.poll(2, TimeUnit.SECONDS))
+            val response = org.json.JSONObject().put("state", "session-live-diagnostic")
+                .put("message", "metadata").put("run", request.getString("run"))
+                .put("requestId", request.getString("requestId")).put("result", source.chunk(0, null, 0))
+            assertTrue(bridge.accept(response))
+            assertEquals("available", bridge.fetch(0, null, 0).getString("status"))
+            assertEquals("pending", bridge.fetch(0, null, 0).getString("status"))
+            val next = checkNotNull(requests.poll(2, TimeUnit.SECONDS))
+            response.put("requestId", next.getString("requestId"))
+            assertTrue(bridge.accept(response))
+            permitted.set(false)
+            try { bridge.fetch(0, null, 0); fail("Cancelled tail must not be delivered") }
+            catch (error: DiagnosticError) { assertEquals("SESSION_ENDED", error.code) }
+        } finally { bridge.close(); source.cleanup() }
+    }
+
+    @Test fun unavailableReceiverPrearmIsReportedWithoutRetiringSender() {
+        val sender = SenderTelemetrySession(true, {}, storageExecutor = Executor { it.run() })
+        try {
+            sender.configureLiveDiagnostics({}, LiveTrackApplicability("enabled", "disabled"),
+                startCoverage = "unavailable") { null }
+            try {
+                sender.openLiveDiagnostics(8) { true }
+                fail("Unavailable receiver prearm must not silently attach late")
+            } catch (error: DiagnosticError) {
+                assertEquals("PREARM_UNAVAILABLE", error.code)
+            }
+            assertTrue(sender.liveActive())
+        } finally { sender.finish() }
+    }
+
     private class ManualWorker : ScheduledThreadPoolExecutor(1, { action ->
         Thread(action, "telemetry-test").apply { isDaemon = true }
     }) {
@@ -33,6 +301,104 @@ class SessionTelemetrySessionTest {
     private fun failure(value: Long) = TelemetryRow(1, DiagnosticStage.FAILED.ordinal, 1, 1, 1, value, listOf(0, 0, 0, 0, 1))
     private fun await(latch: CountDownLatch) = assertTrue(latch.await(2, TimeUnit.SECONDS))
     private val direct = Executor { it.run() }
+
+    @Test fun liveReceiverSnapshotsAreBoundedAndFencedToExactSenderOwner() {
+        val worker = ManualWorker()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val allowed = AtomicBoolean(true)
+        val sender = SenderTelemetrySession(true, {}, worker = worker, storageExecutor = direct,
+            onFinished = finished::countDown)
+        val replacement = SenderTelemetrySession(true, {}, storageExecutor = direct)
+        worker.execute { entered.countDown(); release.await() }
+        TelemetryRegistry.beginSender(811, sender)
+        try {
+            await(entered)
+            val handle = checkNotNull(TelemetryRegistry.liveReceiver(811, allowed::get))
+            assertNull(TelemetryRegistry.liveReceiver(812, allowed::get))
+            assertNull(handle.latest(0))
+            val peer = SessionTelemetryCollector { 1 }
+            val first = peer.publish()
+            assertTrue(sender.acceptPeer(first))
+            assertFalse(sender.acceptPeer(first))
+            assertTrue(sender.acceptPeer(peer.publish()))
+            assertTrue(sender.acceptPeer(peer.publish()))
+            val latest = checkNotNull(handle.latest(1))
+            assertEquals(3L, latest.sequence)
+            assertEquals(1L, latest.sequenceGap)
+            assertEquals(1L, latest.stagingDropped)
+            assertTrue(latest.payload.size <= SessionTelemetryProtocol.MAX_BATCH_BYTES)
+            latest.payload.fill(0)
+            assertEquals(3L, SessionTelemetryProtocol.parse(checkNotNull(handle.latest(1)).payload).sequence)
+            assertNull(handle.latest(3))
+
+            allowed.set(false)
+            assertFalse(handle.current())
+            assertNull(handle.latest(0))
+            allowed.set(true)
+            TelemetryRegistry.beginSender(811, replacement)
+            assertFalse(handle.current())
+            assertNull(handle.latest(0))
+        } finally {
+            TelemetryRegistry.end("sender", sender)
+            TelemetryRegistry.end("sender", replacement)
+            release.countDown()
+            sender.finish()
+            replacement.finish()
+            await(finished)
+            worker.shutdownNow()
+        }
+    }
+
+    @Test fun slowLiveConsumerDoesNotBlockPeerAdmissionAndFinishFencesHandle() {
+        val worker = ManualWorker()
+        val finished = CountDownLatch(1)
+        val sender = SenderTelemetrySession(true, {}, worker = worker, storageExecutor = direct,
+            onFinished = finished::countDown)
+        val blocked = AtomicBoolean(false)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val consumer = Executors.newSingleThreadExecutor()
+        TelemetryRegistry.beginSender(813, sender)
+        try {
+            val handle = checkNotNull(TelemetryRegistry.liveReceiver(813) {
+                if (blocked.get()) { entered.countDown(); release.await() }
+                true
+            })
+            blocked.set(true)
+            val reading = consumer.submit<SenderTelemetrySession.LivePeerSnapshot?> { handle.latest(0) }
+            await(entered)
+            assertTrue(sender.acceptPeer(SessionTelemetryCollector { 1 }.publish()))
+            assertTrue(sender.finish())
+            blocked.set(false)
+            assertFalse(handle.current())
+            release.countDown()
+            assertNull(reading.get(2, TimeUnit.SECONDS))
+            await(finished)
+            assertNull(handle.latest(0))
+        } finally {
+            release.countDown()
+            consumer.shutdownNow()
+            TelemetryRegistry.end("sender", sender)
+            sender.finish()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test fun receiverRetainsCutoffOnlyInFinalAndTreatsMissingAsUnknown() {
+        val worker = ManualWorker()
+        val offered = ArrayList<ByteArray>()
+        val receiver = ReceiverTelemetrySession({ offered.add(it); true }, worker = worker)
+        worker.tick()
+        assertNull(SessionTelemetryProtocol.parse(offered.single(), "receiver").controlRetirementLoss)
+        assertTrue(receiver.setControlRetirementLoss(2, 3, 4))
+        assertFalse(receiver.setControlRetirementLoss(5, 6, 7))
+        val final = checkNotNull(receiver.requestFinal(true, System.nanoTime() + 1_000_000_000))
+        assertEquals(ControlRetirementLoss(2, 3, 4),
+            SessionTelemetryProtocol.parse(final.payload, "receiver").controlRetirementLoss)
+        assertFalse(receiver.setControlRetirementLoss(1, 1, 1))
+    }
 
     @Test fun registryPreservesVideoAndAudioTransportSamplesInSameInterval() {
         val finished = CountDownLatch(1)
@@ -88,6 +454,77 @@ class SessionTelemetrySessionTest {
         assertNull(receiver.requestFinal(true, 1_000_000_001))
         receiver.event(failure(1000), failure = true)
         assertNull(SessionTelemetryProtocol.parse(final.payload).firstFailure)
+    }
+
+    @Test fun blockedSubscriberDoesNotBlockFaultProducersOrRetirement() {
+        val worker = ManualWorker()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val receiver = ReceiverTelemetrySession({
+            entered.countDown()
+            check(release.await(3, TimeUnit.SECONDS))
+            false
+        }, worker = worker)
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val publishing = executor.submit { worker.tick() }
+            await(entered)
+            executor.submit {
+                repeat(130) { receiver.event(row(it.toLong())) }
+                receiver.event(row(999), pressure = true)
+            }.get(2, TimeUnit.SECONDS)
+            release.countDown()
+            publishing.get(2, TimeUnit.SECONDS)
+            val final = checkNotNull(receiver.requestFinal(true, System.nanoTime() + 1_000_000_000))
+            val batch = SessionTelemetryProtocol.parse(final.payload)
+            assertEquals(999L, batch.firstPressure!!.value)
+            assertTrue(batch.dropped > 0)
+            assertEquals(1L, batch.unsent)
+            receiver.event(row(1000), pressure = true)
+            assertNull(receiver.requestFinal(true, System.nanoTime() + 1_000_000_000))
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test fun senderDoesNotPublishFinalWhileAnAdmittedProducerIsStillActive() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val block = AtomicBoolean(false)
+        val detail = object : AbstractList<Long>() {
+            override val size = 5
+            override fun get(index: Int): Long {
+                if (block.compareAndSet(true, false)) {
+                    entered.countDown()
+                    check(release.await(3, TimeUnit.SECONDS))
+                }
+                return if (index == 4) 1 else 0
+            }
+        }
+        val pressure = row(9).copy(detail = detail)
+        val writes = ArrayList<ByteArray>()
+        val failures = ArrayList<Exception>()
+        val sender = SenderTelemetrySession(false, { writes.add(it) }, failed = { failures.add(it) },
+            storageExecutor = direct, onFinished = finished::countDown)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            block.set(true)
+            val producer = executor.submit { sender.event(pressure, pressure = true) }
+            await(entered)
+            assertTrue(sender.finish())
+            await(finished)
+            assertTrue(writes.isEmpty())
+            assertTrue(failures.any { it.message == "Telemetry producer still active at finish" })
+            release.countDown()
+            producer.get(2, TimeUnit.SECONDS)
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+            sender.finish()
+        }
     }
 
     @Test fun receiverSkipsUnstartedFinalWhenPreparationDeadlineExpires() {

@@ -19,6 +19,30 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal fun awaitGpuCleanup(
+    post: (() -> Unit) -> Boolean,
+    cleanup: () -> Unit,
+    quit: () -> Unit,
+    join: () -> Unit
+) {
+    val done = CountDownLatch(1)
+    var failure: Throwable? = null
+    if (!post {
+        try { cleanup() } catch (e: Throwable) { failure = e }
+        finally {
+            try { quit() } catch (e: Throwable) {
+                if (failure == null) failure = e else if (failure !== e) failure?.addSuppressed(e)
+            } finally { done.countDown() }
+        }
+    }) throw IOException("Capture GPU cleanup could not be scheduled")
+    // The capture worker owns the output until this completes. Its caller has a bounded join.
+    var interrupted = false
+    while (true) try { done.await(); break } catch (_: InterruptedException) { interrupted = true }
+    while (true) try { join(); break } catch (_: InterruptedException) { interrupted = true }
+    if (interrupted) Thread.currentThread().interrupt()
+    failure?.let { throw IOException("Capture GPU cleanup failed", it) }
+}
+
 /** GPU-only normalization into an authoritative fixed-natural encoder raster. */
 internal class ProjectionRenderer(
     private val context: Context, private val output: Surface, private val size: VideoSize,
@@ -31,6 +55,8 @@ internal class ProjectionRenderer(
     private val thread = HandlerThread("projection-gl").apply { start() }
     private val handler = Handler(thread.looper)
     private val closed = AtomicBoolean()
+    private var closeAttempted = false
+    private var closeFailure: Exception? = null
     private val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
     private var eglContext = EGL14.EGL_NO_CONTEXT
     private var window = EGL14.EGL_NO_SURFACE
@@ -48,10 +74,10 @@ internal class ProjectionRenderer(
     fun start(): Surface {
         val done = CountDownLatch(1)
         var failure: Exception? = null
-        handler.post {
-            try { initialize() } catch (e: Exception) { failure = e }
+        if (!handler.post {
+            try { initialize() } catch (e: Throwable) { failure = IOException("GPU initialization failed", e) }
             finally { done.countDown() }
-        }
+        }) throw IOException("CAPTURE_FAILED: GPU initialization could not be scheduled")
         if (!done.await(10, TimeUnit.SECONDS)) throw IOException("CAPTURE_FAILED: GPU capture initialization timed out")
         failure?.let { throw IOException("CAPTURE_FAILED: GPU capture initialization failed", it) }
         return checkNotNull(input)
@@ -157,24 +183,32 @@ internal class ProjectionRenderer(
         return shader
     }
 
-    override fun close() {
+    @Synchronized override fun close() {
+        if (closeAttempted) {
+            closeFailure?.let { throw IOException("Capture GPU cleanup failed", it) }
+            return
+        }
+        closeAttempted = true
+        try { closeOnce() } catch (e: Exception) { closeFailure = e; throw e }
+    }
+
+    private fun closeOnce() {
         closed.set(true)
-        val done = CountDownLatch(1)
-        handler.post {
-            try {
+        awaitGpuCleanup(
+            post = { action -> handler.post { action() } },
+            cleanup = {
                 input?.release(); input = null
                 surfaceTexture?.release(); surfaceTexture = null
                 if (program != 0) GLES20.glDeleteProgram(program)
                 if (texture != 0) GLES20.glDeleteTextures(1, intArrayOf(texture), 0)
-                EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-                if (window != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, window)
-                if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, eglContext)
-                EGL14.eglReleaseThread(); EGL14.eglTerminate(display)
-            } finally { done.countDown(); thread.quitSafely() }
-        }
-        if (!done.await(5, TimeUnit.SECONDS)) throw IOException("Capture GPU cleanup timed out")
-        thread.join(1000)
-        if (thread.isAlive) throw IOException("Capture GPU worker did not stop")
+                check(EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT))
+                if (window != EGL14.EGL_NO_SURFACE) check(EGL14.eglDestroySurface(display, window))
+                if (eglContext != EGL14.EGL_NO_CONTEXT) check(EGL14.eglDestroyContext(display, eglContext))
+                check(EGL14.eglReleaseThread()); check(EGL14.eglTerminate(display))
+            },
+            quit = { thread.quitSafely() },
+            join = { thread.join() }
+        )
     }
 }
 

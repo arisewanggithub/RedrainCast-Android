@@ -96,6 +96,8 @@ class AudioOutputClockPipelineTest {
 
     @Test fun aTrueClientOutputStallStillCancelsSharingExplicitly() = stream(false, stall = true)
 
+    @Test fun stalledOutputDiagnosticDoesNotStopPlayback() = stream(false, stallCallback = true)
+
     @Test fun sharedClockFailureObservedByVideoWorkerRetainsAudioCodeAndNumericCause() {
         val now = AtomicLong(1_000_000_000)
         var head = 480
@@ -126,7 +128,7 @@ class AudioOutputClockPipelineTest {
         } finally { worker.close() }
     }
 
-    private fun stream(stale: Boolean, stall: Boolean = false) {
+    private fun stream(stale: Boolean, stall: Boolean = false, stallCallback: Boolean = false) {
         val now = AtomicLong(1_000_000_000)
         val format = AudioFormat("pcm", 48000, 2, byteArrayOf())
         val native = TraceTrack(now, stale, stall)
@@ -142,8 +144,17 @@ class AudioOutputClockPipelineTest {
             .apply { audioExpected = true }
         val output = PlatformAudioOutput(format, { code, detail -> errors.add("$code: $detail") }, platform)
         val readings = ConcurrentLinkedQueue<AudioOutputTiming>()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val first = AtomicBoolean(true)
         val player = testAudioPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, { output },
-            onOutputTiming = { readings.add(it) })
+            onOutputTiming = {
+                if (stallCallback && first.compareAndSet(true, false)) {
+                    entered.countDown()
+                    check(release.await(10, TimeUnit.SECONDS))
+                }
+                readings.add(it)
+            })
         try {
             player.start()
             repeat(60) { index ->
@@ -163,6 +174,11 @@ class AudioOutputClockPipelineTest {
                 assertTrue(errors.toString(), errors.isEmpty())
             }
             assertFalse("A genuine stall must not become clock recovery or silent audio disable", stall)
+            if (stallCallback) {
+                assertTrue(entered.await(2, TimeUnit.SECONDS))
+                assertEquals(61_440L, player.sourceSubmittedFrames)
+                release.countDown()
+            }
             await { readings.isNotEmpty() || errors.isNotEmpty() }
             assertTrue(errors.toString(), errors.isEmpty())
             assertEquals(61_440L, player.sourceSubmittedFrames)
@@ -179,7 +195,7 @@ class AudioOutputClockPipelineTest {
             assertEquals("Only nominal native preparation may set playback parameters", listOf(1f), native.speeds.toList())
             val presented = player.sourcePositionUs()
             assertEquals(8_000_000_000 + presented, clock.currentUs())
-        } finally { player.close() }
+        } finally { release.countDown(); player.close() }
         assertTrue(native.closed)
     }
 

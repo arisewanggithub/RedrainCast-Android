@@ -1,0 +1,49 @@
+package org.screencopy.receiver.net
+
+import java.util.concurrent.locks.LockSupport
+import java.util.concurrent.locks.ReentrantLock
+
+/** Routine reports may be dropped and outlive their session; subscribers must not own media resources. */
+internal class ReceiverDiagnosticDispatcher(private val capacity: Int = 64) {
+    private data class Item(val line: String, val subscriber: (String) -> Unit)
+    private val lock = ReentrantLock()
+    private val queue = ArrayDeque<Item>()
+    @Volatile private var stopped = false
+    init { require(capacity > 0) }
+    private val worker = Thread(::consume, "receiver-diagnostic-reports").apply { isDaemon = true; start() }
+
+    fun publish(line: String, subscriber: (String) -> Unit): Boolean {
+        if (stopped || !lock.tryLock()) return false
+        try {
+            if (stopped || queue.size == capacity) return false
+            queue.addLast(Item(line.take(4096), subscriber))
+        } finally { lock.unlock() }
+        LockSupport.unpark(worker)
+        return true
+    }
+
+    private fun consume() {
+        while (!stopped) {
+            val item = lock.run {
+                lock()
+                try { queue.removeFirstOrNull() } finally { unlock() }
+            }
+            if (item == null) {
+                LockSupport.park()
+                continue
+            }
+            try { item.subscriber(item.line) } catch (_: Exception) { }
+        }
+    }
+
+    fun shutdownForTest() {
+        stopped = true
+        LockSupport.unpark(worker)
+        worker.join(3000)
+        check(!worker.isAlive)
+    }
+}
+
+internal object ReceiverDiagnosticReports {
+    val dispatcher = ReceiverDiagnosticDispatcher()
+}

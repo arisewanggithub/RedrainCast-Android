@@ -23,19 +23,118 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 class SenderSessionTeardownTest {
+    @Test(timeout = 15_000) fun blockedLiveResponseConsentDoesNotBlockHeartbeatOrRecovery() {
+        runSession { server, session, link ->
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val start = CountDownLatch(1)
+            val pong = CountDownLatch(1)
+            val recovery = CountDownLatch(1)
+            val block = java.util.concurrent.atomic.AtomicBoolean(false)
+            val telemetry = dev.redrain.cast.diagnostics.SenderTelemetrySession(true, {})
+            telemetry.configureLiveDiagnostics({}, dev.redrain.cast.diagnostics.LiveTrackApplicability("enabled", "disabled")) { null }
+            val bridge = telemetry.openLiveDiagnostics(ID) {
+                if (block.get()) {
+                    entered.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                }
+                true
+            }
+            val peer = CompletableFuture.runAsync {
+                attachPeer(server, v2 = true) { control, _, _ ->
+                    check(start.await(3, TimeUnit.SECONDS))
+                    Wire.write(control.outputStream, Wire.control(Wire.STATUS, ID,
+                        Wire.obj("state" to "session-live-diagnostic", "message" to "metadata")))
+                    check(entered.await(3, TimeUnit.SECONDS))
+                    repeat(2) {
+                        Wire.write(control.outputStream, Wire.control(Wire.STATUS, ID,
+                            Wire.obj("state" to "session-live-diagnostic", "message" to "metadata")))
+                    }
+                    Wire.write(control.outputStream, Wire.control(Wire.PING, ID, Wire.obj("nonce" to 123)))
+                    Wire.write(control.outputStream, Wire.control(Wire.STATUS, ID,
+                        Wire.obj("state" to "stream-recovery-request", "message" to "test",
+                            "track" to 1, "generation" to 1)))
+                    while (true) {
+                        val message = Wire.read(control.inputStream)
+                        if (message.type == Wire.PONG && message.json().getInt("nonce") == 123) {
+                            pong.countDown()
+                            break
+                        }
+                    }
+                    check(recovery.await(3, TimeUnit.SECONDS))
+                }
+            }
+            try {
+                negotiate(link)
+                session.prepare(link)
+                session.useTelemetry(telemetry)
+                session.prepareRecovery(recovery)
+                session.startWorkers()
+                block.set(true)
+                start.countDown()
+                assertTrue(entered.await(3, TimeUnit.SECONDS))
+                assertTrue(pong.await(3, TimeUnit.SECONDS))
+                assertTrue(recovery.await(3, TimeUnit.SECONDS))
+                release.countDown()
+                val error = assertThrows(dev.redrain.cast.diagnostics.DiagnosticError::class.java) {
+                    bridge.fetch(0, null, 0)
+                }
+                assertEquals("RESPONSE_DROPPED", error.code)
+            } finally {
+                release.countDown()
+                peer.get(4, TimeUnit.SECONDS)
+                telemetry.closeLiveDiagnostics(bridge)
+                dev.redrain.cast.diagnostics.TelemetryRegistry.end("sender", telemetry)
+                telemetry.finish()
+            }
+        }
+    }
+
+    @Test fun expensiveVideoTraceSnapshotDoesNotBlockWatchdogAndForcedDumpIsRetained() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val forced = CountDownLatch(1)
+        val trace = Mockito.mock(VideoFrameTrace::class.java)
+        Mockito.doAnswer {
+            entered.countDown()
+            check(release.await(3, TimeUnit.SECONDS))
+            null
+        }.`when`(trace).takeCompleted(false)
+        Mockito.doAnswer { forced.countDown(); null }.`when`(trace).takeCompleted(true)
+        val sender = SenderSession(Mockito.mock(Context::class.java), Settings(),
+            ReceiverTarget("127.0.0.1", 7007), {}, {}, {})
+        SenderSession::class.java.getDeclaredField("frameTrace").apply { isAccessible = true }.set(sender, trace)
+        val dump = SenderSession::class.java.getDeclaredMethod("dumpVideoTrace", Boolean::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        try {
+            val began = System.nanoTime()
+            dump.invoke(sender, false)
+            assertTrue(System.nanoTime() - began < 500_000_000L)
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            dump.invoke(sender, true)
+            assertEquals(1L, forced.count)
+            release.countDown()
+            assertTrue(forced.await(2, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            (SenderSession::class.java.getDeclaredField("timer").apply { isAccessible = true }
+                .get(sender) as java.util.concurrent.ScheduledExecutorService).shutdownNow()
+        }
+    }
+
     @Test fun streamingStatusRequiresBothTracksAndIsPublishedOnlyOnTransitions() {
-        val statuses = mutableListOf<String>()
+        val statuses = java.util.Collections.synchronizedList(mutableListOf<String>())
         val sender = SenderSession(Mockito.mock(Context::class.java), Settings(),
             ReceiverTarget("127.0.0.1", 7007), statuses::add, {}, {})
         fun field(name: String) = SenderSession::class.java.getDeclaredField(name).apply { isAccessible = true }
-        val diagnostics = SenderSession::class.java.getDeclaredMethod("recoveryDiagnostic", String::class.java)
+        val stateChanged = SenderSession::class.java.getDeclaredMethod("recoveryStateChanged", String::class.java)
             .apply { isAccessible = true }
         val written = SenderSession::class.java.getDeclaredMethod("writeCompleted", Wire.Message::class.java)
             .apply { isAccessible = true }
         val clock = AtomicLong(1_000_000_000)
         val mux = field("mux").get(sender) as MediaBudget
         val recovery = StreamRecoverySender(ID, mux, clock::get,
-            diagnostic = { diagnostics.invoke(sender, it) })
+            stateChanged = { stateChanged.invoke(sender, it) })
         field("session").setLong(sender, ID)
         field("recovery").set(sender, recovery)
         fun finish(track: Int) {
@@ -65,11 +164,22 @@ class SenderSessionTeardownTest {
             assertEquals(1, statuses.count { it == "Streaming" })
 
             recovery.request(1, 1)
+            val delayedBeginEntered = CountDownLatch(1)
+            val releaseBegin = CountDownLatch(1)
+            val delayedBegin = CompletableFuture.runAsync {
+                delayedBeginEntered.countDown()
+                check(releaseBegin.await(2, TimeUnit.SECONDS))
+                stateChanged.invoke(sender, "event=STREAM_RECOVERY_BEGIN track=1 reason=delayed generation=2")
+            }
+            assertTrue(delayedBeginEntered.await(2, TimeUnit.SECONDS))
             finish(1); mux.ready(1, 2); recovery.ready()
             recovery.packet(video(1_030_000)); finish(1)
             recovery.keyProved(2, 1_030_000)
             recovery.completed(1, 2, 1_030_000)
             assertEquals(2, statuses.count { it == "Streaming" })
+            releaseBegin.countDown()
+            delayedBegin.get(2, TimeUnit.SECONDS)
+            assertEquals("Streaming", statuses.last())
             recovery.packet(video(1_040_000)); finish(1)
             assertEquals(2, statuses.count { it == "Streaming" })
         } finally {
@@ -333,10 +443,10 @@ class SenderSessionTeardownTest {
                         val connection = checkNotNull((receiver.javaClass.getDeclaredField("active")
                             .apply { isAccessible = true }.get(receiver) as AtomicReference<*>).get())
                         val receive = connection.javaClass.getDeclaredMethod("receiveMedia",
-                            org.screencopy.receiver.protocol.Message::class.java).apply { isAccessible = true }
+                            org.screencopy.receiver.protocol.Message::class.java, connection.javaClass).apply { isAccessible = true }
                         val oversized = ByteArray(8 * 1024 * 1024 + 1).apply { this[3] = 1; this[4] = 0x65 }
                         receive.invoke(connection, org.screencopy.receiver.protocol.Message(
-                            org.screencopy.receiver.protocol.Type.VIDEO_FRAME, ID, 1, 1, 0, 1, oversized))
+                            org.screencopy.receiver.protocol.Type.VIDEO_FRAME, ID, 1, 1, 0, 1, oversized), null)
                         assertTrue(receiverRequest.await(3, TimeUnit.SECONDS))
                         receiverTime.set(11_200)
                         connection.javaClass.getDeclaredMethod("tick").apply { isAccessible = true }.invoke(connection)
@@ -392,8 +502,18 @@ class SenderSessionTeardownTest {
             val retired = CountDownLatch(1)
             val owner = Mockito.mock(ProjectionOwner::class.java)
             val codec = Mockito.mock(android.media.MediaCodec::class.java)
-            val capture = ProjectionCapture(Mockito.mock(Context::class.java), owner, session.sender::captureFailed)
-            ProjectionCapture::class.java.getDeclaredField("video").apply { isAccessible = true }.set(capture, codec)
+            val captureRef = AtomicReference<ProjectionCapture>()
+            val captureOwned = CountDownLatch(1)
+            val capture = ProjectionCapture(Mockito.mock(Context::class.java), owner, session.sender::captureFailed,
+                videoStartForTests = { _, _, _ ->
+                    ProjectionCapture::class.java.getDeclaredField("video").apply { isAccessible = true }
+                        .set(captureRef.get(), codec)
+                    captureOwned.countDown()
+                    CountDownLatch(1).await()
+                })
+            captureRef.set(capture)
+            capture.start(Settings().apply { audio = false }, ID, Mockito.mock(ScrcpyAdapter.Sink::class.java))
+            assertTrue(captureOwned.await(2, TimeUnit.SECONDS))
             SenderSession::class.java.getDeclaredField("backend").apply { isAccessible = true }.set(session.sender, capture)
             Mockito.doAnswer {
                 entered.countDown()
@@ -428,11 +548,13 @@ class SenderSessionTeardownTest {
                 val elapsed = peer.get(9500, TimeUnit.MILLISECONDS)
                 assertTrue("Response budget closed too early: $elapsed ms", elapsed >= 7000)
                 assertTrue("Response budget was not enforced: $elapsed ms", elapsed < 9000)
-                assertEquals(1L, retired.count)
+                retiring.get(3, TimeUnit.SECONDS)
+                assertEquals(0L, retired.count)
+                Mockito.verify(codec, Mockito.never()).release()
                 assertFalse(session.cleanupSucceeded())
                 assertEquals("TIMEOUT", SessionOutcome.errorCode(checkNotNull(session.outcome.failure)))
                 release.countDown()
-                retiring.get(3, TimeUnit.SECONDS)
+                capture.close()
                 Mockito.verify(owner, Mockito.times(1)).detach()
                 Mockito.verify(codec, Mockito.times(1)).release()
             } finally {
@@ -449,14 +571,31 @@ class SenderSessionTeardownTest {
             val retired = CountDownLatch(1)
             val owner = Mockito.mock(ProjectionOwner::class.java)
             val codec = Mockito.mock(android.media.MediaCodec::class.java)
-            val capture = ProjectionCapture(Mockito.mock(Context::class.java), owner, session.sender::captureFailed)
-            ProjectionCapture::class.java.getDeclaredField("video").apply { isAccessible = true }.set(capture, codec)
+            val captureRef = AtomicReference<ProjectionCapture>()
+            val captureOwned = CountDownLatch(1)
+            val codecReleased = CountDownLatch(1)
+            val capture = ProjectionCapture(Mockito.mock(Context::class.java), owner, session.sender::captureFailed,
+                videoStartForTests = { _, _, _ ->
+                    ProjectionCapture::class.java.getDeclaredField("video").apply { isAccessible = true }
+                        .set(captureRef.get(), codec)
+                    ProjectionCapture::class.java.getDeclaredField("videoStarted").apply { isAccessible = true }
+                        .setBoolean(captureRef.get(), true)
+                    captureOwned.countDown()
+                    CountDownLatch(1).await()
+                })
+            captureRef.set(capture)
+            capture.start(Settings().apply { audio = false }, ID, Mockito.mock(ScrcpyAdapter.Sink::class.java))
+            assertTrue(captureOwned.await(2, TimeUnit.SECONDS))
             SenderSession::class.java.getDeclaredField("backend").apply { isAccessible = true }.set(session.sender, capture)
             Mockito.doAnswer {
                 entered.countDown()
                 check(release.await(7, TimeUnit.SECONDS))
-                throw IllegalStateException("controlled platform failure")
+                null
             }.`when`(owner).detach()
+            // A failed detach must fence the encoder. Exercise a recoverable stop failure
+            // instead, so this test can also require the actual eventual native release.
+            Mockito.doThrow(IllegalStateException("controlled platform failure")).`when`(codec).stop()
+            Mockito.doAnswer { codecReleased.countDown(); null }.`when`(codec).release()
             val peer = CompletableFuture.runAsync {
                 attachPeer(server) { control, _, _ ->
                     try {
@@ -488,10 +627,12 @@ class SenderSessionTeardownTest {
                 assertEquals(1L, retired.count)
                 release.countDown()
                 retiring.get(3, TimeUnit.SECONDS)
+                assertTrue("Native encoder release did not complete", codecReleased.await(2, TimeUnit.SECONDS))
                 assertFalse(session.cleanupSucceeded())
                 assertEquals("TIMEOUT", SessionOutcome.errorCode(checkNotNull(session.outcome.failure)))
                 assertTrue(session.diagnostics.any { it.contains("stop_origin=CLEANUP") })
                 Mockito.verify(owner, Mockito.times(1)).detach()
+                Mockito.verify(codec, Mockito.times(1)).stop()
                 Mockito.verify(codec, Mockito.times(1)).release()
             } finally { release.countDown() }
         }
@@ -1025,7 +1166,7 @@ class SenderSessionTeardownTest {
                     return super.read()
                 }
             }
-            java.lang.reflect.Array.set(sockets, 0, object : Socket() {
+            val observedControl = object : Socket() {
                 override fun getInputStream() = observedInput
                 override fun getOutputStream() = controlSocket.outputStream
                 override fun close() {
@@ -1033,7 +1174,10 @@ class SenderSessionTeardownTest {
                     // Force cleanup's read failure to be processed before attach can rethrow.
                     assertTrue(readerFinished.await(2, TimeUnit.SECONDS))
                 }
-            })
+            }
+            java.lang.reflect.Array.set(sockets, 0, observedControl)
+            ReceiverLink::class.java.getDeclaredField("controlSocket").apply { isAccessible = true }
+                .set(link, observedControl)
             for (track in 1..2) java.lang.reflect.Array.set(sockets, track, object : Socket() {
                 override fun setSoTimeout(timeout: Int) = super.setSoTimeout(timeout.coerceIn(1, 3000))
                 override fun getInputStream() = object : FilterInputStream(super.getInputStream()) {
@@ -1781,6 +1925,65 @@ class SenderSessionTeardownTest {
         }
     }
 
+    @Test(timeout = 15_000) fun diagnosticTailHandoffDoesNotWaitForCollectorToDrain() {
+        org.screencopy.receiver.net.ReceiverServer.forProtocolTests("Receiver").use { receiver ->
+            receiver.start()
+            ReceiverLink(ReceiverTarget("127.0.0.1", receiver.listeningPort)).use { link ->
+                Harness(receiver.listeningPort).use { harness ->
+                    val telemetry = dev.redrain.cast.diagnostics.SenderTelemetrySession(true, {})
+                    var bridge: dev.redrain.cast.diagnostics.SenderLiveDiagnosticBridge? = null
+                    try {
+                        link.connect()
+                        link.liveControlSocket.soTimeout = 3000
+                        val request = videoOnlyRequest(link)
+                        link.selectSessionTelemetry(request)
+                        link.send(Wire.control(Wire.SESSION_REQUEST, ID, request))
+                        val accepted = link.receive()
+                        assertEquals(Wire.SESSION_ACCEPT, accepted.type)
+                        assertEquals(1, accepted.json().getInt("liveDiagnosticTail"))
+                        harness.prepare(link)
+                        harness.useTelemetry(telemetry)
+                        SenderSession::class.java.getDeclaredField("liveTailNegotiated")
+                            .apply { isAccessible = true }.setBoolean(harness.sender, true)
+                        telemetry.configureLiveDiagnostics({ frame ->
+                            link.send(Wire.control(Wire.STATUS, ID, frame))
+                        }, dev.redrain.cast.diagnostics.LiveTrackApplicability("enabled", "disabled")) { null }
+                        val handle = checkNotNull(dev.redrain.cast.diagnostics.TelemetryRegistry.liveSession { true })
+                        bridge = handle.openRecords()
+                        bridge.fetch(0, null, 0)
+                        var received = false
+                        for (i in 0 until 32) {
+                            val message = link.receive()
+                            if (message.type == Wire.STATUS &&
+                                message.json().optString("state") == "session-live-diagnostic") {
+                                assertTrue(telemetry.acceptLiveDiagnostics(message.json()))
+                                received = true
+                                break
+                            }
+                        }
+                        assertTrue(received)
+                        bridge.fetch(0, null, 0)
+                        harness.startWorkers()
+                        harness.sender.stop()
+                        harness.sender.retireTransport()
+                        assertTrue(harness.receiverTerminalSeen())
+                        assertFalse("Retired diagnostic connection was closed with media", harness.linkClosed())
+                        val tail = SenderSession::class.java.getDeclaredField("diagnosticTail")
+                            .apply { isAccessible = true }.get(harness.sender) as? SenderDiagnosticTail
+                        assertTrue("Tail owner was not installed", tail?.current() == true)
+                        dev.redrain.cast.diagnostics.TelemetryRegistry.end("sender", telemetry)
+                        telemetry.finish()
+                        handle.closeRecords(bridge)
+                    } finally {
+                        bridge?.close()
+                        dev.redrain.cast.diagnostics.TelemetryRegistry.end("sender", telemetry)
+                        telemetry.finish()
+                    }
+                }
+            }
+        }
+    }
+
     private class Harness(port: Int) : AutoCloseable {
         val diagnostics = java.util.concurrent.ConcurrentLinkedQueue<String>()
         val sender = SenderSession(Mockito.mock(Context::class.java), Settings().apply { audio = false },
@@ -1811,7 +2014,8 @@ class SenderSessionTeardownTest {
         }
 
         fun hasPendingMediaWrite(): Boolean =
-            (MediaBudget::class.java.getDeclaredField("pendingWrites").apply { isAccessible = true }.get(mux) as Array<*>)[1] != null
+            (MediaBudget::class.java.getDeclaredField("pendingWrites").apply { isAccessible = true }
+                .get(mux) as java.util.concurrent.atomic.AtomicReferenceArray<*>).get(1) != null
 
         fun receiverStopSeen(): Boolean = field("remoteStop").getBoolean(sender)
         fun receiverTerminalSeen(): Boolean =

@@ -1,6 +1,8 @@
 package dev.redrain.cast.diagnostics
 
+import dev.redrain.cast.BuildConfig
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.screencopy.receiver.media.VideoSchedulingClock
 import org.screencopy.receiver.media.AudioClockCorrection
@@ -9,11 +11,522 @@ import org.json.JSONObject
 import org.json.JSONArray
 import java.io.File
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 class DiagnosticVideoTimingTest {
+    @Test fun detailedTimingCapabilityIsDebugOnlyAndUnavailableAdmissionIsRejected() {
+        assertTrue("video.timing" in DiagnosticRecorder.capabilitiesForBuild(true).getValue("receiver"))
+        assertFalse("video.timing" in DiagnosticRecorder.capabilitiesForBuild(false).getValue("receiver"))
+        val recorder = DiagnosticRecorder { 1_000_000_000L }
+        recorder.disableVideoTimingForTest = true
+        recorder.sessionStarted("receiver", 91)
+        val flags = setOf("video.progress", "video.timing")
+        assertEquals("UNSUPPORTED_FLAG", assertThrows(DiagnosticError::class.java) {
+            recorder.start("receiver", 91, flags, 1000, 100)
+        }.code)
+        assertEquals("UNSUPPORTED_FLAG", assertThrows(DiagnosticError::class.java) {
+            recorder.reserveLiveSummary("receiver", 91, java.util.concurrent.atomic.AtomicBoolean(true), diagnosticFlags = flags)
+        }.code)
+        val admitted = DiagnosticRecorder { 1_000_000_000L }.apply { disableVideoTimingForTest = true }
+        assertEquals("UNSUPPORTED_FLAG", assertThrows(DiagnosticError::class.java) {
+            admitted.startAdmittedReceiver(91, flags, 2_000_000_000L, 100,
+                java.util.concurrent.atomic.AtomicBoolean(true))
+        }.code)
+        val id = recorder.startLiveSummary("receiver", 91, 60_000,
+            java.util.concurrent.atomic.AtomicBoolean(true)).getString("captureId")
+        assertNull(recorder.videoTiming(91, 1))
+        recorder.end(id)
+        val records = recorder.fetch(id, 0, 32).getJSONArray("records")
+        assertFalse((0 until records.length()).any {
+            records.getJSONObject(it).optString("kind") == "VIDEO_PROGRESS"
+        })
+    }
+
+    @Test fun replacementRetiresWithoutWaitingForSnapshotOrRunningItsWork() {
+        assumeTrue(BuildConfig.DEBUG)
+        val recorder = DiagnosticRecorder { 1_000_000_000L }
+        recorder.sessionStarted("receiver", 91)
+        val id = recorder.start("receiver", 91, setOf("video.progress", "video.timing"), 1000, 100)
+            .getString("captureId")
+        val old = checkNotNull(recorder.videoTiming(91, 1))
+        old.decoded(0, 0)
+        old.decoded(1, 0)
+        val token = old.begin(1, 100, 100, 1)
+        old.finish(token, true)
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val snapshotDone = CountDownLatch(1)
+        val replacementDone = CountDownLatch(1)
+        val failure = AtomicReference<Throwable?>()
+        old.beforeDrainForTest = {
+            entered.countDown()
+            check(resume.await(5, TimeUnit.SECONDS))
+        }
+        Thread {
+            try { old.snapshot(false) } catch (t: Throwable) { failure.set(t) }
+            finally { snapshotDone.countDown() }
+        }.start()
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            Thread {
+                try { checkNotNull(recorder.videoTiming(91, 2)) }
+                catch (t: Throwable) { failure.set(t) }
+                finally { replacementDone.countDown() }
+            }.start()
+            assertTrue("Replacement blocked on retired correlation", replacementDone.await(5, TimeUnit.SECONDS))
+            old.callback(1, 100, 100, 1)
+        } finally {
+            resume.countDown()
+            assertTrue(snapshotDone.await(5, TimeUnit.SECONDS))
+        }
+        failure.get()?.let { throw it }
+        old.beforeDrainForTest = null
+        val records = recorder.fetch(id, 0, 32).getJSONArray("records")
+        val retired = (0 until records.length()).map { records.getJSONObject(it) }.single {
+            it.optInt("generation") == 1 && it.getJSONObject("data").optString("stage") == "reset"
+        }.getJSONObject("data").getJSONObject("metrics")
+        assertEquals("0", retired.getString("matched"))
+        assertEquals("1", retired.getString("missing"))
+        assertFalse(retired.getBoolean("snapshotError"))
+    }
+
+    @Test fun retiredSnapshotFailureIsReportedWithoutBreakingRecorderDrain() {
+        assumeTrue(BuildConfig.DEBUG)
+        val recorder = DiagnosticRecorder { 1_000_000_000L }
+        recorder.sessionStarted("receiver", 91)
+        val id = recorder.start("receiver", 91, setOf("video.progress", "video.timing"), 1000, 100)
+            .getString("captureId")
+        val old = checkNotNull(recorder.videoTiming(91, 1))
+        old.decoded(1, 0)
+        old.beforeDrainForTest = { error("injected snapshot failure") }
+        checkNotNull(recorder.videoTiming(91, 2))
+        val records = recorder.fetch(id, 0, 32).getJSONArray("records")
+        val retired = (0 until records.length()).map { records.getJSONObject(it) }.single {
+            it.optInt("generation") == 1 && it.getJSONObject("data").optString("stage") == "reset"
+        }.getJSONObject("data").getJSONObject("metrics")
+        assertTrue(retired.getBoolean("snapshotError"))
+        assertEquals("1", retired.getString("snapshotErrorQueuedEvents"))
+        recorder.end(id)
+    }
+
+    @Test fun producersDoNotWaitForSnapshotCorrelation() {
+        val timing = DiagnosticVideoTiming(1)
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val snapshotDone = CountDownLatch(1)
+        val producerDone = CountDownLatch(1)
+        val failure = AtomicReference<Throwable?>()
+        timing.beforeDrainForTest = {
+            entered.countDown()
+            check(resume.await(5, TimeUnit.SECONDS))
+        }
+        Thread {
+            try { timing.snapshot(false) } catch (t: Throwable) { failure.set(t) }
+            finally { snapshotDone.countDown() }
+        }.start()
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            Thread {
+                try {
+                    timing.decoded(0, 0)
+                    timing.decoded(1, 0)
+                    val token = timing.begin(1, 100, 100, 1)
+                    timing.callback(1, 100, 100, 1)
+                    timing.finish(token, true)
+                } catch (t: Throwable) { failure.set(t) }
+                finally { producerDone.countDown() }
+            }.start()
+            assertTrue("Playback publication blocked by snapshot", producerDone.await(5, TimeUnit.SECONDS))
+        } finally {
+            resume.countDown()
+            assertTrue(snapshotDone.await(5, TimeUnit.SECONDS))
+        }
+        failure.get()?.let { throw it }
+        timing.beforeDrainForTest = null
+        timing.decoded(2, 0)
+        assertEquals("1", timing.snapshot(true).json().getString("matched"))
+    }
+
+    @Test fun concurrentPublicationIsCapturedExactlyOnceAcrossSnapshotsAndFinal() {
+        val timing = DiagnosticVideoTiming(1)
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(2)
+        val failure = AtomicReference<Throwable?>()
+        repeat(2) { producer ->
+            Thread {
+                try {
+                    check(start.await(5, TimeUnit.SECONDS))
+                    repeat(400) { timing.decoded((producer * 400 + it).toLong(), 0) }
+                } catch (t: Throwable) { failure.set(t) }
+                finally { done.countDown() }
+            }.start()
+        }
+        start.countDown()
+        val first = timing.snapshot(false).json()
+        assertTrue(done.await(10, TimeUnit.SECONDS))
+        failure.get()?.let { throw it }
+        val final = timing.snapshot(true).json()
+        assertTrue(first.getJSONObject("decodedMinusDeadline").getString("count").toLong() <= 800)
+        val accepted = final.getJSONObject("decodedMinusDeadline").getString("count").toLong()
+        val lost = final.getString("publicationOverflow").toLong() +
+            final.getString("publicationContention").toLong() +
+            final.getString("publicationRegistrationContention").toLong() +
+            final.getString("publicationDiscarded").toLong()
+        assertEquals(800L, accepted + lost)
+        assertEquals("0", final.getString("publicationPendingAtSnapshot"))
+        timing.decoded(9999, 0)
+        assertEquals(accepted.toString(), timing.snapshot(false).json()
+            .getJSONObject("decodedMinusDeadline").getString("count"))
+    }
+
+    @Test fun boundedCasContentionIsCountedAndInvalidatesEarlierCorrelations() {
+        val timing = DiagnosticVideoTiming(1)
+        timing.decoded(0, 0)
+        timing.decoded(1, 0)
+        val token = timing.begin(1, 100, 100, 1)
+        timing.callback(1, 100, 100, 1)
+        timing.finish(token, true)
+        timing.decoded(2, 0)
+        assertEquals("1", timing.snapshot(false).json().getString("matched"))
+        var attempts = 0
+        timing.beforePublicationCasForTest = {
+            attempts++
+            timing.snapshot(false)
+        }
+        timing.callback(1, 100, 100, 1)
+        timing.beforePublicationCasForTest = null
+        val final = timing.snapshot(true).json()
+        assertEquals(DiagnosticVideoTiming.PUBLICATION_ATTEMPTS, attempts)
+        assertEquals("1", final.getString("publicationContention"))
+        assertEquals("0", final.getString("matched"))
+        assertEquals("0", final.getString("publicationPendingAtSnapshot"))
+    }
+
+    @Test fun boundedRegistrationContentionIsCountedBeforeRetirement() {
+        val timing = DiagnosticVideoTiming(1)
+        val ready = Semaphore(0)
+        val release = CountDownLatch(1)
+        val helpersDone = CountDownLatch(DiagnosticVideoTiming.PUBLICATION_ATTEMPTS)
+        val targetDone = CountDownLatch(1)
+        val failure = AtomicReference<Throwable?>()
+        var helpers = 0
+        timing.afterPublicationRegistrationForTest = {
+            if (Thread.currentThread().name.startsWith("registration-helper-")) {
+                ready.release()
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+        }
+        timing.beforePublicationRegistrationCasForTest = {
+            if (Thread.currentThread().name == "registration-target") {
+                val number = helpers++
+                Thread({
+                    try { timing.decoded(number.toLong(), 0) }
+                    catch (t: Throwable) { failure.compareAndSet(null, t) }
+                    finally { helpersDone.countDown() }
+                }, "registration-helper-$number").start()
+                check(ready.tryAcquire(5, TimeUnit.SECONDS))
+            }
+        }
+        Thread({
+            try { timing.callback(1, 100, 100, 1) }
+            catch (t: Throwable) { failure.compareAndSet(null, t) }
+            finally { targetDone.countDown() }
+        }, "registration-target").start()
+        try {
+            assertTrue(targetDone.await(5, TimeUnit.SECONDS))
+            failure.get()?.let { throw it }
+            val result = timing.snapshot(false).json()
+            assertEquals(DiagnosticVideoTiming.PUBLICATION_ATTEMPTS, helpers)
+            assertEquals("1", result.getString("publicationRegistrationContention"))
+            assertEquals(DiagnosticVideoTiming.PUBLICATION_ATTEMPTS.toString(),
+                result.getString("publicationPendingAtSnapshot"))
+        } finally {
+            release.countDown()
+            assertTrue(helpersDone.await(5, TimeUnit.SECONDS))
+        }
+        failure.get()?.let { throw it }
+        timing.afterPublicationRegistrationForTest = null
+        timing.beforePublicationRegistrationCasForTest = null
+        assertEquals("1", timing.retire().json().getString("publicationRegistrationContention"))
+    }
+
+    @Test fun registrationLossPausedAcrossRetirementIsExplicitlyUnknown() {
+        val timing = DiagnosticVideoTiming(1)
+        timing.decoded(0, 0)
+        timing.decoded(1, 0)
+        val token = timing.begin(1, 100, 100, 1)
+        timing.callback(1, 100, 100, 1)
+        timing.finish(token, true)
+        timing.decoded(2, 0)
+        assertEquals("1", timing.snapshot(false).json().getString("matched"))
+        val ready = Semaphore(0)
+        val releaseHelpers = CountDownLatch(1)
+        val helpersDone = CountDownLatch(DiagnosticVideoTiming.PUBLICATION_ATTEMPTS)
+        val beforeLoss = CountDownLatch(1)
+        val releaseTarget = CountDownLatch(1)
+        val targetDone = CountDownLatch(1)
+        val failure = AtomicReference<Throwable?>()
+        var helpers = 0
+        timing.afterPublicationRegistrationForTest = {
+            if (Thread.currentThread().name.startsWith("loss-helper-")) {
+                ready.release()
+                check(releaseHelpers.await(5, TimeUnit.SECONDS))
+            }
+        }
+        timing.beforePublicationRegistrationCasForTest = {
+            if (Thread.currentThread().name == "loss-target") {
+                val number = helpers++
+                Thread({
+                    try { timing.decoded(number.toLong(), 0) }
+                    catch (t: Throwable) { failure.compareAndSet(null, t) }
+                    finally { helpersDone.countDown() }
+                }, "loss-helper-$number").start()
+                check(ready.tryAcquire(5, TimeUnit.SECONDS))
+            }
+        }
+        timing.beforeRegistrationLossForTest = {
+            beforeLoss.countDown()
+            check(releaseTarget.await(5, TimeUnit.SECONDS))
+        }
+        Thread({
+            try { timing.callback(1, 100, 100, 1) }
+            catch (t: Throwable) { failure.compareAndSet(null, t) }
+            finally { targetDone.countDown() }
+        }, "loss-target").start()
+        try {
+            assertTrue(beforeLoss.await(5, TimeUnit.SECONDS))
+            val retired = timing.retire()
+            releaseHelpers.countDown()
+            assertTrue(helpersDone.await(5, TimeUnit.SECONDS))
+            failure.get()?.let { throw it }
+            val result = retired.json()
+            assertTrue(result.isNull("publicationRegistrationContention"))
+            assertEquals("0", result.getString("publicationRegistrationContentionLowerBound"))
+            assertEquals("0", result.getString("publicationPendingAtSnapshot"))
+            assertFalse(result.getBoolean("correlationsComplete"))
+            assertTrue(result.isNull("matched"))
+            assertTrue(result.isNull("callbackMinusDeadline"))
+        } finally {
+            releaseTarget.countDown()
+            releaseHelpers.countDown()
+            assertTrue(targetDone.await(5, TimeUnit.SECONDS))
+            assertTrue(helpersDone.await(5, TimeUnit.SECONDS))
+        }
+        failure.get()?.let { throw it }
+        val frozen = timing.snapshot(false).json()
+        assertTrue(frozen.isNull("publicationRegistrationContention"))
+        assertEquals("0", frozen.getString("publicationRegistrationContentionLowerBound"))
+    }
+
+    @Test fun retirementReportsAnInFlightProducerWithoutWaitingOrClaimingAMatch() {
+        val timing = DiagnosticVideoTiming(1)
+        timing.decoded(0, 0)
+        timing.decoded(1, 0)
+        val token = timing.begin(1, 100, 100, 1)
+        timing.callback(1, 100, 100, 1)
+        timing.finish(token, true)
+        timing.decoded(2, 0)
+        assertEquals("1", timing.snapshot(false).json().getString("matched"))
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        val failure = AtomicReference<Throwable?>()
+        timing.beforePublicationCasForTest = {
+            entered.countDown()
+            check(resume.await(5, TimeUnit.SECONDS))
+        }
+        Thread {
+            try { timing.callback(1, 100, 100, 1) }
+            catch (t: Throwable) { failure.set(t) }
+            finally { done.countDown() }
+        }.start()
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val final = timing.retire().json()
+            assertEquals("1", final.getString("publicationPendingAtSnapshot"))
+            assertEquals("0", final.getString("matched"))
+        } finally {
+            resume.countDown()
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+        }
+        failure.get()?.let { throw it }
+        timing.beforePublicationCasForTest = null
+        assertEquals("1", timing.snapshot(false).json().getString("publicationPendingAtSnapshot"))
+    }
+
+    @Test fun registeredProducerRejectedByRetirementIsCountedBeforeFinalSnapshot() {
+        val timing = DiagnosticVideoTiming(1)
+        timing.decoded(0, 0)
+        timing.decoded(1, 0)
+        val token = timing.begin(1, 100, 100, 1)
+        timing.callback(1, 100, 100, 1)
+        timing.finish(token, true)
+        timing.decoded(2, 0)
+        assertEquals("1", timing.snapshot(false).json().getString("matched"))
+
+        val registered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        val failure = AtomicReference<Throwable?>()
+        timing.afterPublicationRegistrationForTest = {
+            registered.countDown()
+            check(resume.await(5, TimeUnit.SECONDS))
+        }
+        Thread {
+            try { timing.callback(1, 100, 100, 1) }
+            catch (t: Throwable) { failure.set(t) }
+            finally { done.countDown() }
+        }.start()
+        val retired: DiagnosticMetadata
+        try {
+            assertTrue(registered.await(5, TimeUnit.SECONDS))
+            retired = timing.retire()
+        } finally {
+            resume.countDown()
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+        }
+        failure.get()?.let { throw it }
+        timing.afterPublicationRegistrationForTest = null
+        timing.callback(1, 100, 100, 1)
+        val final = retired.json()
+        assertEquals("1", final.getString("publicationFenced"))
+        assertEquals("0", final.getString("publicationPendingAtSnapshot"))
+        assertEquals("0", final.getString("matched"))
+    }
+
+    @Test fun producerPausedBeforeRegistrationCasIsAfterRetirementCutoff() {
+        val timing = DiagnosticVideoTiming(1)
+        timing.decoded(0, 0)
+        timing.decoded(1, 0)
+        val token = timing.begin(1, 100, 100, 1)
+        timing.callback(1, 100, 100, 1)
+        timing.finish(token, true)
+        timing.decoded(2, 0)
+        assertEquals("1", timing.snapshot(false).json().getString("matched"))
+
+        val beforeRegistration = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        val failure = AtomicReference<Throwable?>()
+        timing.beforePublicationRegistrationCasForTest = {
+            beforeRegistration.countDown()
+            check(resume.await(5, TimeUnit.SECONDS))
+        }
+        Thread {
+            try { timing.callback(1, 100, 100, 1) }
+            catch (t: Throwable) { failure.set(t) }
+            finally { done.countDown() }
+        }.start()
+        val final: JSONObject
+        try {
+            assertTrue(beforeRegistration.await(5, TimeUnit.SECONDS))
+            final = timing.retire().json()
+            assertEquals("0", final.getString("publicationFenced"))
+            assertEquals("0", final.getString("publicationPendingAtSnapshot"))
+            assertTrue(final.isNull("matched"))
+            assertFalse(final.getBoolean("correlationsComplete"))
+        } finally {
+            resume.countDown()
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+        }
+        failure.get()?.let { throw it }
+        timing.beforePublicationRegistrationCasForTest = null
+        assertEquals("0", timing.snapshot(false).json().getString("publicationFenced"))
+    }
+
+    @Test fun snapshotReportsFenceInProgressWithoutWaitingForRetirement() {
+        val timing = DiagnosticVideoTiming(1)
+        timing.decoded(1, 0)
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        val retired = AtomicReference<DiagnosticMetadata?>()
+        val failure = AtomicReference<Throwable?>()
+        timing.beforeAdmissionCloseForTest = {
+            entered.countDown()
+            check(resume.await(5, TimeUnit.SECONDS))
+        }
+        Thread {
+            try { retired.set(timing.retire()) }
+            catch (t: Throwable) { failure.set(t) }
+            finally { done.countDown() }
+        }.start()
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val result = timing.snapshot(true).json()
+            assertTrue(result.getBoolean("snapshotError"))
+            assertTrue(result.getBoolean("retirementFencePending"))
+        } finally {
+            resume.countDown()
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+        }
+        failure.get()?.let { throw it }
+        timing.beforeAdmissionCloseForTest = null
+        assertFalse(checkNotNull(retired.get()).json().getBoolean("snapshotError"))
+    }
+
+    @Test fun overflowDiscardsCompromisedBatchAndInvalidatesOpenCorrelations() {
+        val timing = DiagnosticVideoTiming(1)
+        timing.decoded(1, 0)
+        timing.decoded(2, 0)
+        val token = timing.begin(2, 100, 100, 1)
+        timing.snapshot(false)
+        repeat(DiagnosticVideoTiming.PUBLICATION_LIMIT) { timing.decoded(100 + it.toLong(), 0) }
+        repeat(3) { timing.callback(2, 100, 100, 1) }
+        val lost = timing.snapshot(false).json()
+        assertEquals("3", lost.getString("publicationOverflow"))
+        assertEquals(DiagnosticVideoTiming.PUBLICATION_LIMIT.toString(), lost.getString("publicationDiscarded"))
+        assertEquals("1", lost.getString("incomplete"))
+        assertEquals("0", lost.getString("pending"))
+        timing.finish(token, true)
+        timing.callback(2, 100, 100, 1)
+        timing.decoded(3, 0)
+        val afterLoss = timing.snapshot(false).json()
+        assertEquals("0", afterLoss.getString("matched"))
+        assertEquals("0", afterLoss.getString("missing"))
+        assertEquals("1", afterLoss.getString("incomplete"))
+        timing.decoded(4, 0)
+        val recovered = timing.begin(4, 400, 400, 1)
+        timing.callback(4, 400, 400, 1)
+        timing.finish(recovered, true)
+        timing.decoded(5, 0)
+        val final = timing.snapshot(true).json()
+        assertEquals("1", final.getString("matched"))
+        assertEquals("3", final.getString("publicationOverflow"))
+    }
+
+    @Test fun retirementPreservesOverflowAndRejectsLatePublications() {
+        val timing = DiagnosticVideoTiming(1)
+        repeat(DiagnosticVideoTiming.PUBLICATION_LIMIT + 2) { timing.decoded(it.toLong(), 0) }
+        val retired = timing.retire()
+        timing.decoded(10000, 0)
+        val result = retired.json()
+        assertEquals("2", result.getString("publicationOverflow"))
+        assertEquals(DiagnosticVideoTiming.PUBLICATION_LIMIT.toString(), result.getString("publicationDiscarded"))
+        assertEquals("0", result.getJSONObject("decodedMinusDeadline").getString("count"))
+        assertEquals("2", timing.snapshot(true).json().getString("publicationOverflow"))
+    }
+
+    @Test fun snapshotOfRetiredTrackerFinalizesBeforeDeferredResetIsConsumed() {
+        val timing = DiagnosticVideoTiming(1)
+        timing.decoded(0, 0)
+        timing.decoded(1, 0)
+        val token = timing.begin(1, 100, 100, 1)
+        timing.callback(1, 100, 100, 1)
+        val retired = timing.retire()
+        timing.finish(token, true)
+        val early = timing.snapshot(false).json()
+        assertEquals("1", early.getString("incomplete"))
+        assertEquals("0", early.getString("matched"))
+        val deferred = retired.json()
+        assertEquals("1", deferred.getString("incomplete"))
+        assertEquals("0", deferred.getString("matched"))
+    }
+
     @Test fun replacementInFlightAtEndIsVisibleUntilOldFinalIsPublished() {
+        assumeTrue(BuildConfig.DEBUG)
         val recorder = DiagnosticRecorder { 1_000_000_000L }
         recorder.sessionStarted("receiver", 91)
         val id = recorder.start("receiver", 91, setOf("video.progress", "video.timing"), 1000, 100)
@@ -57,6 +570,7 @@ class DiagnosticVideoTimingTest {
     }
 
     @Test fun initialTrackerCreatedAfterEndIsNeverReturned() {
+        assumeTrue(BuildConfig.DEBUG)
         val recorder = DiagnosticRecorder { 1_000_000_000L }
         recorder.sessionStarted("receiver", 91)
         val id = recorder.start("receiver", 91, setOf("video.progress", "video.timing"), 1000, 100)
@@ -89,6 +603,7 @@ class DiagnosticVideoTimingTest {
     }
 
     @Test fun competingReplacementsPublishTheirReservedTickets() {
+        assumeTrue(BuildConfig.DEBUG)
         val recorder = DiagnosticRecorder { 1_000_000_000L }
         recorder.sessionStarted("receiver", 91)
         val id = recorder.start("receiver", 91, setOf("video.progress", "video.timing"), 1000, 100)
@@ -133,6 +648,7 @@ class DiagnosticVideoTimingTest {
     }
 
     @Test fun fullRoutineQueueRejectsReplacementWithoutLosingOldTracker() {
+        assumeTrue(BuildConfig.DEBUG)
         val recorder = DiagnosticRecorder { 1_000_000_000L }
         recorder.sessionStarted("receiver", 91)
         val id = recorder.start("receiver", 91, setOf("video.progress", "video.timing"), 1000, 100)
@@ -224,6 +740,7 @@ class DiagnosticVideoTimingTest {
     }
 
     @Test fun receiverFetchReportsTheIndependentVideoSchedulingClock() {
+        assumeTrue(BuildConfig.DEBUG)
         val recorder = DiagnosticRecorder { 1_000_000_000L }
         recorder.sessionStarted("receiver", 91)
         val id = recorder.start("receiver", 91, setOf("video.progress", "video.timing"), 1000, 100).getString("captureId")
@@ -301,7 +818,7 @@ class DiagnosticVideoTimingTest {
             recorder.start("receiver", 91, setOf("video.timing"), 1000, 100)
             fail("timing requires progress")
         } catch (error: DiagnosticError) {
-            assertEquals("INVALID_ARGUMENT", error.code)
+            assertEquals(if (BuildConfig.DEBUG) "INVALID_ARGUMENT" else "UNSUPPORTED_FLAG", error.code)
         }
         val flags = listOf("session", "recovery", "audio.transport", "audio.queue", "audio.output",
             "video.progress", "transport.health")
@@ -570,6 +1087,7 @@ class DiagnosticVideoTimingTest {
     }
 
     @Test fun disabledCaptureAndRetirementNeverAcceptOldTokens() {
+        assumeTrue(BuildConfig.DEBUG)
         var now = 1_000_000_000L
         val recorder = DiagnosticRecorder { now }
         recorder.sessionStarted("receiver", 7)
@@ -589,6 +1107,7 @@ class DiagnosticVideoTimingTest {
     }
 
     @Test fun generationReplacementAndNullClockDoNotCrossMatch() {
+        assumeTrue(BuildConfig.DEBUG)
         var now = 1_000_000_000L
         val recorder = DiagnosticRecorder { now }
         recorder.sessionStarted("receiver", 8)

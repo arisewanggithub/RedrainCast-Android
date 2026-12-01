@@ -2,11 +2,7 @@ package dev.screencopy.sender
 
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
-import android.media.MediaCodec
-import android.media.MediaCodecList
-import android.media.AudioRecord
 import android.content.pm.PackageManager
-import android.view.Surface
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -17,8 +13,10 @@ import org.screencopy.receiver.media.VideoFormat
 import org.screencopy.receiver.media.VideoPlayer
 import org.mockito.Mockito
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.shadows.MediaCodecInfoBuilder.CodecCapabilitiesBuilder
-import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30])
@@ -28,56 +26,32 @@ class ProjectionEncoderFormatTest {
         val context = RuntimeEnvironment.getApplication()
         assertEquals(PackageManager.PERMISSION_DENIED,
             context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO))
-        val info = Mockito.mock(MediaCodecInfo::class.java)
-        Mockito.`when`(info.name).thenReturn("vendor.avc")
-        Mockito.`when`(info.canonicalName).thenReturn("vendor.avc")
-        Mockito.`when`(info.supportedTypes).thenReturn(arrayOf("video/avc"))
-        Mockito.`when`(info.isEncoder).thenReturn(true)
-        Mockito.`when`(info.isHardwareAccelerated).thenReturn(true)
-        val caps = CodecCapabilitiesBuilder.newBuilder()
-            .setMediaFormat(MediaFormat.createVideoFormat("video/avc", 1920, 1080))
-            .setIsEncoder(true)
-            .setProfileLevels(arrayOf(MediaCodecInfo.CodecProfileLevel().apply {
-                profile = MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
-                level = MediaCodecInfo.CodecProfileLevel.AVCLevel52
-            }))
-            .setColorFormats(intArrayOf(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface))
-            .build()
-        Mockito.`when`(info.getCapabilitiesForType("video/avc")).thenReturn(caps)
-        val encoder = Mockito.mock(MediaCodec::class.java)
-        Mockito.`when`(encoder.createInputSurface()).thenReturn(Mockito.mock(Surface::class.java))
-        val reachedVideoAttachment = IOException("test video attachment boundary")
-        Mockito.mockConstruction(MediaCodecList::class.java) { inventory, _ ->
-            Mockito.`when`(inventory.codecInfos).thenReturn(arrayOf(info))
-        }.use {
-            Mockito.mockStatic(MediaCodec::class.java).use { codecs ->
-                codecs.`when`<MediaCodec> { MediaCodec.createByCodecName("vendor.avc") }.thenReturn(encoder)
-                Mockito.mockConstruction(AudioRecord.Builder::class.java).use { records ->
-                    Mockito.mockConstruction(ProjectionRenderer::class.java) { renderer, _ ->
-                        Mockito.`when`(renderer.start()).thenAnswer { throw reachedVideoAttachment }
-                    }.use { renderers ->
-                        for (enabled in listOf(false, true)) {
-                            val owner = Mockito.mock(ProjectionOwner::class.java)
-                            val sink = Mockito.mock(ScrcpyAdapter.Sink::class.java)
-                            ProjectionCapture(context, owner, { throw AssertionError(it) }).use { capture ->
-                                val error = assertThrows(IOException::class.java) {
-                                    capture.start(Settings().apply { audio = enabled; videoEncoder = "vendor.avc" }, 1, sink)
-                                }
-                                if (enabled) assertTrue(error.message!!, error.message!!.startsWith("AUDIO_FAILED:"))
-                                else assertSame(reachedVideoAttachment, error)
-                                Mockito.verifyNoInteractions(sink)
-                                Mockito.verify(owner, Mockito.never()).mutePlayback(Mockito.any(Settings::class.java) ?: Settings())
-                            }
-                        }
-                        Mockito.verify(renderers.constructed()[0]).start()
-                        Mockito.verify(renderers.constructed()[1], Mockito.never()).start()
-                        assertTrue(records.constructed().isEmpty())
-                        codecs.verify({ MediaCodec.createByCodecName("vendor.avc") }, Mockito.times(2))
-                        codecs.verifyNoMoreInteractions()
-                    }
-                }
-            }
+        val owner = Mockito.mock(ProjectionOwner::class.java)
+        val sink = Mockito.mock(ScrcpyAdapter.Sink::class.java)
+        val videoStarted = CountDownLatch(1)
+        val audioStarted = AtomicBoolean()
+        val unexpectedFailure = AtomicReference<Exception?>()
+        ProjectionCapture(context, owner, { unexpectedFailure.set(it) },
+            videoStartForTests = { _, _, _ -> videoStarted.countDown() },
+            audioStartForTests = { _, _, _ -> audioStarted.set(true) }).use { capture ->
+            capture.start(Settings().apply { audio = false }, 1, sink)
+            assertTrue(videoStarted.await(3, TimeUnit.SECONDS))
         }
+        assertNull(unexpectedFailure.get())
+        assertFalse(audioStarted.get())
+        Mockito.verifyNoInteractions(sink)
+        Mockito.verify(owner, Mockito.never()).mutePlayback(Mockito.any(Settings::class.java) ?: Settings())
+
+        val failure = AtomicReference<Exception?>()
+        val failed = CountDownLatch(1)
+        ProjectionCapture(context, owner, { failure.set(it); failed.countDown() },
+            captureLeaseForTests = { AutoCloseable {} }).use { capture ->
+            capture.start(Settings().apply { video = false; audio = true }, 2, sink)
+            assertTrue(failed.await(3, TimeUnit.SECONDS))
+            assertEquals("AUDIO_FAILED", SessionOutcome.errorCode(checkNotNull(failure.get())))
+        }
+        Mockito.verifyNoInteractions(sink)
+        Mockito.verify(owner, Mockito.never()).mutePlayback(Mockito.any(Settings::class.java) ?: Settings())
     }
 
     @Test fun videoDefaultsMatchScrcpyWithoutIntroducingACaptureCap() {

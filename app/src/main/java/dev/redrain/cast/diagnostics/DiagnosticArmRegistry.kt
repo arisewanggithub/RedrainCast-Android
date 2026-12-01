@@ -273,7 +273,7 @@ internal class DiagnosticArmRegistry(
                 .put(value.get("lastSeq")).put(value.get("exactRange")))
         }
         return JSONArray().put("compact1").put(loss.get("publishedSeq")).put(loss.get("oldestRetainedSeq"))
-            .put(loss.get("latestRetainedSeq")).put(admission.getString("total"))
+            .put(loss.get("latestRetainedSeq")).put(admission.get("total"))
             .put(reasons).put(compactRetention)
     }
 

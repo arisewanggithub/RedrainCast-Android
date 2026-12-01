@@ -74,6 +74,27 @@ class PlaybackStatisticsOverlayTest {
     private fun descendants(view: View): List<View> = listOf(view) +
         if (view is ViewGroup) (0 until view.childCount).flatMap { descendants(view.getChildAt(it)) } else emptyList()
 
+    @Test fun unavailableGridClearsEveryPreviousValueAndAcceptsFreshData() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        try {
+            val overlay = PlaybackStatisticsOverlay(controller.get(), detailed = true)
+            overlay.show(snapshot(), 800, 900)
+            overlay.show(null, 800, 900, unavailableWhenNull = true)
+            assertEquals(View.VISIBLE, overlay.visibility)
+            val model = checkNotNull(overlay.display)
+            val unknown = controller.get().getString(dev.redrain.cast.R.string.rc_stats_unknown)
+            val fields = model.kpis + model.totals + model.video + model.audio + model.diagnostics
+            assertTrue(fields.all { it.value == unknown })
+            assertTrue(model.connections.all {
+                listOf(it.queued, it.span, it.limits, it.lastActivity, it.rtt).all { value -> value == unknown }
+            })
+            assertEquals(controller.get().getString(dev.redrain.cast.R.string.rc_statistics_data_unavailable),
+                model.footer.single().value)
+            overlay.show(snapshot().copy(input = snapshot().input.copy(generation = 9)), 800, 900)
+            assertEquals("9", overlay.findViewWithTag<TextView>("value:generation").text.toString())
+        } finally { controller.pause().stop().destroy() }
+    }
+
     @Test fun displayRefreshUpdatesAndClearsInCompactAndNormalPanels() {
         val controller = Robolectric.buildActivity(Activity::class.java).setup()
         val activity = controller.get()

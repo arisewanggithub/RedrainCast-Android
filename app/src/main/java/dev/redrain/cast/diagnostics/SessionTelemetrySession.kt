@@ -54,6 +54,9 @@ internal class ReceiverTelemetrySession(
     fun firstRejection(row: TelemetryRow) = produce { collector.firstRejection(row) }
     fun freezeCausal(generation: Int, atNs: Long) = produce { collector.causal.freeze(generation, atNs) }
     private val active = AtomicBoolean(true)
+    private object RetirementOpen
+    private object RetirementClosed
+    private val controlRetirementLoss = AtomicReference<Any>(RetirementOpen)
     private val producers = AtomicInteger()
     private val quiesced = CountDownLatch(1)
     private val periodic: java.util.concurrent.ScheduledFuture<*>
@@ -87,6 +90,12 @@ internal class ReceiverTelemetrySession(
     /** Also call when the writer replaces a previously accepted pending publication. */
     fun publicationUnsent() = collector.publicationUnsent()
 
+    /** Called by the retirement owner after fencing observer admission, before finalization. */
+    fun setControlRetirementLoss(observerDropped: Long, observerPending: Long, evidenceUncertain: Long): Boolean {
+        val snapshot = ControlRetirementLoss(observerDropped, observerPending, evidenceUncertain)
+        return active.get() && controlRetirementLoss.compareAndSet(RetirementOpen, snapshot)
+    }
+
     private inline fun produce(action: () -> Unit) {
         if (!active.get()) return
         producers.incrementAndGet()
@@ -108,6 +117,7 @@ internal class ReceiverTelemetrySession(
     fun requestFinalResult(cleanupSucceeded: Boolean, deadlineNs: Long): FinalResult {
         val startedAt = System.nanoTime()
         if (!active.compareAndSet(true, false)) return FinalResult(null, FinalSkipReason.UNAVAILABLE)
+        val retirementLoss = controlRetirementLoss.getAndSet(RetirementClosed) as? ControlRetirementLoss
         if (producers.get() == 0) quiesced.countDown()
         periodic.cancel(false)
         val now = clock()
@@ -127,7 +137,7 @@ internal class ReceiverTelemetrySession(
                     return@submit null
                 phase.set(PreparationPhase.PUBLISHING)
                 beforeFinal()
-                val payload = collector.publish(final = true)
+                val payload = collector.publish(final = true, controlRetirementLoss = retirementLoss)
                 phase.set(PreparationPhase.VALIDATING)
                 val batch = SessionTelemetryProtocol.parse(payload, "receiver")
                 phase.set(PreparationPhase.COMPLETE)
@@ -181,6 +191,10 @@ internal class SenderTelemetrySession(
     ) : this(receiverSupported, { store.writeTelemetry(localKey, it) }, failed)
 
     private data class Inbound(val payload: ByteArray, val arrivalNs: Long)
+    private data class LivePeer(val sequence: Long, val arrivalNs: Long, val payload: ByteArray,
+                                val stagingDropped: Long)
+    internal data class LivePeerSnapshot(val sequence: Long, val arrivalNs: Long, val payload: ByteArray,
+                                         val sequenceGap: Long?, val stagingDropped: Long)
     private data class Terminal(val finalSequence: Long?, val cleanupSucceeded: Boolean, val atNs: Long,
                                 val skipReason: ReceiverTelemetrySession.FinalSkipReason?)
 
@@ -194,6 +208,16 @@ internal class SenderTelemetrySession(
     private val gate = Any()
     private val inbound = ArrayDeque<Inbound>(2)
     private val stagingDropped = AtomicLong()
+    private val latestPeer = AtomicReference<LivePeer?>()
+    private val latestSender = AtomicReference<LivePeer?>()
+    private val liveBridge = AtomicReference<SenderLiveDiagnosticBridge?>()
+    private val localLiveSource = AtomicReference<AdmittedLiveDiagnosticSource?>()
+    private val tailClose = AtomicReference<(() -> Unit)?>()
+    @Volatile private var livePrearm: LiveSenderPrearm? = null
+    @Volatile private var liveSend: ((org.json.JSONObject) -> Unit)? = null
+    @Volatile private var liveSenderTracks: LiveTrackApplicability? = null
+    @Volatile private var liveSenderQueues: ((Int) -> LiveQueueSource?)? = null
+    @Volatile private var receiverStartCoverage = "late"
     private var lastPeerSequence = 0L
     private var peerFinalSeen = false
     private var peerTerminal: Terminal? = null
@@ -208,7 +232,14 @@ internal class SenderTelemetrySession(
         worker.scheduleWithFixedDelay({
             try {
                 if (active.get()) {
-                    history.accept(TelemetryHistory.Endpoint.SENDER, collector.publish(), clock())
+                    val payload = collector.publish()
+                    val arrival = clock()
+                    val batch = SessionTelemetryProtocol.parse(payload, "sender")
+                    history.accept(TelemetryHistory.Endpoint.SENDER, payload, arrival)
+                    if (active.get()) {
+                        latestSender.set(LivePeer(batch.sequence, arrival, payload, 0))
+                        if (!active.get()) latestSender.set(null)
+                    }
                     submitRevisions()
                 }
             } catch (error: RuntimeException) {
@@ -253,11 +284,132 @@ internal class SenderTelemetrySession(
                 stagingDropped.incrementAndGet()
             }
             inbound.addLast(Inbound(copy, arrival))
-            return scheduleLocked()
+            val scheduled = scheduleLocked()
+            if (scheduled) latestPeer.set(LivePeer(batch.sequence, arrival, copy, stagingDropped.get()))
+            return scheduled
         }
     }
 
     fun peerStagingDropped(): Long = stagingDropped.get()
+
+    internal fun livePeerActive(): Boolean = receiverSupported && active.get()
+    internal fun liveActive(): Boolean = active.get()
+    internal fun liveReceiverSupported(): Boolean = receiverSupported
+    internal fun receiverStartCoverage(): String = receiverStartCoverage
+    internal fun configureLiveDiagnostics(
+        send: ((org.json.JSONObject) -> Unit)?, tracks: LiveTrackApplicability,
+        startCoverage: String = "late",
+        queues: (Int) -> LiveQueueSource?
+    ) {
+        liveSend = send
+        liveSenderTracks = tracks
+        receiverStartCoverage = startCoverage
+        liveSenderQueues = queues
+    }
+
+    internal fun bindLivePrearm(arm: LiveSenderPrearm) { livePrearm = arm }
+    internal fun ownsLivePrearm(arm: LiveSenderPrearm): Boolean = livePrearm === arm && arm.owner.get()
+    internal fun primeLivePrearm() {
+        val arm = livePrearm ?: return
+        if (receiverStartCoverage != "prearmed") return
+        val handle = TelemetryRegistry.liveSession(arm) { arm.owner.get() } ?: return
+        handle.openRecords(arm)
+    }
+    internal fun preparePrearmedSender(recorder: DiagnosticRecorder, session: Long) {
+        val arm = livePrearm ?: return
+        val tracks = liveSenderTracks ?: return
+        if (arm.owner.get()) recorder.configurePrearmedSender(session, arm, tracks, liveSenderQueues)
+    }
+
+    internal fun openLocalLiveDiagnostics(
+        recorder: DiagnosticRecorder, session: Long, permitted: () -> Boolean,
+        armed: Pair<String, AtomicBoolean>? = null
+    ): AdmittedLiveDiagnosticSource {
+        if (!permitted() || !active.get() && armed == null) throw DiagnosticError("SESSION_ENDED")
+        val tracks = liveSenderTracks ?: throw DiagnosticError("UNSUPPORTED")
+        val source = if (armed != null) AdmittedLiveDiagnosticSource.adoptSender(recorder, session,
+            armed.second, armed.first, permitted, tracks, liveSenderQueues)
+        else AdmittedLiveDiagnosticSource.attach(recorder, session, permitted,
+            DiagnosticRecorder.capabilities.getValue("sender"), tracks, null, liveSenderQueues, role = "sender")
+        while (true) {
+            val previous = localLiveSource.get()
+            if (previous != null && previous.current()) {
+                source.cleanup()
+                throw DiagnosticError("BUSY")
+            }
+            if (localLiveSource.compareAndSet(previous, source)) break
+        }
+        return source
+    }
+
+    internal fun liveDiagnosticsCurrent(): Boolean = liveBridge.get()?.current() == true
+    internal fun liveTailFailed(code: String) { liveBridge.get()?.transportFailed(code) }
+    internal fun installLiveTail(close: () -> Unit): Boolean {
+        if (!liveDiagnosticsCurrent() || !tailClose.compareAndSet(null, close)) return false
+        if (!liveDiagnosticsCurrent()) {
+            if (tailClose.compareAndSet(close, null)) close()
+            return false
+        }
+        return true
+    }
+    internal fun clearLiveTail(close: () -> Unit) { tailClose.compareAndSet(close, null) }
+    internal fun fenceLiveTail() {
+        localLiveSource.get()?.fence()
+        tailClose.getAndSet(null)?.invoke()
+    }
+    internal fun expireLiveTail() {
+        liveBridge.getAndSet(null)?.close()
+        localLiveSource.getAndSet(null)?.retireAsync()
+    }
+
+    internal fun openLiveDiagnostics(session: Long, arm: LiveSenderPrearm? = null,
+                                     permitted: () -> Boolean): SenderLiveDiagnosticBridge {
+        if (receiverStartCoverage == "unavailable") throw DiagnosticError("PREARM_UNAVAILABLE")
+        val send = liveSend ?: throw DiagnosticError("UNSUPPORTED")
+        if (arm != null && ownsLivePrearm(arm)) {
+            liveBridge.get()?.let { if (it.ownedBy(arm) && it.current() && permitted()) return it }
+        }
+        if (!active.get() || !permitted()) throw DiagnosticError("SESSION_ENDED")
+        val bridge = SenderLiveDiagnosticBridge(session, permitted, send, clock, arm)
+        if (!liveBridge.compareAndSet(null, bridge)) {
+            bridge.close()
+            if (!permitted() || arm != null && !ownsLivePrearm(arm))
+                throw DiagnosticError("SESSION_ENDED")
+            if (arm != null && ownsLivePrearm(arm)) {
+                liveBridge.get()?.let { if (it.ownedBy(arm) && it.current() && permitted()) return it }
+            }
+            throw DiagnosticError("BUSY")
+        }
+        if (!permitted() || !active.get() && (arm == null || !ownsLivePrearm(arm))) {
+            closeLiveDiagnostics(bridge)
+            throw DiagnosticError("SESSION_ENDED")
+        }
+        return bridge
+    }
+
+    internal fun acceptLiveDiagnostics(frame: org.json.JSONObject): Boolean =
+        liveBridge.get()?.accept(frame) == true
+
+    internal fun closeLiveDiagnostics(bridge: SenderLiveDiagnosticBridge) {
+        if (liveBridge.compareAndSet(bridge, null)) {
+            bridge.close()
+            tailClose.getAndSet(null)?.invoke()
+        }
+    }
+
+    internal fun livePeer(afterSequence: Long): LivePeerSnapshot? = liveSnapshot(latestPeer, afterSequence)
+    internal fun liveSender(afterSequence: Long): LivePeerSnapshot? = liveSnapshot(latestSender, afterSequence)
+
+    private fun liveSnapshot(slot: AtomicReference<LivePeer?>, afterSequence: Long): LivePeerSnapshot? {
+        require(afterSequence >= 0)
+        if (!active.get()) return null
+        val latest = slot.get() ?: return null
+        if (latest.sequence <= afterSequence) return null
+        val result = LivePeerSnapshot(latest.sequence, latest.arrivalNs, latest.payload.copyOf(),
+            if (afterSequence == 0L) null else latest.sequence - afterSequence - 1,
+            latest.stagingDropped)
+        return result.takeIf { active.get() && slot.get() === latest }
+    }
 
     /**
      * Call on the receiver terminal after the final STATUS, including when its marker is absent.
@@ -284,6 +436,9 @@ internal class SenderTelemetrySession(
             finishing = true
             senderCleanupSucceeded = cleanupSucceeded
             active.set(false)
+            latestPeer.set(null)
+            latestSender.set(null)
+            TelemetryRegistry.cleanupUnretainedTail(this)
             if (producers.get() == 0) quiesced.countDown()
             return scheduleLocked()
         }
@@ -331,8 +486,12 @@ internal class SenderTelemetrySession(
                         Thread.currentThread().interrupt()
                         false
                     }
-                    if (!ready)
+                    if (!ready) {
                         failed(IllegalStateException("Telemetry producer still active at finish"))
+                        worker.shutdown()
+                        onFinished()
+                        return
+                    }
                     val now = clock()
                     val payload = collector.publish(final = true)
                     val final = SessionTelemetryProtocol.parse(payload, "sender")

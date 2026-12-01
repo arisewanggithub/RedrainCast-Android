@@ -11,6 +11,7 @@
     <string name="rc_stats_sdr_output">SDR output</string>
     <string name="rc_stats_sdr_tone_mapped">SDR (tone-mapped)</string>
     <string name="rc_stats_unknown">N/A</string>
+    <string name="rc_statistics_data_unavailable">Statistics unavailable</string>
     <string name="rc_playback_diagnostics_unavailable">No active receiver statistics. Enable playback statistics on the sender before the next cast.</string>
     <string name="rc_statistics_os_unsupported">Statistics overlay unavailable: secure independent rendering requires Android 12 or later.</string>
     <string name="rc_statistics_secure_window_required">Statistics overlay unavailable: its host must be protected from initial window creation until safe surface retirement. A window previously used for screen sharing or recreated with preserved content may not qualify.</string>

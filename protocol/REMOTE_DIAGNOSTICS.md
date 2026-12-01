@@ -2,9 +2,108 @@
 
 The live collector connects **only to the sender**, over a locally opted-in,
 plaintext and unauthenticated listener on eligible LAN and VPN IPv4 addresses.
+The saved setting defaults off and is applied when saved and on subsequent app starts,
+subject to Android local-network permission.
 Any reachable LAN or VPN peer can control captures and read diagnostic metadata;
 the TCP listener does not authenticate or filter peers, including routed or
 forwarded connections. Use only trusted networks and do not forward the port.
+The same listener offers an independent, lossy current-cast telemetry view:
+after HELLO reports `liveTelemetry:1`, `LIVE_INSPECT` pins the current sender
+session and reports receiver support and coverage; `LIVE_FETCH` takes the
+returned `session`, a `sender` or `receiver` role, and decimal `afterSeq`.
+It returns `available`, `pending`, or `unsupported`, the latest batch when
+available, arrival time, loss gap (unknown for the initial fetch), and local
+staging-drop count. Owner retirement or consent revocation invalidates delivery.
+This view does **not** contain the complete live-summary metrics or diagnostic
+logs; its explicit coverage flags report these omissions. It uses already
+negotiated STATUS telemetry and does not request receiver interaction, start
+a capture, or gate media.
+`LIVE_RECORD_FETCH` is a separate current-cast mode. After `LIVE_INSPECT`,
+send `session`, `role` (`sender` or `receiver`), decimal `afterSeq`, nullable
+decimal `sequence`, and integer byte `offset`. The first request for a record
+uses null sequence and offset zero. Results are `pending`, `available`, `ended`, or
+an explicit error. Available results include source identity, loss watermarks,
+and a base64 chunk of at most 2,048 raw bytes; continue using its sequence and
+the next offset until its advertised total (at most 12,000 bytes), then advance
+`afterSeq`. A record evicted between chunks returns `RECORD_LOST`. Receiver
+requests and results use the already admitted control session with the separately
+negotiated `liveDiagnostics:1` capability; no receiver listener, prompt, or
+media-startup gate is added. Work and staging are bounded; consent revocation,
+disconnect and replacement fence delivery. Normal retirement permits only the
+bounded retained tail described below, and receiver leases expire after 60
+seconds without renewal. Bytes already written cannot be retracted.
+
+At a record boundary, `available` may contain `batch` instead of `chunk`.
+The batch has `session`, `captureId`, `firstSeq`, `lastSeq` (decimal strings),
+`count` (8–128), `rawBytes` (1–65,536), and `data` (canonical base64 of at most
+4,096 zlib-compressed bytes). The expanded payload is exactly `rawBytes` of
+newline-terminated JSON records, in increasing sequence order. The sender proxy
+validates the bounded envelope without inflating on its cast control reader.
+The collector bounds expansion, rejects trailing compressed data and validates
+every record's session, capture, role and sequence before accepting a batch. Batch
+responses cannot continue an individual-record chunk. The collector writes the
+same individual record events regardless of transport representation. Compression
+runs on diagnostic workers, and expansion runs in the collector, not media producers. Existing 8 KiB
+control-frame limits and per-session output bounds still apply.
+
+When more than 1,024 retained records remain ahead of the cursor, a new-record
+request may select the newest retained `LIVE_SUMMARY` instead of the oldest
+record. Its response (first chunk or batch) carries decimal `selectionSkipped`, the number of
+still-retained records deliberately skipped between the cursor and summary;
+the sequence range can also include previously lost records. Continuation
+chunks remain pinned to their selected sequence. The collector reports this
+selection explicitly as `live-records-skipped` and retains ordinary sequence
+gaps and source loss watermarks; intentionally skipped logs cannot be recovered
+through that cursor. Retention eviction watermarks can include records already
+delivered; do not interpret their total as collector loss or add them to sequence
+gaps and intentional skip counts.
+
+The two sources contain cumulative live summaries and selected
+structured diagnostic records, including timing where supported, with source
+loss watermarks and unknown final tails. The recorder still has one capture
+slot per process: an existing next-cast capture is not disturbed and causes
+`CAPTURE_ACTIVE` or `RETAINED_CAPTURE_EXISTS`. These mixed records are not
+live-summary v1 frames. Older or incompatible peers report `UNSUPPORTED` or
+time out rather than silently substituting telemetry.
+
+The Python `--live-records` command sends `LIVE_ARM` before waiting, reserving
+the next sender capture without waiting for media startup. If a cast has
+already started, the response instead says `current`. It retries `LIVE_INSPECT`
+only for `SESSION_ENDED` until its independent `--wait` deadline and starts
+`--duration` after a session is admitted. The sender pre-arm begins capturing
+at sender session start. A unique `liveDiagnosticArm.id` in cast HELLO and
+SESSION_REQUEST asks a compatible receiver to preallocate asynchronously and
+bind at admission. SESSION_ACCEPT reports `armed` or `unavailable`; an unready
+or busy pre-arm is reported as `PREARM_UNAVAILABLE`, and an unsupported peer as
+`PREARM_UNAVAILABLE` or `UNSUPPORTED`, never used to gate casting. Receiver fetch responses
+identify startup coverage as `prearmed` or `late`. Sender
+`senderAudio` contains cumulative PCM capture read counts, bytes, frames,
+empty reads and failures; fields are independently sampled, not an atomic
+snapshot. The sender `audio` field is null because receiver playback metrics
+do not apply there. Receiver audio is sampled as interval deltas from
+asynchronously read cumulative playback counters and can have baseline gaps.
+Sender revocation or collector disconnect fences its source and sends a
+best-effort arm-ID-fenced cancellation on the admitted control connection.
+Receiver ownership retirement fences further live production; a negotiated
+normal-stop handoff may retain its bounded diagnostic tail as described below.
+The independent 60-second lease expires even if the first fetch or cancellation is lost. No receiver
+listener or UI is involved. The five-second sampling interval may produce no summary for a short cast.
+Peers negotiate `liveDiagnosticTail:1` in HELLO, SESSION_REQUEST and
+SESSION_ACCEPT. After normal retirement, an already attached collector may
+drain retained sender and receiver records using the existing control
+connection, handed to bounded diagnostic workers independently of media
+retirement. Each handoff expires within ten seconds, and connection closure,
+revocation or replacement fences it. Retired responses carry
+`tailState:"draining"`; `ended` means the pinned source terminal has been
+reached, not lossless producer coverage. Expiration, unavailable handoff and
+transport failure are reported as `TAIL_TIMEOUT`, `TAIL_TRUNCATED` or
+`TAIL_TRANSPORT_FAILED`. Fatal retirement, incompatible peers, worker
+saturation, missing producers or a lost transport can prevent a complete tail.
+The collector reports per-source tail status and partial records.
+For a collector that armed the next cast, the same exact arm can first inspect
+and fetch the retained sources after normal retirement, within the original
+tail deadline. An unarmed late collector cannot discover an old cast, and a
+replacement or revocation invalidates the old arm's delivery.
 START arms the
 next cast; it cannot attach to an existing cast. The receiver supplies evidence
 through a token-bound diagnostic lane on its existing cast listener, not a
@@ -17,7 +116,7 @@ contract](REMOTE_DIAGNOSTICS_V1_ARCHIVE.md); it is not a current collection guid
 ## Sender endpoint discovery
 
 With the sender listener enabled, TCP binds each eligible private Wi-Fi/Ethernet
-IPv4 and, when the active network is a VPN, each eligible VPN IPv4. The optional
+and VPN IPv4, including networks that are not the default route. The optional
 responder binds those addresses on UDP 27184. Send one unicast query to a known
 sender LAN or VPN IPv4 address,
 not a scan. The request is exactly 256 bytes: UTF-8 JSON padded with spaces,
@@ -34,11 +133,11 @@ unauthenticated, does not enable consent, sampling or identify a device, and
 has no receiver endpoint or receiver-discovery fallback.
 
 The app verifies each address belongs to the reported live interface and fails
-closed on duplicate or unverifiable bindings. Changes to the active network,
-selected addresses, or interfaces, when observed by the listener's 100 ms
-checks or command/discovery gates, revoke consent and close all sockets rather
-than silently rebinding. A transient change entirely between checks may not
-be observed. Re-enable explicitly after revocation. VPN
+closed on duplicate or unverifiable bindings. Changes to eligible networks,
+addresses, or interfaces, when observed by the listener's 100 ms
+checks or command/discovery gates, close all sockets rather than silently
+rebinding. A transient change entirely between checks may not be observed.
+The saved setting remains unchanged; a later app reconciliation may retry. VPN
 reachability depends on the VPN's routing and policy; an endpoint is not proof
 that a remote collector can reach it. No listener is bound to the wildcard address.
 
@@ -78,9 +177,14 @@ Responses, including the newline, must fit the 16,384-byte frame limit.
 The sender supports `session`, `recovery`, `audio.capture`, `audio.transport`,
 `audio.queue`, `video.progress`, and `transport.health`. The receiver supports
 `session`, `recovery`, `audio.transport`, `audio.queue`, `audio.output`,
-`video.progress`, `video.timing`, `transport.health`, `tail.details`, `audio.timing`,
+`video.progress`, `transport.health`, `tail.details`, `audio.timing`,
 and `audio.timing.work`.
-`video.timing` requires `video.progress`; `tail.details` is optional and is
+`video.timing` is advertised and admitted only by debug builds; it requires
+`video.progress`. Release builds reject an explicit request with `UNSUPPORTED_FLAG`,
+and default collectors select only advertised flags. In a mixed-build pair the
+sender's advertised receiver capabilities cannot prove the receiver build; a
+receiver that lacks the requested flag rejects admission rather than claiming
+the detail was captured. `tail.details` is optional and is
 not selected by the collector by default. `audio.timing` is independently
 selected and also excluded by default. `audio.timing.work` requires `audio.timing`
 and is separately opt-in, excluded by default. Explicit flag requests are strict.
@@ -133,7 +237,7 @@ limits and the original frozen deadline. Exhaustion, stalled producers or an
 unavailable receiver cannot be called a complete paired capture. Draining
 alone does not establish receiver terminal confirmation or lossless evidence.
 
-The sender page has decimal-string `droppedBeforeRetention` and
+The sender page has nullable decimal-string `droppedBeforeRetention` and
 `evictedAfterRetention` plus compact `lossWatermarks`. The receiver page has
 nullable compact `sourceLoss` and three separate loss objects:
 `intakeLoss` counts source tickets rejected at sender proxy staging admission;
@@ -167,6 +271,10 @@ It retains the same values: each admission reason is
 `[count,firstSeq,lastSeq,exactRange]`. Admission `reasons` is ordered
 `routine_capacity`, `critical_capacity`, `closed_capture`, `expired`,
 `oversized_record`; retention is ordered `routine`, `critical`, `oversized`.
+Admission counts and their total are null when producer contention or overflow
+prevents an exact count; admission time endpoints are both null when their
+exact range is unknown. A null is never zero. Older collectors that cannot
+accept these nulls must reject the affected capture rather than claim no loss.
 Preserve source, intake and
 retention loss and terminal/truncation information; missing evidence is not
 proof that no loss occurred. Frozen pair data is retained for up to 120 seconds
@@ -545,8 +653,8 @@ Controlled `kind` values:
   Receiver retirement can use `receiver_retired_stop` or
   `receiver_retired_fatal`. A reason is not proof of receiver cleanup.
   `SESSION_BOUND.data` contains the local
-  APK `versionName` and integer `versionCode`, including the full unique debug
-  build identifier when applicable. These do not depend on selected groups.
+  APK `versionName` and integer `versionCode`, including the complete debug
+  build timestamp when applicable. These do not depend on selected groups.
 - `RECORDER_SAMPLE`: periodic recorder-health observation at `samplePeriodMs`;
   integer `queueDepth` and `inFlightCount`; decimal-string
   `droppedBeforeRetention`, `evictedAfterRetention`, `inFlightNotTracked`,
@@ -600,7 +708,7 @@ Optional `data.metrics` is exactly one enumerated typed schema:
 | `video_frame_timing` | receiver-only bounded correlation counters and signed nanosecond ranges, described below |
 | `video_anomaly` | controlled `videoStage`, `reason`; decimal `occurrenceAtNs`; nullable decimal `previousAtNs`, `sourceAtNs`, `previousSourceAtNs`, `delayUs`, `heldNs`, `releaseCallNs`; event supplies PTS and generation |
 | `video_failure` | controlled lowercase decoder `VideoStage` in `videoStage` and `VideoFault` in `fault`; enclosing `failed` event supplies track/generation, waiting/last input PTS and reason `failure`, without exception messages |
-| `operation_summary` | lowercase `point`; decimal `windowStartNs`, `windowEndNs`, `started`, `completed`, `zeroOperationEvents`, `bytes`, `units`, `slow`, `maxDurationNs`; `durationBuckets` with decimal `under1Ms`, `1To5Ms`, `5To20Ms`, `over20Ms`; nullable decimal `slowExampleOperationId`, `slowExampleDurationNs`, `slowExamplePtsUs`, `slowExampleEndPtsUs`, `slowExampleCount`, `slowExampleBytes`; nullable integer `slowExampleTrack`, `slowExampleGeneration` |
+| `operation_summary` | lowercase `point`; decimal `windowStartNs`, `windowEndNs`, `started`, `completed`, `zeroOperationEvents`, `bytes`, `units`, `slow`; nullable decimal `maxDurationNs` (unknown on contention); `durationBuckets` with decimal `under1Ms`, `1To5Ms`, `5To20Ms`, `over20Ms`; nullable decimal `slowExampleOperationId`, `slowExampleDurationNs`, `slowExamplePtsUs`, `slowExampleEndPtsUs`, `slowExampleCount`, `slowExampleBytes`; nullable integer `slowExampleTrack`, `slowExampleGeneration` |
 
 Unchanged audio-start decisions are sampled at most once per 250 ms per player;
 the first sample and changes in capture, generation, reason, mode, flags,
@@ -717,6 +825,50 @@ all other records retain the 2,048-byte ceiling. HELLO advertises the 12,000-byt
 maximum and `maxDefaultRecordBytes` of 2,048. START returns the pair context
 and selected flags rather than a per-capture maximum. Capture byte/record quotas,
 retention reserves and oversized-record loss accounting are unchanged.
+
+Playback publishes timing events without taking the correlation snapshot lock.
+`publicationCapacity` is the maximum number of events awaiting a snapshot;
+`publicationOverflow` is the decimal count rejected when it was full, and
+`publicationContention` counts events rejected after four failed publication
+attempts. `publicationRegistrationContention` counts calls that exhausted
+four registration attempts while admission was observed open and recorded
+their loss. A separate bounded atomic registration-attempt count is incremented
+before checking the admission state and decremented only after registration or
+loss accounting. After admission closure, finalization reads this count before
+reading loss counters. If any registration attempt is still in flight, the final
+`publicationRegistrationContention` is **null (unknown)**, accompanied by decimal
+`publicationRegistrationContentionLowerBound`. It must not be interpreted as a
+complete rejection count, including when zero. Such a final snapshot also has
+`correlationsComplete=false`, null `matched`, null timing ranges, and null
+scheduling/callback exemplars: an unrecorded lost duplicate could invalidate them.
+Otherwise `correlationsComplete=true` and ordinary correlation fields remain
+available. A late call that has not begun tracking its registration attempt before
+closure can only observe closed admission, never attempt or lose an open registration.
+`publicationFenced` counts registered producer calls rejected by retirement or
+final closure. Registration and closure share an atomic cutoff: calls that fail
+to register before it are never counted as pending, even if they started before
+retirement.
+`publicationPendingAtSnapshot` is the number of producer calls still in flight
+at the snapshot fence that registered before closure.
+At finalization those calls cannot be waited for on playback; their ultimate
+outcomes may not be reflected in the frozen counters. A nonzero value therefore
+marks the final summary incomplete even if other loss counters are zero.
+Because a lost event can invalidate duplicate detection, a snapshot that sees
+loss (or in-flight producers at finalization) also discards its entire queued
+batch, counted separately by decimal `publicationDiscarded`, and invalidates
+outstanding correlation groups.
+Counts and ranges after such loss are therefore incomplete; later events may
+establish new correlations. Generation retirement closes admission immediately,
+then the reserved recorder queue slot owns the final snapshot until the diagnostic
+control lane processes it. Normal timing records include `snapshotError=false`.
+If retirement snapshot processing fails, its reset record instead reports
+`snapshotError=true` and decimal `snapshotErrorQueuedEvents`, the number queued
+at retirement; the whole tracker summary is unavailable, not merely those events.
+If another thread is still establishing the retirement fence, a snapshot instead
+reports `snapshotError=true` and `retirementFencePending=true`; it does not wait
+or claim a complete summary. A later snapshot can finalize after the fence completes.
+The usual recorder queue admission, retention and oversized-record loss counters
+also apply to these records.
 
 `matched`, `unmatched`, `ambiguous`, `evicted`, `missing`, `pending`,
 `incomplete`, `releaseFailed`, `clockUnavailable`, `mappingChanged`, and

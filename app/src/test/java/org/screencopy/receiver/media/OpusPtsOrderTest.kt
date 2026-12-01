@@ -178,9 +178,10 @@ class OpusPtsOrderTest {
             assertEquals(1296L + (2..points.size).sumOf { it * 1920L } - discardedSum, output.sum.get())
             assertEquals(points.size, decoded.get())
             assertTrue(received.all { it.contentEquals(packet()) })
-            if (points.size == 2)
+            if (points.size == 2) {
+                await { adjustments.any { it.afterOffsetUs == -20_449L } || errors.isNotEmpty() }
                 assertTrue(adjustments.toString(), adjustments.any { it.afterOffsetUs == -20_449L })
-            else assertEquals("Reordered/overlapping source intervals have no discard authority",
+            } else assertEquals("Reordered/overlapping source intervals have no discard authority",
                 0L, player.staleDiscardedSourceFrames)
             assertTrue(output.maxQueued.get() <= 6240)
         } finally { player.close() }

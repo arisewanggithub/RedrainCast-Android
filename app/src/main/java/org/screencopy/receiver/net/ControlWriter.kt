@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.net.Socket
+import java.util.concurrent.locks.LockSupport
 
 internal class ControlWriter(
     private val socket: Socket,
@@ -24,8 +25,13 @@ internal class ControlWriter(
     private val failed: (String) -> Unit,
     private val writeFrame: (Socket, Message) -> Unit = { target, message -> Wire.write(target.outputStream, message) },
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
-    private val observed: (Message, Boundary, Int, Int, Long) -> Unit = { _, _, _, _, _ -> },
-    private val closeTransport: () -> Unit = { socket.close() }
+    observed: (Message, Boundary, Int, Int, Long) -> Unit = { _, _, _, _, _ -> },
+    private val closeTransport: () -> Unit = { socket.close() },
+    private val beforeTrackPoll: () -> Unit = {},
+    private val beforeOrdinaryWrite: () -> Unit = {},
+    private val beforeTrackOffer: () -> Unit = {},
+    private val beforeIdleWaitForTests: () -> Unit = {},
+    private val afterCloseFenceForTests: () -> Unit = {}
 ) : AutoCloseable {
     enum class Boundary { ENQUEUED, WRITING, WRITTEN, CANCELLED, FAILED }
     enum class TelemetryAdmission { ACCEPTED, REPLACED, REJECTED }
@@ -46,11 +52,33 @@ internal class ControlWriter(
                 message.generation.toInt(), stage)
         }
     }
-    private val queue = ArrayBlockingQueue<Message>(64)
+    private val observationSubscriber = observed
+    private val observerMetrics = ControlObserverMetrics()
+    internal fun retirementLoss(): Pair<Long, Long> =
+        observerMetrics.snapshot().let { it.dropped to it.uncertain }
+    internal fun retirementMetrics(): ControlObserverMetrics = observerMetrics
+    internal fun sealRetirementMetrics(): ControlObserverMetrics.Snapshot = observerMetrics.seal()
+    private fun observed(message: Message, boundary: Boundary, packets: Int, bytes: Int, oldest: Long) {
+        ControlRetirementObserver.offer(observerMetrics) {
+            try { observationSubscriber(message, boundary, packets, bytes, oldest) } catch (_: Exception) { }
+        }
+    }
+    private fun retirementObserved(message: Message, boundary: Boundary, packets: Int, bytes: Int, oldest: Long) {
+        observed(message, boundary, packets, bytes, oldest)
+    }
+    private fun uncertainEvidence() { observerMetrics.uncertain() }
+    private class OrdinaryPublication(val message: Message, val packets: Int, val bytes: Int,
+                                      val oldest: Long, val current: () -> Boolean) {
+        val journal = TrackControlPublication(message, current, {})
+        var retired = false
+        var started = false
+    }
+    private data class Cancellations(val entries: List<OrdinaryPublication>, val packets: Int, val bytes: Int)
+    private val queue = ArrayBlockingQueue<OrdinaryPublication>(64)
     private var queuedBytes = 0
     private var queuedPackets = 0
-    private val admittedAt = java.util.IdentityHashMap<Message, Long>()
-    private var terminal: Type? = null
+    private val admittedAt = java.util.IdentityHashMap<OrdinaryPublication, Long>()
+    @Volatile private var terminal: Type? = null
     private var telemetry: Message? = null
     private data class TerminalTransaction(
         val type: Type, val final: Message?, val deadlineMs: Long,
@@ -66,39 +94,95 @@ internal class ControlWriter(
     private var terminalReservation: Any? = null
     private val telemetryInFlight = AtomicReference<Message?>()
     private val accepting = AtomicBoolean(true)
+    private val trackQueues = Array(2) { TrackControlQueue() }
+    @Volatile private var trackPublishing = true
+    private val trackAdmissions = Array(2) { AtomicInteger() }
+    @Volatile private var trackInFlight: TrackControlPublication? = null
+    private var ordinaryInFlight: OrdinaryPublication? = null
+    private var nextTrack = 0
     @Volatile private var writingSince = 0L
     private val thread = Thread({ loop() }, "ScreenCopy-control-writer").also { it.start() }
 
-    @Synchronized
-    fun offer(message: Message) {
-        check(accepting.get()) { "Connection writer has stopped" }
+    /** The caller serializes only its own track. No callbacks or shared control locks run here. */
+    fun offerTrack(track: Int, message: Message, current: () -> Boolean, admitted: () -> Unit = {}): Boolean {
+        require(track in 1..2 && message.type in setOf(Type.STREAM_READY, Type.STATUS))
+        require(message.payload.size <= TrackControlQueue.MAX_PAYLOAD)
+        val active = trackAdmissions[track - 1]
+        active.incrementAndGet()
+        try {
+            if (!accepting.get() || !trackPublishing || terminal != null) return false
+            beforeTrackOffer()
+            val queue = trackQueues[track - 1]
+            val publication = TrackControlPublication(message, current, admitted)
+            if (!queue.offer(publication)) {
+                val packets = queue.packets()
+                val bytes = queue.bytes()
+                throw QueueCongestionException(QueuePressure(0, QueueLimit.PACKETS,
+                    packets, bytes, packets + 1, bytes.toLong() + 40 + message.payload.size, 0,
+                    TrackControlQueue.CAPACITY, TrackControlQueue.MAX_BYTES, 0))
+            }
+            LockSupport.unpark(thread)
+            return true
+        } finally {
+            active.decrementAndGet()
+        }
+    }
+
+    /** Called after the session/track-owner fence, outside playback locks. */
+    fun fenceTrackPublications() {
+        trackPublishing = false
+        observerMetrics.uncertain(trackAdmissions.sumOf { it.get().toLong() })
+        trackQueues.forEach { it.cancelPending(::retirementObserved, ::uncertainEvidence) }
+        trackInFlight?.cancel(::retirementObserved, ::uncertainEvidence)
+        LockSupport.unpark(thread)
+    }
+
+    fun offer(message: Message, current: () -> Boolean = { true }) {
         val fatal = message.type == Type.ERROR && message.json().boolean("fatal")
         val orderly = message.type == Type.STOP || message.type == Type.SESSION_END
-        if (terminal == Type.ERROR || terminal != null && !fatal) return
-        if (orderly || fatal) {
-            if (fatal) {
-                terminalReservation = null
-                transaction?.let {
-                    it.cancelWatchdog()
-                    it.finalResult(false)
+        val admitted = clock()
+        val reservation = if (orderly || fatal) Any() else null
+        var previous: TerminalTransaction? = null
+        var discarded: Message? = null
+        var cancellations: Cancellations? = null
+        synchronized(this) {
+            check(accepting.get()) { "Connection writer has stopped" }
+            if (terminal == Type.ERROR || terminal != null && !fatal) return
+            if (reservation != null) {
+                if (fatal) {
+                    previous = transaction
+                    transaction = null
                 }
-                transaction = null
-            }
-            telemetry?.let { observed(it, Boundary.CANCELLED, -1, -1, -1) }
-            telemetry = null
-            cancelOrdinaryQueue(message.type)
+                discarded = telemetry
+                telemetry = null
+                cancellations = cancelOrdinaryQueue(message.type)
+                terminal = message.type
+                terminalReservation = reservation
+            } else enqueue(message, current, admitted)
         }
+        previous?.let { it.cancelWatchdog(); it.finalResult(false) }
+        cancellations?.let(::reportCancelled)
+        discarded?.let { retirementObserved(it, Boundary.CANCELLED, -1, -1, -1) }
+        if (reservation != null) synchronized(this) {
+            if (!accepting.get() || terminalReservation !== reservation) return
+            terminalReservation = null
+            enqueue(message, current, admitted)
+        }
+        LockSupport.unpark(thread)
+    }
+
+    private fun enqueue(message: Message, current: () -> Boolean, admitted: Long) {
         val size = 40 + message.payload.size
-        if (queuedBytes + size > 256 * 1024 || !queue.offer(message)) {
+        val item = OrdinaryPublication(message, queuedPackets + 1, queuedBytes + size,
+            minOf(admitted, admittedAt.values.minOrNull() ?: admitted), current)
+        if (queuedBytes + size > 256 * 1024 || !queue.offer(item)) {
             throw QueueCongestionException(QueuePressure(0,
                 if (queuedBytes + size > 256 * 1024) QueueLimit.BYTES else QueueLimit.PACKETS,
                 queuedPackets, queuedBytes, queuedPackets + 1, queuedBytes.toLong() + size, 0, 64, 256 * 1024, 0))
         }
         queuedBytes += size
         queuedPackets++
-        admittedAt[message] = clock()
-        observed(message, Boundary.ENQUEUED, queuedPackets, queuedBytes, admittedAt.values.minOrNull() ?: -1)
-        if (orderly || fatal) terminal = message.type
+        admittedAt[item] = admitted
     }
 
     @Synchronized
@@ -107,28 +191,42 @@ internal class ControlWriter(
         if (!accepting.get() || terminal != null) return TelemetryAdmission.REJECTED
         val result = if (telemetry == null) TelemetryAdmission.ACCEPTED else TelemetryAdmission.REPLACED
         telemetry = message.copy(payload = message.payload.copyOf())
+        LockSupport.unpark(thread)
         return result
     }
 
-    @Synchronized
     fun discardTelemetry(): Boolean {
-        val discarded = telemetry ?: return false
-        telemetry = null
-        observed(discarded, Boundary.CANCELLED, -1, -1, -1)
+        val discarded = synchronized(this) { telemetry.also { telemetry = null } } ?: return false
+        retirementObserved(discarded, Boundary.CANCELLED, -1, -1, -1)
         return true
     }
 
-    private fun cancelOrdinaryQueue(type: Type) {
-        val abandoned = mutableListOf<Message>()
+    private fun cancelOrdinaryQueue(type: Type): Cancellations {
+        val abandoned = mutableListOf<OrdinaryPublication>()
         queue.drainTo(abandoned)
-        val retained = if (type == Type.ERROR) emptyList() else abandoned.filter { it.type == Type.ERROR }
-        abandoned.filter { it !in retained }.forEach {
-            admittedAt.remove(it)
-            observed(it, Boundary.CANCELLED, queuedPackets, queuedBytes, -1)
+        val retained = if (type == Type.ERROR) emptyList() else abandoned.filter { it.message.type == Type.ERROR }
+        val cancelled = abandoned.filter { it !in retained }.toMutableList()
+        ordinaryInFlight?.let {
+            if (it.message.type == Type.STREAM_READY || it.message.type == Type.STATUS) {
+                if (it.started) uncertainEvidence()
+                else {
+                    it.retired = true
+                    cancelled.add(it)
+                }
+            }
         }
+        cancelled.forEach { admittedAt.remove(it) }
         retained.forEach { check(queue.offer(it)) }
-        queuedBytes -= abandoned.sumOf { 40 + it.payload.size } - retained.sumOf { 40 + it.payload.size }
+        val result = Cancellations(cancelled, queuedPackets, queuedBytes)
+        queuedBytes -= abandoned.sumOf { 40 + it.message.payload.size } - retained.sumOf { 40 + it.message.payload.size }
         queuedPackets -= abandoned.size - retained.size
+        return result
+    }
+
+    private fun reportCancelled(cancelled: Cancellations) {
+        cancelled.entries.forEach {
+            it.journal.cancel(::retirementObserved, ::uncertainEvidence)
+        }
     }
 
     /**
@@ -143,30 +241,37 @@ internal class ControlWriter(
         require(final == null || final.type == Type.STATUS && final.payload.size <= 8192)
         require(final == null || prepareFinal == null)
         val reservation = Any()
-        val discardedTelemetry = synchronized(this) {
+        var previous: TerminalTransaction? = null
+        var cancelled: Cancellations? = null
+        val discarded = synchronized(this) {
             check(accepting.get()) { "Connection writer has stopped" }
             if (terminal == Type.ERROR || terminal != null && type != Type.ERROR) return false
-            transaction?.let { it.cancelWatchdog(); it.finalResult(false) }
+            previous = transaction
             transaction = null
-            cancelOrdinaryQueue(type)
-            val discarded = discardTelemetry()
+            cancelled = cancelOrdinaryQueue(type)
+            val discarded = telemetry.also { telemetry = null }
             terminal = type
             terminalReservation = reservation
             discarded
         }
+        previous?.let { it.cancelWatchdog(); it.finalResult(false) }
+        cancelled?.let(::reportCancelled)
+        discarded?.let { retirementObserved(it, Boundary.CANCELLED, -1, -1, -1) }
+        val discardedTelemetry = discarded != null
         val prepared = if (prepareFinal != null) prepareFinal(discardedTelemetry) else final
         require(prepared == null || prepared.type == Type.STATUS && prepared.payload.size <= 8192)
+        val waitMs = minOf(TelemetryTerminalBudget.FINAL_WRITE_MS, (deadlineMs - clock()).coerceAtLeast(0))
         return synchronized(this) {
             if (!accepting.get() || terminalReservation !== reservation) return false
             terminalReservation = null
             val finished = AtomicBoolean()
             val watchdog = if (bounded) deadlines.schedule({
                 if (finished.compareAndSet(false, true)) closeTransport()
-            }, minOf(TelemetryTerminalBudget.FINAL_WRITE_MS, (deadlineMs - clock()).coerceAtLeast(0)), TimeUnit.MILLISECONDS) else null
+            }, waitMs, TimeUnit.MILLISECONDS) else null
             transaction = TerminalTransaction(type, prepared?.copy(payload = prepared.payload.copyOf()), deadlineMs,
                 terminalMessage, finalResult, bounded, finished, watchdog)
+            LockSupport.unpark(thread)
             telemetryInFlight.get()?.let { current ->
-                val waitMs = minOf(TelemetryTerminalBudget.FINAL_WRITE_MS, (deadlineMs - clock()).coerceAtLeast(0))
                 deadlines.schedule({
                     if (telemetryInFlight.compareAndSet(current, null)) closeTransport()
                 }, waitMs, TimeUnit.MILLISECONDS)
@@ -253,59 +358,115 @@ internal class ControlWriter(
         var inFlight: Message? = null
         try {
             while (true) {
-                val queued = queue.poll(100, TimeUnit.MILLISECONDS)
                 var isTelemetry = false
                 var selectedTransaction: TerminalTransaction? = null
-                val message = queued ?: synchronized(this) {
-                    queue.poll() ?: if (transaction != null) {
+                var ordinaryState = Triple(0, 0, -1L)
+                val publication = synchronized(this) {
+                    val queued = queue.poll()
+                    if (queued != null) {
+                        ordinaryInFlight = queued
+                        queuedBytes -= 40 + queued.message.payload.size
+                        queuedPackets--
+                        admittedAt.remove(queued)
+                        ordinaryState = Triple(queuedPackets, queuedBytes, admittedAt.values.minOrNull() ?: -1)
+                        queued
+                    } else if (transaction != null) {
                         selectedTransaction = transaction
                         transaction = null
                         null
-                    } else telemetry.also {
-                        isTelemetry = it != null
-                        telemetry = null
-                    }
+                    } else null
                 }
                 if (selectedTransaction != null) {
                     writeTransaction(checkNotNull(selectedTransaction))
                     continue
                 }
-                if (message == null) {
-                    if (!accepting.get()) break
+                if (publication == null && trackPublishing && terminal == null) {
+                    var publication: TrackControlPublication? = null
+                    repeat(2) {
+                        if (publication == null) {
+                            val track = nextTrack
+                            nextTrack = 1 - nextTrack
+                            val candidate = trackQueues[track].peek()
+                            if (candidate != null) {
+                                trackInFlight = candidate
+                                beforeTrackPoll()
+                                publication = trackQueues[track].poll()
+                            }
+                        }
+                    }
+                    if (publication != null) {
+                        writeTrackPublication(checkNotNull(publication))
+                        continue
+                    }
+                }
+                val selected = publication?.message ?: synchronized(this) {
+                    if (terminal != null) null else telemetry.also {
+                        isTelemetry = it != null
+                        telemetry = null
+                    }
+                }
+                if (selected == null) {
+                    beforeIdleWaitForTests()
+                    if (!accepting.get()) {
+                        // Close must drain a terminal admitted after this iteration's empty poll.
+                        if (synchronized(this) { queue.isEmpty() && transaction == null }) break
+                        continue
+                    }
+                    LockSupport.park(this)
+                    if (Thread.interrupted()) throw InterruptedException()
                     continue
                 }
-                inFlight = message
+                inFlight = selected
                 if (isTelemetry) {
                     val admitted = synchronized(this) {
                         if (terminal != null) false else {
-                            telemetryInFlight.set(message)
+                            telemetryInFlight.set(selected)
                             true
                         }
                     }
                     if (!admitted) {
-                        observed(message, Boundary.CANCELLED, -1, -1, -1)
+                        observed(selected, Boundary.CANCELLED, -1, -1, -1)
                         inFlight = null
                         continue
                     }
                 }
                 if (!isTelemetry) {
-                    synchronized(this) {
-                        queuedBytes -= 40 + message.payload.size; queuedPackets--
-                        admittedAt.remove(message)
-                        observed(message, Boundary.WRITING, queuedPackets, queuedBytes, admittedAt.values.minOrNull() ?: -1)
-                    }
-                } else observed(message, Boundary.WRITING, -1, -1, -1)
+                    val item = checkNotNull(publication)
+                    beforeOrdinaryWrite()
+                    item.journal.report(::observed, item.packets, item.bytes, item.oldest)
+                    observed(selected, Boundary.WRITING, ordinaryState.first, ordinaryState.second, ordinaryState.third)
+                } else observed(selected, Boundary.WRITING, -1, -1, -1)
                 writingSince = clock()
-                writeFrame(socket, message)
-                if (isTelemetry && !telemetryInFlight.compareAndSet(message, null))
+                val isCurrent = publication?.current() ?: true
+                val claimed = if (publication == null) true else synchronized(this) {
+                    if (publication.retired || !isCurrent) false else {
+                        publication.started = true
+                        true
+                    }
+                }
+                if (!claimed) {
+                    writingSince = 0
+                    publication?.journal?.cancel(::retirementObserved, ::uncertainEvidence)
+                    synchronized(this) { if (ordinaryInFlight === publication) ordinaryInFlight = null }
+                    inFlight = null
+                    continue
+                }
+                observeReadyBoundary(selected, Boundary.WRITING)
+                writeFrame(socket, selected)
+                if (isTelemetry && !telemetryInFlight.compareAndSet(selected, null))
                     throw java.net.SocketTimeoutException("Telemetry write exceeded terminal deadline")
                 writingSince = 0
-                observed(message, Boundary.WRITTEN, -1, -1, -1)
-                written(message)
+                observeReadyBoundary(selected, Boundary.WRITTEN)
+                observed(selected, Boundary.WRITTEN, -1, -1, -1)
+                written(selected)
+                synchronized(this) { if (ordinaryInFlight === publication) ordinaryInFlight = null }
                 inFlight = null
             }
         } catch (e: java.io.IOException) {
-            inFlight?.let { observed(it, Boundary.FAILED, -1, -1, -1) }
+            inFlight?.let {
+                observeReadyBoundary(it, Boundary.FAILED)
+                observed(it, Boundary.FAILED, -1, -1, -1)
+            }
             telemetryInFlight.set(null)
             accepting.set(false)
             synchronized(this) { transaction.also { transaction = null } }?.let {
@@ -316,7 +477,10 @@ internal class ControlWriter(
         } catch (_: InterruptedException) {
             if (accepting.get()) failed("Control writer interrupted unexpectedly")
         } catch (_: IllegalArgumentException) {
-            inFlight?.let { observed(it, Boundary.FAILED, -1, -1, -1) }
+            inFlight?.let {
+                observeReadyBoundary(it, Boundary.FAILED)
+                observed(it, Boundary.FAILED, -1, -1, -1)
+            }
             telemetryInFlight.set(null)
             accepting.set(false)
             synchronized(this) { transaction.also { transaction = null } }?.let {
@@ -327,14 +491,62 @@ internal class ControlWriter(
         }
     }
 
+    private fun writeTrackPublication(publication: TrackControlPublication) {
+        trackInFlight = publication
+        try {
+            publication.report(::observed)
+            fun current() = accepting.get() && trackPublishing && terminal == null &&
+                !publication.cancelled && publication.current()
+            if (!current()) {
+                publication.cancel(::retirementObserved, ::uncertainEvidence)
+                return
+            }
+            try { publication.admitted() } catch (_: Exception) { }
+            if (!current()) {
+                publication.cancel(::retirementObserved, ::uncertainEvidence)
+                return
+            }
+            observed(publication.message, Boundary.WRITING, -1, -1, -1)
+            writingSince = clock()
+            // This is the write claim. A frame already started stays before any terminal frame;
+            // every queued claim is revalidated after potentially blocking diagnostic callbacks.
+            if (!current()) {
+                writingSince = 0
+                publication.cancel(::retirementObserved, ::uncertainEvidence)
+                return
+            }
+            if (!publication.claimWrite()) {
+                writingSince = 0
+                publication.cancel(::retirementObserved, ::uncertainEvidence)
+                return
+            }
+            observeReadyBoundary(publication.message, Boundary.WRITING)
+            try {
+                writeFrame(socket, publication.message)
+            } catch (error: Exception) {
+                observeReadyBoundary(publication.message, Boundary.FAILED)
+                publication.finishedWrite()
+                observed(publication.message, Boundary.FAILED, -1, -1, -1)
+                throw error
+            }
+            writingSince = 0
+            observeReadyBoundary(publication.message, Boundary.WRITTEN)
+            publication.finishedWrite()
+            observed(publication.message, Boundary.WRITTEN, -1, -1, -1)
+            written(publication.message)
+        } finally {
+            trackInFlight = null
+        }
+    }
+
     fun stalled(now: Long): Boolean = writingSince != 0L && now - writingSince >= 10_000
 
     override fun close() {
         accepting.set(false)
-        synchronized(this) {
-            telemetry?.let { observed(it, Boundary.CANCELLED, -1, -1, -1) }
-            telemetry = null
-        }
+        fenceTrackPublications()
+        afterCloseFenceForTests()
+        val discarded = synchronized(this) { telemetry.also { telemetry = null } }
+        discarded?.let { retirementObserved(it, Boundary.CANCELLED, -1, -1, -1) }
         if (thread !== Thread.currentThread()) {
             thread.join(1500)
             if (thread.isAlive) {
@@ -344,13 +556,16 @@ internal class ControlWriter(
             }
             check(!thread.isAlive) { "Control writer did not terminate after socket close" }
         }
-        val abandoned = mutableListOf<Message>()
+        val abandoned = mutableListOf<OrdinaryPublication>()
         synchronized(this) {
             queue.drainTo(abandoned)
             admittedAt.clear()
             queuedBytes = 0
             queuedPackets = 0
         }
-        abandoned.forEach { observed(it, Boundary.CANCELLED, 0, 0, -1) }
+        reportCancelled(Cancellations(abandoned, 0, 0))
+        trackQueues.forEach { queue ->
+            repeat(TrackControlQueue.CAPACITY) { queue.poll()?.cancel(::retirementObserved, ::uncertainEvidence) }
+        }
     }
 }

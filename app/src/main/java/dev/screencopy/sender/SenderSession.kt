@@ -4,13 +4,276 @@ import android.content.Context
 import dev.redrain.cast.diagnostics.*
 import org.json.JSONObject
 import java.io.IOException
+import java.net.Inet4Address
+import java.net.Socket
 import java.security.SecureRandom
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.LockSupport
 import org.screencopy.receiver.protocol.ProtocolException
 import org.screencopy.receiver.protocol.StreamRecoveryProtocol
+
+internal object SenderVideoTraceWriter {
+    private val pending = AtomicReference<(() -> Unit)?>(null)
+    val dropped = AtomicLong()
+    private val worker = Thread({
+        while (true) {
+            val job = pending.getAndSet(null)
+            if (job == null) LockSupport.park()
+            else try { job() } catch (_: Exception) { dropped.incrementAndGet() }
+        }
+    }, "sender-diagnostic-publication").apply { isDaemon = true; start() }
+
+    fun submit(job: () -> Unit): Boolean {
+        if (!pending.compareAndSet(null, job)) {
+            dropped.incrementAndGet()
+            return false
+        }
+        LockSupport.unpark(worker)
+        return true
+    }
+}
+
+/** V4 media assembly; its caller must already own an accepted v4 control session. */
+internal class SenderV4Tracks(
+    private val session: Long,
+    target: ReceiverTarget,
+    token: String,
+    private val budget: MediaBudget,
+    withVideo: Boolean,
+    withAudio: Boolean,
+    private val requestKeyFrame: () -> Unit,
+    timeoutMillis: Long = 10_000
+) : java.io.Closeable, ScrcpyAdapter.Sink {
+    private class Track(track: Int, val transport: SenderV4Lane) {
+        val identity = AtomicReference<org.screencopy.receiver.protocol.LaneV4?>()
+        val sourceGate = Any()
+        var nativeEpoch = 0L
+        var nativeFailed = false
+        @Volatile var nativeUnavailable = false
+        val wake = Semaphore(0)
+        val deadline = Executors.newSingleThreadScheduledExecutor { action ->
+            Thread(action, "sender-v4-deadline-$track").apply { isDaemon = true }
+        }
+        @Volatile var writer: Thread? = null
+    }
+    private val closed = AtomicBoolean()
+    private val started = AtomicBoolean()
+    private val capture = AtomicReference<ProjectionCapture?>()
+    private val tracks = listOfNotNull(1.takeIf { withVideo }, 2.takeIf { withAudio }).associateWith {
+        Track(it, SenderV4Lane(target, session, it, token, timeoutMillis))
+    }
+    private val recovery = StreamRecoverySenderV4(session, budget, withVideo = withVideo, withAudio = withAudio,
+        retireLane = { track, incarnation, reason ->
+            tracks.getValue(track).transport.retire(incarnation, IOException("Track retired: $reason"))
+        })
+
+    fun start() {
+        check(!closed.get() && started.compareAndSet(false, true))
+        for ((track, state) in tracks) {
+            state.writer = Thread({ write(track, state) }, "sender-v4-write-$track").apply { start() }
+            state.transport.start(onAttached = { identity ->
+                if (!closed.get()) {
+                    recovery.attached(track, identity.incarnation)
+                    val usable = synchronized(state.sourceGate) {
+                        state.identity.set(identity)
+                        !closed.get() && !state.nativeUnavailable
+                    }
+                    if (!usable) {
+                        state.transport.retire(identity.incarnation, IOException("Native source unavailable"))
+                        retire(track, state, identity.incarnation)
+                    }
+                    else state.wake.release()
+                }
+            }, onRetired = { incarnation, _ -> retire(track, state, incarnation) },
+                canAttach = { !closed.get() && !state.nativeUnavailable })
+            try { state.deadline.scheduleWithFixedDelay({
+                if (!closed.get()) try {
+                    recovery.checkDeadline(track)
+                    if (track == 1) state.identity.get()?.let {
+                        if (recovery.needsKeyFrame(it.incarnation)) requestKeyFrame()
+                    }
+                } catch (error: Exception) {
+                    state.identity.get()?.let {
+                        state.transport.retire(it.incarnation, error)
+                        retire(track, state, it.incarnation)
+                    }
+                }
+            }, 500, 500, TimeUnit.MILLISECONDS) }
+            catch (error: java.util.concurrent.RejectedExecutionException) {
+                if (!closed.get()) throw error
+            }
+        }
+    }
+
+    override fun config(track: Int, generation: Int, config: JSONObject) {
+        if (closed.get()) throw SessionCancelledException()
+        if (tracks.getValue(track).nativeUnavailable) throw IOException("CAPTURE_FAILED: native source unavailable")
+        recovery.config(track, generation, config)
+    }
+
+    override fun packet(packet: Wire.Message) {
+        if (!closed.get() && !tracks.getValue(packet.track).nativeUnavailable) recovery.packet(packet)
+    }
+
+    fun createCapture(context: Context, owner: ProjectionOwner, fail: (Exception) -> Unit,
+                      frameTrace: VideoFrameTrace? = null): ProjectionCapture {
+        if (closed.get()) throw SessionCancelledException()
+        val created = ProjectionCapture(context, owner, fail, frameTrace,
+            trackStarting = { track, epoch -> sourceStarting(track, epoch) },
+            trackStarted = { track, epoch -> sourceStarted(track, epoch) },
+            trackFailed = { track, epoch, error -> sourceFailed(track, epoch, error) })
+        ownCapture(created)
+        return created
+    }
+
+    fun ownCapture(created: ProjectionCapture) {
+        check(capture.compareAndSet(null, created)) { "Capture already owned" }
+        if (closed.get()) created.cancel()
+    }
+
+    fun sourceStarting(track: Int, epoch: Long): Boolean {
+        require(epoch > 0)
+        val state = tracks.getValue(track)
+        val identity = synchronized(state.sourceGate) {
+            if (closed.get() || epoch <= state.nativeEpoch) return false
+            state.nativeEpoch = epoch
+            state.nativeFailed = false
+            state.nativeUnavailable = true
+            state.identity.get()
+        }
+        identity?.let {
+            state.transport.retire(it.incarnation, IOException("Native source is being replaced"))
+            retire(track, state, it.incarnation)
+        }
+        return true
+    }
+
+    fun sourceStarted(track: Int, epoch: Long): Boolean {
+        val state = tracks.getValue(track)
+        return synchronized(state.sourceGate) {
+            if (closed.get() || epoch <= 0 || epoch != state.nativeEpoch || state.nativeFailed) false
+            else { state.nativeUnavailable = false; true }
+        }
+    }
+
+    fun sourceFailed(track: Int, epoch: Long, error: Exception): Boolean {
+        val state = tracks.getValue(track)
+        val identity = synchronized(state.sourceGate) {
+            if (closed.get() || epoch != state.nativeEpoch) return false
+            state.nativeFailed = true
+            state.nativeUnavailable = true
+            state.identity.get()
+        }
+        identity?.let {
+            state.transport.retire(it.incarnation, error)
+            retire(track, state, it.incarnation)
+        }
+        return true
+    }
+
+    override fun awaitVideoDrain() {
+        if (closed.get()) throw SessionCancelledException()
+        val state = tracks[1] ?: return
+        state.identity.get()?.let {
+            state.transport.retire(it.incarnation, IOException("Video source is being replaced"))
+            retire(1, state, it.incarnation)
+        }
+    }
+
+    fun ready(message: Wire.Message): Boolean {
+        val state = tracks[message.track] ?: throw IOException("PROTOCOL: disabled media track")
+        if (state.nativeUnavailable) return false
+        if (!state.transport.ready(message)) return false
+        val incarnation = Json.integer(message.json(), "incarnation")
+        val accepted = recovery.ready(message.track, incarnation, message.generation)
+        if (accepted && message.track == 1) requestKeyFrame()
+        return accepted
+    }
+
+    fun status(message: Wire.Message): Boolean {
+        if (message.type != Wire.STATUS || message.session != session)
+            throw IOException("PROTOCOL: lane status does not belong to this session")
+        val json = message.json()
+        val track = StreamRecoveryProtocol.track(json)
+        if (track !in tracks) throw IOException("PROTOCOL: disabled media track")
+        val incarnation = Json.integer(json, "incarnation")
+        val generation = Json.integer(json, "generation")
+        if (incarnation <= 0 || generation <= 0) throw IOException("PROTOCOL: invalid lane proof identity")
+        return when (Json.string(json, "state")) {
+            StreamRecoveryProtocol.REQUEST -> recovery.request(track, incarnation, generation)
+            StreamRecoveryProtocol.KEY -> {
+                if (track != 1) throw IOException("PROTOCOL: audio cannot prove a video key")
+                recovery.keyProved(incarnation, generation, StreamRecoveryProtocol.timestamp(json, "keyPtsUs"))
+            }
+            StreamRecoveryProtocol.COMPLETE -> recovery.completed(track, incarnation, generation,
+                StreamRecoveryProtocol.timestamp(json, if (track == 1) "keyPtsUs" else "audioPtsUs"))
+            else -> throw IOException("PROTOCOL: unexpected lane recovery status")
+        }
+    }
+
+    fun checkDeadline(track: Int) = recovery.checkDeadline(track)
+
+    fun isActive(track: Int) = !tracks.getValue(track).nativeUnavailable && recovery.isActive(track)
+
+    private fun retire(track: Int, state: Track, incarnation: Int) {
+        recovery.retired(track, incarnation)
+        val identity = state.identity.get()
+        if (identity?.incarnation == incarnation) state.identity.compareAndSet(identity, null)
+        state.wake.release()
+    }
+
+    private fun write(track: Int, state: Track) {
+        try {
+            while (!closed.get()) {
+                val identity = state.identity.get()
+                if (identity == null) {
+                    state.wake.acquire()
+                    continue
+                }
+                val message = budget.pollV4(track, identity.incarnation, 1000) ?: continue
+                if (!budget.beginWriteV4(track, identity.incarnation, message)) continue
+                try {
+                    val receipt = state.transport.send(identity.incarnation, message)
+                    budget.markForwardedV4(receipt.track, receipt.incarnation, message)
+                    recovery.written(receipt.track, receipt.incarnation, message)
+                } catch (error: Exception) {
+                    state.transport.retire(identity.incarnation, error)
+                    retire(track, state, identity.incarnation)
+                } finally {
+                    budget.endWriteV4(track, identity.incarnation, message)
+                }
+            }
+        } catch (error: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        capture.get()?.cancel()
+        for ((track, state) in tracks) {
+            state.deadline.shutdownNow()
+            state.transport.close()
+            state.identity.get()?.let { retire(track, state, it.incarnation) }
+            state.wake.release()
+            state.writer?.interrupt()
+        }
+        val deadline = System.nanoTime() + 2_000_000_000L
+        for (state in tracks.values) state.writer?.let { writer ->
+            if (writer !== Thread.currentThread()) {
+                val remaining = deadline - System.nanoTime()
+                if (remaining > 0) writer.join(maxOf(1, remaining / 1_000_000))
+                if (writer.isAlive) throw IOException("V4 lane writer did not stop; ownership retained")
+            }
+        }
+    }
+}
 
 internal fun setupFailure(error: Exception, setupTimedOut: Boolean): DiagnosticArmRegistry.SetupFailure {
     val cause = (error as? DiagnosticProxySetupException)?.cause as? Exception ?: error
@@ -40,7 +303,8 @@ internal fun finishSenderDiagnostic(
         if (failed) DiagnosticStage.FAILED else DiagnosticStage.ENDED,
         reason = if (failed) DiagnosticReason.FAILURE else DiagnosticReason.STOPPED,
         metadata = if (failed) DiagnosticTerminalFailure(IncidentEvidence.cause(failureCode ?: ""), null) else null)
-    recorder.sessionEnded("sender", session)
+    if (recorder.liveSenderCollecting(session)) TelemetryRegistry.endLiveSender(recorder, session)
+    else recorder.sessionEnded("sender", session)
     if (claim != null) {
         claim.senderFinished.set(true)
         retire()
@@ -56,13 +320,18 @@ internal fun finishSenderDiagnostic(
  * The service owns that projection across size switches and closes it after [finished].
  * Capture requires an explicitly advertised videoRotation capability; it never falls back
  * to a display-relative encoder raster for older receivers.
+ * The internal v4 runtime entry point remains explicit until the receiver's native adapter
+ * is validated; selecting it never retries or negotiates a v3 cast.
  */
 class SenderSession internal constructor(
     private val context: Context, settings: Settings, private val receiver: ReceiverTarget,
     private val status: (String) -> Unit, private val finished: () -> Unit, private val diagnostic: (String) -> Unit,
     private val diagnosticSetupTimeoutNs: Long = 5_000_000_000L,
     private val diagnosticBeforeReadyCommit: () -> Unit = {},
-    private val diagnosticAfterReadyCheck: () -> Unit = {}
+    private val diagnosticAfterReadyCheck: () -> Unit = {},
+    private val liveHelloGateFactory: ((ReceiverTarget, Any) -> LiveCastHelloGate?)? = null,
+    private val mandatoryV4: Boolean = false,
+    private val captureFactory: ((Context, ProjectionOwner, (Exception) -> Unit, VideoFrameTrace?) -> ProjectionCapture)? = null
 ) : Runnable, ScrcpyAdapter.Sink {
     constructor(context: Context, settings: Settings, receiver: ReceiverTarget,
                 status: (String) -> Unit, finished: () -> Unit) :
@@ -74,14 +343,16 @@ class SenderSession internal constructor(
     private var settings = Settings.from(settings.saved(), validate = false)
     private val requestedStatistics = settings.showPlaybackStatistics
     private var statisticsUnavailable = false
+    private val primaryTrack get() = if (settings.video) 1 else 2
     private fun streamingStatus(value: String) = status(if (statisticsUnavailable)
         "$value - Playback statistics unavailable on this receiver" else value)
-    private fun recoveryDiagnostic(line: String) {
-        diagnostic(line)
+    private fun recoveryStateChanged(line: String) {
         if (line.startsWith("event=STREAM_RECOVERY_BEGIN")) {
             synchronized(streamingPublication) {
-                playing = false
-                if (!stopping && !closing && outcome.failure == null) status("Recovering stream")
+                if (recovery?.isStreaming() != true) {
+                    playing = false
+                    if (!stopping && !closing && outcome.failure == null) status("Recovering stream")
+                }
             }
         }
         if (line.startsWith("event=STREAM_RECOVERY_COMPLETE") && recovery?.isStreaming() == true)
@@ -94,9 +365,13 @@ class SenderSession internal constructor(
     private val streamingPublication = Any()
     private val trace = SessionStopTrace(diagnostic)
     private var frameTrace: VideoFrameTrace? = null
+    private val videoTraceQueued = AtomicBoolean()
+    private val videoTraceForce = AtomicBoolean()
     private val terminalQueued = AtomicBoolean()
+    @Volatile private var stopDrainMedia = false
     private val threads = mutableListOf<Thread>()
     private val terminalSent = CountDownLatch(1)
+    private val sessionStopped = CountDownLatch(1)
     private val receiverReleased = CountDownLatch(1)
     private val receiverTerminal = AtomicBoolean()
     private val sizeSwitch = SizeSwitchAuthorization()
@@ -112,14 +387,38 @@ class SenderSession internal constructor(
         sizeSwitch.permitsRestart(cleanupSucceeded && outcome.failure == null)
     private val timer = Executors.newSingleThreadScheduledExecutor()
     @Volatile private var link: ReceiverLink? = null
+    private var liveProductionGateFactory: ((ReceiverTarget, Any, LiveCastSocketOwner) -> LiveCastHelloGate?)? = null
+    private var liveSessions: LiveSenderSessions? = null
+    private var livePolicyGeneration: (() -> Long)? = null
+    private var liveProbeOptIn: (() -> Boolean)? = null
+    private var livePermitted: (() -> Boolean)? = null
+    @Volatile private var liveCancellation: AtomicBoolean? = null
+    @Volatile private var liveStartupChecks = false
+    @Volatile private var liveRunStarted = false
     @Volatile private var backend: ProjectionCapture? = null
     @Volatile private var recovery: StreamRecoverySender? = null
+    @Volatile private var v4Tracks: SenderV4Tracks? = null
     @Volatile private var telemetryNegotiated = false
     @Volatile private var telemetry: SenderTelemetrySession? = null
+    @Volatile private var liveTailNegotiated = false
+    @Volatile private var diagnosticTail: SenderDiagnosticTail? = null
     @Volatile private var proxyClaim: DiagnosticArmRegistry.Claim? = null
     @Volatile private var proxyClient: DiagnosticProxyClient? = null
     @Volatile private var proxyEstablished = false
-    var projectionOwner: ProjectionOwner? = null
+    @Volatile var projectionOwner: ProjectionOwner? = null
+        set(value) {
+            if (liveCancellation == null) {
+                field = value
+                return
+            }
+            val replaced = synchronized(outcomePublication) {
+                val changed = liveRunStarted && field !== value
+                field = value
+                if (changed) liveCancellation?.set(true)
+                changed
+            }
+            if (replaced) liveSessions?.retireOwner(this)
+        }
     private val stopping get() = outcome.stopping
     @Volatile private var requestSent = false
     @Volatile private var acceptedSession = false
@@ -134,6 +433,23 @@ class SenderSession internal constructor(
     @Volatile private var terminalWrittenAt: Long? = null
     @Volatile private var fatalTeardown = false
 
+    @Synchronized internal fun configureLive(
+        sessions: LiveSenderSessions,
+        gateFactory: (ReceiverTarget, Any, LiveCastSocketOwner) -> LiveCastHelloGate?,
+        policyGeneration: () -> Long,
+        probeOptIn: () -> Boolean = { false },
+        permitted: () -> Boolean = { false }
+    ) {
+        if (!LiveSummaryFeature.available) return
+        check(!liveRunStarted && link == null && liveHelloGateFactory == null && liveSessions == null)
+        liveSessions = sessions
+        liveProductionGateFactory = gateFactory
+        livePolicyGeneration = policyGeneration
+        liveProbeOptIn = probeOptIn
+        livePermitted = permitted
+        liveCancellation = AtomicBoolean()
+    }
+
     private fun phase(value: String, stage: SessionStopTrace.Phase) {
         trace.phase(stage)
         check(); status(value); phaseDeadline = now() + 10_000_000_000L
@@ -141,6 +457,7 @@ class SenderSession internal constructor(
     private fun check() {
         if (closing) throw SessionCancelledException()
         outcome.checkRunning()
+        if (liveStartupChecks && liveCancellation?.get() == true) throw SessionCancelledException()
     }
     @Synchronized fun stop() {
         sizeSwitch.cancel()
@@ -155,10 +472,17 @@ class SenderSession internal constructor(
     @Synchronized private fun requestStop() {
         val committed = synchronized(streamingPublication) {
             synchronized(outcomePublication) {
-                outcome.requestStop { proxyClaim?.commitTerminal(now()) }
+                outcome.requestStop {
+                    stopDrainMedia = orderlyTeardown
+                    proxyClaim?.commitTerminal(now())
+                }
             }.also { if (it) status("Stopping") }
         }
         if (!committed) return
+        backend?.cancel()
+        sessionStopped.countDown()
+        liveCancellation?.set(true)
+        liveSessions?.retireOwner(this)
         if (!proxyEstablished) {
             val client = proxyClient
             if (client != null) try { timer.execute { client.cancel("startup_cancelled") } }
@@ -201,7 +525,13 @@ class SenderSession internal constructor(
                 }
             }
         }
-        if (retained) sizeSwitch.cancel()
+        if (retained) {
+            backend?.cancel()
+            sessionStopped.countDown()
+            liveCancellation?.set(true)
+            liveSessions?.retireOwner(this)
+            sizeSwitch.cancel()
+        }
         if (origin == SessionOutcome.Origin.CLEANUP) TelemetryRegistry.state("sender", session, 63,
             DiagnosticKind.SESSION.ordinal + 1, DiagnosticStage.FAILED.ordinal, 0, 0,
             IncidentEvidence.cause(SessionOutcome.errorCode(classified)),
@@ -267,16 +597,18 @@ class SenderSession internal constructor(
     internal fun terminalMessage(): Wire.Message = outcome.terminal(session, remoteStop)
     private fun queueTerminal() {
         if (requestSent && terminalQueued.compareAndSet(false, true)) {
-            mux.finish(terminalMessage(), drainStartedMedia = orderlyTeardown)
+            mux.finish(terminalMessage(), drainStartedMedia = stopDrainMedia || orderlyTeardown)
             trace.mark(SessionStopTrace.Stage.TERMINAL_QUEUED)
         }
     }
 
     override fun run() {
+        if (LiveSummaryFeature.available) synchronized(this) { liveRunStarted = true }
         mux.diagnosticSession = session
         var setupStage = "hello"
         val setupTimedOut = AtomicBoolean()
         try {
+            TelemetryRegistry.fenceForNewSender()
             val armed = DiagnosticAccess.arms.claim(session)
             proxyClaim = armed
             if (armed == null) RemoteDiagnostics.recorder.sessionStarted("sender", session)
@@ -294,7 +626,60 @@ class SenderSession internal constructor(
             phase("Checking screen-sharing permission", SessionStopTrace.Phase.ACCESS)
             val owner = projectionOwner ?: throw IOException("CAPTURE_FAILED: screen-sharing consent is required")
             phase("ConnectingReceiver", SessionStopTrace.Phase.CONNECTING)
-            val connected = ReceiverLink(receiver, senderVideoEnabled = settings.video).also { link = it }
+            val liveHelloGate = if (!LiveSummaryFeature.available) null else {
+                val factory = liveProductionGateFactory
+                if (factory == null) liveHelloGateFactory?.invoke(receiver, this)
+                else factory(receiver, this, object : LiveCastSocketOwner {
+                    override fun construction(): LiveCastConstructionState =
+                        synchronized(outcomePublication) {
+                            val cancellation = checkNotNull(liveCancellation)
+                            val ownerViable = !closing && !stopping && outcome.failure == null &&
+                                projectionOwner === owner
+                            if (!ownerViable) cancellation.set(true)
+                            LiveCastConstructionState(this@SenderSession, session,
+                                checkNotNull(livePolicyGeneration).invoke(),
+                                if (cancellation.get()) 1L else 0L,
+                                ownerViable && !cancellation.get() && (armed == null || armed.valid.get()),
+                                if (armed != null) minOf(phaseDeadline, armed.expiresNs) else phaseDeadline,
+                                checkNotNull(liveProbeOptIn).invoke(), checkNotNull(livePermitted).invoke())
+                        }
+                    override fun current(connection: Socket): LiveCastSocketState? =
+                        synchronized(outcomePublication) {
+                            val current = link ?: return@synchronized null
+                            if (current.liveControlSocket !== connection) return@synchronized null
+                            val cancellation = checkNotNull(liveCancellation)
+                            val ownerViable = !closing && !stopping && outcome.failure == null &&
+                                projectionOwner === owner
+                            if (!ownerViable) cancellation.set(true)
+                            val admitted = current.liveAdmittedCast()?.session
+                            val deadline = if (admitted != null) null else
+                                if (armed != null) minOf(phaseDeadline, armed.expiresNs) else phaseDeadline
+                            LiveCastSocketState(connection, this@SenderSession, session,
+                                checkNotNull(livePolicyGeneration).invoke(),
+                                if (cancellation.get()) 1L else 0L,
+                                ownerViable && !cancellation.get() && !connection.isClosed && connection.isConnected &&
+                                    (admitted != null || armed == null || armed.valid.get()),
+                                current.liveNoHelloBytes, deadline, admitted)
+                        }
+                })
+            }
+            liveStartupChecks = liveHelloGate != null
+            val beforeHello = {
+                check()
+                if (projectionOwner !== owner) throw SessionCancelledException()
+                if (now() >= phaseDeadline)
+                    throw java.net.SocketTimeoutException("TIMEOUT: sender setup exceeded its deadline")
+                if (armed != null && (!armed.valid.get() || now() >= armed.expiresNs))
+                    throw java.net.SocketTimeoutException("TIMEOUT: diagnostic arm expired")
+            }
+            val connected = if (mandatoryV4)
+                ReceiverLink.v4Control(receiver, settings.video, liveHelloGate, liveSessions != null, beforeHello)
+            else if (liveHelloGate == null && liveSessions == null)
+                ReceiverLink(receiver, senderVideoEnabled = settings.video)
+            else ReceiverLink(receiver, settings.video, liveHelloGate,
+                recordLiveAdmission = liveSessions != null, checkCastBeforeHelloWrite = beforeHello)
+            connected.diagnosticPrearm = RemoteDiagnostics.recorder.senderPrearm(session)
+            link = connected
             if (armed != null) timer.scheduleWithFixedDelay({
                 if (!armed.valid.get()) {
                     proxyClient?.cancel("capture_ended")
@@ -307,16 +692,31 @@ class SenderSession internal constructor(
             lastIncoming = now()
             trace.phase(SessionStopTrace.Phase.CAPABILITIES)
             connected.requireVideoClock(settings)
+            if (mandatoryV4 && !connected.streamRecovery)
+                throw IOException("UNSUPPORTED_CONFIG: v4 requires per-track stream recovery")
             connected.requireQueueLimits(settings)
             if (settings.video) {
                 connected.requireVideoRotation()
                 connected.requireFpsSupport(settings.maxFps)
             }
-            if (connected.streamRecovery)
-                recovery = StreamRecoverySender(session, mux, diagnostic = ::recoveryDiagnostic,
+            if (connected.streamRecovery && !mandatoryV4)
+                recovery = StreamRecoverySender(session, mux, diagnostic = diagnostic,
+                    stateChanged = ::recoveryStateChanged,
                     withAudio = settings.audio, withVideo = settings.video, trackLocalStartup = connected.videoClock)
             diagnostic("event=STREAM_RECOVERY_NEGOTIATED enabled=${connected.streamRecovery}")
-            val capture = ProjectionCapture(context, owner, ::captureFailed, frameTrace).also { backend = it }
+            val capture = (captureFactory?.invoke(context, owner, ::captureFailed, frameTrace)
+                ?: ProjectionCapture(context, owner, ::captureFailed, frameTrace,
+                    trackStarting = if (mandatoryV4) ({ track, epoch ->
+                        checkNotNull(v4Tracks).sourceStarting(track, epoch)
+                        if (track == primaryTrack) playing = false
+                    }) else null,
+                    trackStarted = if (mandatoryV4) ({ track, epoch ->
+                        checkNotNull(v4Tracks).sourceStarted(track, epoch)
+                    }) else null,
+                    trackFailed = if (mandatoryV4) ({ track, epoch, error ->
+                        if (checkNotNull(v4Tracks).sourceFailed(track, epoch, error) && track == primaryTrack)
+                            playing = false
+                    }) else null)).also { backend = it }
             settings = capture.validate(settings)
             diagnostic("event=VIDEO_ROTATION_NEGOTIATED fixed_natural=${connected.videoRotation}")
             phase("Negotiating", SessionStopTrace.Phase.NEGOTIATING)
@@ -354,11 +754,35 @@ class SenderSession internal constructor(
                 throw ReceiverReportedFailure(Json.string(accepted.json(), "code"), Json.string(accepted.json(), "message"))
             val acceptedJson = org.screencopy.receiver.protocol.StrictJson.decode(accepted.payload)
             telemetryNegotiated = connected.acceptedSessionTelemetry(acceptedJson)
+            liveTailNegotiated = connected.liveDiagnosticTail &&
+                acceptedJson.opt("liveDiagnosticTail") is Int && acceptedJson.optInt("liveDiagnosticTail") == 1
+            val requestedPrearm = connected.requestedDiagnosticPrearm
+            val armResult = acceptedJson.optJSONObject("liveDiagnosticArm")
+            val receiverStartCoverage = when {
+                connected.diagnosticPrearm == null -> "late"
+                requestedPrearm != null && armResult?.optString("id") == requestedPrearm.id &&
+                    armResult.optString("state") == "armed" -> "prearmed"
+                else -> "unavailable"
+            }
             try {
                 telemetry = SenderTelemetrySession(telemetryNegotiated, IncidentStore(context),
                     java.util.UUID.randomUUID().toString().replace("-", ""),
                     { error -> android.util.Log.w("SessionTelemetry", "telemetry_failed=${error.javaClass.simpleName}") })
-                    .also { TelemetryRegistry.beginSender(session, it) }
+                val liveSend: ((JSONObject) -> Unit)? =
+                    if (connected.liveDiagnostics && acceptedJson.opt("liveDiagnostics") is Int &&
+                        acceptedJson.optInt("liveDiagnostics") == 1) { frame ->
+                        if (!stopping && !closing && acceptedSession)
+                            mux.offer(Wire.control(Wire.STATUS, session, frame))
+                        else diagnosticTail?.send(frame)
+                    } else null
+                telemetry?.configureLiveDiagnostics(
+                    liveSend,
+                    LiveTrackApplicability(if (settings.video) "enabled" else "disabled",
+                        if (settings.audio) "enabled" else "disabled"),
+                    startCoverage = receiverStartCoverage,
+                    queues = mux::liveQueueSource)
+                connected.diagnosticPrearm?.let { telemetry?.bindLivePrearm(it) }
+                telemetry?.let { TelemetryRegistry.beginSender(session, it) }
                 TelemetryRegistry.sessionConfiguration("sender", session, settings.videoCodec.takeIf { settings.video },
                     settings.audioCodec.takeIf { settings.audio }, settings.maxFps.takeIf { settings.video } ?: -1,
                     settings.videoBitrate.takeIf { settings.video } ?: -1,
@@ -368,6 +792,28 @@ class SenderSession internal constructor(
             }
             check()
             acceptedSession = true
+            try {
+                telemetry?.primeLivePrearm()
+            } catch (_: Exception) {
+                android.util.Log.w("RemoteDiagnostics", "live_prearm_bridge_unavailable")
+            }
+            connected.requestedDiagnosticPrearm?.takeIf { receiverStartCoverage == "prearmed" }?.let { prearm ->
+                try {
+                    prearm.onCancel {
+                        telemetry?.fenceLiveTail()
+                        val scheduled = dev.redrain.cast.diagnostics.LiveSenderPrearm.dispatchCancellation {
+                            if (!stopping && !closing && acceptedSession)
+                                mux.offer(Wire.control(Wire.STATUS, session, JSONObject()
+                                    .put("state", "live-diagnostic-cancel-arm")
+                                    .put("message", "metadata").put("id", prearm.id)))
+                        }
+                        if (!scheduled)
+                            android.util.Log.w("RemoteDiagnostics", "live_prearm_cancellation_queue_full")
+                    }
+                } catch (_: Exception) {
+                    android.util.Log.w("RemoteDiagnostics", "live_prearm_cancellation_unavailable")
+                }
+            }
             if (armed != null) {
                 startReceiverReader()
                 setupStage = "lane"
@@ -393,7 +839,24 @@ class SenderSession internal constructor(
             }
             attachReceiver(connected, accepted)
             check()
-            for (track in 1..2) {
+            liveSessions?.let { registry ->
+                val admitted = connected.liveAdmittedCast()
+                val address = admitted?.connection?.inetAddress as? Inet4Address
+                if (admitted == null || address == null) {
+                    diagnostic("event=LIVE_SUMMARY_ADMISSION_UNAVAILABLE code=STATE_UNAVAILABLE nonfatal=true")
+                } else try {
+                    registry.registerAdmitted(this, admitted.connection, admitted.session, admitted.mediaOwnerToken,
+                        address, connected.liveRemoteCapability,
+                        LiveSenderSessions.TrackEvidence.validated(settings.video, settings.audio, admitted.acceptedTracks),
+                        mux::liveQueueSource) {
+                            !closing && !stopping && outcome.failure == null && projectionOwner === owner &&
+                                link === connected && connected.liveAdmittedCast() === admitted
+                        }
+                } catch (error: DiagnosticError) {
+                    diagnostic("event=LIVE_SUMMARY_ADMISSION_UNAVAILABLE code=${error.code} nonfatal=true")
+                }
+            }
+            if (!mandatoryV4) for (track in 1..2) {
                 worker("receiver-media-write-$track") { writeLoop(track) }
                 worker("receiver-media-read-$track") {
                     try { connected.watchMedia(track) }
@@ -401,9 +864,13 @@ class SenderSession internal constructor(
                 }
             }
             phase("StartingCapture", SessionStopTrace.Phase.CAPTURE_START)
+            if (mandatoryV4) {
+                phaseDeadline = 0
+                checkNotNull(v4Tracks).start()
+            }
             capture.start(settings, session, this)
             while (!stopping && outcome.failure == null) {
-                Thread.sleep(100)
+                sessionStopped.await()
             }
         } catch (e: Exception) {
             synchronized(outcomePublication) {
@@ -451,6 +918,15 @@ class SenderSession internal constructor(
     }
 
     internal fun attachReceiver(connected: ReceiverLink, accepted: Wire.Message) {
+        if (connected.usesV4) {
+            val tracks = connected.prepareV4Media(session, accepted, settings, mux) {
+                if (!stopping && !closing) backend?.requestKeyFrame()
+            }
+            v4Tracks = tracks
+            tracks.ownCapture(checkNotNull(backend))
+            startReceiverReader()
+            return
+        }
         connected.attachTracks(session, accepted, settings.video, settings.audio,
             onFailure = { fail(it, SessionOutcome.Origin.STARTUP) },
             onValidated = { startReceiverReader() })
@@ -464,6 +940,8 @@ class SenderSession internal constructor(
     }
 
     internal fun retireTransport() {
+        liveCancellation?.set(true)
+        liveSessions?.retireOwner(this)
         trace.phase(SessionStopTrace.Phase.CLEANUP)
         val orderly = orderlyTeardown
         val fatal = negotiatedFatalCleanup && terminalMessage().type == Wire.ERROR
@@ -514,8 +992,34 @@ class SenderSession internal constructor(
             fail(IOException("Control teardown interrupted", error), SessionOutcome.Origin.CLEANUP)
         } finally {
             trace.mark(SessionStopTrace.Stage.RECEIVER_DRAIN_DONE)
-            closeLink()
+            if (!handoffDiagnosticTail()) {
+                telemetry?.liveTailFailed("TAIL_TRUNCATED")
+                closeLink()
+            }
         }
+    }
+
+    private fun handoffDiagnosticTail(): Boolean {
+        val connected = link ?: return false
+        val owner = telemetry ?: return false
+        if (!liveTailNegotiated || !receiverTerminal.get() || outcome.failure != null || linkClosed ||
+            !owner.liveDiagnosticsCurrent()) return false
+        lateinit var tail: SenderDiagnosticTail
+        lateinit var close: () -> Unit
+        close = { tail.close() }
+        tail = SenderDiagnosticTail(connected, session, owner, {
+            owner.clearLiveTail(close)
+            if (diagnosticTail === tail) diagnosticTail = null
+        })
+        diagnosticTail = tail
+        if (!owner.installLiveTail(close)) {
+            diagnosticTail = null
+            return false
+        }
+        if (tail.start()) return true
+        owner.clearLiveTail(close)
+        diagnosticTail = null
+        return false
     }
 
     private val orderlyTeardown: Boolean get() =
@@ -559,6 +1063,7 @@ class SenderSession internal constructor(
             return
         }
         if (stopping) return
+        if (v4Tracks != null) publishStreaming()
         try {
             recovery?.checkDeadline()
             if (recovery?.retryKeyFrame() == true) checkNotNull(backend).requestKeyFrame()
@@ -572,17 +1077,31 @@ class SenderSession internal constructor(
             fail(IOException("TIMEOUT: receiver/capture did not make progress within 10 seconds"), SessionOutcome.Origin.WATCHDOG)
             closeLink(); startCaptureAbort(); return
         }
-        mux.expiredTrack()?.let { track ->
+        if (v4Tracks == null) mux.expiredTrack()?.let { track ->
             fail(IOException("TIMEOUT: receiver did not initialize track $track"), SessionOutcome.Origin.WATCHDOG); closeLink(); startCaptureAbort()
         }
     }
     private fun dumpVideoTrace(force: Boolean = false) {
+        if (frameTrace == null) return
+        if (force) videoTraceForce.set(true)
+        if (!videoTraceQueued.compareAndSet(false, true)) return
+        val accepted = SenderVideoTraceWriter.submit {
+            try { dumpVideoTraceNow(videoTraceForce.getAndSet(false)) }
+            finally {
+                videoTraceQueued.set(false)
+                if (videoTraceForce.get()) dumpVideoTrace()
+            }
+        }
+        if (!accepted) videoTraceQueued.set(false)
+    }
+    private fun dumpVideoTraceNow(force: Boolean) {
         val snapshot = frameTrace?.takeCompleted(force) ?: return
         val file = java.io.File(context.filesDir, "video-frame-$session.jsonl")
         try {
             file.bufferedWriter(Charsets.UTF_8).use(snapshot::writeTo)
             diagnostic("event=VIDEO_FRAME_TRACE_SAVED session=$session file=${file.name}" +
-                " events=${snapshot.events.size} reason=${snapshot.reason} dropped=${snapshot.dropped}")
+                " events=${snapshot.events.size} reason=${snapshot.reason} dropped=${snapshot.dropped}" +
+                " dump_queue_drops=${SenderVideoTraceWriter.dropped.get()}")
         } catch (error: IOException) {
             android.util.Log.e("ScreenCopySender", "event=VIDEO_FRAME_TRACE_WRITE_FAILED session=$session", error)
         } catch (error: SecurityException) {
@@ -668,6 +1187,12 @@ class SenderSession internal constructor(
                     message.type !in setOf(Wire.ERROR, Wire.STOP, Wire.SESSION_END)) continue
                 when (message.type) {
                     Wire.STREAM_READY -> {
+                        val tracks = v4Tracks
+                        if (tracks != null) {
+                            if (tracks.ready(message)) TelemetryRegistry.evidence("sender", session,
+                                message.track, message.generation, IncidentEvidence.Stage.READY_PROCESSED)
+                            continue
+                        }
                         if (!Json.bool(json, "ok")) throw IOException("DECODER_FAILED: track not ready")
                         mux.ready(message.track, message.generation)
                         if (recovery?.ready() == true) checkNotNull(backend).requestKeyFrame()
@@ -692,20 +1217,35 @@ class SenderSession internal constructor(
                     Wire.PONG -> Json.integer(json, "nonce")
                     Wire.STATUS -> {
                         val state = Json.string(json, "state")
-                        val detail = Json.string(json, "message")
-                        if (state.length > 80 || detail.length > 2048)
+                        if (state.length > 80)
                             throw IOException("PROTOCOL: oversized STATUS fields")
                         if (telemetryStatus) {
                             if (telemetryNegotiated) telemetry?.acceptPeer(message.payload)
                             continue
                         }
+                        if (state == "session-live-diagnostic") {
+                            telemetry?.let { owner ->
+                                if (!SenderVideoTraceWriter.submit { owner.acceptLiveDiagnostics(json) })
+                                    owner.liveTailFailed("RESPONSE_DROPPED")
+                            }
+                            continue
+                        }
                         if (state in setOf(StreamRecoveryProtocol.REQUEST, StreamRecoveryProtocol.KEY, StreamRecoveryProtocol.COMPLETE)) {
-                            val current = recovery ?: throw IOException("PROTOCOL: stream recovery was not negotiated")
                             val track = StreamRecoveryProtocol.track(json)
                             val generation = Json.integer(json, "generation")
                             if (track == 2 && !settings.audio || track == 1 && json.has("audioPtsUs") ||
                                 track == 2 && json.has("keyPtsUs"))
                                 throw IOException("PROTOCOL: recovery proof does not match its track")
+                            val tracks = v4Tracks
+                            if (tracks != null) {
+                                if (tracks.status(message)) {
+                                    if (state == StreamRecoveryProtocol.REQUEST && track == primaryTrack)
+                                        playing = false
+                                    publishStreaming()
+                                }
+                                continue
+                            }
+                            val current = recovery ?: throw IOException("PROTOCOL: stream recovery was not negotiated")
                             when (state) {
                                 StreamRecoveryProtocol.REQUEST -> current.request(track, generation)
                                 StreamRecoveryProtocol.KEY -> {
@@ -715,7 +1255,10 @@ class SenderSession internal constructor(
                                 StreamRecoveryProtocol.COMPLETE -> current.completed(track, generation,
                                     StreamRecoveryProtocol.timestamp(json, if (track == 1) "keyPtsUs" else "audioPtsUs"))
                             }
+                            continue
                         }
+                        val detail = Json.string(json, "message")
+                        if (detail.length > 2048) throw IOException("PROTOCOL: oversized STATUS fields")
                     }
                     Wire.ERROR -> {
                         val code = Json.string(json, "code"); val text = Json.string(json, "message")
@@ -759,8 +1302,9 @@ class SenderSession internal constructor(
             } else fail(e, SessionOutcome.Origin.RECEIVER_READ)
         } finally { receiverReleased.countDown() }
     }
-    @Synchronized private fun writeCompleted(message: Wire.Message) {
+    private fun writeCompleted(message: Wire.Message) {
         if (stopping || closing) return
+        if (v4Tracks != null) { publishStreaming(); return }
         mux.markForwarded(message)
         recovery?.written(message)
         if (mux.allReady() && mux.allForwarding()) phaseDeadline = 0
@@ -769,10 +1313,14 @@ class SenderSession internal constructor(
     }
 
     private fun publishStreaming() = synchronized(streamingPublication) {
+        val tracks = v4Tracks
+        val active = if (tracks != null) tracks.isActive(primaryTrack)
+            else mux.allReady() && mux.allForwarding() && (recovery == null || recovery?.isStreaming() == true)
         if (!playing && !stopping && !closing && outcome.failure == null &&
-            mux.allReady() && mux.allForwarding()) {
+            active) {
             playing = true
             established = true
+            phaseDeadline = 0
             trace.phase(SessionStopTrace.Phase.STREAMING)
             streamingStatus("Streaming")
         }
@@ -870,6 +1418,11 @@ class SenderSession internal constructor(
     }
     override fun config(track: Int, generation: Int, config: JSONObject) {
         check()
+        val tracks = v4Tracks
+        val current = recovery
+        if (tracks != null) tracks.config(track, generation, config)
+        else if (current == null) mux.offer(Wire.config(session, track, generation, config))
+        else current.config(track, generation, config)
         TelemetryRegistry.trackConfiguration("sender", session, track, generation, config.optString("codec"),
             config.optInt("width"), config.optInt("height"), config.optInt("sampleRate"), config.optInt("channels"))
         RemoteDiagnostics.recorder.observe("sender", session, DiagnosticKind.SESSION, DiagnosticStage.CONFIG,
@@ -878,21 +1431,22 @@ class SenderSession internal constructor(
                     config.optInt("channels"), when (config.optString("codec")) {
                         "raw", "pcm" -> 0; "opus" -> 80_000; else -> null
                     }) else null)
-        val current = recovery
-        if (current == null) mux.offer(Wire.config(session, track, generation, config))
-        else current.config(track, generation, config)
-        status(if (track == 1) "Preparing video" else "Preparing audio")
+        if (tracks == null || !playing || track == primaryTrack)
+            status(if (track == 1) "Preparing video" else "Preparing audio")
     }
     override fun packet(packet: Wire.Message) {
         check()
+        val tracks = v4Tracks
         val current = recovery
-        if (current == null) mux.offer(packet) else current.packet(packet)
+        if (tracks != null) tracks.packet(packet)
+        else if (current == null) mux.offer(packet) else current.packet(packet)
         if (packet.type == Wire.VIDEO_FRAME)
             frameTrace?.record(VideoFrameStage.SINK_RETURNED, packet.pts, packet.generation)
     }
     override fun awaitVideoDrain() {
         check()
-        mux.awaitVideoDrain()
+        val tracks = v4Tracks
+        if (tracks != null) tracks.awaitVideoDrain() else mux.awaitVideoDrain()
         check()
     }
 

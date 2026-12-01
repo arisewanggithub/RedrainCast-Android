@@ -22,17 +22,20 @@ class PlaybackStatisticsPipelineTest {
     @Test(timeout = 15_000) fun negotiatedStatisticsSurviveRecoveryKeyCompletionAndNativeEpochReplacement() = stream(true)
     @Test(timeout = 15_000) fun samplingAndPublicationContinueWhileDecoderAndPlaybackQueueLocksAreBlocked() =
         stream(false, blocked = true)
+    @Test(timeout = 15_000) fun advancedGenerationNeverPublishesRetiringVideoWorkerAsCurrent() =
+        stream(false, mismatchedGeneration = true)
 
-    private fun stream(recovery: Boolean, blocked: Boolean = false) {
+    private fun stream(recovery: Boolean, blocked: Boolean = false, mismatchedGeneration: Boolean = false) {
         val failures = ConcurrentLinkedQueue<String>()
         val clocks = ConcurrentLinkedQueue<PlaybackClock>()
+        val workers = ConcurrentLinkedQueue<VideoPlayer>()
         val nativeEntered = CountDownLatch(1)
         val nativeRelease = CountDownLatch(if (blocked) 1 else 0)
         ReceiverServer.forProtocolTests("Receiver", supportsPlaybackStatistics = true,
             onFailure = { failures.add(it.logMessage()) },
             videoFactory = { format, clock, failed, generation ->
                 clocks.add(clock)
-                VideoPlayer(format, clock, failed, Decoder(nativeEntered, nativeRelease), generation)
+                VideoPlayer(format, clock, failed, Decoder(nativeEntered, nativeRelease), generation).also { workers.add(it) }
             }).use { server ->
             server.start()
             Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { peer ->
@@ -90,6 +93,31 @@ class PlaybackStatisticsPipelineTest {
                     assertEquals(0, first.input.videoQueue?.entries)
                     assertNull(first.input.videoQueue?.oldestAgeMs)
                     assertNull(first.input.audio)
+                    if (mismatchedGeneration) {
+                        val activeField = server.javaClass.getDeclaredField("active").apply { isAccessible = true }
+                        val connection = checkNotNull((activeField.get(server) as AtomicReference<*>).get())
+                        val generation = connection.javaClass.getDeclaredField("videoGeneration").apply { isAccessible = true }
+                        val video = connection.javaClass.getDeclaredField("video").apply { isAccessible = true }
+                        val sample = connection.javaClass.getDeclaredMethod("sampleStatistics", Long::class.javaPrimitiveType)
+                            .apply { isAccessible = true }
+                        val originalVideo = video.get(connection)
+                        try {
+                            video.set(connection, null)
+                            assertNull("A retired worker's publication must not survive its removal",
+                                server.playbackStatistics)
+                            video.set(connection, originalVideo)
+                            generation.setLong(connection, 2)
+                            sample.invoke(connection, System.nanoTime() / 1_000_000)
+                            val during = server.playbackStatistics
+                            assertTrue("An old worker must not be published under the new generation",
+                                during == null || during.input.video == null)
+                            assertTrue("Old video dimensions must not be attributed to the new generation",
+                                during == null || during.input.encodedWidth == null)
+                        } finally {
+                            generation.setLong(connection, 1)
+                            video.set(connection, originalVideo)
+                        }
+                    }
                     if (blocked) {
                         assertTrue(nativeEntered.await(2, TimeUnit.SECONDS))
                         assertSamplingWithoutProducerLocks(server, first)
@@ -100,13 +128,28 @@ class PlaybackStatisticsPipelineTest {
                     server.showPlaybackStatistics(true)
                     await { server.playbackStatistics != null }
                     assertNull(checkNotNull(server.playbackStatistics).rxFps)
+                    assertNull(checkNotNull(server.playbackStatistics).input.video?.renderedPtsUs)
+                    if (recovery) server.showPlaybackStatistics(false)
                     val nextPts = configure(2)
-                    await { server.playbackStatistics?.input?.generation == 2L }
+                    await { workers.last().videoStatistics().scheduled >= 1 }
+                    val expectedPts = if (recovery) {
+                        assertEquals(0L, workers.last().videoStatistics().rendered)
+                        assertNull(workers.last().panelQueueStatistics())
+                        server.showPlaybackStatistics(true)
+                        await { server.playbackStatistics?.input?.generation == 2L }
+                        assertNull(checkNotNull(server.playbackStatistics).input.video?.renderedPtsUs)
+                        assertNull(checkNotNull(server.playbackStatistics).presentedFps)
+                        val freshPts = maxOf(nextPts + 20_000, (clocks.last().currentUs() ?: 0) + 20_000)
+                        Wire.write(media.video.outputStream, Message(Type.VIDEO_FRAME, 73, 1, 2,
+                            freshPts, 1, byteArrayOf(0, 0, 0, 1, 0x65, 1)))
+                        freshPts
+                    } else nextPts
+                    await { server.playbackStatistics?.input?.let { it.generation == 2L && it.video?.rendered == 1L } == true }
                     val next = checkNotNull(server.playbackStatistics)
+                    assertEquals(2L, next.input.generation)
                     assertEquals(1L, next.input.video?.rendered)
-                    assertEquals(nextPts, next.input.video?.renderedPtsUs)
+                    assertEquals(expectedPts, next.input.video?.renderedPtsUs)
                     if (recovery) assertSame(clocks.first(), clocks.last())
-                    assertNull(next.presentedFps)
                     send(Type.STOP, JSONObject().put("reason", "statistics complete"))
                     expect(Type.SESSION_END)
                     if (recovery) assertEquals(setOf(1L, 2L), completed)
@@ -114,6 +157,51 @@ class PlaybackStatisticsPipelineTest {
                 }
             }
             assertTrue(failures.toString(), failures.isEmpty())
+        }
+    }
+
+    @Test(timeout = 15_000) fun unrequestedStatisticsNeverEnableWorkerEvenIfVisibilityIsRequested() {
+        val workers = ConcurrentLinkedQueue<VideoPlayer>()
+        ReceiverServer.forProtocolTests("Receiver", supportsPlaybackStatistics = true,
+            videoFactory = { format, clock, failed, generation ->
+                VideoPlayer(format, clock, failed, Decoder(CountDownLatch(0), CountDownLatch(0)), generation)
+                    .also { it.statisticsEnabled = true; workers.add(it) }
+            }).use { server ->
+            server.start()
+            Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { peer ->
+                peer.soTimeout = 4000
+                fun send(type: Type, json: JSONObject, session: Long = 73) =
+                    Wire.write(peer.outputStream, Message.json(type, json, session))
+                fun expect(type: Type): Message {
+                    while (true) {
+                        val packet = Wire.read(peer.inputStream)
+                        if (packet.type == Type.PING) { send(Type.PONG, packet.json()); continue }
+                        assertEquals(type, packet.type)
+                        return packet
+                    }
+                }
+                send(Type.HELLO, JSONObject().put("role", "sender").put("name", "no stats")
+                    .put("versions", JSONArray().put(3))
+                    .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue()), 0)
+                expect(Type.HELLO)
+                send(Type.SESSION_REQUEST, ReceiverOptionProtocol.apply(
+                    Settings().apply { audio = false }.request(), ReceiverOptions(videoQueueLimitMs = 250)))
+                MediaSockets.attach(server, expect(Type.SESSION_ACCEPT)).use { media ->
+                    server.showPlaybackStatistics(true)
+                    Wire.write(media.video.outputStream, Message.json(Type.STREAM_CONFIG,
+                        JSONObject().put("codec", "h264").put("width", 640).put("height", 360)
+                            .put("csd", JSONArray().put("AAAAAWdC")), 73, 1, 1))
+                    expect(Type.STREAM_READY)
+                    Wire.write(media.video.outputStream, Message(Type.VIDEO_FRAME, 73, 1, 1,
+                        1_000_000, 1, byteArrayOf(0, 0, 0, 1, 0x65, 1)))
+                    await { workers.peek()?.videoStatistics()?.scheduled == 1L }
+                    val worker = checkNotNull(workers.peek())
+                    assertFalse(server.playbackStatisticsRequested)
+                    assertNull(server.playbackStatistics)
+                    assertEquals(0L, worker.videoStatistics().rendered)
+                    assertNull(worker.panelQueueStatistics())
+                }
+            }
         }
     }
 

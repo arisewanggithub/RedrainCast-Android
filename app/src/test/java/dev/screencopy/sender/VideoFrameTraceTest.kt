@@ -2,6 +2,9 @@ package dev.screencopy.sender
 
 import java.io.StringWriter
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -29,6 +32,13 @@ class VideoFrameTraceTest {
 
     @Test fun disabledTraceDoesNotReadClockOrPublish() {
         val trace = VideoFrameTrace(false, 7, now = { error("Disabled trace read the clock") })
+        trace.record(VideoFrameStage.ENCODED, 99)
+        assertNull(trace.takeCompleted(force = true))
+    }
+
+    @Test fun forcedRetirementBeforeFirstEventRejectsLateProducers() {
+        val trace = VideoFrameTrace(true, 7, now = { 10 })
+        assertNull(trace.takeCompleted(force = true))
         trace.record(VideoFrameStage.ENCODED, 99)
         assertNull(trace.takeCompleted(force = true))
     }
@@ -103,5 +113,58 @@ class VideoFrameTraceTest {
         assertEquals(200, snapshot.events.size)
         assertEquals((0 until 200).toList(), snapshot.events.map { it.sequence })
         assertTrue(snapshot.events.zipWithNext().all { (a, b) -> a.atNs <= b.atNs })
+    }
+
+    @Test fun retirementAccountsForAnUnpublishedReservationWithoutWaiting() {
+        val trace = VideoFrameTrace(true, 7, capacity = 4)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val first = AtomicBoolean(true)
+        trace.afterReservationForTest = {
+            if (first.compareAndSet(true, false)) {
+                entered.countDown()
+                check(release.await(3, TimeUnit.SECONDS))
+            }
+        }
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val producer = executor.submit { trace.record(VideoFrameStage.CAPTURE_CALLBACK, 1) }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            executor.submit { trace.record(VideoFrameStage.WRITE_END, 2) }.get(2, TimeUnit.SECONDS)
+            val snapshot = checkNotNull(trace.takeCompleted(force = true))
+            assertEquals(1, snapshot.dropped)
+            assertEquals(listOf(2L), snapshot.events.map { it.ptsUs })
+            assertEquals(listOf(0), snapshot.events.map { it.sequence })
+            release.countDown()
+            producer.get(2, TimeUnit.SECONDS)
+            assertNull(trace.takeCompleted(force = true))
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test fun pausedSnapshotDoesNotBlockProducerAfterRetirement() {
+        val trace = VideoFrameTrace(true, 7)
+        trace.record(VideoFrameStage.CAPTURE_CALLBACK, 1)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        trace.beforeSnapshotForTest = {
+            entered.countDown()
+            check(release.await(3, TimeUnit.SECONDS))
+        }
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val snapshot = executor.submit<VideoFrameSnapshot?> { trace.takeCompleted(force = true) }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            executor.submit { trace.record(VideoFrameStage.ENCODED, 2) }.get(2, TimeUnit.SECONDS)
+            release.countDown()
+            val result = checkNotNull(snapshot.get(2, TimeUnit.SECONDS))
+            assertEquals(0, result.dropped)
+            assertEquals(listOf(1L), result.events.map { it.ptsUs })
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+        }
     }
 }

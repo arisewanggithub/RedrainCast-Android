@@ -133,10 +133,14 @@ class VideoConfigurationConcurrencyTest {
                     sendAudio(media, 1_000_000)
                     assertTrue("A diagnostic callback cannot gate the other media lane",
                         audioSubmitted.await(2, TimeUnit.SECONDS))
-                    ping(peer)
+                    Wire.write(peer.outputStream, Message.json(Type.PING, JSONObject().put("nonce", 1), 41))
+                    val messages = List(3) { Wire.read(peer.inputStream) }
+                    assertEquals(1, messages.count { it.type == Type.PONG })
+                    val proof = messages.filter { it.type == Type.STATUS }.map { it.json() }
+                    assertEquals(listOf(StreamRecoveryProtocol.KEY, StreamRecoveryProtocol.COMPLETE),
+                        proof.map { it.getString("state") })
+                    assertTrue(proof.all { it.getInt("track") == 1 && it.getLong("generation") == 1L })
                     release.countDown()
-                    expect(peer, Type.STATUS)
-                    expect(peer, Type.STATUS)
                     stop(peer)
                 }
             } finally { release.countDown() }
@@ -147,17 +151,15 @@ class VideoConfigurationConcurrencyTest {
     @Test(timeout = 20_000) fun closureBetweenCurrentCheckAndConstructionAdmissionRetiresInitialLegacyAndRecovery() {
         for (mode in 0..2) {
             val slot = ResourceSlot<VideoPlayer>()
-            val retired = CountDownLatch(1)
+            val constructionRejected = CountDownLatch(1)
             val errors = ConcurrentLinkedQueue<String>()
             val creations = AtomicInteger()
             val decoder = Decoder()
             val generation = if (mode == 0) 1L else 2L
             ReceiverServer.forProtocolTests("Receiver", videoOutput = slot,
                 onFailure = { errors.add(it.logMessage()) },
-                onDiscoveryDiagnostic = {
-                    if (it == "event=VIDEO_CONFIGURATION_ADMISSION generation=$generation") slot.close()
-                    if (it.startsWith("event=RETIRED_TRACK_CONFIGURATION")) retired.countDown()
-                },
+                beforeVideoConstructionForTests = { if (it == generation) slot.close() },
+                videoConstructionRejectedForTests = { if (it == generation) constructionRejected.countDown() },
                 videoFactory = { format, clock, failed, epoch ->
                     creations.incrementAndGet()
                     VideoPlayer(format, clock, failed, decoder, epoch)
@@ -165,7 +167,8 @@ class VideoConfigurationConcurrencyTest {
                 session(server, audio = false, recovery = mode == 2) { peer, media ->
                     if (mode != 0) configure(peer, media, 1)
                     Wire.write(media.video.outputStream, config(1, generation))
-                    assertTrue(retired.await(3, TimeUnit.SECONDS))
+                    assertTrue("Closed Surface must reject construction: mode=$mode",
+                        constructionRejected.await(3, TimeUnit.SECONDS))
                     ping(peer)
                     assertEquals(if (mode == 0) 0 else 1, creations.get())
                     stop(peer)

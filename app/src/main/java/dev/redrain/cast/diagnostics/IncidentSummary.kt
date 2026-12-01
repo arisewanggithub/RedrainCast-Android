@@ -97,6 +97,10 @@ internal object IncidentSummary {
                 "other kinds use stages. Each report block is [senderArrivalNs,batch]. " +
                 "Sender SESSION SETTLED state: value is terminalCauses; details are senderPhases,senderOrigins. " +
                 "It is the authoritative retained outcome, distinct from firstFailure.")
+            .put("controlRetirementLoss", "Receiver final events only: SESSION/SAMPLE, track 0, generation 0, " +
+                "value ${ControlRetirementLoss.MARKER}, details [observerDropped,observerPending,evidenceUncertain]. " +
+                "Pending includes admissions in progress and accepted callbacks not completed at the cutoff; " +
+                "uncertain counts ambiguity instances, not distinct messages. Missing is unknown.")
             .put("values", JSONObject()
                 .put("FORMAT_OBSERVED", "codecCode,width,height,sampleRate,channels")
                 .put("codecCodes", "0 unknown,1 H264,2 H265,3 AV1,4 PCM,5 Opus,6 AAC")
@@ -226,6 +230,17 @@ internal object IncidentSummary {
                     "origin=${dev.screencopy.sender.SessionOutcome.Origin.entries.getOrNull(details?.optString(1)?.toIntOrNull() ?: -1)?.name ?: "unknown"}.")
             }
             if (side == "receiver") {
+                val finalBatch = (blocks.length() - 1 downTo 0).firstNotNullOfOrNull { index ->
+                    val batch = blocks.optJSONArray(index)?.optJSONObject(1) ?: return@firstNotNullOfOrNull null
+                    runCatching {
+                        SessionTelemetryProtocol.parse(batch.toString().toByteArray(Charsets.UTF_8), "receiver")
+                            .takeIf { it.final }
+                    }.getOrNull()
+                }
+                val loss = finalBatch?.controlRetirementLoss
+                appendLine(if (loss == null) "Control observer retirement loss: unknown." else
+                    "Control observer retirement cutoff: dropped=${loss.observerDropped}, " +
+                        "pending upper bound=${loss.observerPending}, evidence ambiguity instances=${loss.evidenceUncertain}.")
                 val build = (blocks.length() - 1 downTo 0).firstNotNullOfOrNull { index ->
                     val batch = blocks.optJSONArray(index)?.optJSONObject(1) ?: return@firstNotNullOfOrNull null
                     runCatching {

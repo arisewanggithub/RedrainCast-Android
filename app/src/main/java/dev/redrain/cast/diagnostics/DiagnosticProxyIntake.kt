@@ -211,21 +211,21 @@ internal class DiagnosticProxyIntake(
             ?: throw org.screencopy.receiver.protocol.ProtocolException("PROTOCOL", "Missing admission loss")
         val drops = listOf("routine_capacity", "critical_capacity", "closed_capture", "expired", "oversized_record")
         fields(admission, *(drops + "total").toTypedArray())
-        val total = DiagnosticProxyWire.decimal(admission.opt("total"))
-        var accounted = 0L
+        val total = optionalDecimal(admission, "total")
+        var accounted: Long? = 0L
         drops.forEach { name ->
             val drop = admission.optJSONObject(name)
                 ?: throw org.screencopy.receiver.protocol.ProtocolException("PROTOCOL", "Missing admission loss reason")
             fields(drop, "count", "firstMonoNs", "lastMonoNs")
-            val count = DiagnosticProxyWire.decimal(drop.opt("count"))
-            accounted = try { Math.addExact(accounted, count) }
-                catch (_: ArithmeticException) {
-                    throw org.screencopy.receiver.protocol.ProtocolException("PROTOCOL", "Admission loss overflow")
-                }
+            val count = optionalDecimal(drop, "count")
+            val previous = accounted
+            accounted = if (previous == null || count == null) null else
+                try { Math.addExact(previous, count) } catch (_: ArithmeticException) { null }
             val first = optionalDecimal(drop, "firstMonoNs")
             val last = optionalDecimal(drop, "lastMonoNs")
-            protocolRequire(if (count == 0L) first == null && last == null
-                else first != null && last != null && first <= last, "Invalid admission loss range")
+            protocolRequire((first == null) == (last == null) &&
+                (count != 0L || first == null) &&
+                (first == null || last == null || first <= last), "Invalid admission loss range")
         }
         protocolRequire(accounted == total, "Admission loss total mismatch")
         val retention = value.optJSONObject("retention")

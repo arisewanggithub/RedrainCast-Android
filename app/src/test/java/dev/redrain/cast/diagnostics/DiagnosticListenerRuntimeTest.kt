@@ -1,6 +1,7 @@
 package dev.redrain.cast.diagnostics
 
 import android.content.Context
+import dev.redrain.cast.SharingSettings
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -66,6 +67,35 @@ class DiagnosticListenerRuntimeTest {
     private fun disable() {
         DiagnosticAccess.setEnabled(context, false)
         drainControlWorker()
+    }
+
+    @Test fun savedConsentRestoresAndRevokesListener() {
+        val preferences = context.getSharedPreferences(SharingSettings.PREFERENCES, Context.MODE_PRIVATE)
+        val identity = { DiagnosticIdentity(InetAddress.getLoopbackAddress()) }
+        try {
+            disable()
+            preferences.edit().remove(SharingSettings.ALLOW_REMOTE_DIAGNOSTICS).commit()
+            DiagnosticAccess.initialize(context, identity)
+            drainControlWorker()
+            assertFalse(DiagnosticAccess.enabled)
+
+            preferences.edit().putBoolean(SharingSettings.ALLOW_REMOTE_DIAGNOSTICS, true).commit()
+            DiagnosticAccess.initialize(context, identity)
+            drainControlWorker()
+            val port = checkNotNull(DiagnosticAccess.discovery).port
+            client(port).use { socket ->
+                command(socket, "HELLO")
+                preferences.edit().putBoolean(SharingSettings.ALLOW_REMOTE_DIAGNOSTICS, false).commit()
+                DiagnosticAccess.initialize(context, identity)
+                assertEquals(-1, socket.inputStream.read())
+            }
+            drainControlWorker()
+            assertFalse(DiagnosticAccess.enabled)
+            assertNull(DiagnosticAccess.discovery)
+        } finally {
+            preferences.edit().remove(SharingSettings.ALLOW_REMOTE_DIAGNOSTICS).commit()
+            disable()
+        }
     }
 
     @Test fun productionHelloDisconnectKeepsConsentGenerationAndListenerUntilExplicitDisable() {

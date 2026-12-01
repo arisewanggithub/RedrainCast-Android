@@ -162,7 +162,8 @@ data class DiagnosticOperationSummary(
         .put("durationBuckets", JSONObject().put("under1Ms", "$durationsUnder1Ms")
             .put("1To5Ms", "$durations1To5Ms").put("5To20Ms", "$durations5To20Ms")
             .put("over20Ms", "$durationsOver20Ms"))
-        .put("slow", "$slow").put("maxDurationNs", "$maxDurationNs")
+        .put("slow", "$slow").put("maxDurationNs",
+            if (maxDurationNs < 0) JSONObject.NULL else "$maxDurationNs")
         .put("slowExampleOperationId", slowExampleOperationId?.toString() ?: JSONObject.NULL)
         .put("slowExampleDurationNs", slowExampleDurationNs?.toString() ?: JSONObject.NULL)
         .put("slowExampleTrack", slowExampleTrack ?: JSONObject.NULL)

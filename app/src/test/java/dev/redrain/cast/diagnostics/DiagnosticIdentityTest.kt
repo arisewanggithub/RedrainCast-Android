@@ -81,7 +81,7 @@ class DiagnosticIdentityTest {
         interfaces["tun0"] = setOf("100.64.1.2")
         val restoredAgain = identity()
         active = wifi
-        assertFalse(restoredAgain.valid())
+        assertTrue(restoredAgain.valid())
     }
 
     @Test fun vpnOnlyAndExistingPhysicalNetworkWorkButNoEligibleAddressFailsClosed() {
@@ -94,12 +94,27 @@ class DiagnosticIdentityTest {
         active = wifi
         network(wifi, "wlan0", listOf("192.168.1.2"), NetworkCapabilities.TRANSPORT_WIFI)
         val local = identity()
-        assertEquals(listOf("192.168.1.2"), local.endpoints.map { it.address.hostAddress })
+        assertEquals(setOf("100.64.1.2", "192.168.1.2"),
+            local.endpoints.map { it.address.hostAddress }.toSet())
+        capabilities.remove(vpn)
         network(wifi, "wlan0", listOf("169.254.1.2", "8.8.8.8"), NetworkCapabilities.TRANSPORT_WIFI)
         assertFalse(local.valid())
         assertThrows(IllegalStateException::class.java) { identity() }
         active = null
         assertThrows(IllegalStateException::class.java) { identity() }
+    }
+
+    @Test fun nonDefaultLanAndVpnAreIncludedWithoutAnActiveDefaultNetwork() {
+        active = null
+        network(vpn, "tun0", listOf("100.64.1.2"), NetworkCapabilities.TRANSPORT_VPN)
+        network(wifi, "wlan0", listOf("192.168.1.2"), NetworkCapabilities.TRANSPORT_WIFI)
+        network(ethernet, "eth0", listOf("192.168.2.2"), NetworkCapabilities.TRANSPORT_ETHERNET)
+        val identity = identity()
+        assertEquals(setOf("100.64.1.2", "192.168.1.2", "192.168.2.2"),
+            identity.endpoints.map { it.address.hostAddress }.toSet())
+        assertTrue(identity.valid())
+        capabilities.remove(ethernet)
+        assertFalse(identity.valid())
     }
 
     @Test fun ambiguityOrUnverifiedInterfaceNeverSilentlyDropsAnEndpoint() {

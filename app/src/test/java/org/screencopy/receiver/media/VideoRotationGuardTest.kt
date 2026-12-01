@@ -63,9 +63,14 @@ class VideoRotationGuardTest {
         val decoder = Decoder()
         val failed = AtomicReference<String>()
         val rotations = ConcurrentLinkedQueue<Int>()
+        val rotationCallbacks = List(6) { CountDownLatch(1) }
+        val rotationCount = AtomicInteger()
         val format = hdr.copy(mime = "video/avc", videoColor = null)
         VideoPlayer(format, PlaybackClock(), { code, _ -> failed.set(code) }, decoder,
-            onRotation = rotations::add).use { player ->
+            onRotation = { rotation ->
+                rotations.add(rotation)
+                rotationCallbacks.getOrNull(rotationCount.getAndIncrement())?.countDown()
+            }).use { player ->
             player.start()
             for ((index, rotation) in listOf(0, 270, 0, 90, 180, 270).withIndex()) {
                 player.offer(AccessUnit(1_000_000 + index * 20_000L, byteArrayOf(1), index == 0, rotation))
@@ -74,6 +79,7 @@ class VideoRotationGuardTest {
                     Thread.sleep(2)
                 assertNull(failed.get())
                 assertTrue(decoder.rendered.get() > index)
+                assertTrue(rotationCallbacks[index].await(3, TimeUnit.SECONDS))
             }
             assertEquals(listOf(0, 270, 0, 90, 180, 270), rotations.toList())
             assertEquals((0..5).map { 1_000_000 + it * 20_000L }, decoder.inputs.toList())

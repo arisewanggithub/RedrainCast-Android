@@ -5,12 +5,1315 @@ import dev.redrain.cast.BuildConfig
 import org.junit.Assert.*
 import org.junit.Test
 import org.screencopy.receiver.media.AudioStartDecision
+import org.screencopy.receiver.media.AudioCumulativeSnapshot
+import org.screencopy.receiver.media.AudioSummaryOutputMode
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class DiagnosticRecorderTest {
+    @Test fun legacyDropAndMaximumContentionAreBoundedAndUnknown() {
+        var now = 100L
+        val recorder = DiagnosticRecorder { now }
+        recorder.sessionStarted("receiver", 42)
+        val id = recorder.start("receiver", 42, setOf("audio.output"), 1000, 100).getString("captureId")
+        val field = DiagnosticRecorder::class.java.getDeclaredField("capture").apply { isAccessible = true }
+        val capture = field.get(recorder) as DiagnosticRecorder.Capture
+        var drops = 0
+        recorder.recordAdmissionDrop(capture, 0, now, beforeCountCasForTest = {
+            drops++
+            capture.dropCounts.incrementAndGet(0)
+        })
+        assertEquals(4, drops)
+        val loss = recorder.status().getJSONObject("lossWatermarks").getJSONObject("admission")
+        assertTrue(loss.isNull("total"))
+        assertTrue(loss.getJSONObject("routine_capacity").isNull("count"))
+        assertTrue(recorder.status().isNull("droppedBeforeRetention"))
+
+        val index = (DiagnosticKind.AUDIO_OUTPUT.ordinal * DiagnosticPoint.values().size +
+            DiagnosticPoint.READ.ordinal) * 11 + 10
+        var conflicts = 0
+        recorder.updateMax(capture, DiagnosticKind.AUDIO_OUTPUT, DiagnosticPoint.READ, 100,
+            beforeCasForTest = { conflicts++; capture.metrics.incrementAndGet(index) })
+        assertEquals(4, conflicts)
+        now += 100_000_000L
+        recorder.tick()
+        val records = recorder.fetch(id, 0, 32).getJSONArray("records")
+        val summary = (0 until records.length()).map { records.getJSONObject(it) }
+            .mapNotNull { it.optJSONObject("data")?.optJSONObject("metrics") }
+            .single { it.optString("schema") == "operation_summary" }
+        assertTrue(summary.isNull("maxDurationNs"))
+    }
+
+    @Test fun liveAdmissionLossIsBoundedAndReportsUnknownOnContentionAndOverflow() {
+        val recorder = DiagnosticRecorder { 100L }
+        recorder.sessionStarted("sender", 42)
+        val id = recorder.startLiveSummary("sender", 42, 60_000, AtomicBoolean(true)).getString("captureId")
+        val field = DiagnosticRecorder::class.java.getDeclaredField("capture").apply { isAccessible = true }
+        val capture = field.get(recorder) as DiagnosticRecorder.Capture
+        recorder.recordAdmissionDrop(capture, 0, 100)
+        assertEquals("1", recorder.liveLoss(id).getJSONArray(5).getJSONArray(0).getString(0))
+        var conflicts = 0
+        recorder.recordAdmissionDrop(capture, 0, 101, beforeCountCasForTest = {
+            conflicts++
+            capture.dropCounts.incrementAndGet(0)
+        })
+        assertEquals(4, conflicts)
+        recorder.recordAdmissionDrop(capture, 0, 102)
+        var watermarks = recorder.liveLoss(id)
+        assertTrue(watermarks.isNull(4))
+        assertTrue(watermarks.getJSONArray(5).getJSONArray(0).isNull(0))
+        assertTrue(recorder.status().isNull("droppedBeforeRetention"))
+        LiveSummaryWire.validateLoss(watermarks)
+        capture.dropCounts.set(1, Long.MAX_VALUE)
+        recorder.recordAdmissionDrop(capture, 1, 103)
+        watermarks = recorder.liveLoss(id)
+        assertTrue(watermarks.getJSONArray(5).getJSONArray(1).isNull(0))
+        LiveSummaryWire.validateLoss(watermarks)
+        recorder.recordAdmissionDrop(capture, 2, 104, attempts = 0)
+        watermarks = recorder.liveLoss(id)
+        assertTrue(watermarks.getJSONArray(5).getJSONArray(2).isNull(1))
+        assertTrue(watermarks.getJSONArray(5).getJSONArray(2).isNull(2))
+        LiveSummaryWire.validateLoss(watermarks)
+    }
+
+    @Test fun batchedReceiverTailDrainsThroughTerminalAndCannotCrossReplacement() {
+        val recorder = DiagnosticRecorder { 10L }
+        recorder.sessionStarted("receiver", 944)
+        val source = AdmittedLiveDiagnosticSource.attach(recorder, 944, { true },
+            setOf("audio.queue"), LiveTrackApplicability("enabled", "enabled"), null, null)
+        try {
+            repeat(100) {
+                recorder.observe("receiver", 944, DiagnosticKind.AUDIO_QUEUE, DiagnosticStage.ADMITTED)
+            }
+            source.finishReceiverTail()
+            val page = source.page(0, null, 0)
+            val records = LiveDiagnosticBatches.decode(page.getJSONObject("batch"), 944, source.captureId, "receiver")
+            assertTrue(records.any { it.optString("kind") == "LIVE_SUMMARY" &&
+                it.getJSONObject("data").optBoolean("final") })
+            assertEquals("diagnostic_stopped", records.last().getString("kind"))
+            val last = records.last().getString("seq").toLong()
+            assertEquals("ended", source.page(last, null, 0).getString("status"))
+            recorder.sessionStarted("receiver", 945)
+            assertEquals("SESSION_ENDED",
+                assertThrows(DiagnosticError::class.java) { source.page(0, null, 0) }.code)
+        } finally { source.cleanup() }
+    }
+
+    @Test fun batchedPagesSustainAsymmetricCapturedRatesWithoutDeliveryGaps() {
+        val contract = JSONObject()
+        for ((role, rate, fetchPeriod) in listOf(Triple("sender", 55, 2), Triple("receiver", 180, 4))) {
+            var now = 10L
+            val recorder = DiagnosticRecorder { now }
+            recorder.sessionStarted(role, 945)
+            val permitted = AtomicBoolean(true)
+            val source = AdmittedLiveDiagnosticSource.attach(recorder, 945, permitted::get,
+                if (role == "receiver") setOf("audio.queue", "audio.transport", "audio.output")
+                else setOf("audio.queue"), LiveTrackApplicability("enabled", "enabled"), null, null, role)
+            var after = 0L
+            var summaries = 0
+            var requests = 0
+            var delivered = 0
+            var maxFrame = 0
+            try {
+                repeat(1000) { step ->
+                    val count = ((step + 1) * rate / 10) - (step * rate / 10)
+                    repeat(count) {
+                        val kind = if (role == "sender") DiagnosticKind.AUDIO_QUEUE else when (it % 3) {
+                            0 -> DiagnosticKind.AUDIO_QUEUE
+                            1 -> DiagnosticKind.AUDIO_TRANSPORT
+                            else -> DiagnosticKind.AUDIO_OUTPUT
+                        }
+                        recorder.observe(role, 945, kind, DiagnosticStage.ADMITTED,
+                            generation = step / 100 + 1, pts = step * 100_000L + it, count = it.toLong())
+                    }
+                    now += 100_000_000L
+                    recorder.tick()
+                    if ((step + 1) % fetchPeriod == 0) {
+                        source.renew()
+                        val page = source.page(after, null, 0)
+                        if (page.has("batch")) contract.put(role, page)
+                        requests++
+                        assertFalse(page.has("selectionSkipped"))
+                        val frame = JSONObject().put("state", "session-live-diagnostic").put("message", "metadata")
+                            .put("run", "a".repeat(32)).put("requestId", "b".repeat(64)).put("result", page)
+                        maxFrame = maxOf(maxFrame, frame.toString().toByteArray(Charsets.UTF_8).size)
+                        assertTrue(maxFrame < 8192)
+                        val records = if (page.has("batch")) {
+                            LiveDiagnosticBatches.decode(page.getJSONObject("batch"), 945, source.captureId, role)
+                        } else {
+                            val chunk = LiveDiagnosticChunks.parse(page.getJSONObject("chunk"))
+                            assertEquals(chunk.total, chunk.bytes.size)
+                            listOf(JSONObject(String(chunk.bytes, Charsets.UTF_8)))
+                        }
+                        for (record in records) {
+                            assertEquals(after + 1, record.getString("seq").toLong())
+                            after++
+                            delivered++
+                            if (record.getString("kind") == "LIVE_SUMMARY") summaries++
+                        }
+                        assertEquals("0", page.getJSONArray("watermarks").getString(4))
+                    }
+                }
+                assertTrue(delivered >= rate * 100)
+                assertEquals(20, summaries)
+                // Retention eviction also includes records already fetched: it is not delivery loss.
+                assertTrue(recorder.liveLoss(source.captureId).getJSONArray(6)
+                    .getJSONArray(0).getString(0).toLong() > 0)
+                println("live-batch $role: delivered=$delivered requests=$requests simulatedSeconds=100 maxFrame=$maxFrame")
+                permitted.set(false)
+                val denied = assertThrows(DiagnosticError::class.java) { source.page(after, null, 0) }
+                assertEquals("SESSION_ENDED", denied.code)
+            } finally { source.cleanup() }
+        }
+        val directory = java.io.File("build", "diagnostics-contract").apply { mkdirs() }
+        java.io.File(directory, "live-record-batches.json").writeText(contract.toString())
+    }
+
+    @Test fun liveCatchupPreservesOrderWithoutBacklogOrSummaryAndPinsContinuation() {
+        var now = 10L
+        val recorder = DiagnosticRecorder { now }
+        recorder.sessionStarted("sender", 946)
+        val source = AdmittedLiveDiagnosticSource.attach(recorder, 946, { true },
+            setOf("audio.queue"), LiveTrackApplicability("enabled", "enabled"), null, null, "sender")
+        try {
+            repeat(10) { recorder.observe("sender", 946, DiagnosticKind.AUDIO_QUEUE, DiagnosticStage.ADMITTED) }
+            val first = source.chunk(0, null, 0)
+            assertFalse(first.has("selectionSkipped"))
+            val firstSeq = LiveDiagnosticChunks.parse(first.getJSONObject("chunk")).sequence
+            now += 5_000_000_000L
+            recorder.tick()
+            val ordered = source.chunk(firstSeq, null, 0)
+            assertFalse(ordered.has("selectionSkipped"))
+            val secondSeq = LiveDiagnosticChunks.parse(ordered.getJSONObject("chunk")).sequence
+            assertEquals(firstSeq + 1, secondSeq)
+
+            repeat(100) { recorder.observe("sender", 946, DiagnosticKind.AUDIO_QUEUE, DiagnosticStage.ADMITTED) }
+            recorder.tick()
+            // The older summary is already behind this cursor, so backlog alone must not skip.
+            val summarySeq = source.snapshot(secondSeq, 32).records.map {
+                JSONObject(String(it, Charsets.UTF_8))
+            }.first { it.getString("kind") == "LIVE_SUMMARY" }.getString("seq").toLong()
+            val noSummary = source.chunk(summarySeq, null, 0)
+            assertFalse(noSummary.has("selectionSkipped"))
+            val pinnedSeq = LiveDiagnosticChunks.parse(noSummary.getJSONObject("chunk")).sequence
+            now += 5_000_000_000L
+            recorder.tick()
+            val continuation = source.chunk(summarySeq, pinnedSeq, 0)
+            assertFalse(continuation.has("selectionSkipped"))
+            assertEquals(pinnedSeq, LiveDiagnosticChunks.parse(continuation.getJSONObject("chunk")).sequence)
+            val catchup = source.chunk(summarySeq, null, 0)
+            val latest = LiveDiagnosticChunks.parse(catchup.getJSONObject("chunk"))
+            assertEquals("LIVE_SUMMARY", JSONObject(String(latest.bytes, Charsets.UTF_8)).getString("kind"))
+            assertTrue(catchup.getString("selectionSkipped").toLong() > 0)
+        } finally { source.cleanup() }
+    }
+
+    @Test fun highRateLiveBacklogPrioritizesRecentSummariesAndReportsSkippedRecords() {
+        for (role in listOf("sender", "receiver")) {
+            var now = 10L
+            val recorder = DiagnosticRecorder { now }
+            recorder.sessionStarted(role, 947)
+            val source = AdmittedLiveDiagnosticSource.attach(recorder, 947, { true },
+                setOf("audio.queue"), LiveTrackApplicability("enabled", "enabled"), null, null, role)
+            try {
+                var after = 0L
+                repeat(5) {
+                    repeat(5) {
+                        repeat(if (role == "sender") 180 else 700) {
+                            recorder.observe(role, 947, DiagnosticKind.AUDIO_QUEUE, DiagnosticStage.ADMITTED)
+                        }
+                        now += 1_000_000_000L
+                        recorder.tick()
+                    }
+                    val result = source.chunk(after, null, 0)
+                    assertEquals("available", result.getString("status"))
+                    val chunk = LiveDiagnosticChunks.parse(result.getJSONObject("chunk"))
+                    val record = JSONObject(String(chunk.bytes, Charsets.UTF_8))
+                    assertEquals("LIVE_SUMMARY", record.getString("kind"))
+                    assertTrue(result.getString("selectionSkipped").toLong() > 0)
+                    assertTrue(result.getString("selectionSkipped").toLong() <= chunk.sequence - after - 1)
+                    assertEquals("0", result.getJSONArray("watermarks").getString(4))
+                    after = chunk.sequence
+                }
+                assertTrue(recorder.liveLoss(source.captureId).getJSONArray(6)
+                    .getJSONArray(0).getString(0).toLong() > 0)
+            } finally { source.cleanup() }
+        }
+    }
+
+    @Test fun senderPrearmCancellationNotifiesExactlyOnceRegardlessOfRegistrationOrder() {
+        val early = LiveSenderPrearm()
+        var earlyCalls = 0
+        early.cancel()
+        early.onCancel { earlyCalls++ }
+        early.cancel()
+        assertEquals(1, earlyCalls)
+        val late = LiveSenderPrearm()
+        var lateCalls = 0
+        late.onCancel { lateCalls++ }
+        late.cancel()
+        late.cancel()
+        assertEquals(1, lateCalls)
+    }
+
+    @Test fun receiverPrearmCapturesBeforeFetchAndExactCleanupDoesNotRetireSuccessor() {
+        var now = 10L
+        val recorder = DiagnosticRecorder { now }
+        val prepared = recorder.prepareLiveReceiver(AtomicBoolean(true))
+        assertTrue(recorder.bindPreparedReceiver(prepared, 9,
+            LiveTrackApplicability("enabled", "disabled"), null, null))
+        recorder.observe("receiver", 9, DiagnosticKind.SESSION, DiagnosticStage.ADMITTED)
+        val conflict = recorder.prepareLiveReceiver(AtomicBoolean(true))
+        assertFalse(recorder.bindPreparedReceiver(conflict, 10,
+            LiveTrackApplicability("enabled", "disabled"), null, null))
+        val source = AdmittedLiveDiagnosticSource.adoptReceiver(recorder, 9, prepared) { true }
+        val records = source.snapshot(0, 32).records.map { JSONObject(String(it, Charsets.UTF_8)) }
+        assertTrue(records.any { it.getString("kind") == "SESSION" &&
+            it.getJSONObject("data").optString("stage") == "admitted" })
+        source.cleanup()
+        recorder.sessionEnded("receiver", 9)
+        assertTrue(recorder.bindPreparedReceiver(conflict, 10,
+            LiveTrackApplicability("enabled", "disabled"), null, null))
+        recorder.retireLiveCapture(prepared.capture.id, prepared.owner)
+        val replacement = AdmittedLiveDiagnosticSource.adoptReceiver(recorder, 10, conflict) { true }
+        assertTrue(replacement.current())
+        replacement.cleanup()
+    }
+
+    @Test fun receiverSessionEndFencesPrearmAndRetiresOnlyItsOwner() {
+        val recorder = DiagnosticRecorder { 10L }
+        val prepared = recorder.prepareLiveReceiver(AtomicBoolean(true))
+        assertTrue(recorder.bindPreparedReceiver(prepared, 9,
+            LiveTrackApplicability("enabled", "disabled"), null, null))
+        val source = AdmittedLiveDiagnosticSource.adoptReceiver(recorder, 9, prepared) { true }
+        recorder.sessionEnded("receiver", 9)
+        assertFalse(prepared.owner.get())
+        assertFalse(source.current())
+        assertNull(recorder.captureIdentity)
+        val next = recorder.prepareLiveReceiver(AtomicBoolean(true))
+        assertTrue(recorder.bindPreparedReceiver(next, 10,
+            LiveTrackApplicability("enabled", "disabled"), null, null))
+        source.cleanup()
+        assertTrue(AdmittedLiveDiagnosticSource.adoptReceiver(recorder, 10, next) { true }.current())
+        recorder.retireLiveCapture(next.capture.id, next.owner)
+    }
+
+    @Test fun prearmedSenderCapturesStartupAndExactRetirementPreservesSuccessor() {
+        var now = 10L
+        val recorder = DiagnosticRecorder { now }
+        val arm = LiveSenderPrearm()
+        val owner = arm.owner
+        val id = checkNotNull(recorder.armNextLiveSender(arm, 10_000))
+        now += 1_000_000_000L
+        recorder.sessionStarted("sender", 42)
+        recorder.observe("sender", 42, DiagnosticKind.SESSION, DiagnosticStage.ADMITTED)
+        recorder.senderAudioRead(42, 3840)
+        val source = AdmittedLiveDiagnosticSource.adoptSender(recorder, 42, owner, id, { true },
+            LiveTrackApplicability("disabled", "enabled"), null)
+        now += 5_000_000_000L
+        val records = source.snapshot(0, 32).records.map { JSONObject(String(it, Charsets.UTF_8)) }
+        assertTrue(records.any { it.getString("kind") == "SESSION" &&
+            it.getJSONObject("data").optString("stage") == "admitted" })
+        assertEquals("960", records.single { it.getString("kind") == "LIVE_SUMMARY" }
+            .getJSONObject("data").getJSONObject("senderAudio").getString("frames"))
+        source.cleanup()
+        val successor = AdmittedLiveDiagnosticSource.attach(recorder, 42, { true },
+            setOf("session"), LiveTrackApplicability("disabled", "disabled"), null, null, role = "sender")
+        recorder.retireLiveCapture(id, owner)
+        assertTrue(successor.current())
+        successor.cleanup()
+    }
+
+    @Test fun cancelledOrExpiredPrearmCannotClaimLaterSession() {
+        var now = 10L
+        val recorder = DiagnosticRecorder { now }
+        val arm = LiveSenderPrearm()
+        val owner = arm.owner
+        val id = checkNotNull(recorder.armNextLiveSender(arm, 1000))
+        arm.cancel()
+        recorder.sessionStarted("sender", 42)
+        assertFalse(recorder.collecting)
+        recorder.sessionEnded("sender", 42)
+        recorder.retireLiveCapture(id, owner)
+        val nextOwner = LiveSenderPrearm()
+        checkNotNull(recorder.armNextLiveSender(nextOwner, 1000))
+        now += 1_000_000_000L
+        recorder.sessionStarted("sender", 43)
+        assertFalse(recorder.collecting)
+        assertNull(recorder.captureIdentity)
+    }
+
+    @Test fun liveSenderSummaryIncludesCaptureAudioCountersAndFencesRetiredOwner() {
+        var now = 10L
+        val recorder = DiagnosticRecorder { now }
+        val active = AtomicBoolean(true)
+        recorder.sessionStarted("sender", 9)
+        val source = AdmittedLiveDiagnosticSource.attach(recorder, 9, active::get,
+            setOf("session", "audio.capture"), LiveTrackApplicability("disabled", "enabled"),
+            null, null, role = "sender")
+        recorder.senderAudioRead(9, 3840)
+        recorder.senderAudioRead(9, 0)
+        recorder.senderAudioRead(9, -1)
+        recorder.senderAudioRead(10, 3840)
+        now += 5_000_000_000L
+        val records = source.snapshot(0, 32).records.map { JSONObject(String(it, Charsets.UTF_8)) }
+        val audio = records.single { it.getString("kind") == "LIVE_SUMMARY" }
+            .getJSONObject("data").getJSONObject("senderAudio")
+        assertEquals("3", audio.getString("reads"))
+        assertEquals("3840", audio.getString("bytes"))
+        assertEquals("960", audio.getString("frames"))
+        assertEquals("1", audio.getString("emptyReads"))
+        assertEquals("1", audio.getString("failedReads"))
+        active.set(false)
+        recorder.senderAudioRead(9, 3840)
+        source.cleanup()
+        val next = AdmittedLiveDiagnosticSource.attach(recorder, 9, { true },
+            setOf("audio.capture"), LiveTrackApplicability("disabled", "enabled"),
+            null, null, role = "sender")
+        now += 5_000_000_000L
+        val nextAudio = next.snapshot(0, 32).records.map { JSONObject(String(it, Charsets.UTF_8)) }
+            .single { it.getString("kind") == "LIVE_SUMMARY" }
+            .getJSONObject("data").getJSONObject("senderAudio")
+        assertEquals("0", nextAudio.getString("reads"))
+        next.cleanup()
+    }
+
+    @Test fun liveReservationCanProduceSummaryAndSelectedDiagnosticRecordsTogether() {
+        var localNow = 10L
+        val local = DiagnosticRecorder { localNow }
+        val owner = AtomicBoolean(true)
+        local.sessionStarted("receiver", 9)
+        val reservation = local.reserveLiveSummary("receiver", 9, owner,
+            diagnosticFlags = setOf("session", "video.progress"))
+        local.commitLiveReservation(reservation, applicability = LiveTrackApplicability("enabled", "disabled"))
+        local.video("receiver", 9, 1, DiagnosticVideoStage.DECODED, 10)
+        local.observe("receiver", 9, DiagnosticKind.SESSION, DiagnosticStage.FAILED,
+            reason = DiagnosticReason.FAILURE)
+        localNow += 5_000_000_000L
+        val records = local.liveLaneSnapshot(reservation.captureId, 0, 32).records.map {
+            JSONObject(String(it, Charsets.UTF_8))
+        }
+        assertTrue(records.any { it.getString("kind") == "LIVE_SUMMARY" })
+        assertTrue(records.any { it.getString("kind") == "SESSION" &&
+            it.getJSONObject("data").getString("stage") == "failed" })
+        assertTrue(records.any { it.getString("kind") == "VIDEO_PROGRESS" })
+        owner.set(false)
+        local.tick()
+        assertFalse(local.collecting)
+        local.retireLiveCapture(reservation.captureId, owner)
+        val successor = AtomicBoolean(true)
+        val next = local.reserveLiveSummary("receiver", 9, successor)
+        local.commitLiveReservation(next)
+        local.retireLiveCapture(reservation.captureId, owner)
+        assertEquals(next.captureId, local.captureIdentity)
+    }
+
+    @Test fun liveDiagnosticTimingRenewsAndRetiresWithExactOwner() {
+        var localNow = 10L
+        val local = DiagnosticRecorder { localNow }
+        val owner = AtomicBoolean(true)
+        local.sessionStarted("receiver", 9)
+        val reservation = local.reserveLiveSummary("receiver", 9, owner,
+            diagnosticFlags = setOf("audio.timing"))
+        local.commitLiveReservation(reservation)
+        val timing = checkNotNull(local.audioTiming(9))
+        localNow += 59_000_000_000L
+        local.renewLiveSummary(reservation.captureId, 60_000)
+        localNow += 2_000_000_000L
+        timing.record(localNow, 1, 1, DiagnosticAudioTiming.RECEIVED, 0, 0)
+        assertEquals(1L, timing.attempted())
+        local.retireLiveCapture(reservation.captureId, owner)
+        timing.record(localNow, 1, 2, DiagnosticAudioTiming.RECEIVED, 0, 0)
+        assertEquals(1L, timing.attempted())
+        assertEquals(1L, timing.droppedBeforeSequence())
+    }
+
+    @Test fun admittedReceiverSourcePublishesAudioVideoAndLogsAndFencesRetiredOwner() {
+        var localNow = 10_000_000_000L
+        val local = DiagnosticRecorder { localNow }
+        val active = AtomicBoolean(true)
+        val audio = FakeLiveAudio("receiver")
+        val attach = localNow
+        audio.sample = audio.snapshot(1, attach - 1, attach - 1, 0, 3)
+        local.sessionStarted("receiver", 9)
+        val source = AdmittedLiveDiagnosticSource.attach(local, 9, active::get,
+            setOf("session", "video.progress"), LiveTrackApplicability("enabled", "enabled"),
+            { audio }, null)
+        local.video("receiver", 9, 1, DiagnosticVideoStage.DECODED, 10)
+        local.observe("receiver", 9, DiagnosticKind.SESSION, DiagnosticStage.FAILED,
+            reason = DiagnosticReason.FAILURE)
+        localNow += 1_000_000_000L
+        audio.sample = audio.snapshot(2, localNow, attach - 1, 2, 10)
+        local.tick()
+        localNow += 4_000_000_000L
+        audio.sample = audio.snapshot(5, localNow, attach + 1, 3, 15, 4)
+        val records = source.snapshot(0, 32).records.map { JSONObject(String(it, Charsets.UTF_8)) }
+        val summary = records.single { it.getString("kind") == "LIVE_SUMMARY" }.getJSONObject("data")
+        assertEquals("5", summary.getJSONObject("audio").getString("silenceFrames"))
+        assertFalse(summary.isNull("video"))
+        assertTrue(records.any { it.getString("kind") == "SESSION" &&
+            it.getJSONObject("data").getString("stage") == "failed" })
+        val assembly = LiveDiagnosticChunks.Assembly(9, source.captureId, current = source::current)
+        val firstChunk = source.chunk(0, null, 0)
+        assertEquals("available", firstChunk.getString("status"))
+        val firstFrame = firstChunk.getJSONObject("chunk")
+        val firstSequence = firstFrame.getString("seq").toLong()
+        var combined = assembly.accept(firstFrame)
+        var offset = LiveDiagnosticChunks.CHUNK_BYTES
+        while (combined == null) {
+            combined = assembly.accept(source.chunk(0, firstSequence, offset).getJSONObject("chunk"))
+            offset += LiveDiagnosticChunks.CHUNK_BYTES
+        }
+        assertEquals(records.first().toString(), JSONObject(String(combined, Charsets.UTF_8)).toString())
+        active.set(false)
+        try {
+            source.snapshot(0, 32)
+            fail("Retired owner must not deliver records")
+        } catch (error: DiagnosticError) { assertEquals("SESSION_ENDED", error.code) }
+        source.cleanup()
+        val next = AdmittedLiveDiagnosticSource.attach(local, 9, { true }, emptySet(),
+            LiveTrackApplicability("enabled", "disabled"), null, null)
+        source.cleanup()
+        assertTrue(next.current())
+        assertEquals(next.captureId, local.captureIdentity)
+        next.cleanup()
+    }
+
+    @Test fun admittedReceiverSourceFencesRecorderSessionReplacementAndLeaseExpiry() {
+        var localNow = 10L
+        val local = DiagnosticRecorder { localNow }
+        local.sessionStarted("receiver", 9)
+        val source = AdmittedLiveDiagnosticSource.attach(local, 9, { true }, emptySet(),
+            LiveTrackApplicability("enabled", "disabled"), null, null)
+        local.sessionStarted("receiver", 10)
+        assertFalse(source.current())
+        try {
+            source.snapshot(0, 1)
+            fail("Replaced session must not deliver records")
+        } catch (error: DiagnosticError) { assertEquals("SESSION_ENDED", error.code) }
+        source.cleanup()
+        val next = AdmittedLiveDiagnosticSource.attach(local, 10, { true }, emptySet(),
+            LiveTrackApplicability("enabled", "disabled"), null, null)
+        localNow += 60_000_000_000L
+        assertFalse(next.current())
+        next.cleanup()
+    }
+
+    @Test fun reservedReceiverLeaseStartsBeforeAckWhileSourceBoundaryUsesAttachCommit() {
+        var localNow = 10L
+        val local = DiagnosticRecorder { localNow }
+        val owner = AtomicBoolean(true)
+        local.sessionStarted("receiver", 9)
+        val reservation = local.reserveLiveSummary("receiver", 9, owner)
+        localNow += 1_000_000_000L
+        val committed = localNow
+        val info = local.commitLiveReservation(reservation,
+            audioProvider = { throw AssertionError("Disabled audio must not bind") }, committedNs = committed,
+            applicability = LiveTrackApplicability("enabled", "disabled"))
+        assertEquals(committed.toString(), info.getString("startedNs"))
+        assertEquals("60000000010", info.getString("expiresNs"))
+        localNow = 60_000_000_010L
+        local.video("receiver", 9, 1, DiagnosticVideoStage.DECODED, 0)
+        local.tick()
+        assertFalse(local.collecting)
+        assertEquals("lease_expired", local.lastEndReason)
+    }
+
+    @Test fun processLiveConsentDoesNotGrantOrArmLegacyNextCast() {
+        val local = DiagnosticRecorder { 10L }
+        local.revoke()
+        local.sessionStarted("sender", 9)
+        val owner = AtomicBoolean(true)
+        val reservation = local.reserveLiveSummary("sender", 9, owner, liveConsent = true)
+        local.commitLiveReservation(reservation)
+        local.retireLiveCapture(reservation.captureId, owner)
+        try {
+            local.startPairedSender(setOf("session"), 1000, 100)
+            fail("Live consent is not legacy consent")
+        } catch (error: DiagnosticError) { assertEquals("PERMISSION_REQUIRED", error.code) }
+    }
+
+    @Test fun liveStopCutoffDoesNotAdmitFinalOrTerminalAtEqualityAndExactRetirePreservesSuccessor() {
+        var localNow = 10L
+        val local = DiagnosticRecorder { localNow }
+        val owner = AtomicBoolean(true)
+        local.sessionStarted("sender", 9)
+        val reservation = local.reserveLiveSummary("sender", 9, owner)
+        val info = local.commitLiveReservation(reservation, committedNs = localNow,
+            applicability = LiveTrackApplicability("enabled", "disabled"))
+        val id = info.getString("captureId")
+        local.fenceLiveSummaryAdmissions(id, localNow, 5_000_000_010L)
+        local.prepareLiveSummaryStop(id)
+        localNow = 5_000_000_010L
+        local.end(id)
+        val snapshot = local.liveLaneSnapshot(id, 0, 32)
+        assertTrue(snapshot.records.isEmpty())
+        assertFalse(snapshot.terminalPinned)
+        local.retireLiveCapture(id, owner)
+        val nextOwner = AtomicBoolean(true)
+        val next = local.reserveLiveSummary("sender", 9, nextOwner)
+        local.commitLiveReservation(next)
+        local.retireLiveCapture(id, owner)
+        assertEquals(next.captureId, local.captureIdentity)
+    }
+
+    @Test fun senderSummaryUsesRealRoleAndLossIncludesActuallyRetainedPinnedTerminal() {
+        var localNow = 10L
+        val local = DiagnosticRecorder { localNow }
+        val owner = AtomicBoolean(true)
+        local.sessionStarted("sender", 9)
+        val reservation = local.reserveLiveSummary("sender", 9, owner)
+        local.commitLiveReservation(reservation, committedNs = localNow,
+            applicability = LiveTrackApplicability("enabled", "enabled"))
+        local.prepareLiveSummaryStop(reservation.captureId)
+        localNow++
+        local.end(reservation.captureId)
+        val snapshot = local.liveLaneSnapshot(reservation.captureId, 0, 32)
+        assertTrue(snapshot.terminalPinned)
+        val source = snapshot.records.map { LiveSummaryWire.decodeObject(it, 2048, 7) }
+        source.forEach { LiveSummaryWire.validateSource(it, "sender", 9, reservation.captureId, "enabled", "enabled") }
+        assertEquals("not_applicable", source.first().getJSONObject("data").getString("audioCoverage"))
+        val terminal = LiveSummaryWire.validateSource(source.last(), "sender", 9, reservation.captureId, "enabled", "enabled")
+        assertNotNull(LiveSummaryWire.validateTerminalLink(snapshot.watermarks, terminal))
+    }
+
+    @Test fun liveQueueAgeOverflowIsUnknownInsteadOfWrappedZero() {
+        assertNull(liveQueueAgeNs(Long.MAX_VALUE, -1))
+        assertNull(liveQueueAgeNs(0, Long.MIN_VALUE))
+        assertEquals(Long.MAX_VALUE, liveQueueAgeNs(Long.MAX_VALUE, 0))
+    }
+
+    @Test fun liveQueueReversedClockAgeIsUnknown() {
+        assertNull(liveQueueAgeNs(10, 11))
+        assertNull(liveQueueAgeNs(Long.MIN_VALUE, Long.MAX_VALUE))
+    }
+
+    @Test fun liveQueueOrdinaryAgeUsesActualSignedClockDifference() {
+        assertEquals(15L, liveQueueAgeNs(10, -5))
+        assertEquals(15L, liveQueueAgeNs(-5, -20))
+        assertEquals(0L, liveQueueAgeNs(-5, -5))
+    }
+
+    @Test fun liveQueueLookupFailuresNeverEmitCachedSuccess() {
+        for (failAt in 1..3) {
+            val source = LiveQueueSource()
+            var calls = 0
+            var failing = false
+            recorder.sessionStarted("receiver", 73)
+            val id = recorder.startLiveSummary("receiver", 73, 60_000, AtomicBoolean(true)).getString("captureId")
+            recorder.setLiveSummaryQueueSources(id) { track ->
+                if (track != 2) null else {
+                    calls++
+                    if (failing && calls == failAt) throw IllegalStateException("lookup failed")
+                    source
+                }
+            }
+            now++
+            source.publish(checkNotNull(source.beginSample()), 73, 3, now, 2, 20, null, 48, 1000)
+            failing = true
+            repeat(2) {
+                calls = 0
+                now += 5_000_000_000L
+                recorder.tick()
+                val queue = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }
+                    .getJSONObject("data").getJSONObject("queue").getJSONObject("audio")
+                assertEquals("failure at lookup $failAt", "source_error", queue.getString("status"))
+                assertFalse(queue.has("entries"))
+                assertFalse(queue.has("observedAtNs"))
+            }
+            recorder.end(id)
+            recorder.clear(id)
+        }
+    }
+
+    @Test fun liveQueueInitialRequestExhaustionRemainsExplicit() {
+        val source = LiveQueueSource(Long.MAX_VALUE)
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummary("receiver", 73, 60_000, AtomicBoolean(true)).getString("captureId")
+        recorder.setLiveSummaryQueueSources(id) { if (it == 2) source else null }
+        repeat(2) {
+            now += 5_000_000_000L
+            recorder.tick()
+        }
+        recorder.prepareLiveSummaryStop(id)
+        recorder.end(id)
+        val queues = allRecords(id).filter { it.optString("kind") == "LIVE_SUMMARY" }.map {
+            it.getJSONObject("data").getJSONObject("queue").getJSONObject("audio")
+        }
+        assertEquals(3, queues.size)
+        queues.forEach {
+            assertEquals("request_exhausted", it.getString("status"))
+            assertFalse(it.has("entries"))
+        }
+    }
+
+    @Test fun liveQueueExhaustionAfterValidSampleNeverRepeatsSuccess() {
+        val source = LiveQueueSource(Long.MAX_VALUE - 1)
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummary("receiver", 73, 60_000, AtomicBoolean(true)).getString("captureId")
+        recorder.setLiveSummaryQueueSources(id) { if (it == 2) source else null }
+        now++
+        source.publish(checkNotNull(source.beginSample()), 73, 3, now, 2, 20, null, 48, 1000)
+        assertEquals(Long.MAX_VALUE, source.latest()?.requestId)
+        repeat(2) {
+            now += 5_000_000_000L
+            recorder.tick()
+            val queue = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }
+                .getJSONObject("data").getJSONObject("queue").getJSONObject("audio")
+            assertEquals("request_exhausted", queue.getString("status"))
+            assertFalse(queue.has("entries"))
+            assertFalse(queue.has("observedAtNs"))
+        }
+    }
+
+    @Test fun liveQueuesFenceCaptureAndReplacementAndReportStale() {
+        val first = LiveQueueSource()
+        val replacement = LiveQueueSource()
+        var active: LiveQueueSource? = first
+        first.request()
+        first.publish(checkNotNull(first.beginSample()), 73, 1, now - 1, 9, 99, null, 48, 1000)
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummary("receiver", 73, 60_000, AtomicBoolean(true)).getString("captureId")
+        recorder.setLiveSummaryQueueSources(id) { if (it == 2) active else null }
+        now += 1
+        first.publish(checkNotNull(first.beginSample()), 73, 3, now, 2, 20, now - 1, 48, 1000)
+        now += 4_999_999_999L
+        recorder.tick()
+        fun queue() = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }
+            .getJSONObject("data").getJSONObject("queue").getJSONObject("audio")
+        assertEquals("available", queue().getString("status"))
+        assertEquals("4999999999", queue().getString("ageNs"))
+        assertEquals("1000000001", queue().getString("observedAtNs"))
+        assertEquals(3, queue().getInt("generation"))
+        assertEquals(20, queue().getInt("bytes"))
+        now += 5_000_000_000L
+        recorder.tick()
+        assertEquals("stale", queue().getString("status"))
+        assertEquals("9999999999", queue().getString("ageNs"))
+        active = replacement
+        now += 5_000_000_000L
+        recorder.tick()
+        assertEquals("worker_changed", queue().getString("status"))
+        now++
+        replacement.publish(checkNotNull(replacement.beginSample()), 73, 4, now, 1, 7, null, 48, 1000)
+        now += 4_999_999_999L
+        recorder.tick()
+        assertEquals("available", queue().getString("status"))
+        assertEquals(4, queue().getInt("generation"))
+        assertTrue(queue().getBoolean("workerChanged"))
+        recorder.end(id)
+        recorder.clear(id)
+        val next = recorder.startLiveSummary("receiver", 73, 60_000, AtomicBoolean(true)).getString("captureId")
+        recorder.setLiveSummaryQueueSources(next) { if (it == 2) active else null }
+        now += 5_000_000_000L
+        recorder.tick()
+        val second = allRecords(next).last { it.optString("kind") == "LIVE_SUMMARY" }
+            .getJSONObject("data").getJSONObject("queue").getJSONObject("audio")
+        assertEquals("unavailable", second.getString("status"))
+    }
+
+    @Test fun liveQueueRejectsFutureAndWrongSessionSamples() {
+        val source = LiveQueueSource()
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummary("receiver", 73, 60_000, AtomicBoolean(true)).getString("captureId")
+        recorder.setLiveSummaryQueueSources(id) { if (it == 2) source else null }
+        source.publish(checkNotNull(source.beginSample()), 74, 3, now, 1, 3, null, 48, 1000)
+        now += 5_000_000_000L
+        recorder.tick()
+        fun queue() = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }
+            .getJSONObject("data").getJSONObject("queue").getJSONObject("audio")
+        assertEquals("unavailable", queue().getString("status"))
+        source.publish(checkNotNull(source.beginSample()), 73, 3, now + 5_000_000_001L, 1, 3, null, 48, 1000)
+        now += 5_000_000_000L
+        recorder.tick()
+        assertEquals("unavailable", queue().getString("status"))
+    }
+
+    private class FakeLiveAudio(val name: String) : LiveAudioSource {
+        override val identity: Any = Any()
+        var requests = 0L
+        var sample: AudioCumulativeSnapshot? = null
+        var onLatest: (() -> Unit)? = null
+        var currentGeneration: Int? = null
+        override fun request(): Long = ++requests
+        override fun matchesSample(sample: AudioCumulativeSnapshot) =
+            currentGeneration == null || currentGeneration == sample.generation
+        override fun latest(): AudioCumulativeSnapshot? {
+            val result = sample
+            onLatest?.invoke()
+            return result
+        }
+        fun snapshot(id: Long, at: Long, nativeAt: Long?, underruns: Long?, silence: Long,
+                     discarded: Long = 0, request: Long = requests, epoch: Long = 0,
+                     resets: Long = 0) = AudioCumulativeSnapshot(name, epoch, id, request, 7, at, 48000,
+            AudioSummaryOutputMode.PLAYBACK_OUTPUT, nativeAt, underruns, resets,
+            silence, silence, discarded, silence)
+    }
+
+    @Test fun liveAudioUsesActualIndependentBoundariesAndStopFence() {
+        val source = FakeLiveAudio("producer")
+        val attach = now
+        source.sample = source.snapshot(1, attach - 1, attach - 1, 0, 3)
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, AtomicBoolean(true)) { source }
+            .getString("captureId")
+        assertEquals(1L, source.requests)
+        now += 1_000_000_000L
+        source.sample = source.snapshot(2, now, attach - 1, 2, 10)
+        recorder.tick()
+        now += 4_000_000_000L
+        source.sample = source.snapshot(5, now, attach + 1, 3, 15, 4)
+        recorder.tick()
+        val first = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }.getJSONObject("data")
+        val audio = first.getJSONObject("audio")
+        assertEquals("delta", first.getString("audioCoverage"))
+        assertEquals("${attach + 1_000_000_000L}", audio.getString("fromNs"))
+        assertEquals("$now", audio.getString("toNs"))
+        assertEquals("5", audio.getString("silenceFrames"))
+        assertEquals("2", audio.getString("missedSamples"))
+        assertTrue(audio.getBoolean("attachGap"))
+        assertTrue(audio.getBoolean("partial"))
+        assertTrue(audio.getBoolean("nativeAttachGap"))
+        assertTrue(audio.isNull("nativeUnderruns"))
+        assertEquals("${attach + 1}", audio.getString("nativeBaselineNs"))
+
+        now += 2_000_000_000L
+        val stoppedAt = recorder.prepareLiveSummaryStop(id)
+        assertFalse(recorder.isLiveSummaryStopReady(id))
+        source.sample = source.snapshot(6, now, now - 1, 5, 18, 7)
+        assertTrue(recorder.isLiveSummaryStopReady(id))
+        recorder.end(id)
+        assertTrue(recorder.isLiveSummaryStopReady(id))
+        val final = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }.getJSONObject("data")
+        assertEquals(stoppedAt, now)
+        assertFalse(final.getBoolean("audioTailUnknown"))
+        assertTrue(final.getBoolean("nativeTailUnknown"))
+        assertEquals("3", final.getJSONObject("audio").getString("silenceFrames"))
+        assertEquals("2", final.getJSONObject("audio").getString("nativeUnderruns"))
+    }
+
+    @Test fun liveAudioStopTimestampFollowsAdmissionFence() {
+        val source = FakeLiveAudio("producer")
+        source.sample = source.snapshot(1, now, now, 0, 0)
+        var advanceDuringLookup = false
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, AtomicBoolean(true)) {
+            if (advanceDuringLookup) {
+                now++
+                advanceDuringLookup = false
+            }
+            source
+        }.getString("captureId")
+        val before = now
+        advanceDuringLookup = true
+        val stoppedAt = recorder.prepareLiveSummaryStop(id)
+        assertEquals(before + 1, stoppedAt)
+        source.sample = source.snapshot(2, before, before, 0, 0)
+        assertFalse(recorder.isLiveSummaryStopReady(id))
+        recorder.end(id)
+    }
+
+    @Test fun liveAudioReplacementAndUnpreparedStopNeverAttributeRetiredWorker() {
+        val a = FakeLiveAudio("a")
+        val b = FakeLiveAudio("b")
+        var active: FakeLiveAudio? = a
+        a.sample = a.snapshot(1, now, now, 0, 4)
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, AtomicBoolean(true)) { active }
+            .getString("captureId")
+        now += 5_000_000_000L
+        a.sample = a.snapshot(2, now, now, 1, 6)
+        recorder.tick()
+        now += 1_000_000_000L
+        b.sample = b.snapshot(1, now - 1, now - 1, 0, 99)
+        active = b
+        recorder.tick()
+        now += 4_000_000_000L
+        recorder.tick()
+        val missing = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }.getJSONObject("data")
+        assertTrue(missing.isNull("audio"))
+        assertEquals("worker_changed", missing.getString("audioCoverage"))
+        b.sample = b.snapshot(2, now, now, 0, 100)
+        recorder.tick()
+        now += 5_000_000_000L
+        b.sample = b.snapshot(3, now, now, 0, 104)
+        recorder.tick()
+        val replacement = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }.getJSONObject("data")
+        assertEquals("4", replacement.getJSONObject("audio").getString("silenceFrames"))
+        assertEquals("0", replacement.getJSONObject("audio").getString("nativeUnderruns"))
+        assertTrue(replacement.getJSONObject("audio").getBoolean("workerChanged"))
+        recorder.prepareLiveSummaryStop(id)
+        active = a
+        assertTrue(recorder.isLiveSummaryStopReady(id))
+        recorder.end(id)
+        val final = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }.getJSONObject("data")
+        assertTrue(final.isNull("audio"))
+        assertTrue(final.getBoolean("audioTailUnknown"))
+        assertTrue(final.getBoolean("nativeTailUnknown"))
+    }
+
+    @Test fun liveAudioFallbackAndNativeResetAreExplicit() {
+        val source = FakeLiveAudio("12345678-1234-1234-1234-123456789012")
+        source.sample = source.snapshot(1, now, now, 0, 0)
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, AtomicBoolean(true)) { source }
+            .getString("captureId")
+        now += 5_000_000_000L
+        source.sample = source.snapshot(1, now, now, 0, 0, epoch = 1, resets = 1)
+        recorder.tick()
+        val reset = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }.getJSONObject("data")
+        assertEquals("discontinuity", reset.getString("audioCoverage"))
+        assertEquals("1", reset.getJSONObject("audio").getString("nativeResetsObserved"))
+        assertTrue(reset.getJSONObject("audio").isNull("nativeUnderruns"))
+        assertEquals("${now - 5_000_000_000L}", reset.getJSONObject("audio").getString("nativeFromNs"))
+        assertEquals("$now", reset.getJSONObject("audio").getString("nativeToNs"))
+        assertTrue(reset.getJSONObject("audio").isNull("missedSamples"))
+        recorder.end(id)
+        val final = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }.getJSONObject("data")
+        assertEquals("no_new_sample", final.getString("audioCoverage"))
+        assertTrue(final.getJSONObject("audio").isNull("silenceFrames"))
+        assertTrue(final.getBoolean("audioTailUnknown"))
+        assertTrue(final.getBoolean("nativeTailUnknown"))
+    }
+
+    @Test fun liveAudioUnacknowledgedStopAndChangedCastStayUnknown() {
+        val source = FakeLiveAudio("a")
+        source.sample = source.snapshot(1, now, now, 0, 0)
+        val owner = AtomicBoolean(true)
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, owner) { source }
+            .getString("captureId")
+        now += 1_000_000_000L
+        recorder.prepareLiveSummaryStop(id)
+        assertFalse(recorder.isLiveSummaryStopReady(id))
+        var staleReads = 0
+        source.onLatest = { staleReads++ }
+        recorder.sessionStarted("receiver", 74)
+        assertTrue(recorder.isLiveSummaryStopReady(id))
+        recorder.end(id)
+        val records = allRecords(id)
+        assertEquals(0, staleReads)
+        assertFalse(records.any { it.optString("kind") == "LIVE_SUMMARY" })
+        val terminal = records.last { it.optString("kind") == "diagnostic_stopped" }.getJSONObject("data")
+        assertEquals("session_ended", terminal.getString("reason"))
+        assertTrue(terminal.isNull("tailTruncated"))
+    }
+
+    @Test fun liveAudioFencesReplacementDuringSnapshotRead() {
+        val first = FakeLiveAudio("retired")
+        val next = FakeLiveAudio("current")
+        var active: FakeLiveAudio? = first
+        first.sample = first.snapshot(1, now, now, 0, 0)
+        first.onLatest = { active = next }
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, AtomicBoolean(true)) { active }
+            .getString("captureId")
+        now += 5_000_000_000L
+        recorder.tick()
+        val summary = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }.getJSONObject("data")
+        assertTrue(summary.isNull("audio"))
+        assertEquals("worker_changed", summary.getString("audioCoverage"))
+        assertTrue(summary.getBoolean("audioTailUnknown"))
+    }
+
+    @Test fun liveAudioLateWorkerCannotUsePreBindingSampleAsBaseline() {
+        val source = FakeLiveAudio("late")
+        var active: FakeLiveAudio? = null
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, AtomicBoolean(true)) { active }
+            .getString("captureId")
+        source.sample = source.snapshot(1, now + 1_000_000_000L, now + 1_000_000_000L, 0, 50)
+        now += 2_000_000_000L
+        active = source
+        recorder.tick()
+        now += 3_000_000_000L
+        recorder.tick()
+        val summary = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }.getJSONObject("data")
+        assertTrue(summary.isNull("audio"))
+        assertTrue(summary.getBoolean("audioTailUnknown"))
+        assertEquals(2L, source.requests)
+    }
+
+    @Test fun liveAudioFencesOldGenerationAndRevokedOwner() {
+        val source = FakeLiveAudio("a")
+        val owner = AtomicBoolean(true)
+        source.currentGeneration = 7
+        source.sample = source.snapshot(1, now, now, 0, 0)
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, owner) { source }
+            .getString("captureId")
+        source.currentGeneration = 8
+        now += 5_000_000_000L
+        recorder.tick()
+        val stale = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }.getJSONObject("data")
+        assertTrue(stale.isNull("audio"))
+        assertEquals("worker_changed", stale.getString("audioCoverage"))
+        owner.set(false)
+        recorder.tick()
+        val final = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }.getJSONObject("data")
+        assertTrue(final.isNull("audio"))
+        assertTrue(final.getBoolean("audioTailUnknown"))
+    }
+
+    @Test fun liveAudioStopTimeoutDoesNotDuplicateLastSample() {
+        val source = FakeLiveAudio("a")
+        source.sample = source.snapshot(1, now, now, 0, 0)
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, AtomicBoolean(true)) { source }
+            .getString("captureId")
+        now += 5_000_000_000L
+        source.sample = source.snapshot(2, now, now, 1, 2)
+        recorder.tick()
+        now += 2_000_000_000L
+        recorder.prepareLiveSummaryStop(id)
+        assertFalse(recorder.isLiveSummaryStopReady(id))
+        recorder.end(id)
+        val final = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }.getJSONObject("data")
+        assertEquals("no_new_sample", final.getString("audioCoverage"))
+        assertTrue(final.getJSONObject("audio").isNull("silenceFrames"))
+        assertFalse(final.getBoolean("audioFenceAcknowledged"))
+        assertTrue(final.getBoolean("audioTailUnknown"))
+        assertTrue(final.getBoolean("nativeTailUnknown"))
+    }
+
+    @Test fun liveAudioVirtualDiscardNeverClaimsNativeZero() {
+        val source = FakeLiveAudio("a")
+        source.sample = source.snapshot(1, now, null, null, 0)
+            .copy(outputMode = AudioSummaryOutputMode.VIRTUAL_DISCARD)
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, AtomicBoolean(true)) { source }
+            .getString("captureId")
+        now += 5_000_000_000L
+        source.sample = source.snapshot(2, now, null, null, 0)
+            .copy(outputMode = AudioSummaryOutputMode.VIRTUAL_DISCARD)
+        recorder.tick()
+        val audio = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }
+            .getJSONObject("data").getJSONObject("audio")
+        assertEquals("virtual_discard", audio.getString("mode"))
+        assertEquals("0", audio.getString("silenceFrames"))
+        assertFalse(audio.getBoolean("nativeAvailable"))
+        assertTrue(audio.isNull("nativeUnderruns"))
+        assertTrue(audio.isNull("nativeResetsObserved"))
+    }
+
+    @Test fun liveAudioRejectsFutureSourceTimestamps() {
+        val source = FakeLiveAudio("a")
+        source.sample = source.snapshot(1, now, now, 0, 0)
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, AtomicBoolean(true)) { source }
+            .getString("captureId")
+        now += 5_000_000_000L
+        source.sample = source.snapshot(2, now + 1, now + 1, 3, 10)
+        recorder.tick()
+        val data = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }.getJSONObject("data")
+        val audio = data.getJSONObject("audio")
+        assertTrue(audio.getBoolean("sourceError"))
+        assertTrue(audio.isNull("silenceFrames"))
+        assertTrue(data.getBoolean("audioTailUnknown"))
+    }
+
+    @Test fun liveAudioAndVideoMaximumValuesFit() {
+        val source = FakeLiveAudio("12345678-1234-1234-1234-123456789012")
+        source.sample = source.snapshot(1, now, now, 0, 0)
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, AtomicBoolean(true)) { source }
+            .getString("captureId")
+        for (stage in DiagnosticVideoStage.entries)
+            recorder.video("receiver", 73, Int.MAX_VALUE, stage, -1, count = Long.MAX_VALUE)
+        now += 5_000_000_000L
+        source.sample = source.snapshot(Long.MAX_VALUE, now, now, Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE)
+        recorder.tick()
+        val summary = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }
+        assertTrue(summary.toString().toByteArray(Charsets.UTF_8).size <= DiagnosticRecorder.MAX_RECORD_BYTES)
+        assertNotNull(summary.toString(), summary.getJSONObject("data").optJSONObject("audio"))
+        assertNotNull(summary.toString(), summary.getJSONObject("data").optJSONObject("video"))
+    }
+
+    @Test fun liveSummaryWithBothQueuesAudioAndVideoFitsEnvelope() {
+        val source = FakeLiveAudio("producer")
+        source.sample = source.snapshot(1, now, now, 0, 0)
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, AtomicBoolean(true)) { source }
+            .getString("captureId")
+        val video = LiveQueueSource()
+        val audio = LiveQueueSource()
+        recorder.setLiveSummaryQueueSources(id) { if (it == 1) video else audio }
+        video.publish(checkNotNull(video.beginSample()), 73, 1, now, 3, 300, now, 48, 8_388_608)
+        audio.publish(checkNotNull(audio.beginSample()), 73, 1, now, 2, 20, now, 48, 524_288)
+        recorder.video("receiver", 73, 1, DiagnosticVideoStage.DECODED, -1, count = 10)
+        now += 5_000_000_000L
+        source.sample = source.snapshot(2, now, now, 1, 10)
+        recorder.tick()
+        val summary = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }
+        val data = summary.getJSONObject("data")
+        assertTrue(summary.toString().toByteArray(Charsets.UTF_8).size <= DiagnosticRecorder.MAX_RECORD_BYTES)
+        assertNotNull(summary.toString(), data.optJSONObject("audio"))
+        assertNotNull(summary.toString(), data.optJSONObject("video"))
+        val queues = data.getJSONObject("queue")
+        assertEquals(3, queues.getJSONObject("video").getInt("entries"))
+        assertEquals(2, queues.getJSONObject("audio").getInt("entries"))
+    }
+
+    @Test fun oversizedCombinedSummaryExplicitlyOmitsQueue() {
+        val source = FakeLiveAudio("12345678-1234-1234-1234-123456789012")
+        source.sample = source.snapshot(1, now, now, 0, 0)
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, AtomicBoolean(true)) { source }
+            .getString("captureId")
+        val video = LiveQueueSource()
+        val audio = LiveQueueSource()
+        recorder.setLiveSummaryQueueSources(id) { if (it == 1) video else audio }
+        video.publish(checkNotNull(video.beginSample()), 73, Int.MAX_VALUE, now, Int.MAX_VALUE, Int.MAX_VALUE, now, Int.MAX_VALUE, Int.MAX_VALUE)
+        audio.publish(checkNotNull(audio.beginSample()), 73, Int.MAX_VALUE, now, Int.MAX_VALUE, Int.MAX_VALUE, now, Int.MAX_VALUE, Int.MAX_VALUE)
+        for (stage in DiagnosticVideoStage.entries)
+            recorder.video("receiver", 73, Int.MAX_VALUE, stage, -1, count = Long.MAX_VALUE)
+        now += 5_000_000_000L
+        source.sample = source.snapshot(Long.MAX_VALUE, now, now, Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE)
+        recorder.tick()
+        val summary = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }
+        val data = summary.getJSONObject("data")
+        assertTrue(summary.toString().toByteArray(Charsets.UTF_8).size <= DiagnosticRecorder.MAX_RECORD_BYTES)
+        assertTrue(data.isNull("queue"))
+        assertTrue(data.getBoolean("queueSizeOmitted"))
+        assertNotNull(data.optJSONObject("audio"))
+        assertNotNull(data.optJSONObject("video"))
+        assertEquals("0", data.getString("admissionDrops"))
+    }
+
+    @Test fun finalLiveAudioAndVideoMaximumValuesFit() {
+        val source = FakeLiveAudio("12345678-1234-1234-1234-123456789012")
+        source.sample = source.snapshot(1, now, now, 0, 0)
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, AtomicBoolean(true)) { source }
+            .getString("captureId")
+        for (stage in DiagnosticVideoStage.entries)
+            recorder.video("receiver", 73, Int.MAX_VALUE, stage, -1, count = Long.MAX_VALUE)
+        now += 5_000_000_000L
+        recorder.prepareLiveSummaryStop(id)
+        source.sample = source.snapshot(Long.MAX_VALUE, now, now, Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE)
+        recorder.end(id)
+        val summary = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }
+        val data = summary.getJSONObject("data")
+        assertTrue(summary.toString().toByteArray(Charsets.UTF_8).size <= DiagnosticRecorder.MAX_RECORD_BYTES)
+        assertNotNull(summary.toString(), data.optJSONObject("audio"))
+        assertNotNull(summary.toString(), data.optJSONObject("video"))
+        assertTrue(data.getBoolean("audioFenceAcknowledged"))
+    }
+
+    @Test fun oversizedLiveAudioTrimsWithoutAllocatingAnAdmissionLoss() {
+        val source = FakeLiveAudio("x".repeat(3000))
+        source.sample = source.snapshot(1, now, now, 0, 0)
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, AtomicBoolean(true)) { source }
+            .getString("captureId")
+        now += 5_000_000_000L
+        source.sample = source.snapshot(2, now, now, 0, 1)
+        recorder.tick()
+        val summary = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }
+        val data = summary.getJSONObject("data")
+        assertTrue(summary.toString().toByteArray(Charsets.UTF_8).size <= DiagnosticRecorder.MAX_RECORD_BYTES)
+        assertEquals("size_error", data.getString("audioCoverage"))
+        assertEquals("0", data.getString("admissionDrops"))
+        assertTrue(data.getBoolean("audioTailUnknown"))
+    }
+
+    @Test fun liveSummaryStopsAndReattachesWithoutRemovingCastRegistration() {
+        recorder.sessionStarted("receiver", 73)
+        val firstOwner = AtomicBoolean(true)
+        val first = recorder.startLiveSummary("receiver", 73, 60_000, firstOwner).getString("captureId")
+        recorder.video("receiver", 73, 1, DiagnosticVideoStage.DECODED, 10)
+        now += 5_000_000_000L
+        recorder.tick()
+        val sample = allRecords(first).single { it.optString("kind") == "LIVE_SUMMARY" }
+            .getJSONObject("data")
+        assertEquals("1", sample.getJSONObject("video").getJSONObject("stages").getString("decoded"))
+        assertTrue(sample.isNull("audio"))
+        recorder.end(first)
+        val final = allRecords(first).last { it.optString("kind") == "LIVE_SUMMARY" }.getJSONObject("data")
+        assertTrue(final.getBoolean("final"))
+        recorder.clear(first)
+        val second = recorder.startLiveSummary("receiver", 73, 60_000, AtomicBoolean(true))
+            .getString("captureId")
+        assertNotEquals(first, second)
+        error("CAPTURE_NOT_FOUND") { recorder.renewLiveSummary(first, 60_000) }
+        recorder.end(second)
+    }
+
+    @Test fun liveLeaseRenewalCannotReviveExpiredOrRevokedOwner() {
+        recorder.sessionStarted("sender", 42)
+        val owner = AtomicBoolean(true)
+        val id = recorder.startLiveSummary("sender", 42, 60_000, owner).getString("captureId")
+        now += 59_000_000_000L
+        assertEquals(now + 60_000_000_000L, recorder.renewLiveSummary(id, 60_000))
+        now += 60_000_000_000L
+        error("SESSION_ENDED") { recorder.renewLiveSummary(id, 60_000) }
+        recorder.clear(id)
+        val nextOwner = AtomicBoolean(true)
+        val next = recorder.startLiveSummary("sender", 42, 60_000, nextOwner).getString("captureId")
+        nextOwner.set(false)
+        error("SESSION_ENDED") { recorder.renewLiveSummary(next, 60_000) }
+    }
+
+    @Test fun liveLeaseCannotRenewAfterCastRegistrationChanges() {
+        recorder.sessionStarted("sender", 42)
+        val id = recorder.startLiveSummary("sender", 42, 60_000, AtomicBoolean(true)).getString("captureId")
+        recorder.sessionStarted("sender", 43)
+        error("SESSION_ENDED") { recorder.renewLiveSummary(id, 60_000) }
+        assertEquals("session_ended", recorder.status().getString("endReason"))
+    }
+
+    @Test fun liveLeaseClockRegressionEndsCaptureAndCannotRenew() {
+        val source = FakeLiveAudio("a")
+        source.sample = source.snapshot(1, now, now, 0, 0)
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, AtomicBoolean(true)) { source }
+            .getString("captureId")
+        now += 5_000_000_000L
+        source.sample = source.snapshot(2, now, now, 1, 1)
+        recorder.tick()
+        now -= 1
+        recorder.tick()
+        error("SESSION_ENDED") { recorder.renewLiveSummary(id, 60_000) }
+        val final = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }.getJSONObject("data")
+        assertTrue(final.getBoolean("final"))
+        assertTrue(final.getBoolean("audioTailUnknown"))
+        assertTrue(final.getBoolean("nativeTailUnknown"))
+        assertEquals("lease_expired", recorder.end(id).getString("reason"))
+    }
+
+    @Test fun liveLeaseSignedWrapAndUnrepresentableElapsedFailClosed() {
+        for ((start, after) in listOf(
+            (Long.MAX_VALUE - 70_000_000_000L) to Long.MIN_VALUE,
+            Long.MIN_VALUE to Long.MAX_VALUE
+        )) {
+            now = start
+            recorder.sessionStarted("sender", 42)
+            val id = recorder.startLiveSummary("sender", 42, 60_000, AtomicBoolean(true)).getString("captureId")
+            now = after
+            error("SESSION_ENDED") { recorder.renewLiveSummary(id, 60_000) }
+            assertEquals("lease_expired", recorder.end(id).getString("reason"))
+            recorder.clear(id)
+        }
+    }
+
+    @Test fun liveProducerDetectsRegressionEvenIfClockRecoversBeforeRenewal() {
+        recorder.sessionStarted("sender", 42)
+        val id = recorder.startLiveSummary("sender", 42, 60_000, AtomicBoolean(true)).getString("captureId")
+        now += 1_000_000_000L
+        recorder.tick()
+        now--
+        recorder.video("sender", 42, 1, DiagnosticVideoStage.ENCODED, 10)
+        now++
+        error("SESSION_ENDED") { recorder.renewLiveSummary(id, 60_000) }
+        assertEquals("lease_expired", recorder.end(id).getString("reason"))
+    }
+
+    @Test fun liveRenewalDeadlineOverflowEndsInsteadOfLeavingLeaseActive() {
+        now = Long.MAX_VALUE - 70_000_000_000L
+        recorder.sessionStarted("sender", 42)
+        val id = recorder.startLiveSummary("sender", 42, 60_000, AtomicBoolean(true)).getString("captureId")
+        now += 20_000_000_000L
+        error("SESSION_ENDED") { recorder.renewLiveSummary(id, 60_000) }
+        assertEquals("lease_expired", recorder.end(id).getString("reason"))
+    }
+
+    @Test fun liveProducerObservedExpiryCannotBeUndoneByClockRegression() {
+        recorder.sessionStarted("sender", 42)
+        val id = recorder.startLiveSummary("sender", 42, 60_000, AtomicBoolean(true)).getString("captureId")
+        now += 60_000_000_000L
+        recorder.video("sender", 42, 1, DiagnosticVideoStage.ENCODED, 10)
+        now -= 1
+        error("SESSION_ENDED") { recorder.renewLiveSummary(id, 60_000) }
+        assertEquals("lease_expired", recorder.end(id).getString("reason"))
+    }
+
+    @Test fun liveStopClockRegressionDuringSnapshotCannotAcknowledge() {
+        val source = FakeLiveAudio("a")
+        source.sample = source.snapshot(1, now, now, 0, 0)
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, AtomicBoolean(true)) { source }
+            .getString("captureId")
+        now += 1_000_000_000L
+        recorder.prepareLiveSummaryStop(id)
+        source.sample = source.snapshot(2, now, now, 1, 1)
+        source.onLatest = { now--; source.onLatest = null }
+        assertTrue(recorder.isLiveSummaryStopReady(id))
+        val final = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }.getJSONObject("data")
+        assertFalse(final.getBoolean("audioFenceAcknowledged"))
+        assertTrue(final.getBoolean("audioTailUnknown"))
+        assertTrue(final.getBoolean("nativeTailUnknown"))
+        error("SESSION_ENDED") { recorder.renewLiveSummary(id, 60_000) }
+    }
+
+    @Test fun liveRejectedAudioClockCannotMakeCachedTailsKnown() {
+        val source = FakeLiveAudio("a")
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, AtomicBoolean(true)) { source }
+            .getString("captureId")
+        now += 5_000_000_000L
+        source.sample = source.snapshot(1, now, now, 0, 0)
+        source.onLatest = {
+            source.sample = source.snapshot(2, now + 1, now + 1, 1, 1)
+            source.onLatest = null
+        }
+        recorder.tick()
+        val summary = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }.getJSONObject("data")
+        assertTrue(summary.getBoolean("audioTailUnknown"))
+        assertTrue(summary.getBoolean("nativeTailUnknown"))
+    }
+
+    @Test fun liveNegativeClockSupportsRenewalAndCoveredStop() {
+        now = -100_000_000_000L
+        val source = FakeLiveAudio("a")
+        source.sample = source.snapshot(1, now, now, 0, 0)
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, AtomicBoolean(true)) { source }
+            .getString("captureId")
+        now += 5_000_000_000L
+        assertEquals(now + 60_000_000_000L, recorder.renewLiveSummary(id, 60_000))
+        recorder.prepareLiveSummaryStop(id)
+        source.sample = source.snapshot(2, now, now, 1, 1)
+        assertTrue(recorder.isLiveSummaryStopReady(id))
+        recorder.end(id)
+        val final = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }.getJSONObject("data")
+        assertTrue(final.getBoolean("audioFenceAcknowledged"))
+        assertFalse(final.getBoolean("audioTailUnknown"))
+        assertFalse(final.getBoolean("nativeTailUnknown"))
+    }
+
+    @Test fun liveClockMayCrossZeroWithoutDiscontinuity() {
+        now = -5_000_000_000L
+        val source = FakeLiveAudio("a")
+        source.sample = source.snapshot(1, now, now, 0, 0)
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummaryWithAudioSource("receiver", 73, 60_000, AtomicBoolean(true)) { source }
+            .getString("captureId")
+        now = 1_000_000_000L
+        recorder.prepareLiveSummaryStop(id)
+        source.sample = source.snapshot(2, now, now, 1, 1)
+        assertTrue(recorder.isLiveSummaryStopReady(id))
+        recorder.end(id)
+        val final = allRecords(id).last { it.optString("kind") == "LIVE_SUMMARY" }.getJSONObject("data")
+        assertTrue(final.getBoolean("audioFenceAcknowledged"))
+        assertFalse(final.getBoolean("audioTailUnknown"))
+        assertFalse(final.getBoolean("nativeTailUnknown"))
+    }
+
+    @Test fun liveVideoSummaryFitsSourceEnvelopeAtLargestCounterValues() {
+        recorder.sessionStarted("receiver", 73)
+        val id = recorder.startLiveSummary("receiver", 73, 60_000, AtomicBoolean(true)).getString("captureId")
+        for (stage in DiagnosticVideoStage.entries)
+            recorder.video("receiver", 73, Int.MAX_VALUE, stage, -1, count = Long.MAX_VALUE)
+        now += 5_000_000_000L
+        recorder.tick()
+        val summary = allRecords(id).single { it.optString("kind") == "LIVE_SUMMARY" }
+        assertTrue(summary.toString().toByteArray(Charsets.UTF_8).size <= DiagnosticRecorder.MAX_RECORD_BYTES)
+        assertEquals(DiagnosticVideoStage.entries.size,
+            summary.getJSONObject("data").getJSONObject("video").getJSONObject("stages").length())
+    }
+
     @Test fun queueSnapshotsKeepCaptureGenerationAgeAndRejectedBoundary() {
         val id = start(setOf("audio.queue"))
         recorder.receiverQueue(73, 4, DiagnosticStage.ADMITTED, 10, 10, 1, 8,
@@ -491,7 +1794,7 @@ class DiagnosticRecorderTest {
             recorder.startAdmittedReceiver(77, setOf("session"), now + 500_000_000L, 100, owner)
         }
         owner.set(true)
-        error("INVALID_ARGUMENT") {
+        error(if (BuildConfig.DEBUG) "INVALID_ARGUMENT" else "UNSUPPORTED_FLAG") {
             recorder.startAdmittedReceiver(77, setOf("video.timing"), now + 500_000_000L, 100, owner)
         }
         error("INVALID_ARGUMENT") {

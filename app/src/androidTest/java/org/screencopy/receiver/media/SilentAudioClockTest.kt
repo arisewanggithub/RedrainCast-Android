@@ -27,7 +27,7 @@ class SilentAudioClockTest {
         val failures = ConcurrentLinkedQueue<String>()
         val format = AudioFormat("pcm", 48000, 2, byteArrayOf())
         val output = PlatformAudioOutput(format) { code, detail -> failures.add("$code: $detail") }
-        val clock = PlaybackClock().apply { audioExpected = true; anchorVideo(1_000_000) }
+        val clock = PlaybackClock().apply { audioExpected = true }
         val converter = FfmpegPcmResampler(48000, 2)
         val player = AudioPlayer(format, clock, { code, detail -> failures.add("$code: $detail") },
             { output }, resamplerFactory = { _, _ -> converter })
@@ -49,7 +49,7 @@ class SilentAudioClockTest {
         val firstSubmittedPts = AtomicLong(-1)
         val format = AudioFormat("pcm", 48000, 2, byteArrayOf())
         val output = PlatformAudioOutput(format) { code, detail -> failures.add("$code: $detail") }
-        val clock = PlaybackClock().apply { audioExpected = true; anchorVideo(1_000_000) }
+        val clock = PlaybackClock().apply { audioExpected = true }
         val converter = FfmpegPcmResampler(48000, 2)
         val resampler = object : PcmResampler by converter {
             override fun compensate(deltaFrames: Int, distanceFrames: Int) {

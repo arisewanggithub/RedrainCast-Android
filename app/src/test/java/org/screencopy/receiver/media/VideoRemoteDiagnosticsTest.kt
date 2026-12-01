@@ -1,8 +1,10 @@
 package org.screencopy.receiver.media
 
+import dev.redrain.cast.BuildConfig
 import dev.redrain.cast.diagnostics.*
 import org.json.JSONObject
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
@@ -11,6 +13,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 class VideoRemoteDiagnosticsTest {
     @Test fun independentVideoDeadlineAndSnapshotAreIdenticalWithRecordingOnOrOff() {
+        assumeTrue(BuildConfig.DEBUG)
         val recorder = RemoteDiagnostics.recorder
         val deadlines = ArrayList<Long>()
         val releaseTimes = ArrayList<Long>()
@@ -97,6 +100,7 @@ class VideoRemoteDiagnosticsTest {
     }
 
     @Test fun reentrantCallbackFromFailedCodecReleaseIsNotMatched() {
+        assumeTrue(BuildConfig.DEBUG)
         val recorder = RemoteDiagnostics.recorder
         recorder.revoke()
         recorder.grantConsent()
@@ -136,6 +140,7 @@ class VideoRemoteDiagnosticsTest {
     }
 
     @Test fun matchedFrameTimingWorksWithoutStatisticsAndRetainsFutureCallback() {
+        assumeTrue(BuildConfig.DEBUG)
         val recorder = RemoteDiagnostics.recorder
         recorder.revoke()
         recorder.grantConsent()
@@ -297,6 +302,7 @@ class VideoRemoteDiagnosticsTest {
     }
 
     @Test fun codecInputDecodeReleaseAndCallbackHaveIndependentPtsAndNoDisplayClaim() {
+        assumeTrue(BuildConfig.DEBUG)
         val recorder = RemoteDiagnostics.recorder
         recorder.revoke()
         recorder.grantConsent()

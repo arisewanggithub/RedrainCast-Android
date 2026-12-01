@@ -122,4 +122,36 @@ class AudioRegulatorTest {
         assertEquals(20_000L, timeline.presentedUs(11520))
         timeline.clear()
     }
+
+    @Test fun sourceProofSurvivesDiscardMappingLossAndGapsButNotSilenceOrStaleTiming() {
+        val timeline = AudioPresentationTimeline(rate)
+        fun timing(frame: Long, source: AudioClockSource = AudioClockSource.TIMESTAMP,
+                   qualified: Long? = frame, virtual: Boolean = false) =
+            AudioOutputTiming(rate, 4000, 960, frame, frame, 0, source,
+                qualifiedTimestampFrames = qualified, virtualDiscard = virtual)
+        timeline.write(false, 2, 480) { 960 }
+        timeline.disableDiscardMapping()
+        timeline.write(true, 2, 480, originalSourceStartUnits = 2_000_000L * rate) { 960 }
+        assertNull(timeline.discardCoverage(timing(960)))
+        assertNull(timeline.presentedSourceProof(timing(480)))
+        assertNull(timeline.presentedSourceProof(timing(481, AudioClockSource.HEAD_STALE, null)))
+        assertNull(timeline.presentedSourceProof(timing(481, qualified = null)))
+        assertNull(timeline.presentedSourceProof(timing(481, virtual = true)))
+        assertNull(timeline.presentedSourceProof(timing(481).copy(timestampAgeUs = 100_001)))
+        assertNull(timeline.presentedSourceProof(timing(481).copy(timestampAtNs = 1),
+            observedAtNs = 100_000_002))
+        assertEquals(2_000_000L, timeline.presentedSourceProof(timing(481)))
+        assertNull(timeline.presentedSourceProof(timing(960)))
+    }
+
+    @Test fun laterSourceGapDoesNotPreventIndependentPresentedProof() {
+        val timeline = AudioPresentationTimeline(rate)
+        timeline.write(true, 2, 480, originalSourceStartUnits = 1_000_000L * rate) { 960 }
+        timeline.disableDiscardMapping()
+        timeline.write(true, 2, 480, originalSourceStartUnits = 3_000_000L * rate) { 960 }
+        val timing = AudioOutputTiming(rate, 1000, 960, 960, 960, 0, AudioClockSource.TIMESTAMP,
+            qualifiedTimestampFrames = 960)
+        assertEquals(1_000_000L, timeline.presentedSourceProof(timing))
+        assertNull(timeline.discardCoverage(timing))
+    }
 }

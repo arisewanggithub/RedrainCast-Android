@@ -127,7 +127,20 @@ class SenderWriteCompletionTest {
         fun expireRecoveryAndReleaseWrite() {
             now.set(11_000_000_000)
             release.countDown()
-            await { mux.writingAudio() == null }
+            val locks = MediaBudget::class.java.getDeclaredField("laneLocks").apply { isAccessible = true }
+                .get(mux) as Array<*>
+            val conditions = MediaBudget::class.java.getDeclaredField("conditions").apply { isAccessible = true }
+                .get(mux) as Array<*>
+            val pending = MediaBudget::class.java.getDeclaredField("pendingWrites").apply { isAccessible = true }
+                .get(mux) as java.util.concurrent.atomic.AtomicReferenceArray<*>
+            val lock = locks[2] as java.util.concurrent.locks.ReentrantLock
+            val condition = conditions[2] as java.util.concurrent.locks.Condition
+            lock.lock()
+            try {
+                var remaining = TimeUnit.SECONDS.toNanos(3)
+                while (pending.get(2) != null && remaining > 0) remaining = condition.awaitNanos(remaining)
+                assertNull("Write completion did not finish", pending.get(2))
+            } finally { lock.unlock() }
             worker.interrupt()
             worker.join(2000)
             assertFalse(worker.isAlive)

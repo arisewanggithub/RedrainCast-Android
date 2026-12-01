@@ -7,6 +7,7 @@ import dev.redrain.cast.MediaThreadDiagnostic
 import dev.redrain.cast.MediaThreadRole
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import dev.redrain.cast.diagnostics.*
 
@@ -20,14 +21,21 @@ const val DEFAULT_AUDIO_QUEUE_SPAN_US = 250_000L
 private const val AUDIO_QUEUE_MAX_PACKETS = 256
 
 internal class AudioCausalStartGate {
+    private val resets = AtomicLong()
+    private var observedReset = 0L
     private var previous: List<Long>? = null
     private var capture: String? = null
     private var generation = -1
     private var session = -1L
 
-    @Synchronized fun reset() { previous = null }
+    fun reset() { resets.incrementAndGet() }
 
-    @Synchronized fun take(session: Long, generation: Int, capture: String?, decision: AudioStartDecision): Boolean {
+    fun take(session: Long, generation: Int, capture: String?, decision: AudioStartDecision): Boolean {
+        val epoch = resets.get()
+        if (epoch != observedReset) {
+            previous = null
+            observedReset = epoch
+        }
         val transition = listOf(decision.reason.toLong(), decision.mode.toLong(),
             decision.targetUs, decision.revision, decision.flags)
         if (this.session == session && this.generation == generation && this.capture == capture &&
@@ -40,7 +48,7 @@ internal class AudioCausalStartGate {
     }
 }
 
-/** Service diagnostic callbacks must only use process-lifetime resources; reports may outlive this player. */
+/** Diagnostic callbacks must only use process-lifetime resources; reports may outlive this player. */
 class AudioPlayer(
     private val format: AudioFormat,
     private val clock: PlaybackClock,
@@ -64,6 +72,7 @@ class AudioPlayer(
 ) : TrackWorker("ScreenCopy-audio", 512 * 1024, { code, detail -> failure(if (code == "DECODER_FAILED") "AUDIO_FAILED" else code, detail) },
     track = 2, prepareThread = prepareThread, maxPackets = AUDIO_QUEUE_MAX_PACKETS, maxSpanUs = audioQueueSpanUs) {
     private val output: AudioOutput
+    internal fun supportsAudibleProof(): Boolean = output !is VirtualDiscardAudioOutput
     private val opus: OpusPacketDecoder?
     private val aac: MediaCodec?
     private val resampler: PcmResampler
@@ -110,17 +119,23 @@ class AudioPlayer(
     private var lastDecodedPtsUs: Long? = null
     @Volatile internal var recoveryCutoffUs: Long? = null
     internal var onFirstSubmitted: (Long) -> Unit = {}
+    @Volatile internal var onAudibleSource: (Long) -> Unit = {}
+    private var audibleSourceReported = false
     internal var onPositiveSourceSubmitted: () -> Unit = {}
     internal var onRecoveryPressure: (QueuePressure) -> Unit = {}
     private var recoveryPressureReported = false
     private var submittedReported = false
-    @Volatile private var audioObservation: Pair<Long, AudioStatistics>? = null
-    internal val audioStatistics: AudioStatistics? get() = audioObservation?.second
+    private data class AudioObservation(val atNs: Long, val epoch: Long, val value: AudioStatistics)
+    @Volatile private var audioObservation: AudioObservation? = null
+    internal val audioStatistics: AudioStatistics?
+        get() = audioObservation?.takeIf { it.epoch == statisticsEpoch() }?.value
     internal fun freshAudioStatistics(nowMs: Long): AudioStatistics? {
         val observed = audioObservation ?: return null
-        return observed.second.takeIf { nowMs - observed.first / 1_000_000 in 0..1000 }
+        return observed.value.takeIf { observed.epoch == statisticsEpoch() &&
+            nowMs - observed.atNs / 1_000_000 in 0..1000 }
     }
     private var statisticsAtNs = Long.MIN_VALUE
+    private var statisticsAtEpoch = 0L
     private var startupCatchup = true
     private var recoveryInputBoundary: Long? = null
     @Volatile internal var preservingRecovery = false
@@ -172,7 +187,9 @@ class AudioPlayer(
     private fun observedUnderrunCount(): Int = timedAudioWork(DiagnosticAudioTiming.UNDERRUN) {
         diagnosticCall(DiagnosticPoint.TIMING) {
             outputCheckpoint(CausalEvidence.Output.UNDERRUN_BEGIN.ordinal)
+            val readAtNs = clock.monotonicNs()
             val count = output.underrunCount
+            cumulativeAudio.nativeRead(count, readAtNs)
             outputCheckpoint(CausalEvidence.Output.UNDERRUN_END.ordinal)
             count
         }
@@ -182,7 +199,7 @@ class AudioPlayer(
         diagnosticCall(DiagnosticPoint.TIMING) { output.timing() }
     }
     internal fun resetAudioStartEvidence() {
-        synchronized(startEvidenceGate) { startEvidenceGate.reset() }
+        startEvidenceGate.reset()
         causalStartGate.reset()
         TelemetryRegistry.state("receiver", diagnosticSession, 60,
             DiagnosticKind.AUDIO_OUTPUT.ordinal + 1, DiagnosticStage.SAMPLE.ordinal,
@@ -276,8 +293,16 @@ class AudioPlayer(
     }
 
     private val serviceDiagnostic = AudioServiceDiagnostic(format.sampleRate)
+    private val cumulativeAudio: AudioCumulativeObservation
+
+    internal fun requestAudioSummarySample(): Long? = cumulativeAudio.request()
+    internal fun latestAudioSummarySample(): AudioCumulativeSnapshot? = cumulativeAudio.latest()
     private val eventHistory = onServiceDiagnostic?.let { AudioEventHistory() }
     private val diagnosticReports = onServiceDiagnostic?.let { AudioDiagnosticReports.dispatcher }
+
+    private fun <T> reportDiagnostic(value: T, callback: (T) -> Unit) {
+        AudioDiagnosticReports.dispatcher.publishAction { callback(value) }
+    }
 
     internal fun packetReceived(ptsUs: Long, bytes: Int) {
         eventHistory?.record(clock.monotonicNs(), "receive", ptsUs, bytes.toLong())
@@ -302,6 +327,7 @@ class AudioPlayer(
         require(format.codec in listOf("opus", "aac", "pcm")) { "Unsupported audio codec ${format.codec}" }
         require(format.codec != "opus" || format.sampleRate == 48000) { "Opus output clock must be 48000 Hz" }
         output = outputFactory()
+        cumulativeAudio = AudioCumulativeObservation(output !is VirtualDiscardAudioOutput, format.sampleRate)
         if (output is VirtualDiscardAudioOutput)
             android.util.Log.w("ScreenCopyReceiver", "event=VIRTUAL_AUDIO_EXPERIMENT mode=2 physical_playback=false pcm=discarded")
         else if ((output as? PlatformAudioOutput)?.nativeAndroid == true && dev.redrain.cast.BuildConfig.DEBUG &&
@@ -329,6 +355,11 @@ class AudioPlayer(
     override fun step() {
         measured("step") { serviceStep() }
         reportService()
+        val requestId = cumulativeAudio.pendingRequest()
+        val now = clock.monotonicNs()
+        if (cumulativeAudio.due(now, requestId)) {
+            cumulativeAudio.publish(clock.monotonicNs(), diagnosticGeneration, requestId)
+        }
     }
     override fun causalNowNs(): Long = clock.monotonicNs()
 
@@ -693,9 +724,7 @@ class AudioPlayer(
                         timedAudioWork(DiagnosticAudioTiming.START_DECISION, decoded.timing, decoded.packetId) {
                             val evidenceAt = clock.monotonicNs()
                             val capture = RemoteDiagnostics.recorder.captureIdentity
-                            val omissions = synchronized(startEvidenceGate) {
-                                startEvidenceGate.take(diagnosticGeneration, decision, evidenceAt, capture)
-                            }
+                            val omissions = startEvidenceGate.take(diagnosticGeneration, decision, evidenceAt, capture)
                             omissions?.let { omitted ->
                                 val snapshot = retentionSnapshot()
                                 val observed = decision.copy(retainedDecodedBytes = snapshot.decodedBytes,
@@ -795,9 +824,12 @@ class AudioPlayer(
         serviceDiagnostic.beforeRefill(now,
             (timing.submittedFrames - timing.consumedFrames) * 1_000_000 / format.sampleRate,
             regulator.bufferedFrames, lastAudioAdmissionNs?.let { (now - it).coerceAtLeast(0) / 1000 })
-        if (output !is VirtualDiscardAudioOutput && statisticsEnabled &&
-            (statisticsAtNs == Long.MIN_VALUE || now - statisticsAtNs >= 100_000_000)) {
+        val statisticsEpoch = statisticsEpoch()
+        if (output !is VirtualDiscardAudioOutput && statisticsEpoch != 0L &&
+            (statisticsAtEpoch != statisticsEpoch || statisticsAtNs == Long.MIN_VALUE ||
+                now - statisticsAtNs >= 100_000_000)) {
             statisticsAtNs = now
+            statisticsAtEpoch = statisticsEpoch
             val diagnostic = regulator.diagnostic()
             val rate = format.sampleRate.toDouble()
             val source = if (timing.presentedFrames > 0) clock.cachedPlayedAudioObservation() else null
@@ -805,7 +837,7 @@ class AudioPlayer(
                 diagnostic.targetFrames * 1000.0 / rate, timing.bufferedUs / 1000.0,
                 diagnostic.silenceFrames * 1000.0 / rate, diagnostic.droppedFrames * 1000.0 / rate,
                 source?.ptsUs, timing.presentedUs / 1000.0, source?.observedAtNs)
-            audioObservation = now to statistics
+            audioObservation = AudioObservation(now, statisticsEpoch, statistics)
         }
         if (timing.consumedFrames > lastConsumedFrames) lastOutputProgressNs = now
         lastConsumedFrames = timing.consumedFrames
@@ -855,10 +887,12 @@ class AudioPlayer(
                 frames.toLong(), (written / format.channels).toLong())
             if (written == 0) {
                 serviceDiagnostic.wrote(0, chunk != null)
+                cumulativeAudio.wrote(0, chunk != null)
                 break
             }
             val accepted = written / format.channels
             serviceDiagnostic.wrote(accepted, chunk != null)
+            cumulativeAudio.wrote(accepted, chunk != null)
             if (chunk != null) {
                 sourcePacket(chunk.ptsUs)
                 sourceWrittenUnits = Math.addExact(sourceWrittenUnits, regulator.sourceUnits(accepted))
@@ -923,6 +957,9 @@ class AudioPlayer(
             regulator.offer(converted, TrimmedAudio(span.offsetFrames, span.frames, span.ptsUs), span.sourceUnits,
                 observe = false, preserve = preservingRecovery, originalStartUnits = span.originalStartUnits)
         }
+        if (regulator.discardedFrames >= beforeDiscarded)
+            cumulativeAudio.discarded(regulator.discardedFrames - beforeDiscarded)
+        else cumulativeAudio.discardedCounterDiscontinuity()
         if (regulator.discardedFrames > beforeDiscarded) {
             presentation.disableDiscardMapping()
             discardCoverage = null
@@ -939,9 +976,9 @@ class AudioPlayer(
                 }
             }
             val observed = readOutputTiming()
-            timedAudioWork(DiagnosticAudioTiming.CALLBACK) {
-                if (output !is VirtualDiscardAudioOutput) onOutputTiming(observed)
-                if (output !is VirtualDiscardAudioOutput) onRegulation(regulator.diagnostic())
+            if (output !is VirtualDiscardAudioOutput) {
+                reportDiagnostic(observed, onOutputTiming)
+                reportDiagnostic(regulator.diagnostic(), onRegulation)
             }
         }
         processedSourceFrames = Math.addExact(processedSourceFrames, slice.frames.toLong())
@@ -956,7 +993,7 @@ class AudioPlayer(
             if (abs(Math.subtractExact(it.afterOffsetUs, lastLoggedOffsetUs)) >= 1000 &&
                 lastClockEventNs?.let { previous -> now - previous >= 1_000_000_000L } != false) {
                 if (output !is VirtualDiscardAudioOutput)
-                    timedAudioWork(DiagnosticAudioTiming.CALLBACK) { onClockCorrection(it) }
+                    reportDiagnostic(it, onClockCorrection)
                 lastClockEventNs = now
                 lastLoggedOffsetUs = it.afterOffsetUs
                 pendingClockCorrection = null
@@ -990,7 +1027,7 @@ class AudioPlayer(
             *serviceDiagnostic.snapshot(), atNs = clock.monotonicNs())
         underruns.observe(now, count, timing, queued,
             pending != null || waiting != null, output.playbackActive)?.let {
-            timedAudioWork(DiagnosticAudioTiming.CALLBACK) { onUnderrunRecovery(it) }
+            reportDiagnostic(it, onUnderrunRecovery)
             if (RemoteDiagnostics.recorder.enabled("receiver", diagnosticSession, DiagnosticKind.AUDIO_OUTPUT))
                 RemoteDiagnostics.recorder.observe("receiver", diagnosticSession, DiagnosticKind.AUDIO_OUTPUT,
                     DiagnosticStage.SAMPLE, 2, diagnosticGeneration, point = DiagnosticPoint.TIMING,
@@ -1034,6 +1071,12 @@ class AudioPlayer(
     private fun observePresentation(timing: AudioOutputTiming, observedAtNs: Long) {
         val coverage = presentation.discardCoverage(timing)
         discardCoverage = coverage?.first
+        if (!audibleSourceReported && running.get() && output.playbackActive == true) {
+            presentation.presentedSourceProof(timing, observedAtNs)?.let {
+                audibleSourceReported = true
+                onAudibleSource(it)
+            }
+        }
         val discardCutoffUs = coverage?.takeIf { it.second }?.first?.endUnits?.div(format.sampleRate)
         val sampleUs = presentation.presentedUs(timing.presentedFrames)
         presentedSourceUs = sampleUs

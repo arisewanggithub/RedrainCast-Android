@@ -49,6 +49,7 @@ class LowLatencyGapPipelineTest {
                 Thread.sleep(3)
                 assertTrue(errors.toString(), errors.isEmpty())
             }
+            await { events.any { it.silenceFrames > 24000 && it.recoveries > 3 && it.droppedFrames > 0 } }
             assertTrue(events.toString(), events.any { it.silenceFrames > 24000 && it.recoveries > 3 && it.droppedFrames > 0 })
             assertTrue(events.all { it.bufferedFrames <= 5520 && it.speed in 0.98f..1.02f })
             assertTrue(output.source.get() > 48000)

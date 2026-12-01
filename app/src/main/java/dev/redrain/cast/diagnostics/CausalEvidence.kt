@@ -73,38 +73,54 @@ internal object CausalEvidence {
         }
         private data class Frozen(val generation: Int, val atNs: Long, val track: Int,
                                   val checkpoints: List<Checkpoint>, val firstStart: TelemetryRow?)
+        private data class Faults(val frozen: Frozen? = null, val pressure: TelemetryRow? = null,
+                                  val failure: TelemetryRow? = null)
+        data class Publication(val pressure: TelemetryRow?, val failure: TelemetryRow?,
+                               val rows: List<TelemetryRow>)
         private val latest = AtomicReferenceArray<Checkpoint?>(8)
-        private val first = AtomicReference<Frozen?>()
+        private val faults = AtomicReference(Faults())
         private val firstStart = AtomicReference<TelemetryRow?>()
         private val transitions = AtomicReferenceArray<TelemetryRow?>(6)
         private val sequence = AtomicLong()
         private val omitted = AtomicLong()
+        private val dropped = AtomicLong()
+        fun dropped(): Long = dropped.get()
 
         fun record(row: TelemetryRow) {
             require(row.kind == KIND && row.stage in 0..7 && row.value == 0L)
             val immutable = row.copy(detail = row.detail.toList())
             val index = row.stage
             val checkpoint = RowCheckpoint(immutable)
-            while (true) {
+            var updated = false
+            for (attempt in 0 until 4) {
                 val old = latest.get(index)
                 if (old != null && (old.generation > row.generation ||
                         old.generation == row.generation && old.atNs > row.atNs)) {
-                    if (first.get() != null && row.stage in listOf(Stage.MAPPING.ordinal, Stage.START.ordinal)) {
+                    if (faults.get().frozen != null && row.stage in listOf(Stage.MAPPING.ordinal, Stage.START.ordinal)) {
                         sequence.incrementAndGet()
                         omitted.incrementAndGet()
                     }
                     return
                 }
-                if (latest.compareAndSet(index, old, checkpoint)) break
-            }
-            if (row.stage == Stage.START.ordinal) {
-                while (true) {
-                    val old = firstStart.get()
-                    if (old != null && old.generation >= row.generation) break
-                    if (firstStart.compareAndSet(old, immutable.copy(value = 4))) break
+                if (latest.compareAndSet(index, old, checkpoint)) {
+                    updated = true
+                    break
                 }
             }
-            if (first.get() != null && row.stage in listOf(Stage.MAPPING.ordinal, Stage.START.ordinal)) {
+            if (!updated) { dropped.incrementAndGet(); return }
+            if (row.stage == Stage.START.ordinal) {
+                var settled = false
+                for (attempt in 0 until 4) {
+                    val old = firstStart.get()
+                    if (old != null && old.generation >= row.generation ||
+                        firstStart.compareAndSet(old, immutable.copy(value = 4))) {
+                        settled = true
+                        break
+                    }
+                }
+                if (!settled) dropped.incrementAndGet()
+            }
+            if (faults.get().frozen != null && row.stage in listOf(Stage.MAPPING.ordinal, Stage.START.ordinal)) {
                 sequence.incrementAndGet()
                 val value = immutable.copy(value = 2)
                 val slot = if (row.stage == Stage.MAPPING.ordinal) 0 else 2
@@ -117,16 +133,23 @@ internal object CausalEvidence {
                     }
                     reasonSlot?.let { transitions.compareAndSet(it, null, value) }
                 }
-                while (true) {
+                var settled = false
+                for (attempt in 0 until 4) {
                     val previous = transitions.get(slot + 1)
-                    if (previous != null && previous.atNs > value.atNs) { omitted.incrementAndGet(); break }
+                    if (previous != null && previous.atNs > value.atNs) {
+                        omitted.incrementAndGet()
+                        settled = true
+                        break
+                    }
                     if (transitions.compareAndSet(slot + 1, previous, value)) {
                         if (previous != null && previous != transitions.get(slot) &&
                             previous != transitions.get(4) && previous != transitions.get(5))
                             omitted.incrementAndGet()
+                        settled = true
                         break
                     }
                 }
+                if (!settled) omitted.incrementAndGet()
             }
         }
 
@@ -136,28 +159,60 @@ internal object CausalEvidence {
             // Freeze retains this immutable checkpoint; row encoding happens on the consumer.
             val checkpoint = ProgressCheckpoint(stage, generation, atNs, values.copyOf())
             val index = stage.ordinal
-            while (true) {
+            repeat(4) {
                 val old = latest.get(index)
                 if (old != null && (old.generation > generation ||
                         old.generation == generation && old.atNs > atNs)) return
                 if (latest.compareAndSet(index, old, checkpoint)) return
             }
+            dropped.incrementAndGet()
         }
 
         fun freeze(generation: Int, atNs: Long, track: Int = 2) {
-            if (first.get() != null) return
-            val checkpoints = (0 until latest.length()).mapNotNull { latest.get(it) }
-            first.compareAndSet(null, Frozen(generation, atNs, track, checkpoints, firstStart.get()))
+            if (faults.get().frozen != null) return
+            val frozen = snapshot(generation, atNs, track)
+            // Each successful update fills at least one of the three immutable fields.
+            repeat(3) {
+                val old = faults.get()
+                if (old.frozen != null) return
+                if (faults.compareAndSet(old, old.copy(frozen = frozen))) return
+            }
+            if (faults.get().frozen == null) dropped.incrementAndGet()
         }
 
-        fun rows(): List<TelemetryRow> {
-            val frozen = first.get()
+        fun fault(row: TelemetryRow, pressure: Boolean, failure: Boolean, generation: Int) {
+            val frozen = if (faults.get().frozen == null) snapshot(generation, row.atNs, row.track) else null
+            repeat(3) {
+                val old = faults.get()
+                val next = Faults(old.frozen ?: frozen, old.pressure ?: if (pressure) row else null,
+                    old.failure ?: if (failure) row else null)
+                if (next == old || faults.compareAndSet(old, next)) return
+            }
+            // A successful competitor must have filled a previously empty field.
+            // Three fields mean the final state must now contain all requested fields.
+            val current = faults.get()
+            check(current.frozen != null && (!pressure || current.pressure != null) &&
+                (!failure || current.failure != null))
+        }
+
+        private fun snapshot(generation: Int, atNs: Long, track: Int) =
+            Frozen(generation, atNs, track, (0 until latest.length()).mapNotNull { latest.get(it) },
+                firstStart.get())
+
+        fun publication(): Publication {
+            val value = faults.get()
+            return Publication(value.pressure, value.failure, rows(value.frozen))
+        }
+
+        fun rows(): List<TelemetryRow> = rows(faults.get().frozen)
+
+        private fun rows(frozen: Frozen?): List<TelemetryRow> {
             val checkpoints = if (frozen != null)
                 frozen.checkpoints.map { it.row(1) } + listOfNotNull(frozen.firstStart)
             else (0 until latest.length()).mapNotNull { latest.get(it)?.row(0) } + listOfNotNull(firstStart.get())
             if (checkpoints.isEmpty()) return emptyList()
-            val later = (0 until transitions.length()).mapNotNull { transitions.get(it) }
-                .distinct().sortedBy { it.atNs }
+            val later = if (frozen == null) emptyList() else
+                (0 until transitions.length()).mapNotNull { transitions.get(it) }.distinct().sortedBy { it.atNs }
             val mask = checkpoints.fold(0L) { mask, row -> mask or (1L shl row.stage) }
             return checkpoints + later + TelemetryRow(KIND, Stage.CAPTURE.ordinal, 2,
                 frozen?.generation ?: 0, frozen?.atNs ?: 0, 3,

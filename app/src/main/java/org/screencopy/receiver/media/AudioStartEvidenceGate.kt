@@ -1,7 +1,13 @@
 package org.screencopy.receiver.media
 
+import java.util.concurrent.atomic.AtomicLong
+
 /** Audio-worker-owned transition gate; repeat omissions accompany the next published sample. */
 internal class AudioStartEvidenceGate {
+    // Resetters publish an epoch; only the audio worker mutates the evidence state.
+    private val resets = AtomicLong()
+    private var observedReset = 0L
+    internal var afterResetReadForTest: (() -> Unit)? = null
     private var at = Long.MIN_VALUE
     private var generation = -1
     private var reason = -1
@@ -12,9 +18,18 @@ internal class AudioStartEvidenceGate {
     private var capture: String? = null
     private var omitted = 0L
 
-    fun reset() { at = Long.MIN_VALUE; generation = -1; capture = null; omitted = 0 }
+    fun reset() { resets.incrementAndGet() }
 
     fun take(generation: Int, decision: AudioStartDecision, now: Long, capture: String? = null): Long? {
+        val epoch = resets.get()
+        afterResetReadForTest?.invoke()
+        if (epoch != observedReset) {
+            at = Long.MIN_VALUE
+            this.generation = -1
+            this.capture = null
+            omitted = 0
+            observedReset = epoch
+        }
         val previousOmissions = if (this.capture == capture) omitted else 0
         val changed = this.generation != generation || reason != decision.reason ||
             mode != decision.mode || flags != decision.flags ||

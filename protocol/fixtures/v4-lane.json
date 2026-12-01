@@ -1,0 +1,15 @@
+{
+  "session": 19,
+  "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "incarnation": 2,
+  "generation": 7,
+  "mediaHello": {
+    "role": "media",
+    "channel": "video",
+    "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "incarnation": 2
+  },
+  "attachmentAck": {"channel": "video", "incarnation": 2},
+  "streamConfig": {"codec": "h264", "incarnation": 2},
+  "streamReady": {"ok": true, "incarnation": 2}
+}

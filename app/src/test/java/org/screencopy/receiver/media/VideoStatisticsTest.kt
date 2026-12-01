@@ -5,6 +5,37 @@ import org.junit.Test
 import java.nio.ByteBuffer
 
 class VideoStatisticsTest {
+    @Test fun hiddenCallbacksKeepPlaybackProofButDoNotUpdatePanelAndReopenDoesNotReusePath() {
+        val decoder = Decoder()
+        val demand = java.util.concurrent.atomic.AtomicLong(1)
+        var playbackCallbacks = 0
+        val player = VideoPlayer(VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), 60),
+            PlaybackClock(), { code, detail -> fail("$code $detail") }, decoder)
+            .apply { useStatisticsDemand(demand); onRendered = { playbackCallbacks++ } }
+        val step = VideoPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
+        try {
+            assertTrue(decoder.demand())
+            player.offer(AccessUnit(1_000_000, byteArrayOf(1), true))
+            step.invoke(player)
+            step.invoke(player)
+            decoder.rendered(1_000_000, 2_000_000_000)
+            assertNotNull(player.videoPathStatistics().presentation)
+            demand.set(2)
+            assertFalse(decoder.demand())
+            decoder.rendered(1_020_000, 2_020_000_000)
+            assertEquals(2, playbackCallbacks)
+            assertEquals(1L, player.videoStatistics().rendered)
+            demand.set(3)
+            assertTrue(decoder.demand())
+            assertNull(player.videoStatistics().renderedPtsUs)
+            assertEquals(VideoPathStatistics(null, null), player.videoPathStatistics())
+            decoder.rendered(1_020_000, 2_040_000_000)
+            assertEquals(3, playbackCallbacks)
+            assertEquals(2L, player.videoStatistics().rendered)
+            assertNull(player.videoPathStatistics().presentation)
+        } finally { player.close() }
+    }
+
     @Test fun scheduledReleaseIsNotAnActualPresentationAndRetiredCallbacksDoNotCount() {
         val decoder = Decoder()
         val player = VideoPlayer(VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), 60),
@@ -36,8 +67,10 @@ class VideoStatisticsTest {
         override val description = "statistics fixture"
         override val supportsRenderedStatistics = true
         var rendered: (Long, Long) -> Unit = { _, _ -> }
+        var demand: () -> Boolean = { false }
         private var output: VideoOutput? = null
         override fun renderedStatistics(listener: (Long, Long) -> Unit) { rendered = listener }
+        override fun statisticsDemand(enabled: () -> Boolean) { demand = enabled }
         override fun dequeueInput() = 0
         override fun input(index: Int) = ByteBuffer.allocate(16)
         override fun queueInput(index: Int, size: Int, ptsUs: Long, keyFrame: Boolean) {

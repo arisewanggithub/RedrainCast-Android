@@ -39,6 +39,18 @@ import java.net.Socket
 @GraphicsMode(GraphicsMode.Mode.LEGACY)
 @ConscryptMode(ConscryptMode.Mode.OFF)
 class MainActivityTest {
+    @Test fun manualConnectDoesNotOfferPerCastDiagnosticOptIn() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            org.robolectric.util.ReflectionHelpers.callInstanceMethod<Unit>(controller.get(), "manualConnect")
+            val dialog = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+            assertNotNull(dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE))
+            assertNotEquals(View.VISIBLE, dialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL).visibility)
+        } finally {
+            controller.destroy()
+        }
+    }
+
     private fun enqueueExportBarrier(executor: java.util.concurrent.ThreadPoolExecutor): java.util.concurrent.CountDownLatch {
         val done = java.util.concurrent.CountDownLatch(1)
         assertFalse(executor.isShutdown)
@@ -722,6 +734,82 @@ class MainActivityTest {
             }
         } finally { controller.pause().stop().destroy() }
         await { original.resourcesRetired && current.resourcesRetired }
+    }
+
+    @Test fun rasterUpdateCannotEraseANewerCoalescedRotation() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        try {
+            surfaceReady(activity)
+            await { activity.currentListeningPort != null }
+            val run = org.robolectric.util.ReflectionHelpers.getField<Any>(activity, "listenerRun")
+            val server = org.robolectric.util.ReflectionHelpers.getField<org.screencopy.receiver.net.ReceiverServer>(
+                run, "server")
+            val rotate = org.robolectric.util.ReflectionHelpers.getField<(Int, () -> Boolean) -> Unit>(
+                server, "onVideoRotation")
+            val resize = org.robolectric.util.ReflectionHelpers.getField<(Int, Int) -> Unit>(server, "onVideoSize")
+            val acquire = org.robolectric.util.ReflectionHelpers.getField<() -> AutoCloseable?>(
+                server, "acquireSession")
+            val lease = checkNotNull(acquire())
+            try {
+                var generation = 1
+                rotate(0) { generation == 1 }
+                resize(1920, 1080)
+                generation = 2
+                rotate(90) { generation == 2 }
+
+                shadowOf(Looper.getMainLooper()).idle()
+
+                assertEquals(90, org.robolectric.util.ReflectionHelpers.getField<Int>(activity, "rotation"))
+                assertTrue(org.robolectric.util.ReflectionHelpers.getField<Boolean>(activity, "hasPresentation"))
+                assertEquals(1920.0 / 1080, org.robolectric.util.ReflectionHelpers.getField<Double>(activity, "aspect"), 0.0)
+                val texture = org.robolectric.util.ReflectionHelpers.getField<TextureView>(activity, "texture")
+                assertEquals(90f, texture.rotation, 0f)
+            } finally { lease.close() }
+        } finally { controller.pause().stop().destroy() }
+        await { activity.resourcesRetired }
+    }
+
+    @Test fun newSessionResetsRotationAndRetiredCallbacksCannotReplaceNewGeometry() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        try {
+            surfaceReady(activity)
+            await { activity.currentListeningPort != null }
+            val run = org.robolectric.util.ReflectionHelpers.getField<Any>(activity, "listenerRun")
+            val server = org.robolectric.util.ReflectionHelpers.getField<org.screencopy.receiver.net.ReceiverServer>(
+                run, "server")
+            val rotate = org.robolectric.util.ReflectionHelpers.getField<(Int, () -> Boolean) -> Unit>(
+                server, "onVideoRotation")
+            val acquire = org.robolectric.util.ReflectionHelpers.getField<() -> AutoCloseable?>(
+                server, "acquireSession")
+            var oldCurrent = true
+            val old = checkNotNull(acquire())
+            var oldClosed = false
+            try {
+                rotate(90) { oldCurrent }
+                shadowOf(Looper.getMainLooper()).idle()
+                rotate(180) { oldCurrent }
+                assertEquals(90, org.robolectric.util.ReflectionHelpers.getField<Int>(activity, "rotation"))
+                oldCurrent = false
+                old.close()
+                oldClosed = true
+                val next = checkNotNull(acquire())
+                try {
+                    var transientGeneration = true
+                    rotate(180) { transientGeneration }
+                    transientGeneration = false
+                    rotate(270) { oldCurrent }
+                    shadowOf(Looper.getMainLooper()).idle()
+                    assertEquals(0, org.robolectric.util.ReflectionHelpers.getField<Int>(activity, "rotation"))
+                    rotate(90) { true }
+                    rotate(180) { oldCurrent }
+                    shadowOf(Looper.getMainLooper()).idle()
+                    assertEquals(90, org.robolectric.util.ReflectionHelpers.getField<Int>(activity, "rotation"))
+                } finally { next.close() }
+            } finally { if (!oldClosed) old.close() }
+        } finally { controller.pause().stop().destroy() }
+        await { activity.resourcesRetired }
     }
 
     @Test fun activeDisplayModeIsCachedSeparatelyAndObserverRetiresOnBackground() {
