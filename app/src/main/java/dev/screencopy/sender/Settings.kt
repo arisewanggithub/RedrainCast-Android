@@ -22,7 +22,7 @@ class Settings {
     var cropY = 0
     var audio = true
     var audioQueueLimitMs = 250
-    var audioCodec = "raw"
+    var audioCodec = "opus"
     var audioEncoder = ""
     var audioSource = "playback"
     var audioOptions = ""

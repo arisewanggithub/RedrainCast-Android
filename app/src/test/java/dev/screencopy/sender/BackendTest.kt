@@ -13,7 +13,7 @@ import java.nio.file.Path
 class BackendTest {
     @Test fun defaultsPersistExactlyAndInvalidCodecOptionsFail() {
         val settings = Settings()
-        assertTrue(settings.audio); assertEquals("raw", settings.audioCodec)
+        assertTrue(settings.audio); assertEquals("opus", settings.audioCodec)
         assertEquals(192000, settings.audioBitrate); assertEquals("h264", settings.videoCodec)
         assertEquals(0, settings.maxFps)
         assertEquals(1920, settings.maxSize)
@@ -21,6 +21,7 @@ class BackendTest {
         settings.orientation = "@90"; settings.displayId = 2
         settings.videoEncoder = "c2.android.avc.encoder"; settings.videoOptions = "profile=1,level:int=4"
         val restored = Settings.from(settings.request())
+        assertEquals("opus", settings.request().getJSONObject("audio").getString("codec"))
         assertEquals(settings.request().toString(), restored.request().toString())
         for (invalid in listOf("profile=1;id", "max-bframes=1", "profile:float=1.5,profile:int=2")) {
             settings.videoOptions = invalid

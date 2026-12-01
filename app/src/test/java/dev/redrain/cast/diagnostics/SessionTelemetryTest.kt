@@ -11,6 +11,28 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class SessionTelemetryTest {
+    @Test fun senderQueuePublicationUsesLastCoherentStateDuringConcurrentUpdate() {
+        val collector = SessionTelemetryCollector { 900 }
+        val source = SenderQueueState(2)
+        source.update(1, 2, 30, 40, 50, 60, true, true, 70, 80, 90, 100, 200)
+        collector.senderQueueState(source)
+        fun rows() = SessionTelemetryProtocol.parse(collector.publish()).state.associateBy { it.kind }
+        val first = rows()
+        val evidence = first.getValue(TelemetryRow.EVIDENCE_KIND)
+        val metrics = first.getValue(DiagnosticKind.entries.size + 1)
+        assertEquals(listOf(2L, 30L, 40L, 50L, 1L, 80L, 100L), evidence.detail)
+        assertEquals(listOf(2L, 1024L, 30L, 200L, 60L, 1L, 1L, 70L, 90L, 100L), metrics.detail)
+        val version = SenderQueueState::class.java.getDeclaredField("version").apply { isAccessible = true }
+        version.setLong(source, version.getLong(source) + 1)
+        assertEquals(first, rows())
+        version.setLong(source, version.getLong(source) + 1)
+        source.update(2, 0, 0, 0, -1, -1, false, false, 0, -1, -1, 110, 200)
+        collector.senderQueueState(source)
+        val latest = rows().getValue(TelemetryRow.EVIDENCE_KIND)
+        assertEquals(2, latest.generation)
+        assertEquals(listOf(0L, 0L, 0L, -1L, 0L, -1L, 110L), latest.detail)
+    }
+
     private fun row(value: Long = 1, detail: List<Long> = emptyList()) =
         TelemetryRow(1, 2, 1, 1, 100, value, detail)
 

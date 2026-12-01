@@ -67,7 +67,18 @@ abstract class TrackWorker(
             maxPackets, maxBytes)
     }
     protected val running = AtomicBoolean(true)
+    @Volatile internal var workerRetirementStarted = false
+        private set
+    private val releaseClaimed = AtomicBoolean()
+    @Volatile internal var workerRetirementComplete = false
+        private set
+    protected fun retireAtWorkerBoundary() {
+        check(isWorkerThread())
+        workerRetirementStarted = true
+        running.set(false)
+    }
     private val thread = Thread({ runTrack() }, name)
+    internal fun isWorkerThread(): Boolean = Thread.currentThread() === thread
 
     fun start() {
         causalPhase(CausalEvidence.phases.indexOf("THREAD_START").toLong())
@@ -301,6 +312,20 @@ abstract class TrackWorker(
             if (running.get()) failure("DECODER_FAILED", "Playback interrupted unexpectedly")
         } catch (e: Exception) {
             if (running.get()) failure(if (e is PlaybackException) e.code else "DECODER_FAILED", describeFailure(e))
+        } finally {
+            if (workerRetirementStarted) {
+                try {
+                    if (releaseClaimed.compareAndSet(false, true)) release()
+                    synchronized(monitor) {
+                        queue.clear(); admittedAt.clear(); budget.clearLocked()
+                        publishRetention()
+                        monitor.notifyAll()
+                    }
+                    workerRetirementComplete = true
+                } catch (error: Exception) {
+                    failure("DECODER_FAILED", describeFailure(error))
+                }
+            }
         }
     }
 
@@ -322,6 +347,7 @@ abstract class TrackWorker(
     }
 
     final override fun close() {
+        if (workerRetirementComplete) return
         try {
             halt()
         } finally {
@@ -330,7 +356,7 @@ abstract class TrackWorker(
                     thread.join(2000)
                     check(!thread.isAlive) { "Decoder did not stop within two seconds" }
                 }
-                release()
+                if (!workerRetirementStarted || releaseClaimed.compareAndSet(false, true)) release()
             } finally {
                 synchronized(monitor) {
                     queue.clear(); admittedAt.clear(); budget.clearLocked()

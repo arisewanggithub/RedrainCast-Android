@@ -77,6 +77,31 @@ class ReceiverLiveDiagnosticBridgeTest {
         } finally { bridge.close() }
     }
 
+    @Test fun setModeUsesTheAdmittedDiagnosticWorkerAndReturnsOwnerStatus() {
+        val recorder = DiagnosticRecorder { 10L }
+        recorder.sessionStarted("receiver", 8)
+        val output = LinkedBlockingQueue<JSONObject>()
+        val calls = AtomicBoolean()
+        val bridge = ReceiverLiveDiagnosticBridge({ true }, {
+            AdmittedLiveDiagnosticSource.attach(recorder, 8, { true }, setOf("session"),
+                LiveTrackApplicability("enabled", "disabled"), null, null)
+        }, { frame, _ -> output.add(frame) },
+            setVideoMode = { mode ->
+                calls.set(true)
+                JSONObject().put("status", "effective").put("sequence", mode.getString("sequence"))
+            })
+        try {
+            val request = command("i1").put("setMode",
+                JSONObject().put("session", "8").put("sequence", "1")
+                    .put("track", 1).put("cut", "DECODE_DROP"))
+            assertTrue(bridge.request(request))
+            val response = checkNotNull(output.poll(2, TimeUnit.SECONDS))
+            assertTrue(calls.get())
+            assertEquals("effective", response.getJSONObject("result").getString("status"))
+            assertEquals("1", response.getJSONObject("result").getString("sequence"))
+        } finally { bridge.close() }
+    }
+
     @Test fun retirementDuringAttachCannotPublish() {
         val started = CountDownLatch(1)
         val release = CountDownLatch(1)

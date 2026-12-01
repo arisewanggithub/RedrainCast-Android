@@ -467,6 +467,17 @@ receiver admission/drain stalls without additional evidence. Kernel TCP
 metrics are unavailable. Do not infer a network or scheduler root cause from
 one blocked operation or a missing completion.
 
+Media socket writes still apply TCP backpressure; the 10-second write deadline
+closes the link on timeout. A video encoder restart may wait up to 10 seconds
+for its previous generation to drain. GPU cleanup stays on its owning thread
+and may outlive the caller's bounded cleanup wait; resources remain fenced
+until release is confirmed.
+
+The small sender failure record is persisted asynchronously in order. It may
+not be visible immediately, and process termination can interrupt a pending
+write. Storage errors or a full bounded persistence queue are logged as
+`diagnostic_store=...`; a missing record is not proof of success.
+
 ## Automatic sender report
 
 When the sender is idle, Settings → Advanced → **View or clear session

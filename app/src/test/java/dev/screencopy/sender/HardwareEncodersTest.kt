@@ -166,7 +166,7 @@ class HardwareEncodersTest {
 
     @Test fun rawAudioBypassesEncodingWithoutInventingHardwareAndUnavailableInventoryFailsClosed() {
         val hardware = HardwareEncoders(listOf(encoder("video")))
-        val settings = Settings()
+        val settings = Settings().apply { audioCodec = "raw" }
         assertEquals("raw", settings.audioCodec)
         assertEquals("", hardware.resolve(settings).audioEncoder)
         assertTrue(hardware.names("raw").isEmpty())

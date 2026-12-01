@@ -64,7 +64,8 @@ internal class DiagnosticProtocol(
         val id = (request.opt("id") as? String)?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{1,64}")) }
         val op = (request.opt("op") as? String)?.takeIf { it.length in 1..64 }
         val responseOp = op?.takeIf { it in setOf("HELLO", "START", "STATUS", "CONNECTIONS", "FETCH",
-            "END", "CLEAR", "CLOCK", "PING", "LIVE_ARM", "LIVE_INSPECT", "LIVE_FETCH", "LIVE_RECORD_FETCH") }
+            "END", "CLEAR", "CLOCK", "PING", "LIVE_ARM", "LIVE_INSPECT", "LIVE_FETCH", "LIVE_RECORD_FETCH",
+            "LIVE_SET_MODE") }
         val response = JSONObject().put("v", 2).put("id", id ?: JSONObject.NULL).put("op", responseOp ?: JSONObject.NULL)
         val received = clock()
         var reserved = false
@@ -261,6 +262,32 @@ internal class DiagnosticProtocol(
                         }
                     }
                 }
+                "LIVE_SET_MODE" -> {
+                    fields(args, "session", "sequence", "track", "cut")
+                    val handle = live ?: throw DiagnosticError("SESSION_ENDED")
+                    if (handle.expired()) throw DiagnosticError("TAIL_TIMEOUT")
+                    if (!handle.active() || decimal(args, "session") != handle.session)
+                        throw DiagnosticError("SESSION_ENDED")
+                    if (!handle.receiverSupported) throw DiagnosticError("UNSUPPORTED")
+                    val sequence = decimal(args, "sequence")
+                    val track = integer(args, "track")
+                    val cut = string(args, "cut", 32)
+                    if (sequence <= 0 || track !in 1..2 ||
+                        cut !in setOf("NORMAL", "RECEIVE_DROP", "QUEUE_DROP", "DECODE_DROP"))
+                        throw DiagnosticError("INVALID_ARGUMENT")
+                    var bridge = liveRecords.get()
+                    if (bridge == null) {
+                        if (liveClosed.get()) throw DiagnosticError("SESSION_ENDED")
+                        val opened = handle.openRecords(armedLive.get()?.second)
+                        if (!liveRecords.compareAndSet(null, opened) || liveClosed.get()) {
+                            liveRecords.compareAndSet(opened, null)
+                            handle.closeRecords(opened)
+                            throw DiagnosticError("SESSION_ENDED")
+                        }
+                        bridge = opened
+                    }
+                    bridge.setMode(sequence, track, cut)
+                }
                 else -> throw DiagnosticError("UNKNOWN_OPERATION")
             }
             response.put("ok", true).put("result", result)
@@ -298,7 +325,15 @@ internal class DiagnosticProtocol(
         val op = response.optString("op")
         if (op == "LIVE_ARM" && response.optBoolean("ok"))
             return !liveClosed.get() && livePermitted()
-        if (op !in setOf("LIVE_INSPECT", "LIVE_FETCH", "LIVE_RECORD_FETCH") || !response.optBoolean("ok"))
+        if (op == "LIVE_SET_MODE" && response.optBoolean("ok") && !liveClosed.get() &&
+            live?.retired() == true && live?.active() == false) {
+            response.remove("result")
+            response.put("ok", false).put("error",
+                JSONObject().put("code", "SESSION_ENDED").put("message", "SESSION_ENDED"))
+            return true
+        }
+        if (op !in setOf("LIVE_INSPECT", "LIVE_FETCH", "LIVE_RECORD_FETCH", "LIVE_SET_MODE") ||
+            !response.optBoolean("ok"))
             return true
         return !liveClosed.get() &&
             if (op == "LIVE_RECORD_FETCH" || op == "LIVE_INSPECT" && armedLive.get() != null)

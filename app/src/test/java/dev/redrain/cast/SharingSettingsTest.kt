@@ -1305,8 +1305,10 @@ class SharingSettingsTest {
             assertEquals(activity.getString(R.string.rc_fps_uncapped), fps.text.toString())
             assertEquals(0, current.maxFps)
             assertEquals(1920, current.maxSize)
-            assertEquals("raw", current.audioCodec)
+            assertEquals("opus", current.audioCodec)
             assertEquals(192_000, current.audioBitrate)
+            assertEquals(activity.getString(R.string.rc_audio_opus), field<Button>(dialog, "audioCodec").text)
+            assertTrue(SharingSettings.summary(current).contains("OPUS"))
             assertTrue(SharingSettings.summary(current).contains("Uncapped FPS"))
             assertFalse(SharingSettings.summary(current).contains("0 fps"))
             assertTrue(SharingSettings.summary(current.apply { maxFps = 30 }).contains("30 fps max"))
@@ -1441,7 +1443,7 @@ class SharingSettingsTest {
             choose(dialog, "maxSize", 0)
             choose(dialog, "videoCodec", 1)
             choose(dialog, "receiverOrientation", 2)
-            choose(dialog, "audioCodec", 1)
+            choose(dialog, "audioCodec", 0)
             choose(dialog, "audioSource", 1)
             field<Button>(dialog, "notices").performClick()
             assertEquals(1, notices)
@@ -1450,7 +1452,7 @@ class SharingSettingsTest {
             assertFalse(dialog.isShowing)
             assertEquals(1920, current.maxSize)
             assertEquals("h264", current.videoCodec)
-            assertEquals("raw", current.audioCodec)
+            assertEquals("opus", current.audioCodec)
             assertEquals("auto", current.receiverOrientation)
             assertEquals("playback", current.audioSource)
             assertFalse(activity.getSharedPreferences(SharingSettings.PREFERENCES, Context.MODE_PRIVATE).contains(SharingSettings.REQUEST))
@@ -1459,7 +1461,7 @@ class SharingSettingsTest {
             try {
                 for (key in listOf("videoCodec", "receiverOrientation", "audioCodec", "audioSource")) {
                     val picker = openChoice(reopened, key)
-                    assertEquals(0, picker.listView.checkedItemPosition)
+                    assertEquals(if (key == "audioCodec") 1 else 0, picker.listView.checkedItemPosition)
                     click(picker, AlertDialog.BUTTON_NEGATIVE)
                 }
             } finally {
@@ -1551,6 +1553,7 @@ class SharingSettingsTest {
             cropHeight = 100
             cropX = 10
             cropY = 20
+            audioCodec = "raw"
             audioBitrate = 123456
         }
         var saved: Settings? = null
@@ -1590,7 +1593,7 @@ class SharingSettingsTest {
 
     @Test fun audioChoiceDialogsPreserveScrollAndDoNotSendFocusToATextInput() {
         val controller = activity()
-        show(controller.get(), Settings(), {}, {})
+        show(controller.get(), Settings().apply { audioCodec = "raw" }, {}, {})
         val dialog = latestDialog()
         try {
             field<Button>(dialog, "advancedToggle").performClick()
@@ -1745,7 +1748,11 @@ class SharingSettingsTest {
     @Test fun invalidPersistedDataWarnsExplicitlyAndOnlyThenReturnsDefaults() {
         val context = RuntimeEnvironment.getApplication()
         val preferences = context.getSharedPreferences(SharingSettings.PREFERENCES, Context.MODE_PRIVATE)
-        for (invalid in listOf("{broken", Settings().apply { maxFps = -1 }.request().toString())) {
+        val missingCodec = Settings().saved().apply { getJSONObject("audio").remove("codec") }.toString()
+        val malformedCodec = Settings().saved().apply { getJSONObject("audio").put("codec", 42) }.toString()
+        val unknownCodec = Settings().saved().apply { getJSONObject("audio").put("codec", "unknown") }.toString()
+        for (invalid in listOf("{broken", Settings().apply { maxFps = -1 }.request().toString(),
+            missingCodec, malformedCodec, unknownCodec)) {
             preferences.edit().putString(SharingSettings.REQUEST, invalid).commit()
             val errors = mutableListOf<Exception>()
             val result = SharingSettings.load(context, errors::add)
@@ -1753,11 +1760,31 @@ class SharingSettingsTest {
             assertNotNull(errors.single().cause)
             assertEquals(context.getString(R.string.rc_settings_read_error), errors.single().message)
             assertEquals(0, result.maxFps)
+            assertEquals("opus", result.audioCodec)
+            assertThrows(IllegalArgumentException::class.java) { result.validate() }
             assertEquals(invalid, preferences.getString(SharingSettings.REQUEST, null))
         }
         preferences.edit().clear().commit()
         val result = SharingSettings.load(context) { fail("New installation must not warn") }
         assertEquals(0, result.maxFps)
+        assertEquals("opus", result.audioCodec)
+        result.validate()
+    }
+
+    @Test fun savedAudioCodecChoicesRemainUnchangedInRequests() {
+        val context = RuntimeEnvironment.getApplication()
+        val preferences = context.getSharedPreferences(SharingSettings.PREFERENCES, Context.MODE_PRIVATE)
+        for (codec in listOf("raw", "aac", "opus")) {
+            val stored = Settings().apply { audioCodec = codec }
+            preferences.edit().putString(SharingSettings.REQUEST, stored.saved().toString()).commit()
+            val loaded = SharingSettings.load(context) { throw it }
+            assertEquals(codec, loaded.audioCodec)
+            assertEquals(codec, loaded.request().getJSONObject("audio").getString("codec"))
+            loaded.audio = false
+            assertEquals("raw", loaded.request().getJSONObject("audio").getString("codec"))
+            assertEquals(codec, loaded.audioCodec)
+        }
+        preferences.edit().clear().commit()
     }
 
     @Test fun unreadablePersistedSettingsBlockCastingUntilExplicitReplacement() {

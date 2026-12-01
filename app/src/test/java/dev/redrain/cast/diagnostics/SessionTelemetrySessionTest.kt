@@ -14,6 +14,21 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class SessionTelemetrySessionTest {
+    @Test fun retiredSenderDoesNotMutatePreviouslyPublishedQueueState() {
+        val finished = CountDownLatch(1)
+        val sender = SenderTelemetrySession(false, {}, storageExecutor = Executor { it.run() },
+            onFinished = finished::countDown)
+        val state = SenderQueueState(2)
+        fun update(generation: Int) = sender.senderQueueState(state, generation, 1, 10, 0,
+            20, 0, true, false, 0, -1, -1, 0, 100)
+        update(1)
+        val before = checkNotNull(state.row(50))
+        assertTrue(sender.finish())
+        assertTrue(finished.await(2, TimeUnit.SECONDS))
+        update(2)
+        assertEquals(before, state.row(50))
+    }
+
     @Test fun receiverBridgeValidatesBatchesAndFencesQueuedBatchOnRevocation() {
         val recorder = DiagnosticRecorder { 10L }
         recorder.sessionStarted("receiver", 900)
