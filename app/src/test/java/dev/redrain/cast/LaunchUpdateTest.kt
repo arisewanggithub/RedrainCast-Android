@@ -89,7 +89,7 @@ class LaunchUpdateTest {
         open()
         assertEquals("0.5.7", checkedVersion)
         if (BuildConfig.DEBUG)
-            assertTrue(BuildConfig.VERSION_NAME.matches(Regex("0\\.5\\.7-debug-\\d{8}T\\d{9}Z-[0-9a-f]{8}")))
+            assertTrue(BuildConfig.VERSION_NAME.matches(Regex("0\\.5\\.7-debug-\\d{4}-\\d{2}-\\d{2}-\\d{2}-\\d{2}-\\d{2}")))
         else assertEquals("0.5.7", BuildConfig.VERSION_NAME)
         assertEquals(1, checks)
         assertNull(ShadowAlertDialog.getLatestAlertDialog())

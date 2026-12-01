@@ -315,6 +315,8 @@ class DiagnosticListenerTest {
                 client(server).use { socket ->
                     command(socket, "HELLO")
                     command(socket, "LIVE_INSPECT")
+                    // The listener's post-write fence must complete before retiring the session.
+                    command(socket, "PING")
                     val handle = checkNotNull(TelemetryRegistry.liveSession { true })
                     recorder.sessionEnded("sender", 932)
                     TelemetryRegistry.end("sender", sender)

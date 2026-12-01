@@ -387,6 +387,8 @@ internal class LiveGlobalUdpBinding private constructor(
 
     internal fun receive(networks: LiveAndroidNetwork): Pair<LiveUdpResponderIo, LiveUdpCodec.Datagram>? {
         if (!LiveSummaryFeature.available || !current()) return null
+        if (Build.VERSION.SDK_INT < 31)
+            throw UnsupportedOperationException("UDP packet metadata requires Android 12")
         val bytes = ByteBuffer.allocate(LiveUdpCodec.RECEIVE_BYTES)
         // Public recvmsg uses an input/output source-address object and caller-sized control data.
         val sourceAddressHolder = InetSocketAddress(InetAddress.getByAddress(ByteArray(4)), 0)
@@ -430,6 +432,8 @@ internal class LiveGlobalUdpBinding private constructor(
             address != packet.sourceAddress || targetPort != packet.sourcePort ||
             targetPort !in 1..65535 || !packet.network.current(System.nanoTime()) ||
             !packet.network.unicast(address)) return false
+        if (Build.VERSION.SDK_INT < 31)
+            throw UnsupportedOperationException("UDP packet metadata requires Android 12")
         // Public explicit Network binding selects the leased routing network; packet info fixes
         // the received IPv4 source/interface. No hidden fwmark or default-network inference.
         packet.network.bindDescriptor(descriptor.fileDescriptor, System.nanoTime())
