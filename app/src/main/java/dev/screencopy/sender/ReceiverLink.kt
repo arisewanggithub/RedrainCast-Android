@@ -7,10 +7,11 @@ import java.io.EOFException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicInteger
@@ -438,7 +439,7 @@ class ReceiverLink internal constructor(
         require(timeoutMillis > 0) { "Deadline must be positive" }
         if (closed.get()) throw SessionCancelledException()
         val expired = AtomicBoolean()
-        val timeout = timer.schedule({ expired.set(true); close() }, timeoutMillis, TimeUnit.MILLISECONDS)
+        val timeout = scheduleTimeout(timeoutMillis) { expired.set(true); close() }
         try {
             val result = action()
             if (expired.get()) throw SocketTimeoutException("TIMEOUT: receiver operation exceeded its deadline")
@@ -458,11 +459,11 @@ class ReceiverLink internal constructor(
         if (closed.get()) throw SessionCancelledException()
         val state = AtomicReference(AttachmentState.ACTIVE)
         val timeoutError = SocketTimeoutException("TIMEOUT: receiver operation exceeded its deadline")
-        val timeout = timer.schedule({
+        val timeout = scheduleTimeout(timeoutMillis) {
             if (state.compareAndSet(AttachmentState.ACTIVE, AttachmentState.EXPIRED)) {
                 try { onTimeout(timeoutError) } finally { close() }
             }
-        }, timeoutMillis, TimeUnit.MILLISECONDS)
+        }
         try {
             action()
             state.compareAndSet(AttachmentState.ACTIVE, AttachmentState.COMPLETED)
@@ -477,6 +478,16 @@ class ReceiverLink internal constructor(
         } finally {
             state.compareAndSet(AttachmentState.ACTIVE, AttachmentState.COMPLETED)
             timeout.cancel(false)
+        }
+    }
+
+    private fun scheduleTimeout(delayMillis: Long, action: () -> Unit): ScheduledFuture<*> {
+        if (closed.get()) throw SessionCancelledException()
+        return try {
+            timer.schedule(Runnable(action), delayMillis, TimeUnit.MILLISECONDS)
+        } catch (error: RejectedExecutionException) {
+            if (closed.get()) throw SessionCancelledException(error)
+            throw error
         }
     }
 
@@ -872,7 +883,7 @@ class ReceiverLink internal constructor(
         var timeout: ScheduledFuture<*>? = null
         try {
             val message = readFrame(controlSocket.inputStream) {
-                timeout = timer.schedule({ expired.set(true); close() }, 10_000, TimeUnit.MILLISECONDS)
+                timeout = scheduleTimeout(10_000) { expired.set(true); close() }
             }
             if (expired.get()) throw SocketTimeoutException("TIMEOUT: control frame exceeded its deadline")
             if (message.type == Wire.STREAM_READY)
