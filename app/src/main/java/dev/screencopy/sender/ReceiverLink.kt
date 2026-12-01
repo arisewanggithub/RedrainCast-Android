@@ -7,8 +7,9 @@ import java.io.EOFException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
-import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -339,7 +340,8 @@ internal fun writeCastHello(
 class ReceiverLink internal constructor(
     private val target: ReceiverTarget, private val senderVideoEnabled: Boolean,
     offeredHelloGate: LiveCastHelloGate?, recordLiveAdmission: Boolean = false,
-    private val checkCastBeforeHelloWrite: () -> Unit
+    private val checkCastBeforeHelloWrite: () -> Unit,
+    private val timer: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
 ) : Closeable {
     constructor(target: ReceiverTarget, senderVideoEnabled: Boolean = true) :
         this(target, senderVideoEnabled, null, checkCastBeforeHelloWrite = {})
@@ -362,7 +364,6 @@ class ReceiverLink internal constructor(
     private val controlLifecycle = Any()
     private val controlConnectionPrepared = AtomicBoolean()
     private val gates = Array(3) { Any() }
-    private val timer = Executors.newSingleThreadScheduledExecutor()
     private val closed = AtomicBoolean()
     private val mediaClosed = AtomicBoolean()
     @Volatile private var controlHelloStarted = false

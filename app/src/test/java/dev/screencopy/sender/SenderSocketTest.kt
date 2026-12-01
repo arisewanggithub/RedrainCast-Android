@@ -15,10 +15,34 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 class SenderSocketTest {
+    @Test fun closeBetweenDeadlineCheckAndSchedulingIsCancellation() {
+        lateinit var link: ReceiverLink
+        val timer = object : ScheduledThreadPoolExecutor(1) {
+            override fun schedule(command: Runnable, delay: Long, unit: TimeUnit): ScheduledFuture<*> {
+                link.close()
+                return super.schedule(command, delay, unit)
+            }
+        }
+        link = ReceiverLink(
+            target = ReceiverTarget("127.0.0.1", 1),
+            senderVideoEnabled = true,
+            offeredHelloGate = null,
+            checkCastBeforeHelloWrite = {},
+            timer = timer
+        )
+        try {
+            assertThrows(SessionCancelledException::class.java) { link.connect() }
+        } finally {
+            link.close()
+        }
+    }
+
     @Test fun independentVideoClockRejectsUnnegotiatedDualTrackAndLeavesSingleTracksAlone() {
         ServerSocket(0).use { server ->
             val peer = CompletableFuture.runAsync {
