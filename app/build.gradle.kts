@@ -119,6 +119,7 @@ tasks.configureEach {
     if (name.startsWith("configureCMake")) dependsOn(verifyFfmpegPackage)
 }
 tasks.withType<Test>().configureEach {
+    systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
     testLogging.exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
 }
 
