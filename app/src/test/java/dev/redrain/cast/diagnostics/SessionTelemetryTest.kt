@@ -8,12 +8,55 @@ import org.screencopy.receiver.protocol.StrictJson
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 
 class SessionTelemetryTest {
     private fun row(value: Long = 1, detail: List<Long> = emptyList()) =
         TelemetryRow(1, 2, 1, 1, 100, value, detail)
+
+    @Test fun retirementLossHasReservedSpaceEvenWhenFinalIsSaturated() {
+        val collector = SessionTelemetryCollector { Long.MAX_VALUE }
+        repeat(64) { collector.state(it, row(it.toLong(), List(15) { Long.MIN_VALUE })) }
+        repeat(128) { collector.event(row(it.toLong(), List(15) { Long.MAX_VALUE })) }
+        val loss = ControlRetirementLoss(Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE)
+        val payload = collector.publish(final = true, controlRetirementLoss = loss)
+        assertTrue(payload.size <= SessionTelemetryProtocol.MAX_BATCH_BYTES)
+        val result = SessionTelemetryProtocol.parse(payload, "receiver")
+        assertEquals(loss, result.controlRetirementLoss)
+        assertEquals(ControlRetirementLoss.MARKER, result.events.first().value)
+        assertTrue(result.events.size <= 64)
+        assertNotEquals(DiagnosticBuild.MARKER, ControlRetirementLoss.MARKER)
+        val root = StrictJson.decode(payload)
+        assertEquals(setOf("state", "message", "version", "seq", "atNs", "final", "current",
+            "events", "firstPressure", "firstFailure", "dropped", "coalesced", "omitted", "unsent"),
+            root.keys().asSequence().toSet())
+        assertNull(SessionTelemetryProtocol.parse(SessionTelemetryCollector().publish(final = true),
+            "receiver").controlRetirementLoss)
+    }
+
+    @Test fun retirementLossRejectsMalformedOrMisplacedRows() {
+        val payload = SessionTelemetryCollector { 1 }.publish(final = true,
+            controlRetirementLoss = ControlRetirementLoss(1, 2, 3))
+        fun root() = StrictJson.decode(payload)
+        fun reject(json: JSONObject, role: String = "receiver") {
+            assertThrows(ProtocolException::class.java) {
+                SessionTelemetryProtocol.parse(json.toString().toByteArray(Charsets.UTF_8), role)
+            }
+        }
+        reject(root(), "sender")
+        reject(root().put("final", false))
+        reject(root().apply {
+            val events = getJSONArray("events")
+            getJSONArray("current").put(events.getJSONArray(0))
+            events.remove(0)
+        })
+        reject(root().apply { getJSONArray("events").put(getJSONArray("events").getJSONArray(0)) })
+        reject(root().apply { getJSONArray("events").getJSONArray(0).put(2, 1) })
+        reject(root().apply { getJSONArray("events").getJSONArray(0).put(3, 1) })
+        reject(root().apply { getJSONArray("events").getJSONArray(0).getJSONArray(6).put(0, "-1") })
+        reject(root().apply { getJSONArray("events").getJSONArray(0).getJSONArray(6).put(0, "01") })
+        reject(root().apply { getJSONArray("events").getJSONArray(0).getJSONArray(6).remove(2) })
+    }
 
     @Test fun compactQueueObservationsCoalesceWithOriginalGenerationAndTimestamp() {
         val collector = SessionTelemetryCollector { 900 }
@@ -150,13 +193,13 @@ class SessionTelemetryTest {
         collector.causal.record(TelemetryRow(CausalEvidence.KIND, CausalEvidence.Stage.BUILD.ordinal,
             2, 1, 50, 0, listOf(38, -1, CausalEvidence.LAYOUT)))
         repeat(128) { collector.event(row(it.toLong())) }
-        val firstFrozen = CountDownLatch(1)
+        val firstPublished = CountDownLatch(1)
         val releaseFirst = CountDownLatch(1)
         val normalPublished = CountDownLatch(1)
         val firstGate = AtomicBoolean(true)
-        collector.afterFaultFreezeForTest = {
+        collector.afterFaultPublicationForTest = {
             if (firstGate.compareAndSet(true, false)) {
-                firstFrozen.countDown()
+                firstPublished.countDown()
                 check(releaseFirst.await(5, TimeUnit.SECONDS))
             }
         }
@@ -166,7 +209,7 @@ class SessionTelemetryTest {
         val executor = Executors.newFixedThreadPool(2)
         try {
             val firstEvent = executor.submit { collector.event(first, pressure = true) }
-            assertTrue(firstFrozen.await(2, TimeUnit.SECONDS))
+            assertTrue(firstPublished.await(2, TimeUnit.SECONDS))
             details[0] = 9
             val secondEvent = executor.submit {
                 collector.event(row(903))
@@ -175,11 +218,8 @@ class SessionTelemetryTest {
             }
             assertTrue("Ordinary ingress must not wait for fault capture",
                 normalPublished.await(2, TimeUnit.SECONDS))
-            assertThrows(TimeoutException::class.java) { secondEvent.get(200, TimeUnit.MILLISECONDS) }
-            releaseFirst.countDown()
-            firstEvent.get(2, TimeUnit.SECONDS)
             secondEvent.get(2, TimeUnit.SECONDS)
-            val batch = SessionTelemetryProtocol.parse(collector.publish(final = true))
+            val batch = SessionTelemetryProtocol.parse(collector.publish())
             val anchor = checkNotNull(batch.firstPressure)
             val capture = batch.events.single { it.kind == CausalEvidence.KIND &&
                 it.stage == CausalEvidence.Stage.CAPTURE.ordinal }
@@ -189,8 +229,10 @@ class SessionTelemetryTest {
             assertEquals(anchor.atNs, capture.atNs)
             assertEquals(anchor.track.toLong(), capture.detail[4])
             assertEquals(listOf(0L, 0, 0, 0, 1), anchor.detail)
-            assertEquals(67L, batch.dropped)
+            assertEquals(66L, batch.dropped)
             assertNull(batch.firstFailure)
+            releaseFirst.countDown()
+            firstEvent.get(2, TimeUnit.SECONDS)
             val repeated = SessionTelemetryProtocol.parse(collector.publish(final = true))
             assertEquals(anchor, repeated.firstPressure)
             assertEquals(capture, repeated.events.single { it.kind == CausalEvidence.KIND &&
@@ -198,7 +240,7 @@ class SessionTelemetryTest {
         } finally {
             releaseFirst.countDown()
             executor.shutdownNow()
-            collector.afterFaultFreezeForTest = null
+            collector.afterFaultPublicationForTest = null
         }
     }
 
@@ -221,6 +263,44 @@ class SessionTelemetryTest {
         assertEquals(failure.generation, capture.generation)
         assertEquals(failure.atNs, capture.atNs)
         assertEquals(failure.track.toLong(), capture.detail[4])
+    }
+
+    @Test fun racingFailureAndPressurePublishOneCoherentFirstCapture() {
+        val collector = SessionTelemetryCollector { 123 }
+        collector.causal.record(TelemetryRow(CausalEvidence.KIND, CausalEvidence.Stage.BUILD.ordinal,
+            2, 1, 50, 0, listOf(38, -1, CausalEvidence.LAYOUT)))
+        val held = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val first = AtomicBoolean(true)
+        collector.afterFaultPublicationForTest = {
+            if (first.compareAndSet(true, false)) {
+                held.countDown()
+                check(release.await(3, TimeUnit.SECONDS))
+            }
+        }
+        val failure = TelemetryRow(DiagnosticKind.SESSION.ordinal + 1, DiagnosticStage.FAILED.ordinal,
+            2, 1, 100, 0, listOf(0, 0, 0, 0, 1))
+        val pressure = row(902, listOf(0, 0, 0, 0, 1)).copy(
+            stage = DiagnosticStage.PRESSURE.ordinal, generation = 2, atNs = 200)
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val failing = executor.submit { collector.event(failure, failure = true) }
+            assertTrue(held.await(2, TimeUnit.SECONDS))
+            executor.submit { collector.event(pressure, pressure = true) }.get(2, TimeUnit.SECONDS)
+            val batch = SessionTelemetryProtocol.parse(collector.publish())
+            val capture = batch.events.single { it.kind == CausalEvidence.KIND &&
+                it.stage == CausalEvidence.Stage.CAPTURE.ordinal }
+            assertEquals(failure, batch.firstFailure)
+            assertEquals(pressure, batch.firstPressure)
+            assertEquals(failure.generation, capture.generation)
+            assertEquals(failure.atNs, capture.atNs)
+            assertEquals(failure.track.toLong(), capture.detail[4])
+            release.countDown()
+            failing.get(2, TimeUnit.SECONDS)
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+        }
     }
 
     @Test fun latestCleanupStateSurvivesCrowdedFinalPublication() {

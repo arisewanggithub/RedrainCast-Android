@@ -246,6 +246,26 @@ class ProtocolTest {
         }
     }
 
+    @Test fun laneReplacementKeepsSourceGenerationAndTimestampFence() {
+        val state = TrackState(listOf(1), trackLocalStartup = true)
+        state.configureLane(1, 7, 1, "h264")
+        state.readyLane(1, 1)
+        state.mediaLane(media(1, 7, 10), 1)
+        assertTrue(state.retireLane(1, 1))
+        assertThrows(ProtocolException::class.java) { state.mediaLane(media(1, 7, 20), 1) }
+
+        state.configureLane(1, 7, 2, "h264")
+        state.readyLane(1, 2)
+        state.mediaLane(media(1, 7, 20), 2)
+        assertThrows(ProtocolException::class.java) { state.mediaLane(media(1, 7, 19), 2) }
+        assertThrows(ProtocolException::class.java) { state.configureLane(1, 7, 3, "av1") }
+
+        state.configureLane(1, 8, 3, "av1")
+        state.readyLane(1, 3)
+        state.mediaLane(media(1, 8, 1), 3)
+        assertFalse(state.retireLane(1, 2))
+    }
+
     @Test fun audioDisabledCannotAcquireAnAudioTrack() {
         val state = TrackState(listOf(1))
         assertThrows(ProtocolException::class.java) { state.configure(2, 1) }

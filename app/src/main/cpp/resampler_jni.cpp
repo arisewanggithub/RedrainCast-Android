@@ -26,6 +26,7 @@ void ffmpegError(JNIEnv* env, int code) {
     fail(env, "java/lang/IllegalStateException", message);
 }
 struct Session {
+    std::mutex mutex;
     SwrContext* context = nullptr;
     int rate;
     int channels;
@@ -35,15 +36,24 @@ struct Session {
                           maxOutput(maxInput + 256) {}
     ~Session() { swr_free(&context); }
 };
-// IDs, rather than exposed pointers, reject stale handles and serialize close with use.
+// The registry only owns IDs and lifetime references; never wait for a session while holding it.
 std::mutex sessionsMutex;
-std::unordered_map<jlong, std::unique_ptr<Session>> sessions;
+std::unordered_map<jlong, std::shared_ptr<Session>> sessions;
 jlong nextId = 1;
-Session* lookup(JNIEnv* env, jlong id) {
-    const auto found = sessions.find(id);
-    if (found != sessions.end()) return found->second.get();
+std::shared_ptr<Session> lookup(JNIEnv* env, jlong id) {
+    {
+        std::lock_guard<std::mutex> lock(sessionsMutex);
+        const auto found = sessions.find(id);
+        if (found != sessions.end()) return found->second;
+    }
     fail(env, "java/lang/IllegalStateException", "PCM resampler is closed or invalid");
     return nullptr;
+}
+bool requireOpen(JNIEnv* env, const Session& session) {
+    // A lookup can race retirement before the caller acquires the session mutex.
+    if (session.context) return true;
+    fail(env, "java/lang/IllegalStateException", "PCM resampler is closed or invalid");
+    return false;
 }
 }
 
@@ -55,7 +65,7 @@ Java_org_screencopy_receiver_media_FfmpegPcmResampler_create(
         return 0;
     }
     try {
-        auto session = std::make_unique<Session>(rate, channels);
+        auto session = std::make_shared<Session>(rate, channels);
         AVChannelLayout layout{};
         av_channel_layout_default(&layout, channels);
         int result = swr_alloc_set_opts2(&session->context, &layout, AV_SAMPLE_FMT_S16, rate,
@@ -67,14 +77,16 @@ Java_org_screencopy_receiver_media_FfmpegPcmResampler_create(
             ffmpegError(env, result);
             return 0;
         }
-        std::lock_guard<std::mutex> lock(sessionsMutex);
-        if (nextId == std::numeric_limits<jlong>::max()) {
-            fail(env, "java/lang/IllegalStateException", "PCM session IDs exhausted");
-            return 0;
+        {
+            std::lock_guard<std::mutex> lock(sessionsMutex);
+            if (nextId != std::numeric_limits<jlong>::max()) {
+                const jlong id = nextId++;
+                sessions.emplace(id, session);
+                return id;
+            }
         }
-        const jlong id = nextId++;
-        sessions.emplace(id, std::move(session));
-        return id;
+        fail(env, "java/lang/IllegalStateException", "PCM session IDs exhausted");
+        return 0;
     } catch (const std::bad_alloc&) {
         fail(env, "java/lang/OutOfMemoryError", "Allocating PCM resampler");
         return 0;
@@ -84,9 +96,10 @@ Java_org_screencopy_receiver_media_FfmpegPcmResampler_create(
 extern "C" JNIEXPORT jshortArray JNICALL
 Java_org_screencopy_receiver_media_FfmpegPcmResampler_convertNative(
         JNIEnv* env, jobject, jlong handle, jshortArray samples, jint offset, jint frames) {
-    std::lock_guard<std::mutex> lock(sessionsMutex);
-    auto* session = lookup(env, handle);
+    auto session = lookup(env, handle);
     if (!session) return nullptr;
+    std::lock_guard<std::mutex> lock(session->mutex);
+    if (!requireOpen(env, *session)) return nullptr;
     if (!samples || offset < 0 || frames < 0 || frames > session->maxInput ||
         (static_cast<int64_t>(offset) + frames) * session->channels > env->GetArrayLength(samples)) {
         fail(env, "java/lang/IllegalArgumentException", "Invalid PCM frame range or input exceeds 120 ms");
@@ -135,9 +148,10 @@ Java_org_screencopy_receiver_media_FfmpegPcmResampler_convertNative(
 extern "C" JNIEXPORT void JNICALL
 Java_org_screencopy_receiver_media_FfmpegPcmResampler_compensateNative(
         JNIEnv* env, jobject, jlong handle, jint delta, jint distance) {
-    std::lock_guard<std::mutex> lock(sessionsMutex);
-    auto* session = lookup(env, handle);
+    auto session = lookup(env, handle);
     if (!session) return;
+    std::lock_guard<std::mutex> lock(session->mutex);
+    if (!requireOpen(env, *session)) return;
     const int64_t magnitude = delta < 0 ? -static_cast<int64_t>(delta) : delta;
     if ((distance <= 0 && !(delta == 0 && distance == 0)) || magnitude * 50 > distance) {
         fail(env, "java/lang/IllegalArgumentException", "PCM compensation requires positive distance and at most 2 percent delta, or (0, 0) to cancel");
@@ -150,9 +164,10 @@ Java_org_screencopy_receiver_media_FfmpegPcmResampler_compensateNative(
 extern "C" JNIEXPORT jint JNICALL
 Java_org_screencopy_receiver_media_FfmpegPcmResampler_delayNative(
         JNIEnv* env, jobject, jlong handle) {
-    std::lock_guard<std::mutex> lock(sessionsMutex);
-    auto* session = lookup(env, handle);
+    auto session = lookup(env, handle);
     if (!session) return 0;
+    std::lock_guard<std::mutex> lock(session->mutex);
+    if (!requireOpen(env, *session)) return 0;
     const int64_t delay = swr_get_delay(session->context, session->rate);
     if (delay < 0 || delay > std::numeric_limits<jint>::max()) {
         fail(env, "java/lang/IllegalStateException", "PCM source-domain delay is out of range");
@@ -164,6 +179,15 @@ Java_org_screencopy_receiver_media_FfmpegPcmResampler_delayNative(
 extern "C" JNIEXPORT void JNICALL
 Java_org_screencopy_receiver_media_FfmpegPcmResampler_destroy(
         JNIEnv*, jobject, jlong handle) {
-    std::lock_guard<std::mutex> lock(sessionsMutex);
-    sessions.erase(handle);
+    std::shared_ptr<Session> session;
+    {
+        std::lock_guard<std::mutex> lock(sessionsMutex);
+        const auto found = sessions.find(handle);
+        if (found == sessions.end()) return;
+        session = std::move(found->second);
+        sessions.erase(found);
+    }
+    // Drain the active operation and invalidate already-looked-up waiters before returning.
+    std::lock_guard<std::mutex> lock(session->mutex);
+    swr_free(&session->context);
 }

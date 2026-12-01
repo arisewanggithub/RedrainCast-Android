@@ -111,6 +111,7 @@ class AudioUnderrunRecoveryTest {
                 assertTrue(current >= previousClock)
                 previousClock = current
             }
+            await { diagnostics.any { it.total >= 9 && it.playbackActive == true } || errors.isNotEmpty() }
             assertTrue(diagnostics.toString(), diagnostics.any { it.total >= 9 && it.playbackActive == true })
             assertTrue(diagnostics.all { it.timing.bufferedUs <= 130000 })
             assertEquals(if (withGapAndVideo) 12 else (packets - 1) / counterEvery, native.underruns.get())
@@ -120,6 +121,7 @@ class AudioUnderrunRecoveryTest {
             assertTrue(native.timing().consumedFrames > 200 * 960)
             if (withGapAndVideo) {
                 // Later empty intervals may replace the gap's duration before a rate-limited event.
+                await { regulation.any { it.silenceFrames > 0 } || errors.isNotEmpty() }
                 assertTrue(regulation.toString(), regulation.any { it.silenceFrames > 0 })
                 await { decoders.sumOf { it.completed.get() } == captured || errors.isNotEmpty() }
                 assertEquals(captured, decoders.sumOf { it.inputs.get() })

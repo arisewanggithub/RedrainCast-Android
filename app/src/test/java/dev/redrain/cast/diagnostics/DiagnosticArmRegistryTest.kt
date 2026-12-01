@@ -1,5 +1,7 @@
 package dev.redrain.cast.diagnostics
 
+import dev.redrain.cast.BuildConfig
+import org.junit.Assume.assumeTrue
 import org.junit.Assert.*
 import org.junit.Test
 import org.json.JSONArray
@@ -227,7 +229,7 @@ class DiagnosticArmRegistryTest {
     }
 
     @Test fun invalidReceiverFlagsCannotAllocateSenderCapture() {
-        error("INVALID_ARGUMENT") {
+        error(if (BuildConfig.DEBUG) "INVALID_ARGUMENT" else "UNSUPPORTED_FLAG") {
             registry.start("owner", setOf("session"), setOf("video.timing"), 1000, 100)
         }
 
@@ -363,6 +365,7 @@ class DiagnosticArmRegistryTest {
     }
 
     @Test fun exactFrameBoundaryIncludesRecordAndNextByteDoesNotAdvanceCursor() {
+        assumeTrue(BuildConfig.DEBUG)
         fun fetch(padding: Int): JSONObject {
             val source = DiagnosticRecorder { now }
             val arms = DiagnosticArmRegistry(source) { now }
@@ -421,6 +424,7 @@ class DiagnosticArmRegistryTest {
 
     private fun timingRecordWithReceiverIdentity(capture: String, clock: String, stressMetadata: Boolean = false,
                                                  unconfirmed: Boolean = false) {
+        assumeTrue(BuildConfig.DEBUG)
         if (stressMetadata) {
             DiagnosticArmRegistry::class.java.getDeclaredField("generation").apply { isAccessible = true }
                 .setLong(registry, Long.MAX_VALUE - 1)

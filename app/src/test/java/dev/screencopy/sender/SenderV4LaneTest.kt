@@ -1,0 +1,201 @@
+package dev.screencopy.sender
+
+import org.junit.Assert.*
+import org.junit.Test
+import org.screencopy.receiver.protocol.Message
+import org.screencopy.receiver.protocol.Type
+import org.screencopy.receiver.protocol.WireV4
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.SocketTimeoutException
+import java.io.IOException
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+class SenderV4LaneTest {
+    private val session = 19L
+    private val token = "a".repeat(64)
+    private fun server() = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
+    private fun ack(hello: Message) = Message.json(Type.HELLO,
+        Wire.obj("channel" to hello.json().getString("channel"),
+            "incarnation" to hello.json().getInt("incarnation")), session)
+    private fun ready(track: Int, incarnation: Int, generation: Int) =
+        Wire.Message(Wire.STREAM_READY, 0, session, track, generation, -1,
+            Wire.obj("ok" to true, "incarnation" to incarnation).toString().toByteArray())
+
+    @Test fun blockedAudioAcknowledgementDoesNotDelayVideoAndStopClosesOnlyThatLane() {
+        server().use { server ->
+            val audioEntered = CountDownLatch(1)
+            val audioClosed = CountDownLatch(1)
+            val peer = CompletableFuture.runAsync {
+                server.accept().use { audio ->
+                    val audioHello = WireV4.read(audio.inputStream)
+                    assertEquals("audio", audioHello.json().getString("channel"))
+                    audioEntered.countDown()
+                    server.accept().use { video ->
+                        val hello = WireV4.read(video.inputStream)
+                        WireV4.write(video.outputStream, ack(hello))
+                        val config = WireV4.read(video.inputStream)
+                        assertEquals(7L, config.generation)
+                        assertEquals(1, config.json().getInt("incarnation"))
+                        assertEquals(-1, audio.inputStream.read())
+                        audioClosed.countDown()
+                        assertEquals(-1, video.inputStream.read())
+                    }
+                }
+            }
+            val target = ReceiverTarget("127.0.0.1", server.localPort)
+            SenderV4Lane(target, session, 2, token).use { audio ->
+                val pending = CompletableFuture.supplyAsync { audio.attach() }
+                assertTrue(audioEntered.await(2, TimeUnit.SECONDS))
+                assertThrows(IOException::class.java) { audio.configure(1, Wire.obj("codec" to "raw")) }
+                SenderV4Lane(target, session, 1, token).use { video ->
+                    assertEquals(1, video.attach().incarnation)
+                    video.configure(7, Wire.obj("codec" to "h264"))
+                    assertFalse(video.isReady(7))
+                    assertTrue(video.ready(ready(1, 1, 7)))
+                    audio.close()
+                    assertTrue(audioClosed.await(2, TimeUnit.SECONDS))
+                    assertTrue(video.isReady(7))
+                    assertThrows(ExecutionException::class.java) { pending.get(2, TimeUnit.SECONDS) }
+                }
+            }
+            peer.get(3, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test fun lostAcknowledgementRetiresSocketAndRetryUsesHigherIncarnationWithStaleReadyFenced() {
+        server().use { server ->
+            val peer = CompletableFuture.runAsync {
+                server.accept().use { lost ->
+                    assertEquals(1, WireV4.read(lost.inputStream).json().getInt("incarnation"))
+                    assertEquals(-1, lost.inputStream.read())
+                }
+                server.accept().use { replacement ->
+                    val hello = WireV4.read(replacement.inputStream)
+                    assertEquals(2, hello.json().getInt("incarnation"))
+                    WireV4.write(replacement.outputStream, ack(hello))
+                    assertEquals(7L, WireV4.read(replacement.inputStream).generation)
+                    assertEquals(-1, replacement.inputStream.read())
+                }
+            }
+            SenderV4Lane(ReceiverTarget("127.0.0.1", server.localPort), session, 1, token, 500).use { lane ->
+                assertThrows(SocketTimeoutException::class.java) { lane.attach() }
+                assertNull(lane.activeIncarnation)
+                assertEquals(2, lane.attach().incarnation)
+                lane.configure(7, Wire.obj("codec" to "h264"))
+                assertFalse(lane.ready(ready(1, 1, 7)))
+                assertFalse(lane.ready(ready(1, 2, 6)))
+                assertFalse(lane.isReady(7))
+                assertTrue(lane.ready(ready(1, 2, 7)))
+                assertFalse(lane.retire(1))
+                assertTrue(lane.isReady(7))
+                assertTrue(lane.retire(2))
+                assertFalse(lane.ready(ready(1, 2, 7)))
+            }
+            peer.get(3, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test fun managedLaneRetriesBeyondFixedAttemptLimitThenConfiguresExactNewIdentity() {
+        server().use { server ->
+            val peer = CompletableFuture.runAsync {
+                for (attempt in 1..5) server.accept().use { lost ->
+                    assertEquals(attempt, WireV4.read(lost.inputStream).json().getInt("incarnation"))
+                }
+                server.accept().use { replacement ->
+                    val hello = WireV4.read(replacement.inputStream)
+                    assertEquals(6, hello.json().getInt("incarnation"))
+                    WireV4.write(replacement.outputStream, ack(hello))
+                    assertEquals(7L, WireV4.read(replacement.inputStream).generation)
+                    assertEquals(-1, replacement.inputStream.read())
+                }
+            }
+            val attached = CountDownLatch(1)
+            val retired = AtomicInteger()
+            SenderV4Lane(ReceiverTarget("127.0.0.1", server.localPort), session, 1, token,
+                timeoutMillis = 2000, retryMinMillis = 1, retryMaxMillis = 10).use { lane ->
+                lane.start(onAttached = {
+                    assertEquals(6, it.incarnation)
+                    lane.configure(7, Wire.obj("codec" to "h264"))
+                    attached.countDown()
+                }, onRetired = { incarnation, _ ->
+                    assertEquals(retired.incrementAndGet(), incarnation)
+                })
+                assertTrue(attached.await(3, TimeUnit.SECONDS))
+                assertEquals(5, retired.get())
+                assertTrue(lane.ready(ready(1, 6, 7)))
+                assertThrows(IOException::class.java) { lane.configure(8, Wire.obj("codec" to "h264")) }
+                assertTrue(lane.isReady(7))
+            }
+            peer.get(3, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test fun managedLanePausesReconnectsWhileItsNativeSourceIsUnavailable() {
+        server().use { server ->
+            server.soTimeout = 150
+            val sourceReady = java.util.concurrent.atomic.AtomicBoolean(false)
+            val sourceReleased = CountDownLatch(1)
+            val attached = CountDownLatch(1)
+            val peer = CompletableFuture.runAsync {
+                assertTrue(sourceReleased.await(2, TimeUnit.SECONDS))
+                server.accept().use { socket ->
+                    val hello = WireV4.read(socket.inputStream)
+                    WireV4.write(socket.outputStream, ack(hello))
+                    attached.await(2, TimeUnit.SECONDS)
+                }
+            }
+            SenderV4Lane(ReceiverTarget("127.0.0.1", server.localPort), session, 1, token,
+                timeoutMillis = 1000, retryMinMillis = 1, retryMaxMillis = 10).use { lane ->
+                lane.start(onAttached = { attached.countDown() }, onRetired = { _, _ -> },
+                    canAttach = { sourceReady.get() })
+                assertThrows(SocketTimeoutException::class.java) { server.accept() }
+                sourceReady.set(true)
+                sourceReleased.countDown()
+                assertTrue(attached.await(2, TimeUnit.SECONDS))
+            }
+            peer.get(3, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test fun queuedConfigHasOneWriterAndMediaRequiresReadyAndFreshKeyWithCapturedReceipt() {
+        server().use { server ->
+            val peer = CompletableFuture.runAsync {
+                server.accept().use { socket ->
+                    WireV4.write(socket.outputStream, ack(WireV4.read(socket.inputStream)))
+                    val config = WireV4.read(socket.inputStream)
+                    assertEquals(Type.STREAM_CONFIG, config.type)
+                    assertEquals(7L, config.generation)
+                    val key = WireV4.read(socket.inputStream)
+                    assertEquals(Type.VIDEO_FRAME, key.type)
+                    assertEquals(1, key.flags)
+                    val delta = WireV4.read(socket.inputStream)
+                    assertEquals(Type.VIDEO_FRAME, delta.type)
+                    assertEquals(0, delta.flags)
+                    assertEquals(-1, socket.inputStream.read())
+                }
+            }
+            SenderV4Lane(ReceiverTarget("127.0.0.1", server.localPort), session, 1, token).use { lane ->
+                val identity = lane.attach()
+                val expected = SenderV4Lane.WriteReceipt(1, identity.incarnation, 7)
+                assertEquals(expected, lane.send(identity.incarnation, Wire.config(session, 1, 7,
+                    Wire.obj("codec" to "h264", "incarnation" to identity.incarnation))))
+                val key = Wire.Message(Wire.VIDEO_FRAME, 1, session, 1, 7, 1_000_000,
+                    byteArrayOf(0, 0, 0, 1, 0x65, 1))
+                val delta = key.copy(flags = 0, pts = 1_020_000)
+                assertThrows(IOException::class.java) { lane.send(identity.incarnation, key) }
+                assertTrue(lane.ready(ready(1, identity.incarnation, 7)))
+                assertThrows(IOException::class.java) { lane.send(identity.incarnation, delta) }
+                assertEquals(expected, lane.send(identity.incarnation, key))
+                assertEquals(expected, lane.send(identity.incarnation, delta))
+                assertTrue(lane.retire(identity.incarnation))
+                assertThrows(IOException::class.java) { lane.send(identity.incarnation, delta) }
+            }
+            peer.get(3, TimeUnit.SECONDS)
+        }
+    }
+}

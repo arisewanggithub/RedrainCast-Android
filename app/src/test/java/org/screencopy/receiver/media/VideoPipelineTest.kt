@@ -225,7 +225,7 @@ class VideoPipelineTest {
     @Test fun videoRotationWaitsForEarlierScheduledPictures() {
         val now = AtomicLong(1_000_000_000)
         val clock = PlaybackClock(now::get)
-        val timeline = VideoSchedulingTimeline(now::get)
+        val timeline = VideoSchedulingTimeline(now::get).apply { anchorVideo(1_000_000) }
         val decoder = FakeDecoder(block = false)
         val errors = ConcurrentLinkedQueue<String>()
         val rotations = ConcurrentLinkedQueue<Int>()
@@ -240,83 +240,83 @@ class VideoPipelineTest {
             await { decoded.get() == 2 || errors.isNotEmpty() }
             assertEquals(listOf(0), rotations.toList())
             assertEquals(1, decoder.rendered.size)
-            now.addAndGet(462_000_000)
+            now.addAndGet(442_000_000)
             decoder.presentDue(now.get())
             await { decoder.rendered.size == 2 || errors.isNotEmpty() }
             assertTrue(errors.toString(), errors.isEmpty())
-            assertEquals(listOf(0, 90), rotations.toList())
+            assertEquals(listOf(0), rotations.toList())
             assertEquals(listOf(1), decoder.presented.toList())
+            assertEquals(listOf(1_442_000_000L, 1_462_000_000L), decoder.renderTimes.toList())
+            now.addAndGet(20_000_000)
+            await { rotations.size == 2 || errors.isNotEmpty() }
+            assertEquals(listOf(0, 90), rotations.toList())
         } finally { player.close() }
     }
 
-    @Test fun missingLastRenderedCallbackDoesNotFailRotationAndLayoutCommitIsStillRequired() =
-        rotationWithMissingCallback(dropPicture = false)
+    @Test fun missingRenderedCallbacksAndDelayedUiDoNotStopRotatedVideo() =
+        rotationWithoutUiWait(dropPicture = false)
 
-    @Test fun droppedLastSurfacePictureDoesNotFailRotationAndLayoutCommitIsStillRequired() =
-        rotationWithMissingCallback(dropPicture = true)
+    @Test fun droppedSurfacePicturesAndDelayedUiDoNotStopRotatedVideo() =
+        rotationWithoutUiWait(dropPicture = true)
 
-    private fun rotationWithMissingCallback(dropPicture: Boolean) {
+    private fun rotationWithoutUiWait(dropPicture: Boolean) {
         val now = AtomicLong(1_000_000_000)
         val clock = PlaybackClock(now::get)
         val timeline = VideoSchedulingTimeline(now::get)
-        val source = clock.anchorObservedAudio(1_000_000, 48_000)
-        clock.audioWritten(2_000_000)
-        clock.observeAudio(source, 0, now.get())
         val decoder = FakeDecoder(block = false, observeRendering = true, deliverRenderedCallbacks = false)
         val errors = ConcurrentLinkedQueue<String>()
-        val decoded = AtomicInteger()
-        val requests = ConcurrentLinkedQueue<Int>()
-        val acknowledgement = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>(null)
+        val ui = ConcurrentLinkedQueue<() -> Unit>()
+        val applied = mutableListOf<Int>()
+        val updates = org.screencopy.receiver.ui.LatestVideoRotation { ui.add(it) }
         val player = VideoPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, decoder,
-            videoTimeline = timeline, prepareRotation = { rotation, owns, applied ->
-                assertTrue(owns())
-                requests.add(rotation)
-                if (rotation == 0) applied() else acknowledgement.set(applied)
-            }).apply { onDecoded = { decoded.incrementAndGet() } }
+            videoTimeline = timeline, onRotation = { rotation ->
+                updates.offer({ !decoder.closed }) { applied.add(rotation) }
+            })
         try {
             player.start()
-            player.offer(AccessUnit(1_442_000, byteArrayOf(1), true, 0))
-            await { decoder.rendered.size == 1 || errors.isNotEmpty() }
-            player.offer(AccessUnit(1_462_000, byteArrayOf(1), false, 90))
-            await { decoded.get() == 2 || errors.isNotEmpty() }
-            now.addAndGet(500_000_000)
-            clock.observeAudio(source, 500_000, now.get())
+            for ((index, rotation) in listOf(0, 90, 180, 270, 90).withIndex()) {
+                now.set(1_000_000_000L + index * 20_000_000L)
+                if (dropPicture) decoder.dropDue(now.get()) else decoder.presentDue(now.get())
+                player.offer(AccessUnit(1_000_000L + index * 20_000L, byteArrayOf(1), index == 0, rotation))
+                await { decoder.rendered.size == index + 1 || errors.isNotEmpty() }
+                assertTrue(errors.toString(), errors.isEmpty())
+            }
+            // UI work remains queued beyond the former acknowledgement deadline.
+            now.set(5_100_000_000L)
             if (dropPicture) decoder.dropDue(now.get()) else decoder.presentDue(now.get())
-            await { acknowledgement.get() != null || errors.isNotEmpty() }
-            assertEquals(if (dropPicture) emptyList<Int>() else listOf(1), decoder.presented.toList())
-            assertEquals(1, decoder.rendered.size)
-            now.addAndGet(100_000_000)
-            clock.observeAudio(source, 600_000, now.get())
-            assertEquals(1, decoder.rendered.size)
-            checkNotNull(acknowledgement.get()).invoke()
-            await { decoder.rendered.size == 2 || errors.isNotEmpty() }
+            player.offer(AccessUnit(5_100_000, byteArrayOf(1), false, 180))
+            await { decoder.rendered.size == 6 || errors.isNotEmpty() }
             assertTrue(errors.toString(), errors.isEmpty())
-            assertEquals(listOf(0, 90), requests.toList())
+            assertEquals(6, decoder.inputs.size)
+            assertTrue(applied.isEmpty())
+            assertEquals(1, ui.size)
+            checkNotNull(ui.poll()).invoke()
+            assertEquals(listOf(180), applied)
+            assertTrue(decoder.skipped.isEmpty())
+            assertEquals(decoder.renderTimes.sorted(), decoder.renderTimes.toList())
             assertEquals(now.get(), decoder.renderTimes.last())
-            now.addAndGet(4_000_000_000)
-            clock.audioWritten(6_000_000)
-            clock.observeAudio(source, 4_600_000, now.get())
-            decoder.presentDue(now.get())
-            assertTrue(errors.toString(), errors.isEmpty())
+            assertTrue(decoder.maximumOutstanding.get() <= 2)
+            assertTrue(decoder.maximumSurfaceBuffered.get() <= 2)
         } finally { player.close() }
     }
 
-    @Test fun rotationAcknowledgementAfterCloseCannotReleaseOwnedOutput() {
+    @Test fun queuedRotationAfterCloseCannotApplyRetiredGeometry() {
         val clock = PlaybackClock()
         val decoder = FakeDecoder(block = false)
         val errors = ConcurrentLinkedQueue<String>()
-        val acknowledgement = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>(null)
-        val ownership = java.util.concurrent.atomic.AtomicReference<(() -> Boolean)?>(null)
+        val ui = ConcurrentLinkedQueue<() -> Unit>()
+        val updates = org.screencopy.receiver.ui.LatestVideoRotation { ui.add(it) }
+        var applied = false
         val player = VideoPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, decoder,
-            prepareRotation = { _, owns, applied -> ownership.set(owns); acknowledgement.set(applied) })
+            onRotation = { updates.offer({ !decoder.closed }) { applied = true } })
         try {
             player.start()
             player.offer(AccessUnit(1_000_000, byteArrayOf(1), true, 90))
-            await { acknowledgement.get() != null || errors.isNotEmpty() }
+            await { decoder.rendered.size == 1 || errors.isNotEmpty() }
             player.close()
-            assertFalse(checkNotNull(ownership.get()).invoke())
-            checkNotNull(acknowledgement.get()).invoke()
-            assertTrue(decoder.rendered.isEmpty())
+            checkNotNull(ui.poll()).invoke()
+            assertFalse(applied)
+            assertEquals(1, decoder.rendered.size)
             assertTrue(decoder.closed)
             assertTrue(errors.toString(), errors.isEmpty())
         } finally { if (!decoder.closed) player.close() }

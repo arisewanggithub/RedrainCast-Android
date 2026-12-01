@@ -30,7 +30,7 @@ internal class DiagnosticIdentity(
         }
 
         private data class Binding(
-            val active: Network, val network: Network, val interfaceName: String, val address: Inet4Address,
+            val network: Network, val interfaceName: String, val address: Inet4Address,
             val vpn: Boolean
         )
 
@@ -52,10 +52,7 @@ internal class DiagnosticIdentity(
             cm: ConnectivityManager,
             interfaceHasAddress: (String, Inet4Address, Boolean) -> Boolean
         ): List<Binding>? {
-            val active = cm.activeNetwork ?: return null
-            val activeCapabilities = cm.getNetworkCapabilities(active) ?: return null
-            val networks = if (activeCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN))
-                (cm.allNetworks.toList() + active).distinct() else listOf(active)
+            val networks = cm.allNetworks.toList().distinct()
             val candidates = mutableListOf<Binding>()
             for (network in networks) {
                 val caps = cm.getNetworkCapabilities(network)
@@ -66,7 +63,7 @@ internal class DiagnosticIdentity(
                 val name = link.interfaceName?.takeIf { it.isNotBlank() } ?: return null
                 candidates += link.linkAddresses.map { it.address }.filterIsInstance<Inet4Address>()
                     .filter { eligibleAddress(it, vpn) }
-                    .distinct().map { Binding(active, network, name, it, vpn) }
+                    .distinct().map { Binding(network, name, it, vpn) }
             }
             if (candidates.size !in 1..16 || candidates.map { it.address }.distinct().size != candidates.size ||
                 candidates.any { !interfaceHasAddress(it.interfaceName, it.address, it.vpn) }) return null

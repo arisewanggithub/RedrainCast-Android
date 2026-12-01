@@ -12,6 +12,7 @@ interface PcmResampler : AutoCloseable {
  * Stateful interleaved s16 resampling. Positive compensation adds output frames.
  * Offsets, lengths, compensation and delay are frames (not interleaved samples).
  * A zero-length conversion never flushes; close discards the current epoch's tail.
+ * Calls and close serialize per instance; independent resamplers do not share a conversion lock.
  */
 @Keep
 internal class FfmpegPcmResampler(rate: Int, channels: Int) : PcmResampler {

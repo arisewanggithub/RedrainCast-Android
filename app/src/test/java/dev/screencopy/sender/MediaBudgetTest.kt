@@ -13,11 +13,118 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 class MediaBudgetTest {
+    @Test fun v4LaneReplayFencesStaleReadyAndWriteCompletion() {
+        val mux = MediaBudget(true, { 1_000_000_000L }, 1)
+        mux.enableV4()
+        mux.registerV4Source(1, 1)
+        fun config(incarnation: Int) = Wire.config(1, 1, 1,
+            Wire.obj("codec" to "h264", "incarnation" to incarnation))
+        assertThrows(IllegalStateException::class.java) { mux.offer(config(1)) }
+        assertThrows(IllegalStateException::class.java) { mux.pollLane(1, 1) }
+        mux.attachV4(1, 1, config(1))
+        val firstConfig = checkNotNull(mux.takeV4(1, 1))
+        assertTrue(mux.beginWriteV4(1, 1, firstConfig))
+        assertTrue(mux.endWriteV4(1, 1, firstConfig))
+        assertTrue(mux.readyV4(1, 1, 1))
+        val old = frame(1, 1, 100, 8)
+        mux.offer(old)
+        assertSame(old, mux.takeV4(1, 1))
+        assertTrue(mux.beginWriteV4(1, 1, old))
+        assertTrue(mux.retireV4(1, 1))
+        mux.attachV4(1, 2, config(2))
+        val replay = checkNotNull(mux.takeV4(1, 2))
+        assertEquals(1, replay.generation)
+        assertEquals(2, replay.json().getInt("incarnation"))
+        assertTrue(mux.beginWriteV4(1, 2, replay))
+        assertFalse(mux.endWriteV4(1, 1, old))
+        assertFalse(mux.retireV4(1, 1))
+        assertFalse(mux.readyV4(1, 1, 1))
+        assertNull(mux.takeV4(1, 1))
+        assertTrue(mux.endWriteV4(1, 2, replay))
+        assertTrue(mux.readyV4(1, 2, 1))
+        assertThrows(IllegalArgumentException::class.java) { mux.attachV4(1, 2, config(2)) }
+        val fresh = frame(1, 1, 200, 8)
+        mux.offer(fresh)
+        assertSame(fresh, mux.takeV4(1, 2))
+        mux.finish(Wire.control(Wire.STOP, 1, Wire.obj("reason" to "user")))
+        assertFalse(mux.retireV4(1, 2))
+        assertThrows(SessionCancelledException::class.java) { mux.readyV4(1, 2, 1) }
+    }
+
+    @Test fun v4AudioRetirementPreservesBoundedPrerollAheadOfReplay() {
+        val mux = MediaBudget(true, { 1_000_000_000L }, 1)
+        mux.enableV4()
+        mux.registerV4Source(2, 1)
+        val audioConfig = Wire.obj("codec" to "raw", "sampleRate" to 48000, "channels" to 2)
+        val timing = AudioPacketTiming.fromConfig(audioConfig)
+        val held = frame(2, 1, 1_000_000, 3840)
+        assertNull(mux.holdRecoveryAudio(held, timing))
+        fun config(incarnation: Int) = Wire.config(1, 2, 1,
+            Wire.obj("codec" to "raw", "sampleRate" to 48000, "channels" to 2, "incarnation" to incarnation))
+        mux.attachV4(2, 1, config(1))
+        assertTrue(mux.retireV4(2, 1))
+        mux.attachV4(2, 2, config(2))
+        val replay = checkNotNull(mux.takeV4(2, 2))
+        assertEquals(Wire.STREAM_CONFIG, replay.type)
+        assertTrue(mux.beginWriteV4(2, 2, replay))
+        assertTrue(mux.endWriteV4(2, 2, replay))
+        assertTrue(mux.readyV4(2, 2, 1))
+        assertEquals(RecoveryAudioCoverage.READY, mux.releaseRecoveryAudio(1_000_000, timing))
+        assertSame(held, mux.takeV4(2, 2))
+    }
+
+    @Test fun v4RetirementWakesOnlyItsOldLaneWaiter() {
+        val mux = MediaBudget(true, { 1_000_000_000L }, 1)
+        mux.enableV4()
+        mux.registerV4Source(1, 1)
+        mux.registerV4Source(2, 1)
+        fun config(track: Int) = Wire.config(1, track, 1,
+            Wire.obj("codec" to if (track == 1) "h264" else "raw", "incarnation" to 1))
+        mux.attachV4(1, 1, config(1))
+        val videoConfig = checkNotNull(mux.takeV4(1, 1))
+        assertTrue(mux.endWriteV4(1, 1, videoConfig))
+        assertTrue(mux.readyV4(1, 1, 1))
+        val entered = CountDownLatch(1)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val waiting = executor.submit<Wire.Message?> {
+                entered.countDown()
+                mux.pollV4(1, 1, 0)
+            }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            mux.attachV4(2, 1, config(2))
+            assertNotNull(mux.takeV4(2, 1))
+            assertTrue(mux.retireV4(1, 1))
+            assertNull(waiting.get(2, TimeUnit.SECONDS))
+        } finally {
+            mux.finish(Wire.control(Wire.STOP, 1, Wire.obj("reason" to "user")))
+            executor.shutdownNow()
+        }
+    }
+
+    @Test fun liveQueueSamplesOnlyWhenRequested() {
+        val now = AtomicLong(100)
+        val mux = MediaBudget(true, now::get, 1).apply { diagnosticSession = 811 }
+        val source = checkNotNull(mux.liveQueueSource(2))
+        configure(mux, 2, 1)
+        assertNull(source.latest())
+        val request = source.request()
+        mux.pollLane(2, 1)
+        val sample = checkNotNull(source.latest())
+        assertEquals(request, sample.requestId)
+        assertEquals(1, sample.generation)
+        assertEquals(1, sample.entries)
+        assertNull(sample.bytes)
+        now.incrementAndGet()
+        mux.endWrite()
+        assertSame(sample, source.latest())
+    }
     private class TelemetryFixture : AutoCloseable {
         private val worker = object : ScheduledThreadPoolExecutor(1, { action ->
             Thread(action, "media-budget-telemetry-test").apply { isDaemon = true }
@@ -304,6 +411,208 @@ class MediaBudgetTest {
         assertNull(mux.tryOfferMedia(frame(2, 1, 2, 4)))
     }
 
+    @Test fun configurationPressureIsIsolatedFromOtherTrackAndControl() {
+        for (blockedTrack in 1..2) {
+            val mux = MediaBudget(true, System::nanoTime, 1)
+            repeat(64) { configure(mux, blockedTrack, it + 1) }
+            val failure = assertThrows(SenderCongestionException::class.java) {
+                configure(mux, blockedTrack, 65)
+            }.snapshot
+            assertEquals(SenderLimit.CONTROL_COUNT, failure.limit)
+            assertEquals(64, failure.count)
+
+            val other = if (blockedTrack == 1) 2 else 1
+            configure(mux, other, 1)
+            val ping = Wire.control(Wire.PING, 1, Wire.obj("nonce" to 1))
+            mux.offer(ping)
+            assertSame(ping, mux.pollLane(0, 1))
+            assertEquals(other, mux.pollLane(other, 1)?.track)
+
+            mux.finish(Wire.control(Wire.STOP, 1, Wire.obj("reason" to "user")))
+            assertEquals(Wire.STOP, mux.pollLane(0, 1)?.type)
+            assertNull(mux.pollLane(blockedTrack, 1))
+        }
+    }
+
+    @Test fun blockedTrackQueueDoesNotBlockOtherTrackOrControl() {
+        for (blockedTrack in 1..2) {
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val blockOnce = AtomicBoolean(true)
+            val clock = {
+                if (Thread.currentThread().name == "blocked-budget" && blockOnce.compareAndSet(true, false)) {
+                    entered.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                }
+                1_000_000_000L
+            }
+            val mux = MediaBudget(true, clock, 1)
+            val executor = Executors.newFixedThreadPool(2)
+            try {
+                val stalled = executor.submit {
+                    Thread.currentThread().name = "blocked-budget"
+                    configure(mux, blockedTrack, 1)
+                }
+                assertTrue(entered.await(2, TimeUnit.SECONDS))
+                val other = 3 - blockedTrack
+                val progressed = executor.submit<Int> {
+                    configure(mux, other, 1)
+                    val ping = Wire.control(Wire.PING, 1, Wire.obj("nonce" to 1))
+                    mux.offer(ping)
+                    check(mux.pollLane(0, 1) === ping)
+                    checkNotNull(mux.poll(1)).track
+                }
+                assertEquals(other, progressed.get(2, TimeUnit.SECONDS).toInt())
+                release.countDown()
+                stalled.get(2, TimeUnit.SECONDS)
+            } finally {
+                release.countDown()
+                executor.shutdownNow()
+            }
+        }
+    }
+
+    @Test fun stopFencesBothTracksWithoutWaitingForBlockedLane() {
+        for (blockedTrack in 1..2) {
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val blockOnce = AtomicBoolean(true)
+            val clock = {
+                if (Thread.currentThread().name == "blocked-budget-stop" && blockOnce.compareAndSet(true, false)) {
+                    entered.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                }
+                1_000_000_000L
+            }
+            val mux = MediaBudget(true, clock, 1)
+            val executor = Executors.newFixedThreadPool(2)
+            try {
+                configure(mux, 3 - blockedTrack, 1)
+                val stalled = executor.submit {
+                    Thread.currentThread().name = "blocked-budget-stop"
+                    assertThrows(SessionCancelledException::class.java) { configure(mux, blockedTrack, 1) }
+                }
+                assertTrue(entered.await(2, TimeUnit.SECONDS))
+                val terminal = Wire.control(Wire.STOP, 1, Wire.obj("reason" to "user"))
+                executor.submit { mux.finish(terminal) }.get(2, TimeUnit.SECONDS)
+                assertSame(terminal, mux.pollLane(0, 1))
+                assertNull(mux.pollLane(3 - blockedTrack, 1))
+                assertThrows(SessionCancelledException::class.java) {
+                    configure(mux, 3 - blockedTrack, 2)
+                }
+                release.countDown()
+                stalled.get(2, TimeUnit.SECONDS)
+                assertNull(mux.pollLane(blockedTrack, 1))
+                assertEquals(0, mux.queuedBytes())
+            } finally {
+                release.countDown()
+                executor.shutdownNow()
+            }
+        }
+    }
+
+    @Test fun orderlyStopWaitsForBlockedLaneRetirementWithoutBlockingStopCaller() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val clock = {
+            if (Thread.currentThread().name == "blocked-orderly") {
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+            1_000_000_000L
+        }
+        val mux = MediaBudget(true, clock, 1)
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val stalled = executor.submit {
+                Thread.currentThread().name = "blocked-orderly"
+                assertThrows(SessionCancelledException::class.java) { configure(mux, 1, 1) }
+            }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            val terminal = Wire.control(Wire.STOP, 1, Wire.obj("reason" to "user"))
+            executor.submit { mux.finish(terminal, drainStartedMedia = true) }.get(2, TimeUnit.SECONDS)
+            assertNull(mux.pollLane(0, 1))
+            release.countDown()
+            stalled.get(2, TimeUnit.SECONDS)
+            assertSame(terminal, mux.pollLane(0, 1))
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test fun staleWriteCompletionCannotClearNewerLaneWrite() {
+        for (track in 1..2) {
+            val mux = MediaBudget(true, System::nanoTime, 1)
+            for (enabled in 1..2) {
+                configure(mux, enabled, 1)
+                mux.endWrite(checkNotNull(mux.pollLane(enabled, 1)))
+                mux.ready(enabled, 1)
+            }
+            val old = frame(track, 1, 0, 4)
+            val current = frame(track, 1, 1, 4)
+            mux.offer(old); assertSame(old, mux.pollLane(track, 1)); mux.beginWrite(old)
+            mux.offer(current); assertSame(current, mux.pollLane(track, 1)); mux.beginWrite(current)
+            val terminal = Wire.control(Wire.STOP, 1, Wire.obj("reason" to "user"))
+            mux.finish(terminal, drainStartedMedia = true)
+            mux.endWrite(old)
+            assertNull(mux.pollLane(0, 1))
+            mux.endWrite(current)
+            assertSame(terminal, mux.pollLane(0, 1))
+        }
+    }
+
+    @Test fun staleWriteCannotPublishNewerTrackProgress() {
+        for (track in 1..2) {
+            val mux = MediaBudget(withVideo = track == 1, withAudio = track == 2)
+            configure(mux, track, 1)
+            mux.endWrite(checkNotNull(mux.pollLane(track, 1)))
+            mux.ready(track, 1)
+            val old = frame(track, 1, 0, 4)
+            val current = frame(track, 1, 1, 4)
+            mux.offer(old); assertSame(old, mux.pollLane(track, 1)); mux.beginWrite(old)
+            mux.offer(current); assertSame(current, mux.pollLane(track, 1)); mux.beginWrite(current)
+            mux.markForwarded(old)
+            assertFalse(mux.allForwarding())
+            mux.markForwarded(current)
+            assertTrue(mux.allForwarding())
+            mux.endWrite(current)
+        }
+    }
+
+    @Test fun configurationBytePressureIsIsolatedFromOtherTrackAndControl() {
+        for (blockedTrack in 1..2) {
+            val mux = MediaBudget(true, System::nanoTime, 1)
+            fun largeConfig(generation: Int) = Wire.config(1, blockedTrack, generation,
+                Wire.obj("codec" to if (blockedTrack == 1) "h264" else "opus", "padding" to "x".repeat(65_000)))
+            repeat(4) { mux.offer(largeConfig(it + 1)) }
+            val failure = assertThrows(SenderCongestionException::class.java) {
+                mux.offer(largeConfig(5))
+            }.snapshot
+            assertEquals(SenderLimit.CONTROL_BYTES, failure.limit)
+
+            val other = if (blockedTrack == 1) 2 else 1
+            configure(mux, other, 1)
+            val ping = Wire.control(Wire.PING, 1, Wire.obj("nonce" to 1))
+            mux.offer(ping)
+            assertSame(ping, mux.pollLane(0, 1))
+            assertEquals(other, mux.pollLane(other, 1)?.track)
+        }
+    }
+
+    @Test fun controlQueuePressureDoesNotConsumeConfigurationCapacity() {
+        val mux = MediaBudget(true, System::nanoTime, 1)
+        repeat(64) { mux.offer(Wire.control(Wire.PING, 1, Wire.obj("nonce" to it))) }
+        val failure = assertThrows(SenderCongestionException::class.java) {
+            mux.offer(Wire.control(Wire.PING, 1, Wire.obj("nonce" to 64)))
+        }.snapshot
+        assertEquals(SenderLimit.CONTROL_COUNT, failure.limit)
+        for (track in 1..2) {
+            configure(mux, track, 1)
+            assertEquals(track, mux.pollLane(track, 1)?.track)
+        }
+    }
+
     @Test fun restartWaitsForPreviousVideoReadinessAndWritesWithoutBlockingAudio() {
         val mux = MediaBudget(true, System::nanoTime, 1_000_000L)
         configure(mux, 1, 1); configure(mux, 2, 1)
@@ -369,6 +678,30 @@ class MediaBudgetTest {
             }
             assertTrue(error.cause is SessionCancelledException)
         } finally { executor.shutdownNow() }
+    }
+    @Test fun stopCannotMissRestartWaiterBetweenReadinessCheckAndWait() {
+        val mux = MediaBudget(false)
+        configure(mux, 1, 1); mux.poll(1); mux.endWrite()
+        val checked = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        mux.beforeVideoDrainWaitForTest = {
+            checked.countDown()
+            check(release.await(2, TimeUnit.SECONDS))
+        }
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val drained = executor.submit { mux.awaitVideoDrain() }
+            assertTrue(checked.await(2, TimeUnit.SECONDS))
+            mux.finish(Wire.control(Wire.SESSION_END, 1, Wire.obj("reason" to "test")))
+            release.countDown()
+            val error = assertThrows(java.util.concurrent.ExecutionException::class.java) {
+                drained.get(2, TimeUnit.SECONDS)
+            }
+            assertTrue(error.cause is SessionCancelledException)
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+        }
     }
     @Test fun encoderRestartDrainFailsExplicitlyAfterTenSecondsWithoutDiscardingMedia() {
         val mux = MediaBudget(false)
@@ -454,5 +787,43 @@ class MediaBudgetTest {
             time.addAndGet(10_000_000_000L)
             assertEquals(1, mux.expiredTrack())
         } finally { executor.shutdownNow() }
+    }
+
+    @Test fun readinessWakeIsPublishedAfterLaneLockIsReleased() {
+        val time = AtomicLong(1)
+        val mux = MediaBudget(false, time::get)
+        configure(mux, 1, 1); configure(mux, 1, 2)
+        assertEquals(1, mux.poll(1)?.generation)
+        val signalled = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val waiting = CountDownLatch(1)
+        val executor = Executors.newFixedThreadPool(2)
+        mux.afterLaneSignalForTest = {
+            if (Thread.currentThread().name == "blocked-ready") {
+                signalled.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+        }
+        try {
+            val readiness = executor.submit {
+                Thread.currentThread().name = "blocked-ready"
+                mux.ready(1, 1)
+            }
+            assertTrue(signalled.await(2, TimeUnit.SECONDS))
+            val nextConfig = executor.submit<Wire.Message?> {
+                waiting.countDown()
+                mux.poll(2000)
+            }
+            assertTrue(waiting.await(2, TimeUnit.SECONDS))
+            release.countDown()
+            readiness.get(2, TimeUnit.SECONDS)
+            assertEquals(2, nextConfig.get(2, TimeUnit.SECONDS)?.generation)
+            time.addAndGet(10_000_000_000L)
+            assertEquals(1, mux.expiredTrack())
+        } finally {
+            release.countDown()
+            mux.afterLaneSignalForTest = null
+            executor.shutdownNow()
+        }
     }
 }

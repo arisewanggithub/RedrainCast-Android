@@ -31,7 +31,8 @@ class TelemetryHistoryTest {
         assertNull(history.closeWindow(11 * second))
         val closed = history.closeWindow(12 * second)!!
         assertTrue(closed.windowClosed)
-        history.accept(TelemetryHistory.Endpoint.RECEIVER, receiver.publish(final = true), 20 * second)
+        history.accept(TelemetryHistory.Endpoint.RECEIVER,
+            receiver.publish(final = true, controlRetirementLoss = ControlRetirementLoss(2, 3, 4)), 20 * second)
         history.terminal(TelemetryHistory.Endpoint.RECEIVER, 4, true, 20 * second)
         val final = history.finish(20 * second)!!
         assertTrue(final.receiverComplete)
@@ -49,6 +50,7 @@ class TelemetryHistoryTest {
         assertTrue(summary.contains("Receiver telemetry: complete"))
         assertTrue(summary.contains("sequence gaps=1"))
         assertTrue(summary.contains("Sequence gaps count publications, not media loss"))
+        assertTrue(summary.contains("dropped=2, pending upper bound=3, evidence ambiguity instances=4"))
     }
 
     @Test fun cleanupFailureCreatesReportButMissingOrMismatchedFinalIsIncomplete() {

@@ -90,6 +90,7 @@ internal class DiagnosticAudioTiming(deadlineNs: Long = Long.MAX_VALUE, val work
     private var drainCursor = 0
 
     fun shortenDeadline(value: Long) { deadline = minOf(deadline, value) }
+    fun renewDeadline(value: Long) { deadline = value }
 
     private fun enter(): Boolean {
         val previous = producers.getAndIncrement()

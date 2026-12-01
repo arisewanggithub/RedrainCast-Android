@@ -6,10 +6,25 @@ import org.screencopy.receiver.protocol.StrictJson
 import org.screencopy.receiver.protocol.protocolRequire
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicReferenceArray
 
 internal sealed interface TelemetryState
+
+internal data class ControlRetirementLoss(
+    val observerDropped: Long, val observerPending: Long, val evidenceUncertain: Long
+) {
+    init {
+        require(observerDropped >= 0 && observerPending >= 0 && evidenceUncertain >= 0)
+    }
+
+    fun row(atNs: Long) = TelemetryRow(DiagnosticKind.SESSION.ordinal + 1,
+        DiagnosticStage.SAMPLE.ordinal, 0, 0, atNs.coerceAtLeast(0), MARKER,
+        listOf(observerDropped, observerPending, evidenceUncertain))
+
+    companion object {
+        const val MARKER = -20261129L
+    }
+}
 
 /** Numeric observations only; decimal strings preserve signed 64-bit values through StrictJson. */
 internal data class TelemetryRow(
@@ -138,7 +153,8 @@ internal object SessionTelemetryProtocol {
         val sequence: Long, val atNs: Long, val final: Boolean,
         val state: List<TelemetryRow>, val events: List<TelemetryRow>,
         val firstPressure: TelemetryRow?, val firstFailure: TelemetryRow?,
-        val dropped: Long, val coalesced: Long, val omitted: Long, val unsent: Long
+        val dropped: Long, val coalesced: Long, val omitted: Long, val unsent: Long,
+        val controlRetirementLoss: ControlRetirementLoss?
     )
 
     fun parse(bytes: ByteArray, role: String? = null): Batch {
@@ -153,11 +169,20 @@ internal object SessionTelemetryProtocol {
         fun nonnegative(key: String): Long = number(root.opt(key)).also {
             protocolRequire(it >= 0, "Invalid telemetry $key")
         }
+        var retirementLoss: ControlRetirementLoss? = null
         fun rows(key: String, max: Int): List<TelemetryRow> {
             val value = root.opt(key)
             protocolRequire(value is JSONArray && value.length() <= max, "Invalid telemetry $key")
             return (0 until (value as JSONArray).length()).map {
                 row(value.opt(it)).also { row ->
+                    if (row.kind == DiagnosticKind.SESSION.ordinal + 1 &&
+                        row.stage == DiagnosticStage.SAMPLE.ordinal && row.value == ControlRetirementLoss.MARKER) {
+                        protocolRequire(role != "sender" && root.opt("final") == true && key == "events" &&
+                            row.track == 0 && row.generation == 0 && row.detail.size == 3 &&
+                            row.detail.all { it >= 0 } && retirementLoss == null,
+                            "Invalid control retirement loss")
+                        retirementLoss = ControlRetirementLoss(row.detail[0], row.detail[1], row.detail[2])
+                    }
                     if (row.kind == CausalEvidence.KIND) {
                         protocolRequire(root.opt("version") == VERSION && key == "events" &&
                             role != "sender" && row.track == 2 && row.value in 0..4 &&
@@ -219,14 +244,17 @@ internal object SessionTelemetryProtocol {
         }
         val sequence = nonnegative("seq")
         protocolRequire(sequence > 0, "Invalid telemetry sequence")
-        return Batch(sequence, nonnegative("atNs"), root.getBoolean("final"), rows("current", 64),
-            rows("events", 64), anchor("firstPressure"), anchor("firstFailure"),
-            nonnegative("dropped"), nonnegative("coalesced"), nonnegative("omitted"), nonnegative("unsent"))
+        val state = rows("current", 64)
+        val events = rows("events", 64)
+        return Batch(sequence, nonnegative("atNs"), root.getBoolean("final"), state,
+            events, anchor("firstPressure"), anchor("firstFailure"),
+            nonnegative("dropped"), nonnegative("coalesced"), nonnegative("omitted"),
+            nonnegative("unsent"), retirementLoss)
     }
 }
 
 /**
- * Producers use bounded atomic publication; only fault capture and anchor selection share a lock.
+ * Producers use bounded atomic publication, including fault capture and anchor selection.
  * The single consumer owns pending rows and encoding.
  * The caller schedules publication without catch-up and accounts rejected/replaced publications.
  */
@@ -240,10 +268,7 @@ internal class SessionTelemetryCollector(private val clock: () -> Long = System:
     private val dropped = AtomicLong()
     private val coalesced = AtomicLong()
     private val unsent = AtomicLong()
-    private val firstPressure = AtomicReference<TelemetryRow?>()
-    private val firstFailure = AtomicReference<TelemetryRow?>()
-    private val firstFaultLock = Any()
-    internal var afterFaultFreezeForTest: (() -> Unit)? = null
+    internal var afterFaultPublicationForTest: (() -> Unit)? = null
     internal var beforeQueueRowForTest: (() -> Unit)? = null
     private val pending = ArrayDeque<TelemetryRow>()
     private var sequence = 0L
@@ -284,7 +309,7 @@ internal class SessionTelemetryCollector(private val clock: () -> Long = System:
     fun operation(slot: Int, row: TelemetryRow, unknownGeneration: Boolean = false) {
         require(slot in 0 until operations.length())
         val id = row.detail[4]
-        while (true) {
+        repeat(4) {
             val previous = operations.get(slot)
             if (row.stage == DiagnosticStage.BEGIN.ordinal) {
                 if (previous != null && previous.row.detail[4] >= id) return
@@ -296,16 +321,15 @@ internal class SessionTelemetryCollector(private val clock: () -> Long = System:
                 if (operations.compareAndSet(slot, previous, null)) return
             }
         }
+        dropped.incrementAndGet()
     }
 
     fun event(row: TelemetryRow, pressure: Boolean = false, failure: Boolean = false,
               causalGeneration: Int? = null) {
         val immutable = row.copy(detail = row.detail.toList())
-        if (pressure || failure) synchronized(firstFaultLock) {
-            causal.freeze(causalGeneration ?: row.generation, row.atNs, row.track)
-            afterFaultFreezeForTest?.invoke()
-            if (pressure) firstPressure.compareAndSet(null, immutable)
-            if (failure) firstFailure.compareAndSet(null, immutable)
+        if (pressure || failure) {
+            causal.fault(immutable, pressure, failure, causalGeneration ?: row.generation)
+            afterFaultPublicationForTest?.invoke()
         }
         val index = (next.getAndIncrement() and Long.MAX_VALUE).rem(ingress.length()).toInt()
         if (!ingress.compareAndSet(index, null, immutable)) dropped.incrementAndGet()
@@ -313,24 +337,27 @@ internal class SessionTelemetryCollector(private val clock: () -> Long = System:
 
     fun publicationUnsent() { unsent.incrementAndGet() }
 
-    fun publish(final: Boolean = false): ByteArray {
+    fun publish(final: Boolean = false, controlRetirementLoss: ControlRetirementLoss? = null): ByteArray {
+        require(final || controlRetirementLoss == null)
         for (i in 0 until ingress.length()) {
             val row = ingress.getAndSet(i, null) ?: continue
             if (pending.size < 64) pending.addLast(row) else dropped.incrementAndGet()
         }
         val stateRows = JSONArray()
         val eventRows = JSONArray()
+        val faultPublication = causal.publication()
         val root = JSONObject().put("state", "session-telemetry").put("message", "metadata")
             .put("version", SessionTelemetryProtocol.VERSION)
             .put("seq", "${++sequence}").put("atNs", "${clock()}").put("final", final)
             .put("current", stateRows).put("events", eventRows)
-            .put("firstPressure", firstPressure.get()?.json() ?: JSONObject.NULL)
-            .put("firstFailure", firstFailure.get()?.json() ?: JSONObject.NULL)
-            .put("dropped", "${dropped.get()}").put("coalesced", "${coalesced.get()}")
+            .put("firstPressure", faultPublication.pressure?.json() ?: JSONObject.NULL)
+            .put("firstFailure", faultPublication.failure?.json() ?: JSONObject.NULL)
+            .put("dropped", "${dropped.get() + causal.dropped()}").put("coalesced", "${coalesced.get()}")
             .put("omitted", "$omitted").put("unsent", "${unsent.get()}")
         // This small reserved bundle is repeated, including in the terminal batch. Ordinary
         // event saturation and replacement of a periodic STATUS cannot erase the first fault.
-        causal.rows().forEach { eventRows.put(it.json()) }
+        controlRetirementLoss?.let { eventRows.put(it.row(clock()).json()) }
+        faultPublication.rows.forEach { eventRows.put(it.json()) }
         var encodedSize = root.toString().toByteArray(Charsets.UTF_8).size
         val limit = SessionTelemetryProtocol.MAX_BATCH_BYTES - 32
         check(encodedSize <= limit)

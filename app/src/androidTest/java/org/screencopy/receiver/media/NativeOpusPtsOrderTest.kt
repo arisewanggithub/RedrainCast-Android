@@ -28,7 +28,7 @@ class NativeOpusPtsOrderTest {
         state.configure(2, 1, format.codec); state.ready(2)
         val now = AtomicLong()
         val clock = PlaybackClock(now::get) { now.addAndGet(it * 1_000_000) }
-            .apply { audioExpected = true; anchorVideo(1_000_000) }
+            .apply { audioExpected = true }
         val output = SilentRecordingOutput(now)
         val errors = ConcurrentLinkedQueue<String>()
         val adjustments = ConcurrentLinkedQueue<AudioClockCorrection>()

@@ -2,6 +2,7 @@ package org.screencopy.receiver.media
 
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import dev.redrain.cast.diagnostics.*
 
 internal class TrackStoppedException : IllegalStateException("Track decoder is stopped")
@@ -20,6 +21,13 @@ abstract class TrackWorker(
     private var dequeuedPackets = 0L
     private val admittedAt = ArrayDeque<Long>()
     @Volatile internal var statisticsEnabled = false
+    @Volatile private var statisticsDemand: AtomicLong? = null
+    internal fun useStatisticsDemand(demand: AtomicLong) { statisticsDemand = demand }
+    protected fun statisticsEpoch(): Long {
+        val demand = statisticsDemand
+        return if (demand != null) demand.get().takeIf { it and 1L != 0L } ?: 0L
+        else if (statisticsEnabled) 1L else 0L
+    }
     @Volatile internal var diagnosticSession = 0L
     @Volatile internal var diagnosticGeneration = 0
     private val inputProgress = AudioInputProgress { values, at ->
@@ -49,6 +57,15 @@ abstract class TrackWorker(
     }
     private val monitor = Object()
     private val budget = PacketBudget(maxBytes, maxSpanUs)
+    private val liveQueue = LiveQueueSource()
+    internal fun liveQueueSource(): LiveQueueSource = liveQueue
+
+    private fun sampleLiveQueue() {
+        val request = liveQueue.beginSample() ?: return
+        liveQueue.publish(request, diagnosticSession, diagnosticGeneration, System.nanoTime(), queue.size,
+            budget.bytesLocked(), admittedAt.firstOrNull().takeIf { admittedAt.size == queue.size },
+            maxPackets, maxBytes)
+    }
     protected val running = AtomicBoolean(true)
     private val thread = Thread({ runTrack() }, name)
 
@@ -61,6 +78,11 @@ abstract class TrackWorker(
         private set
     private var retainedDecodedBytes = 0
     private var retainedDecodedPackets = 0
+    @Volatile private var retentionObservation = RetentionSnapshot(0, 0, 0, 0)
+    private fun publishRetention() {
+        retentionObservation = RetentionSnapshot(retainedDecodedBytes, retainedDecodedPackets,
+            budget.bytesLocked(), queue.size)
+    }
     protected fun reserveInputBytes(bytes: Int): Boolean = synchronized(monitor) {
         require(bytes >= 0)
         if (budget.bytesLocked().toLong() + retainedInputBytes + bytes > maxBytes) {
@@ -81,6 +103,7 @@ abstract class TrackWorker(
         require(bytes in 0..(retainedInputBytes - retainedDecodedBytes))
         retainedDecodedBytes += bytes
         retainedDecodedPackets++
+        publishRetention()
     }
     protected fun releaseInputReservation(bytes: Int) = synchronized(monitor) {
         require(bytes in 0..(retainedInputBytes - retainedDecodedBytes))
@@ -92,16 +115,18 @@ abstract class TrackWorker(
         retainedDecodedBytes -= bytes
         retainedDecodedPackets--
         retainedInputBytes -= bytes
+        publishRetention()
         monitor.notifyAll()
     }
     protected fun clearInputRetention() = synchronized(monitor) {
         retainedInputBytes = 0
         retainedDecodedBytes = 0
         retainedDecodedPackets = 0
+        publishRetention()
         monitor.notifyAll()
     }
 
-    internal fun queuedPackets(): Int = synchronized(monitor) { queue.size }
+    internal fun queuedPackets(): Int = retentionObservation.encodedPackets
     protected fun inputQueueBoundary(): Long = synchronized(monitor) {
         Math.addExact(dequeuedPackets, queue.size.toLong())
     }
@@ -110,9 +135,7 @@ abstract class TrackWorker(
     }
     protected data class RetentionSnapshot(val decodedBytes: Int, val decodedPackets: Int,
                                            val encodedBytes: Int, val encodedPackets: Int)
-    protected fun retentionSnapshot(): RetentionSnapshot = synchronized(monitor) {
-        RetentionSnapshot(retainedDecodedBytes, retainedDecodedPackets, budget.bytesLocked(), queue.size)
-    }
+    protected fun retentionSnapshot(): RetentionSnapshot = retentionObservation
     protected fun reservationPressure(bytes: Int): QueuePressure? = synchronized(monitor) {
         if (queue.isEmpty()) return@synchronized null
         val encoded = budget.bytesLocked()
@@ -122,26 +145,35 @@ abstract class TrackWorker(
             detectedAtNs = causalNowNs(), incomingPtsUs = queue.first().ptsUs,
             encodedBytes = encoded, retainedDecodedBytes = retainedDecodedBytes)
     }
-    private data class QueueObservation(val value: EncodedQueueStatistics, val oldestAtNs: Long?)
+    private data class QueueObservation(val value: EncodedQueueStatistics, val oldestAtNs: Long?, val epoch: Long)
     @Volatile private var queueObservation = QueueObservation(
-        EncodedQueueStatistics(0, 0, 0, null, maxBytes, maxPackets, maxSpanUs), null)
+        EncodedQueueStatistics(0, 0, 0, null, maxBytes, maxPackets, maxSpanUs), null, 0)
     internal fun queueStatistics(): EncodedQueueStatistics {
         val observed = queueObservation
         return observed.value.copy(oldestAgeMs =
             observed.oldestAtNs?.let { (System.nanoTime() - it).coerceAtLeast(0) / 1_000_000 })
     }
+    internal fun panelQueueStatistics(): EncodedQueueStatistics? {
+        val epoch = statisticsEpoch()
+        val observed = queueObservation
+        if (epoch == 0L || observed.epoch != epoch) return null
+        return observed.value.copy(oldestAgeMs =
+            observed.oldestAtNs?.let { (System.nanoTime() - it).coerceAtLeast(0) / 1_000_000 })
+    }
 
     private fun publishQueueStatistics() {
+        sampleLiveQueue()
         if (TelemetryRegistry.has("receiver", diagnosticSession) && track in 1..2) {
             val now = System.nanoTime()
             TelemetryRegistry.receiverQueueState(diagnosticSession, track, diagnosticGeneration,
                 queue.size, budget.bytesLocked(), budget.spanLocked(), admittedAt.firstOrNull(),
                 maxPackets, maxBytes, now)
         }
-        if (!statisticsEnabled) return
+        val epoch = statisticsEpoch()
+        if (epoch == 0L) return
         queueObservation = QueueObservation(EncodedQueueStatistics(queue.size, budget.bytesLocked(),
             budget.spanLocked(),
-            null, maxBytes, maxPackets, maxSpanUs), admittedAt.firstOrNull())
+            null, maxBytes, maxPackets, maxSpanUs), admittedAt.firstOrNull(), epoch)
     }
 
     private fun rejected(pressure: QueuePressure, packet: AccessUnit): QueuePressure {
@@ -180,10 +212,11 @@ abstract class TrackWorker(
         if (pressure == null) {
             budget.addCheckedLocked(packet)
             queue.addLast(packet)
+            publishRetention()
             if (track == 2) lastAudioAdmissionNs = System.nanoTime()
             if (causalEnabled()) inputProgress.admitted(causalNowNs(), packet.ptsUs)
             packetEvent("admit", packet, queue.size)
-            if (statisticsEnabled || diagnosticSession > 0) admittedAt.addLast(System.nanoTime())
+            admittedAt.addLast(System.nanoTime())
             publishQueueStatistics()
             monitor.notifyAll()
         }
@@ -207,10 +240,11 @@ abstract class TrackWorker(
                 if (pressure == null) {
                     budget.addCheckedLocked(packet)
                     queue.addLast(packet)
+                    publishRetention()
                     if (track == 2) lastAudioAdmissionNs = System.nanoTime()
                     if (causalEnabled()) inputProgress.admitted(causalNowNs(), packet.ptsUs)
                     packetEvent("admit", packet, queue.size)
-                    if (statisticsEnabled || diagnosticSession > 0) admittedAt.addLast(System.nanoTime())
+                    admittedAt.addLast(System.nanoTime())
                     publishQueueStatistics()
                     monitor.notifyAll()
                     diagnosticQueue(DiagnosticStage.ADMITTED, packet)
@@ -225,6 +259,7 @@ abstract class TrackWorker(
     }
 
     protected fun next(onEmpty: () -> Unit = {}): AccessUnit? = synchronized(monitor) {
+        sampleLiveQueue()
         if (queue.isEmpty() && running.get()) {
             // Linearize the empty transition with admission; the callback must not block.
             onEmpty()
@@ -236,6 +271,7 @@ abstract class TrackWorker(
                 DiagnosticAudioTiming.DEQUEUED, it.ptsUs, it.bytes.size.toLong())
             if (admittedAt.isNotEmpty()) admittedAt.removeFirst()
             budget.removeLocked()
+            publishRetention()
             if (causalEnabled()) {
                 val now = causalNowNs()
                 inputProgress.dequeued(now, it.ptsUs)
@@ -298,6 +334,7 @@ abstract class TrackWorker(
             } finally {
                 synchronized(monitor) {
                     queue.clear(); admittedAt.clear(); budget.clearLocked()
+                    publishRetention()
                     publishQueueStatistics()
                     monitor.notifyAll()
                 }

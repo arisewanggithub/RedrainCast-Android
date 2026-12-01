@@ -13,6 +13,7 @@ internal object TelemetryRegistry {
         val event: (TelemetryRow, Boolean, Boolean, Int?) -> Unit
     ) {
         val sampled = AtomicLongArray(64)
+        val tailExpired = java.util.concurrent.atomic.AtomicBoolean()
         fun sample(slot: Int): Boolean {
             val now = System.nanoTime().coerceAtLeast(1)
             val last = sampled.get(slot)
@@ -21,9 +22,111 @@ internal object TelemetryRegistry {
     }
     private val sender = AtomicReference<Sink?>()
     private val receiver = AtomicReference<Sink?>()
+    private data class SenderTail(val sink: Sink, val deadline: Long) {
+        var expiry: java.util.concurrent.ScheduledFuture<*>? = null
+    }
+    private val senderTail = AtomicReference<SenderTail?>()
+    @Volatile internal var tailWorker: java.util.concurrent.ScheduledExecutorService = java.util.concurrent.ScheduledThreadPoolExecutor(1) {
+        Thread(it, "live-tail-retirement").apply { isDaemon = true }
+    }.apply { removeOnCancelPolicy = true }
+    internal val tailCleanup = java.util.concurrent.ThreadPoolExecutor(1, 1, 0,
+        java.util.concurrent.TimeUnit.MILLISECONDS, java.util.concurrent.ArrayBlockingQueue<Runnable>(4),
+        { action -> Thread(action, "live-tail-cleanup").apply { isDaemon = true } },
+        java.util.concurrent.ThreadPoolExecutor.AbortPolicy())
+    private const val TAIL_NS = 10_000_000_000L
+    @Volatile internal var tailClock: () -> Long = System::nanoTime
 
-    fun beginSender(session: Long, owner: SenderTelemetrySession) {
+    private fun cleanupTail(owner: SenderTelemetrySession) {
+        owner.fenceLiveTail()
+        owner.expireLiveTail()
+    }
+
+    internal fun cleanupUnretainedTail(owner: SenderTelemetrySession) {
+        if (senderTail.get()?.sink?.owner !== owner) cleanupTail(owner)
+    }
+
+    internal fun endLiveSender(recorder: DiagnosticRecorder, session: Long, finished: (() -> Unit)? = null) {
+        val owner = sender.get()?.takeIf { it.session == session }?.owner as? SenderTelemetrySession
+        recorder.deferSenderEnd(session, owner, finished)
+    }
+
+    @Synchronized fun fenceForNewSender() {
+        senderTail.getAndSet(null)?.let { tail ->
+            tail.expiry?.cancel(false)
+            cleanupTail(tail.sink.owner as SenderTelemetrySession)
+        }
+        sender.getAndSet(null)?.let { cleanupTail(it.owner as SenderTelemetrySession) }
+    }
+
+    @Synchronized fun beginSender(session: Long, owner: SenderTelemetrySession) {
+        fenceForNewSender()
         sender.set(Sink(session, owner, owner::state, owner::operation, owner::event))
+    }
+
+    /** A collector must provide a revocable consent/connection fence and recheck it before delivery. */
+    class LiveReceiver internal constructor(
+        val session: Long,
+        private val permitted: () -> Boolean,
+        private val currentOwner: () -> Boolean,
+        private val owner: SenderTelemetrySession
+    ) {
+        fun current(): Boolean = permitted() && currentOwner() && owner.livePeerActive()
+
+        fun latest(afterSequence: Long): SenderTelemetrySession.LivePeerSnapshot? {
+            if (!current()) return null
+            val result = owner.livePeer(afterSequence) ?: return null
+            return result.takeIf { current() }
+        }
+    }
+
+    fun liveReceiver(session: Long, permitted: () -> Boolean): LiveReceiver? {
+        val sink = sender.get()?.takeIf { it.session == session } ?: return null
+        val owner = sink.owner as? SenderTelemetrySession ?: return null
+        val handle = LiveReceiver(session, permitted, { sender.get() === sink }, owner)
+        return handle.takeIf { it.current() }
+    }
+
+    class LiveSession internal constructor(
+        val session: Long,
+        private val permitted: () -> Boolean,
+        private val currentOwner: () -> Boolean,
+        private val retiredOwner: () -> Boolean,
+        private val expiredOwner: () -> Boolean,
+        private val owner: SenderTelemetrySession
+    ) {
+        fun active(): Boolean = permitted() && currentOwner() && owner.liveActive()
+        fun current(): Boolean = active() || permitted() && retiredOwner()
+        fun retired(): Boolean = permitted() && retiredOwner()
+        fun expired(): Boolean = permitted() && expiredOwner()
+        val receiverSupported: Boolean get() = owner.liveReceiverSupported()
+        val receiverStartCoverage: String get() = owner.receiverStartCoverage()
+        fun openRecords(arm: LiveSenderPrearm? = null): SenderLiveDiagnosticBridge =
+            owner.openLiveDiagnostics(session, arm) { current() }
+        fun closeRecords(bridge: SenderLiveDiagnosticBridge) = owner.closeLiveDiagnostics(bridge)
+        fun openLocalRecords(recorder: DiagnosticRecorder, armed: Pair<String, java.util.concurrent.atomic.AtomicBoolean>? = null):
+            AdmittedLiveDiagnosticSource =
+            owner.openLocalLiveDiagnostics(recorder, session, { current() }, armed)
+
+        fun latest(role: String, afterSequence: Long): SenderTelemetrySession.LivePeerSnapshot? {
+            require(role == "sender" || role == "receiver")
+            if (!current()) return null
+            val result = if (role == "sender") owner.liveSender(afterSequence)
+                else owner.livePeer(afterSequence)
+            return result?.takeIf { current() }
+        }
+    }
+
+    fun liveSession(permitted: () -> Boolean): LiveSession? = liveSession(null, permitted)
+
+    fun liveSession(arm: LiveSenderPrearm?, permitted: () -> Boolean): LiveSession? {
+        val sink = sender.get() ?: senderTail.get()?.sink?.takeIf { arm != null } ?: return null
+        val owner = sink.owner as? SenderTelemetrySession ?: return null
+        if (arm != null && !owner.ownsLivePrearm(arm)) return null
+        val tail = { senderTail.get()?.takeIf { it.sink === sink && sender.get() == null } }
+        val handle = LiveSession(sink.session, permitted, { sender.get() === sink },
+            { tail()?.let { tailClock() - it.deadline < 0 } == true },
+            { sink.tailExpired.get() || tail()?.let { tailClock() - it.deadline >= 0 } == true }, owner)
+        return handle.takeIf { it.current() }
     }
 
     fun beginReceiver(session: Long, owner: ReceiverTelemetrySession) {
@@ -81,11 +184,22 @@ internal object TelemetryRegistry {
             System.nanoTime(), pts, bytes, reason))
     }
 
-    fun end(role: String, owner: Any?) {
+    @Synchronized fun end(role: String, owner: Any?) {
         if (owner == null) return
         val slot = slot(role) ?: return
         val current = slot.get()
-        if (current?.owner === owner) slot.compareAndSet(current, null)
+        if (current?.owner !== owner) return
+        if (role == "sender") {
+            val tail = SenderTail(current, tailClock() + TAIL_NS)
+            senderTail.set(tail)
+            slot.set(null)
+            tail.expiry = tailWorker.schedule({
+                if (senderTail.compareAndSet(tail, null)) {
+                    current.tailExpired.set(true)
+                    cleanupTail(owner as SenderTelemetrySession)
+                }
+            }, TAIL_NS, java.util.concurrent.TimeUnit.NANOSECONDS)
+        } else slot.compareAndSet(current, null)
     }
 
     fun has(role: String, session: Long): Boolean = find(role, session) != null

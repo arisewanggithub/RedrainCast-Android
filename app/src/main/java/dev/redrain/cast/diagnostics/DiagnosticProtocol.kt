@@ -14,7 +14,8 @@ internal class DiagnosticProtocol(
     private val recorder: DiagnosticRecorder,
     private val clock: () -> Long = System::nanoTime,
     private val acquire: () -> Boolean = { true },
-    private val registry: DiagnosticArmRegistry = DiagnosticArmRegistry(recorder, clock)
+    private val registry: DiagnosticArmRegistry = DiagnosticArmRegistry(recorder, clock),
+    private val livePermitted: () -> Boolean = { true }
 ) {
     data class Ownership(val pairId: String, val generation: Long)
 
@@ -24,6 +25,11 @@ internal class DiagnosticProtocol(
     private var tokens = 20.0
     private var budgetAt = clock()
     private var ownership: Ownership? = null
+    private var live: TelemetryRegistry.LiveSession? = null
+    private val liveRecords = java.util.concurrent.atomic.AtomicReference<SenderLiveDiagnosticBridge?>()
+    private val localRecords = java.util.concurrent.atomic.AtomicReference<AdmittedLiveDiagnosticSource?>()
+    private val armedLive = java.util.concurrent.atomic.AtomicReference<Pair<String, LiveSenderPrearm>?>()
+    private val liveClosed = java.util.concurrent.atomic.AtomicBoolean()
     var ready = false
         private set
     var closing = false
@@ -32,8 +38,24 @@ internal class DiagnosticProtocol(
     fun ownership(): Ownership? = ownership
 
     fun disconnected(snapshot: Ownership?, reason: String) {
+        closeLiveRecords()
         if (snapshot != null)
             registry.disconnected(connectionId, snapshot.pairId, snapshot.generation, reason)
+    }
+
+    fun closeLiveRecords() {
+        liveClosed.set(true)
+        val armed = armedLive.getAndSet(null)
+        armed?.second?.cancel()
+        releaseLiveRecords()
+        armed?.let { (id, arm) ->
+            recorder.retireLiveCapture(id, arm.owner)
+        }
+    }
+
+    private fun releaseLiveRecords() {
+        liveRecords.getAndSet(null)?.let { live?.closeRecords(it) }
+        localRecords.getAndSet(null)?.cleanup()
     }
 
     fun handle(bytes: ByteArray): JSONObject {
@@ -42,7 +64,7 @@ internal class DiagnosticProtocol(
         val id = (request.opt("id") as? String)?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{1,64}")) }
         val op = (request.opt("op") as? String)?.takeIf { it.length in 1..64 }
         val responseOp = op?.takeIf { it in setOf("HELLO", "START", "STATUS", "CONNECTIONS", "FETCH",
-            "END", "CLEAR", "CLOCK", "PING") }
+            "END", "CLEAR", "CLOCK", "PING", "LIVE_ARM", "LIVE_INSPECT", "LIVE_FETCH", "LIVE_RECORD_FETCH") }
         val response = JSONObject().put("v", 2).put("id", id ?: JSONObject.NULL).put("op", responseOp ?: JSONObject.NULL)
         val received = clock()
         var reserved = false
@@ -80,6 +102,8 @@ internal class DiagnosticProtocol(
                     ready = true
                     JSONObject().put("access", "lan").put("clockId", recorder.clockId)
                         .put("connectionId", connectionId).put("pairedNextCast", 1)
+                        .put("liveTelemetry", 1)
+                        .put("liveRecordProxy", 1)
                         .put("senderFlags", JSONArray(DiagnosticRecorder.capabilities.getValue("sender").sorted()))
                         .put("receiverFlags", JSONArray(DiagnosticRecorder.capabilities.getValue("receiver").sorted()))
                         .put("limits", DiagnosticRecorder.limits()).put("delivery", "fetch")
@@ -127,6 +151,116 @@ internal class DiagnosticProtocol(
                     }
                 }
                 "PING" -> { fields(args); JSONObject().put("alive", true) }
+                "LIVE_ARM" -> {
+                    fields(args, "waitMs")
+                    if (liveClosed.get() || !livePermitted()) throw DiagnosticError("PERMISSION_REQUIRED")
+                    if (armedLive.get() != null) throw DiagnosticError("BUSY")
+                    val arm = LiveSenderPrearm()
+                    val id = recorder.armNextLiveSender(arm, integer(args, "waitMs"))
+                    if (id == null) JSONObject().put("status", "current")
+                    else {
+                        val armed = id to arm
+                        if (!armedLive.compareAndSet(null, armed) || liveClosed.get() || !livePermitted()) {
+                            armedLive.compareAndSet(armed, null)
+                            arm.cancel()
+                            recorder.retireLiveCapture(id, arm.owner)
+                            throw DiagnosticError("SESSION_ENDED")
+                        }
+                        JSONObject().put("status", "armed")
+                    }
+                }
+                "LIVE_INSPECT" -> {
+                    fields(args)
+                    if (live != null && armedLive.get() != null) throw DiagnosticError("BUSY")
+                    releaseLiveRecords()
+                    val handle = TelemetryRegistry.liveSession(armedLive.get()?.second, livePermitted)
+                        ?: run {
+                            armedLive.get()?.let { (id, arm) ->
+                                if (recorder.armedLiveSenderEnded(id, arm.owner))
+                                    throw DiagnosticError("ARMED_SESSION_ENDED")
+                            }
+                            throw DiagnosticError("SESSION_ENDED")
+                        }
+                    live = handle
+                    JSONObject().put("session", handle.session.toString())
+                        .put("receiver", if (handle.receiverSupported) "available" else "unsupported")
+                        .put("delivery", "latest")
+                        .put("coverage", JSONObject().put("telemetry", true)
+                            .put("liveSummaryV1", false).put("cumulativeAudio", false)
+                            .put("cumulativeVideo", false).put("diagnosticLogs", false))
+                }
+                "LIVE_FETCH" -> {
+                    fields(args, "session", "role", "afterSeq")
+                    val handle = live ?: throw DiagnosticError("SESSION_ENDED")
+                    if (!handle.active() || decimal(args, "session") != handle.session)
+                        throw DiagnosticError("SESSION_ENDED")
+                    val role = string(args, "role", 16)
+                    if (role !in setOf("sender", "receiver")) invalid()
+                    val after = decimal(args, "afterSeq")
+                    val snapshot = handle.latest(role, after)
+                    val status = when {
+                        role == "receiver" && !handle.receiverSupported -> "unsupported"
+                        snapshot == null -> "pending"
+                        else -> "available"
+                    }
+                    JSONObject().put("session", handle.session.toString()).put("role", role)
+                        .put("status", status).put("batch", snapshot?.let {
+                            StrictJson.decode(it.payload, maxDepth = DiagnosticProxyWire.FETCH_DEPTH, trackSizes = false)
+                        } ?: JSONObject.NULL)
+                        .put("arrivalNs", snapshot?.arrivalNs?.toString() ?: JSONObject.NULL)
+                        .put("sequenceGap", snapshot?.sequenceGap?.toString() ?: JSONObject.NULL)
+                        .put("stagingDropped", snapshot?.stagingDropped?.toString() ?: JSONObject.NULL)
+                }
+                "LIVE_RECORD_FETCH" -> {
+                    fields(args, "session", "role", "afterSeq", "sequence", "offset")
+                    val handle = live ?: throw DiagnosticError("SESSION_ENDED")
+                    if (handle.expired()) throw DiagnosticError("TAIL_TIMEOUT")
+                    if (!handle.current() || decimal(args, "session") != handle.session)
+                        throw DiagnosticError("SESSION_ENDED")
+                    val role = string(args, "role", 16)
+                    if (role !in setOf("sender", "receiver")) invalid()
+                    val after = decimal(args, "afterSeq")
+                    val sequence = if (args.isNull("sequence")) null else decimal(args, "sequence")
+                    val offset = integer(args, "offset")
+                    if (sequence != null && sequence <= after || offset !in 0 until LiveDiagnosticChunks.RECORD_BYTES ||
+                        sequence == null && offset != 0) invalid()
+                    if (role == "receiver") {
+                        var bridge = liveRecords.get()
+                        if (bridge == null) {
+                            if (liveClosed.get()) throw DiagnosticError("SESSION_ENDED")
+                            val opened = try { handle.openRecords(armedLive.get()?.second) }
+                            catch (error: DiagnosticError) {
+                                if (handle.retired() && error.code == "SESSION_ENDED")
+                                    throw DiagnosticError("TAIL_TRUNCATED")
+                                throw error
+                            }
+                            if (!liveRecords.compareAndSet(null, opened) || liveClosed.get()) {
+                                liveRecords.compareAndSet(opened, null)
+                                handle.closeRecords(opened)
+                                throw DiagnosticError("SESSION_ENDED")
+                            }
+                            bridge = opened
+                        }
+                        bridge.fetch(after, sequence, offset).put("startCoverage", handle.receiverStartCoverage)
+                            .also { if (handle.retired()) it.put("tailState", "draining") }
+                    } else {
+                        var source = localRecords.get()
+                        if (source == null) {
+                            if (liveClosed.get()) throw DiagnosticError("SESSION_ENDED")
+                            val opened = handle.openLocalRecords(recorder, armedLive.get()?.let { it.first to it.second.owner })
+                            if (!localRecords.compareAndSet(null, opened) || liveClosed.get()) {
+                                localRecords.compareAndSet(opened, null)
+                                opened.cleanup()
+                                throw DiagnosticError("SESSION_ENDED")
+                            }
+                            source = opened
+                        }
+                        if (!handle.retired()) source.renew()
+                        source.page(after, sequence, offset).also {
+                            if (handle.retired()) it.put("tailState", "draining")
+                        }
+                    }
+                }
                 else -> throw DiagnosticError("UNKNOWN_OPERATION")
             }
             response.put("ok", true).put("result", result)
@@ -158,6 +292,17 @@ internal class DiagnosticProtocol(
             }
         }
         return response
+    }
+
+    fun beforeWrite(response: JSONObject): Boolean {
+        val op = response.optString("op")
+        if (op == "LIVE_ARM" && response.optBoolean("ok"))
+            return !liveClosed.get() && livePermitted()
+        if (op !in setOf("LIVE_INSPECT", "LIVE_FETCH", "LIVE_RECORD_FETCH") || !response.optBoolean("ok"))
+            return true
+        return !liveClosed.get() &&
+            if (op == "LIVE_RECORD_FETCH" || op == "LIVE_INSPECT" && armedLive.get() != null)
+                live?.current() == true else live?.active() == true
     }
 
     companion object {

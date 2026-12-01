@@ -1,19 +1,17 @@
 import java.security.MessageDigest
-import java.time.Instant
-import java.time.ZoneOffset
+import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
-import java.util.UUID
 
 plugins {
     id("com.android.application")
 }
 
-abstract class DebugBuildId : ValueSource<String, ValueSourceParameters.None> {
-    override fun obtain(): String = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmssSSS'Z'")
-        .withZone(ZoneOffset.UTC).format(Instant.now()) + "-" + UUID.randomUUID().toString().take(8)
+abstract class DebugBuildTimestamp : ValueSource<String, ValueSourceParameters.None> {
+    override fun obtain(): String = DateTimeFormatter.ofPattern("yyyy-MM-dd-HH-mm-ss")
+        .format(LocalDateTime.now())
 }
 
-val debugBuildId = providers.of(DebugBuildId::class.java) {}.get()
+val debugBuildTimestamp = providers.of(DebugBuildTimestamp::class.java) {}.get()
 val virtualAudioExperiment = providers.gradleProperty("virtualAudioExperiment").orElse("false").get().also {
     require(it == "true" || it == "false") { "virtualAudioExperiment must be true or false" }
 }.toBoolean()
@@ -64,7 +62,7 @@ android {
     buildTypes {
         getByName("debug") {
             applicationIdSuffix = ".debug"
-            versionNameSuffix = "-debug-${if (virtualAudioExperiment) "virtual-audio-" else if (hybridAudioExperiment) "hybrid-audio-" else ""}$debugBuildId"
+            versionNameSuffix = "-debug-${if (virtualAudioExperiment) "virtual-audio-" else if (hybridAudioExperiment) "hybrid-audio-" else ""}$debugBuildTimestamp"
             buildConfigField("boolean", "VIRTUAL_AUDIO_EXPERIMENT", virtualAudioExperiment.toString())
             buildConfigField("boolean", "HYBRID_AUDIO_EXPERIMENT", hybridAudioExperiment.toString())
         }

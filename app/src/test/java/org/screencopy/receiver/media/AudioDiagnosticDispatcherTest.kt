@@ -5,10 +5,37 @@ import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class AudioDiagnosticDispatcherTest {
+    @Test fun stalledTypedCallbackDoesNotBlockProducersAndCountsOverflow() {
+        val dispatcher = AudioDiagnosticDispatcher(1)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val delivered = CountDownLatch(1)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            assertTrue(dispatcher.publishAction {
+                entered.countDown()
+                check(release.await(3, TimeUnit.SECONDS))
+            })
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            executor.submit {
+                assertTrue(dispatcher.publishAction { delivered.countDown() })
+                assertFalse(dispatcher.publishAction { fail("overflow delivered") })
+            }.get(2, TimeUnit.SECONDS)
+            assertEquals(1L, dispatcher.dropped())
+            release.countDown()
+            assertTrue(delivered.await(2, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+            dispatcher.shutdownForTest()
+        }
+    }
+
     @Test fun stalledConsumerBoundsLossAndRetainsAcceptedEpochOrderAfterRetirement() {
         val idle = CountDownLatch(1)
         val wake = CountDownLatch(1)

@@ -12,6 +12,7 @@ class DiagnosticProxyIntakeTest {
             grantConsent()
             start("sender", null, setOf("session"), 1000, 100)
         }
+
         val loss = recorder.status().getJSONObject("lossWatermarks")
         val intake = intake()
         intake.sourceLoss(loss)
@@ -20,6 +21,23 @@ class DiagnosticProxyIntakeTest {
         assertThrows(ProtocolException::class.java) { intake.sourceLoss(loss) }
         assertEquals("0", intake.fetch(0, 1).getJSONObject("sourceLoss")
             .getJSONObject("admission").getString("total"))
+    }
+
+    @Test fun unknownAdmissionLossRemainsUnknownThroughProxy() {
+        val recorder = DiagnosticRecorder().apply {
+            start("sender", null, setOf("session"), 1000, 100)
+        }
+        val loss = recorder.status().getJSONObject("lossWatermarks")
+        val admission = loss.getJSONObject("admission")
+        admission.getJSONObject("routine_capacity").put("count", JSONObject.NULL)
+        admission.put("total", JSONObject.NULL)
+        val intake = intake()
+        intake.sourceLoss(loss)
+        val retained = intake.fetch(0, 1).getJSONObject("sourceLoss").getJSONObject("admission")
+        assertTrue(retained.isNull("total"))
+        assertTrue(retained.getJSONObject("routine_capacity").isNull("count"))
+        admission.put("total", "0")
+        assertThrows(ProtocolException::class.java) { intake.sourceLoss(loss) }
     }
 
     private fun intake(audioTiming: Boolean = false): DiagnosticProxyIntake {

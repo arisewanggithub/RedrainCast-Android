@@ -12,6 +12,28 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class TrackWorkerSchedulingTest {
+    @Test fun liveQueuePublishesRequestedCoherentStateWithoutPerPacketSnapshots() {
+        val worker = object : TrackWorker("live-queue", 100, { _, _ -> fail("not started") }, 2) {
+            override fun step() {}
+            override fun release() {}
+        }.also { it.diagnosticSession = 42; it.diagnosticGeneration = 3 }
+        try {
+            val source = worker.liveQueueSource()
+            assertNull(worker.tryOffer(AccessUnit(1, ByteArray(3))))
+            assertNull(source.latest())
+            val request = source.request()
+            assertNull(worker.tryOffer(AccessUnit(2, ByteArray(4))))
+            val sample = checkNotNull(source.latest())
+            assertEquals(request, sample.requestId)
+            assertEquals(42, sample.session)
+            assertEquals(3, sample.generation)
+            assertEquals(2, sample.entries)
+            assertEquals(7, sample.bytes)
+            assertNotNull(sample.oldestAtNs)
+            assertNull(worker.tryOffer(AccessUnit(3, ByteArray(5))))
+            assertSame(sample, source.latest())
+        } finally { worker.close() }
+    }
     @Test fun delayedAdmissionHistoryCannotBeOvertakenByDequeueHistory() {
         val admissionEntered = CountDownLatch(1)
         val releaseAdmission = CountDownLatch(1)

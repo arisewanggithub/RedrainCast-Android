@@ -2,6 +2,7 @@ package dev.redrain.cast.diagnostics
 
 import android.content.Context
 import dev.redrain.cast.LocalNetworkPermission
+import dev.redrain.cast.SharingSettings
 import java.net.InetSocketAddress
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -193,7 +194,7 @@ internal class DiagnosticListener(
                 val accepted = !closed.get() && allowed() && connected.compareAndSet(false, true)
                 if (accepted) acquired = true
                 accepted
-            }, registry = registry).also { protocol = it }
+            }, registry = registry, livePermitted = { !closed.get() && allowed() }).also { protocol = it }
             while (!closed.get()) {
                 val bytes = DiagnosticProtocol.readLine(socket.inputStream) ?: break
                 if (!allowed()) { accessRevoked(); break }
@@ -209,8 +210,10 @@ internal class DiagnosticListener(
                 }
                 val writeDeadline = deadline(socket, 2000, if (acquired) "slow_client" else null, current)
                 try {
+                    if (!current.beforeWrite(response)) break
                     socket.outputStream.write((response.toString() + "\n").toByteArray(Charsets.UTF_8))
                     socket.outputStream.flush()
+                    if (!current.beforeWrite(response)) break
                 } finally { writeDeadline.cancel(false) }
                 if (current.closing) break
             }
@@ -223,6 +226,7 @@ internal class DiagnosticListener(
             watchdog?.cancel(false)
             if (!pendingReleased) pending.decrementAndGet()
             try {
+                protocol?.closeLiveRecords()
                 if (acquired) {
                     if (!closed.get()) protocol?.disconnected(protocol?.ownership(),
                         sockets[socket]?.reason?.get() ?: "client_disconnected")
@@ -299,7 +303,7 @@ internal class DiagnosticListener(
     }
 }
 
-/** Consent is process-only and independent of Activity/overlay lifetime. */
+/** Runtime access is independent of Activity/overlay lifetime. */
 object DiagnosticAccess {
     internal val arms = DiagnosticArmRegistry(RemoteDiagnostics.recorder)
     private val worker = Executors.newSingleThreadExecutor()
@@ -328,6 +332,13 @@ object DiagnosticAccess {
     } ?: state
     @Volatile private var epoch = 0L
     val consentGeneration: Long get() = epoch
+
+    fun initialize(context: Context) {
+        initialize(context) { DiagnosticIdentity.android(context.applicationContext) }
+    }
+
+    internal fun initialize(context: Context, identity: () -> DiagnosticIdentity) =
+        setEnabled(context, SharingSettings.remoteDiagnosticsAllowed(context), identity = identity)
 
     fun setEnabled(context: Context, allow: Boolean) {
         setEnabled(context, allow) { DiagnosticIdentity.android(context.applicationContext) }

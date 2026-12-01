@@ -146,7 +146,11 @@ class SenderSocketTest {
         val sockets = ReceiverLink::class.java.getDeclaredField("sockets").apply { isAccessible = true }
             .get(link) as Array<*>
         val closed = mutableListOf<Int>()
-        for (lane in 0..2) java.lang.reflect.Array.set(sockets, lane, object : Socket() {
+        val control = object : Socket() {
+            override fun close() { closed.add(0) }
+        }
+        ReceiverLink::class.java.getDeclaredField("controlSocket").apply { isAccessible = true }.set(link, control)
+        for (lane in 1..2) java.lang.reflect.Array.set(sockets, lane, object : Socket() {
             override fun close() { closed.add(lane) }
         })
         link.close()

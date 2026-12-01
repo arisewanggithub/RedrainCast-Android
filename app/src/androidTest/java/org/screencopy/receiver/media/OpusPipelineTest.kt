@@ -23,7 +23,7 @@ class OpusPipelineTest {
             StrictJson.decode("""{"codec":"opus","sampleRate":48000,"channels":2,"csd":["T3B1c0hlYWQBAjgBgLsAAAAAAA=="],"codecDelayNs":6500000,"seekPrerollNs":80000000}""".toByteArray()),
             Request("h264", "opus", 60, "")
         )
-        val clock = PlaybackClock().apply { audioExpected = true; anchorVideo(1_000_000) }
+        val clock = PlaybackClock().apply { audioExpected = true }
         val failures = ConcurrentLinkedQueue<String>()
         val player = AudioPlayer(format, clock, { code, detail -> failures.add("$code: $detail") })
         try {

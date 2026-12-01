@@ -5,8 +5,10 @@ import asyncio
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import unittest
+from unittest import mock
 import uuid
 
 spec = importlib.util.spec_from_file_location("collector", Path(__file__).with_name("collect-diagnostics.py"))
@@ -338,6 +340,96 @@ class SequenceCompletenessTests(unittest.TestCase):
         self.assertEqual("40", result["missingCount"])
 
 
+class LiveFileTests(unittest.TestCase):
+    def test_real_64_mib_limit_includes_final_reserve(self):
+        path = Path(__file__).with_name("live-test-" + uuid.uuid4().hex)
+        try:
+            output = collector.LiveFile(path)
+            output.write("x" * (collector.LIVE_FILE_LIMIT - collector.LIVE_FINAL_RESERVE))
+            with self.assertRaises(collector.LiveFileLimit):
+                output.write("x")
+            empty_size = len(b'{"type":"live_final","value":{"pad":""}}\n')
+            output.final({"pad": "x" * (collector.LIVE_FINAL_RESERVE - empty_size)})
+            output.close()
+            self.assertEqual(collector.LIVE_FILE_LIMIT, path.stat().st_size)
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_open_failure_is_not_hidden(self):
+        with mock.patch.object(collector.os, "open", side_effect=OSError("open failed")):
+            with self.assertRaises(OSError):
+                collector.LiveFile(Path("unused"))
+
+    def test_exact_byte_boundary_reserve_and_exclusive_creation(self):
+        path = Path(__file__).with_name("live-test-" + uuid.uuid4().hex)
+        try:
+            output = collector.LiveFile(path, limit=128, reserve=64)
+            output.write("é" * 32)
+            with self.assertRaises(collector.LiveFileLimit):
+                output.write("x")
+            with self.assertRaises(FileExistsError):
+                collector.LiveFile(path, limit=128, reserve=64)
+            output.final({"complete": False})
+            with self.assertRaises(collector.DiagnosticError):
+                output.final({"ok": True})
+            with self.assertRaises(collector.DiagnosticError):
+                output.write("x")
+            output.close()
+            self.assertLessEqual(path.stat().st_size, 128)
+            self.assertEqual(64 + len(b'{"type":"live_final","value":{"complete":false}}\n'), path.stat().st_size)
+            if os.name != "nt":
+                self.assertEqual(0o600, path.stat().st_mode & 0o777)
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_flush_failure_prevents_later_final_and_preserves_error(self):
+        path = Path(__file__).with_name("live-test-" + uuid.uuid4().hex)
+        try:
+            output = collector.LiveFile(path)
+            original = output.file
+            broken = mock.Mock(wraps=original)
+            failure = OSError("flush failed")
+            broken.flush.side_effect = failure
+            output.file = broken
+            output.write("partial")
+            with self.assertRaises(OSError) as first:
+                output.flush()
+            with self.assertRaises(OSError) as again:
+                output.final({"complete": True})
+            self.assertIs(failure, first.exception)
+            self.assertIs(failure, again.exception)
+            self.assertEqual(7, output.size)
+            original.close()
+            self.assertEqual(b"partial", path.read_bytes())
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_partial_write_failure_counts_written_bytes(self):
+        path = Path(__file__).with_name("live-test-" + uuid.uuid4().hex)
+        try:
+            output = collector.LiveFile(path, limit=128, reserve=64)
+            original = output.file
+            broken = mock.Mock(wraps=original)
+            failure = OSError("disk full")
+            def partial_then_fail(data):
+                if output.size == 0:
+                    return original.write(data[:2])
+                raise failure
+            broken.write.side_effect = partial_then_fail
+            output.file = broken
+            with self.assertRaises(OSError) as first:
+                output.write("abcd")
+            self.assertEqual(2, output.size)
+            with self.assertRaises(OSError) as again:
+                output.final({"complete": True})
+            self.assertIs(failure, first.exception)
+            self.assertIs(failure, again.exception)
+            original.close()
+            self.assertEqual(b"ab", path.read_bytes())
+        finally:
+            path.unlink(missing_ok=True)
+
+
 class CollectorConnectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_unconfirmed_receiver_drain_preserves_later_sender_terminal(self):
         fixture = Path(__file__).resolve().parent.parent / "app" / "build" / "diagnostics-contract" / "receiver-timing-fetch.json"
@@ -483,6 +575,603 @@ class CollectorConnectionTests(unittest.IsolatedAsyncioTestCase):
             server.close()
             await server.wait_closed()
             path.unlink(missing_ok=True)
+
+
+class LiveTelemetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_collector_fetches_both_roles_and_discloses_incomplete_coverage(self):
+        requests = []
+        async def serve(reader, writer):
+            try:
+                while line := await reader.readline():
+                    request = json.loads(line)
+                    requests.append(request)
+                    op, args = request["op"], request["args"]
+                    if op == "HELLO":
+                        result = dict(pairedNextCast=1, clockId="clock", liveTelemetry=1)
+                    elif op == "LIVE_INSPECT":
+                        result = dict(session="93", delivery="latest", receiver="available",
+                                      coverage=dict(telemetry=True, liveSummaryV1=False, cumulativeAudio=False,
+                                                    cumulativeVideo=False, diagnosticLogs=False))
+                    else:
+                        result = dict(session="93", role=args["role"], status="available",
+                                      batch=dict(state="session-telemetry", message="metadata", seq="2"),
+                                      arrivalNs="100", sequenceGap=None, stagingDropped="1")
+                    writer.write(json.dumps(dict(v=2, id=request["id"], op=op, ok=True,
+                                                 result=result)).encode() + b"\n")
+                    await writer.drain()
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        output = io.StringIO()
+        try:
+            await collector.collect_live_telemetry(server.sockets[0].getsockname()[:2], 0.01, output)
+            lines = [json.loads(line) for line in output.getvalue().splitlines()]
+            self.assertTrue(lines[0]["incomplete"])
+            self.assertFalse(lines[0]["coverage"]["diagnosticLogs"])
+            self.assertEqual(["sender", "receiver"], [line["role"] for line in lines[1:]])
+            self.assertEqual("1", lines[2]["stagingDropped"])
+            self.assertEqual(["HELLO", "LIVE_INSPECT", "LIVE_FETCH", "LIVE_FETCH"],
+                             [request["op"] for request in requests])
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    def test_validation_rejects_stale_identity_and_false_loss_report(self):
+        page = dict(session="93", role="receiver", status="available",
+                    batch=dict(state="session-telemetry", message="metadata", seq="5"),
+                    arrivalNs="100", sequenceGap="2", stagingDropped="1")
+        self.assertEqual(5, collector.validate_live_telemetry(page, "93", "receiver", 2))
+        with self.assertRaises(collector.DiagnosticError):
+            collector.validate_live_telemetry(page, "94", "receiver", 2)
+        page["sequenceGap"] = "0"
+        with self.assertRaises(collector.DiagnosticError):
+            collector.validate_live_telemetry(page, "93", "receiver", 2)
+
+
+class LiveRecordTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disconnect_after_first_chunk_preserves_latest_watermarks(self):
+        watermark = ["live1", "7", "1", "7", "0", [["0", None, None] for _ in range(5)],
+                     [["0", None, None, False] for _ in range(3)]]
+
+        class FakeClient:
+            def __init__(self):
+                self.calls = {"sender": 0, "receiver": 0}
+
+            async def request(self, op, args=None):
+                if op == "LIVE_ARM":
+                    return dict(status="armed")
+                if op == "LIVE_INSPECT":
+                    return dict(session="93")
+                role = args["role"]
+                self.calls[role] += 1
+                if role == "sender" and self.calls[role] > 1:
+                    raise collector.DiagnosticError("cast ended", code="SESSION_ENDED")
+                if role == "sender":
+                    return dict(status="available", session="93", captureId="sender-capture",
+                        clockId="sender-clock", watermarks=watermark,
+                        chunk=dict(session="93", captureId="sender-capture", seq="1", offset=0,
+                                   total=3000, data=collector.base64.b64encode(b"x" * 2048).decode()))
+                return dict(status="pending", startCoverage="prearmed")
+
+            def close(self):
+                pass
+
+        output = io.StringIO()
+        with mock.patch.object(collector.Client, "connect_lan",
+                               new=mock.AsyncMock(return_value=(FakeClient(), dict(liveRecordProxy=1)))):
+            await collector.collect_live_records(("localhost", 1), 1, output)
+
+        lines = [json.loads(line) for line in output.getvalue().splitlines()]
+        final = lines[-1]
+        self.assertEqual(watermark, final["sourceWatermarks"]["sender"])
+        self.assertIsNone(final["sourceWatermarks"]["receiver"])
+        self.assertEqual(dict(seq="1", bytes=2048, total=3000), final["partialRecords"]["sender"])
+        self.assertEqual("fenced", final["tailStatus"]["sender"])
+        self.assertTrue(final["tailUnknown"])
+
+    async def test_ended_response_replaces_source_watermarks_in_final_line(self):
+        def watermark(published):
+            return ["live1", str(published), "1", str(published), "0",
+                    [["0", None, None] for _ in range(5)],
+                    [["0", None, None, False] for _ in range(3)]]
+
+        initial = watermark(1)
+        latest = {"sender": watermark(4), "receiver": watermark(5)}
+
+        class Clock:
+            now = 0.0
+            def time(clock):
+                return clock.now
+
+        clock = Clock()
+
+        async def advance(seconds):
+            clock.now += seconds
+
+        class FakeClient:
+            def __init__(self):
+                self.calls = {"sender": 0, "receiver": 0}
+
+            async def request(self, op, args=None):
+                if op == "LIVE_ARM":
+                    return dict(status="armed")
+                if op == "LIVE_INSPECT":
+                    return dict(session="93")
+                role = args["role"]
+                self.calls[role] += 1
+                status = "pending" if self.calls[role] == 1 else "ended"
+                result = dict(status=status, session="93", captureId=role + "-capture",
+                              clockId=role + "-clock",
+                              watermarks=initial if status == "pending" else latest[role])
+                if role == "receiver":
+                    result["startCoverage"] = "prearmed"
+                return result
+
+            def close(self):
+                pass
+
+        output = io.StringIO()
+        with mock.patch.object(collector.Client, "connect_lan",
+                               new=mock.AsyncMock(return_value=(FakeClient(), dict(liveRecordProxy=1)))), \
+             mock.patch.object(collector.asyncio, "get_running_loop", return_value=clock), \
+             mock.patch.object(collector.asyncio, "sleep", new=advance):
+            await collector.collect_live_records(("localhost", 1), 1, output)
+
+        final = json.loads(output.getvalue().splitlines()[-1])
+        self.assertEqual(latest, final["sourceWatermarks"])
+        self.assertEqual({"sender": "drained", "receiver": "drained"}, final["tailStatus"])
+        self.assertTrue(final["tailUnknown"])
+
+    def test_decodes_real_sender_and_receiver_recorder_batches(self):
+        fixture = Path(__file__).resolve().parent.parent / "app" / "build" / "diagnostics-contract" / "live-record-batches.json"
+        if not fixture.is_file():
+            self.skipTest("Run DiagnosticRecorderTest to generate the batch contract")
+        for role, page in json.loads(fixture.read_text(encoding="utf-8")).items():
+            assembler = collector.LiveRecordAssembler("945", role)
+            records = assembler.accept_batch(page)
+            self.assertEqual(page["batch"]["count"], len(records))
+            self.assertEqual(page["batch"]["lastSeq"], records[-1]["record"]["seq"])
+            self.assertTrue(all(line["sequenceGap"] == "0" for line in records[1:]))
+            self.assertTrue(any(line["record"]["kind"] == "LIVE_SUMMARY" for line in records))
+
+    async def test_sustained_rates_with_receiver_pending_roundtrips_and_network_time(self):
+        class Clock:
+            now = 0.0
+            def time(clock):
+                return clock.now
+            async def sleep(clock, seconds):
+                clock.now += seconds
+        clock = Clock()
+        starts = []
+        rates = dict(sender=55, receiver=180)
+        receiver_pending = False
+
+        class FakeClient:
+            async def request(client, op, args=None):
+                nonlocal receiver_pending
+                if op == "LIVE_ARM":
+                    return dict(status="armed")
+                if op == "LIVE_INSPECT":
+                    return dict(session="93")
+                starts.append(clock.now)
+                clock.now += .035
+                role = args["role"]
+                if role == "receiver":
+                    receiver_pending = not receiver_pending
+                    if receiver_pending:
+                        return dict(status="pending", startCoverage="prearmed")
+                after = int(args["afterSeq"])
+                produced = int(clock.now * rates[role])
+                # Conservative 64-record pages: receiver still requires two RPCs per completed page.
+                count = min(64, produced - after)
+                records = [dict(session="93", captureId=role + "-capture", role=role, seq=str(n),
+                                kind="LIVE_SUMMARY" if n % (rates[role] * 5) == 0 else "AUDIO_QUEUE",
+                                data=dict(count=str(n))) for n in range(after + 1, after + count + 1)]
+                page = self.batch_page(role, records if count >= 8 else None)
+                page["watermarks"][1] = page["watermarks"][3] = str(produced)
+                if count < 8:
+                    page.pop("batch")
+                    if count == 0:
+                        page["status"] = "pending"
+                    else:
+                        raw = json.dumps(records[0], separators=(",", ":")).encode()
+                        page["chunk"] = dict(session="93", captureId=role + "-capture",
+                                             seq=records[0]["seq"], offset=0, total=len(raw),
+                                             data=collector.base64.b64encode(raw).decode())
+                if role == "receiver":
+                    page["startCoverage"] = "prearmed"
+                return page
+            def close(client):
+                pass
+        output = io.StringIO()
+        with mock.patch.object(collector.Client, "connect_lan",
+                               new=mock.AsyncMock(return_value=(FakeClient(), dict(liveRecordProxy=1)))), \
+             mock.patch.object(collector.asyncio, "get_running_loop", return_value=clock), \
+             mock.patch.object(collector.asyncio, "sleep", new=clock.sleep):
+            await collector.collect_live_records(("localhost", 1), 100, output)
+        lines = [json.loads(line) for line in output.getvalue().splitlines()]
+        for role, rate in rates.items():
+            records = [line for line in lines if line["type"] == "live-record" and line["role"] == role]
+            self.assertGreaterEqual(len(records), 99 * rate, role)
+            self.assertTrue(all(line["sequenceGap"] == "0" for line in records[1:]))
+            self.assertGreaterEqual(sum(line["record"]["kind"] == "LIVE_SUMMARY" for line in records), 19)
+        self.assertFalse(any(line["type"] == "live-records-skipped" for line in lines))
+        self.assertTrue(all(b - a >= .0625 - 1e-8 for a, b in zip(starts, starts[1:])))
+        self.assertLessEqual(len(starts), 1602)
+        self.assertEqual("duration", lines[-1]["reason"])
+        self.assertTrue(lines[-1]["tailUnknown"])
+
+    @staticmethod
+    def batch_page(role, records=None):
+        capture = role + "-capture"
+        records = records or [dict(session="93", captureId=capture, role=role, seq=str(n),
+                                  kind="LIVE_SUMMARY" if n == 64 else "AUDIO_QUEUE",
+                                  data=dict(count=str(n))) for n in range(1, 129)]
+        raw = b"".join(json.dumps(record, separators=(",", ":")).encode() + b"\n" for record in records)
+        return dict(status="available", session="93", captureId=capture, clockId=role + "-clock",
+                    watermarks=["live1", "128", "1", "128", "0",
+                                [["0", None, None] for _ in range(5)],
+                                [["0", None, None, False] for _ in range(3)]],
+                    batch=dict(session="93", captureId=capture, firstSeq=records[0]["seq"],
+                               lastSeq=records[-1]["seq"], count=len(records), rawBytes=len(raw),
+                               data=collector.base64.b64encode(collector.zlib.compress(raw, 1)).decode()))
+
+    async def test_collects_both_batched_sources_in_order_with_summaries_and_tail(self):
+        calls = dict(sender=0, receiver=0)
+        class FakeClient:
+            async def request(client, op, args=None):
+                if op == "LIVE_ARM":
+                    return dict(status="armed")
+                if op == "LIVE_INSPECT":
+                    return dict(session="93")
+                role = args["role"]
+                calls[role] += 1
+                page = self.batch_page(role)
+                if calls[role] > 1:
+                    self.assertEqual("128", args["afterSeq"])
+                    page.pop("batch")
+                    page["status"] = "ended"
+                if role == "receiver":
+                    page["startCoverage"] = "prearmed"
+                return page
+            def close(client):
+                pass
+        output = io.StringIO()
+        with mock.patch.object(collector.Client, "connect_lan",
+                               new=mock.AsyncMock(return_value=(FakeClient(), dict(liveRecordProxy=1)))), \
+             mock.patch.object(collector.asyncio, "sleep", new=mock.AsyncMock()):
+            await collector.collect_live_records(("localhost", 1), 1, output)
+        lines = [json.loads(line) for line in output.getvalue().splitlines()]
+        for role in calls:
+            records = [line for line in lines if line["type"] == "live-record" and line["role"] == role]
+            self.assertEqual(128, len(records))
+            self.assertEqual([str(n) for n in range(1, 129)], [line["record"]["seq"] for line in records])
+            self.assertTrue(all(line["sequenceGap"] == "0" for line in records[1:]))
+            self.assertEqual(1, sum(line["record"]["kind"] == "LIVE_SUMMARY" for line in records))
+        self.assertEqual(dict(sender="drained", receiver="drained"), lines[-1]["tailStatus"])
+
+    def test_batch_rejects_bombs_trailing_bytes_identity_and_order_before_advancing_cursor(self):
+        valid = self.batch_page("receiver")
+        variants = []
+        for key, value in (("rawBytes", 1), ("rawBytes", 65537), ("count", 129),
+                           ("firstSeq", "2"), ("captureId", "replacement")):
+            page = copy.deepcopy(valid)
+            page["batch"][key] = value
+            variants.append(page)
+        trailing = copy.deepcopy(valid)
+        compressed = collector.base64.b64decode(trailing["batch"]["data"])
+        trailing["batch"]["data"] = collector.base64.b64encode(compressed + b"x").decode()
+        variants.append(trailing)
+        raw = collector.zlib.decompress(compressed)
+        records = [json.loads(line) for line in raw.splitlines()]
+        variants.append(self.batch_page("receiver", list(reversed(records))))
+        records[100]["role"] = "sender"
+        variants.append(self.batch_page("receiver", records))
+        for page in variants:
+            with self.subTest(batch=page["batch"].keys()):
+                assembler = collector.LiveRecordAssembler("93", "receiver")
+                with self.assertRaises(collector.DiagnosticError):
+                    assembler.accept_batch(page)
+                self.assertEqual(0, assembler.after)
+
+    async def test_summary_catchup_reports_skipped_retained_and_sequence_range(self):
+        watermark = ["live1", "100", "1", "100", "0", [["0", None, None] for _ in range(5)],
+                     [["0", None, None, False] for _ in range(3)]]
+        class FakeClient:
+            async def request(self, op, args=None):
+                if op == "LIVE_ARM":
+                    return dict(status="armed")
+                if op == "LIVE_INSPECT":
+                    return dict(session="93")
+                role = args["role"]
+                result = dict(status="ended", session="93", captureId=role + "-capture",
+                              clockId=role + "-clock", watermarks=watermark)
+                if role == "receiver":
+                    result["startCoverage"] = "prearmed"
+                if args["afterSeq"] == "0":
+                    record = dict(kind="LIVE_SUMMARY", data=dict(schema="live_summary_v1"),
+                                  role=role, session="93", captureId=role + "-capture", seq="100")
+                    raw = json.dumps(record, separators=(",", ":")).encode()
+                    result.update(status="available", selectionSkipped="79",
+                                  chunk=dict(session="93", captureId=role + "-capture", seq="100",
+                                             offset=0, total=len(raw),
+                                             data=collector.base64.b64encode(raw).decode()))
+                return result
+            def close(self):
+                pass
+        output = io.StringIO()
+        sleep = mock.AsyncMock()
+        with mock.patch.object(collector.Client, "connect_lan",
+                               new=mock.AsyncMock(return_value=(FakeClient(), dict(liveRecordProxy=1)))), \
+             mock.patch.object(collector.asyncio, "sleep", new=sleep):
+            await collector.collect_live_records(("localhost", 1), 1, output)
+        lines = [json.loads(line) for line in output.getvalue().splitlines()]
+        skipped = [line for line in lines if line["type"] == "live-records-skipped"]
+        self.assertEqual({"sender", "receiver"}, {line["role"] for line in skipped})
+        for line in skipped:
+            self.assertEqual(("1", "99", "79", "99"),
+                             (line["firstSeq"], line["lastSeq"], line["retainedSkipped"], line["rangeCount"]))
+        self.assertEqual(2, sum(line["type"] == "live-record" and
+                                line["record"]["kind"] == "LIVE_SUMMARY" for line in lines))
+        self.assertEqual({"sender": "drained", "receiver": "drained"}, lines[-1]["tailStatus"])
+        self.assertTrue(sleep.await_count > 0)
+        self.assertTrue(all(0 < call.args[0] <= .0625 for call in sleep.await_args_list))
+
+    async def test_first_inspection_after_short_cast_drains_both_tails(self):
+        watermark = ["live1", "1", "1", "1", "0", [["0", None, None] for _ in range(5)],
+                     [["0", None, None, False] for _ in range(3)]]
+        class FakeClient:
+            async def request(self, op, args=None):
+                if op == "LIVE_ARM":
+                    return dict(status="armed")
+                if op == "LIVE_INSPECT":
+                    return dict(session="93")
+                role = args["role"]
+                result = dict(status="ended", session="93", captureId=role + "-capture",
+                              clockId=role + "-clock", watermarks=watermark, tailState="draining")
+                if role == "receiver":
+                    result["startCoverage"] = "prearmed"
+                return result
+            def close(self):
+                pass
+        output = io.StringIO()
+        with mock.patch.object(collector.Client, "connect_lan",
+                               new=mock.AsyncMock(return_value=(FakeClient(), dict(liveRecordProxy=1)))):
+            await collector.collect_live_records(("localhost", 1), 1, output)
+        lines = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual({"sender": "drained", "receiver": "drained"}, lines[-1]["tailStatus"])
+        self.assertEqual("session_ended", lines[-1]["reason"])
+        self.assertEqual([], lines[-1]["unannouncedSources"])
+
+    async def test_retirement_reports_drained_sender_and_incomplete_receiver(self):
+        watermark = ["live1", "1", "1", "1", "0", [["0", None, None] for _ in range(5)],
+                     [["0", None, None, False] for _ in range(3)]]
+        class FakeClient:
+            def __init__(self, error):
+                self.calls = {"sender": 0, "receiver": 0}
+                self.error = error
+            async def request(self, op, args=None):
+                if op == "LIVE_ARM":
+                    return dict(status="armed")
+                if op == "LIVE_INSPECT":
+                    return dict(session="93")
+                role = args["role"]
+                self.calls[role] += 1
+                if self.calls[role] > 1 and role == "receiver":
+                    raise collector.DiagnosticError("incomplete", code=self.error)
+                result = dict(status="ended" if self.calls[role] > 1 else "pending",
+                              session="93", captureId=role, clockId="clock", watermarks=watermark)
+                if role == "receiver":
+                    result["startCoverage"] = "prearmed"
+                return result
+            def close(self):
+                pass
+        for error, status in (("TAIL_TRUNCATED", "truncated"), ("TAIL_TIMEOUT", "timeout"),
+                              ("TAIL_TRANSPORT_FAILED", "transport_failed")):
+            with self.subTest(error=error):
+                output = io.StringIO()
+                with mock.patch.object(collector.Client, "connect_lan",
+                                       new=mock.AsyncMock(return_value=(FakeClient(error), dict(liveRecordProxy=1)))), \
+                     mock.patch.object(collector.asyncio, "sleep", new=mock.AsyncMock()):
+                    await collector.collect_live_records(("localhost", 1), 1, output)
+                final = json.loads(output.getvalue().splitlines()[-1])
+                self.assertEqual("session_ended", final["reason"])
+                self.assertEqual(dict(sender="drained", receiver=status), final["tailStatus"])
+                self.assertTrue(final["tailUnknown"])
+
+    async def test_precast_wait_then_retirement_emits_incomplete_final(self):
+        watermark = ["live1", "1", "1", "1", "0", [["0", None, None] for _ in range(5)],
+                     [["0", None, None, False] for _ in range(3)]]
+
+        class FakeClient:
+            def __init__(self):
+                self.inspects = 0
+                self.fetches = 0
+                self.closed = False
+
+            async def request(self, op, args=None):
+                if op == "LIVE_ARM":
+                    return dict(status="armed")
+                if op == "LIVE_INSPECT":
+                    self.inspects += 1
+                    if self.inspects == 1:
+                        raise collector.DiagnosticError("no cast", code="SESSION_ENDED")
+                    return dict(session="93")
+                self.fetches += 1
+                if self.fetches == 3:
+                    raise collector.DiagnosticError("cast ended", code="SESSION_ENDED")
+                role = args["role"]
+                result = dict(status="pending", session="93", captureId=role + "-capture",
+                              clockId=role + "-clock", watermarks=watermark)
+                if role == "receiver":
+                    result["startCoverage"] = "prearmed"
+                return result
+
+            def close(self):
+                self.closed = True
+
+        client = FakeClient()
+        output = io.StringIO()
+        with mock.patch.object(collector.Client, "connect_lan",
+                               new=mock.AsyncMock(return_value=(client, dict(liveRecordProxy=1)))), \
+             mock.patch.object(collector.asyncio, "sleep", new=mock.AsyncMock()):
+            await collector.collect_live_records(("localhost", 1), 1, output)
+        lines = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual("live-records-waiting", lines[0]["type"])
+        self.assertEqual(2, client.inspects)
+        self.assertEqual({"sender", "receiver"}, {line["role"] for line in lines
+                                                  if line["type"] == "live-record-source"})
+        self.assertEqual("session_ended", lines[-1]["reason"])
+        self.assertTrue(lines[-1]["tailUnknown"])
+        self.assertEqual([], lines[-1]["pendingRequests"])
+        self.assertEqual([], lines[-1]["unannouncedSources"])
+        self.assertTrue(client.closed)
+
+    async def test_wait_propagates_errors_other_than_no_cast(self):
+        client = mock.Mock()
+        client.request = mock.AsyncMock(side_effect=[dict(status="armed"),
+            collector.DiagnosticError("denied", code="BUSY")])
+        with mock.patch.object(collector.Client, "connect_lan",
+                               new=mock.AsyncMock(return_value=(client, dict(liveRecordProxy=1)))):
+            with self.assertRaisesRegex(collector.DiagnosticError, "denied"):
+                await collector.collect_live_records(("localhost", 1), 1, io.StringIO())
+        client.close.assert_called_once()
+
+    async def test_wait_times_out_without_a_cast(self):
+        client = mock.Mock()
+        async def request(op, args=None):
+            if op == "LIVE_ARM":
+                return dict(status="armed")
+            raise collector.DiagnosticError("no cast", code="SESSION_ENDED")
+        client.request = mock.AsyncMock(side_effect=request)
+        with mock.patch.object(collector.Client, "connect_lan",
+                               new=mock.AsyncMock(return_value=(client, dict(liveRecordProxy=1)))):
+            with self.assertRaisesRegex(collector.DiagnosticError, "No admitted cast"):
+                await collector.collect_live_records(("localhost", 1), 1, io.StringIO(), wait=.01)
+        client.close.assert_called_once()
+
+    async def test_unannounced_source_fails_and_partial_record_is_reported(self):
+        watermark = ["live1", "1", "1", "1", "0", [["0", None, None] for _ in range(5)],
+                     [["0", None, None, False] for _ in range(3)]]
+
+        class FakeClient:
+            def __init__(self, announce_receiver):
+                self.announce_receiver = announce_receiver
+                self.closed = False
+
+            async def request(self, op, args=None):
+                if op == "LIVE_ARM":
+                    return dict(status="armed")
+                if op == "LIVE_INSPECT":
+                    return dict(session="93")
+                role = args["role"]
+                if role == "receiver" and not self.announce_receiver:
+                    return dict(status="pending", startCoverage="prearmed")
+                result = dict(status="pending", session="93", captureId=role + "-capture",
+                              clockId=role + "-clock", watermarks=watermark)
+                if role == "sender":
+                    result.update(status="available", chunk=dict(session="93", captureId="sender-capture",
+                        seq="1", offset=0, total=3000, data=collector.base64.b64encode(b"x" * 2048).decode()))
+                else:
+                    result["startCoverage"] = "prearmed"
+                return result
+
+            def close(self):
+                self.closed = True
+
+        for announce_receiver in (False, True):
+            client = FakeClient(announce_receiver)
+            output = io.StringIO()
+            with mock.patch.object(collector.Client, "connect_lan",
+                                   new=mock.AsyncMock(return_value=(client, dict(liveRecordProxy=1)))):
+                if announce_receiver:
+                    await collector.collect_live_records(("localhost", 1), .01, output)
+                    final = json.loads(output.getvalue().splitlines()[-1])
+                    self.assertEqual(dict(seq="1", bytes=2048, total=3000), final["partialRecords"]["sender"])
+                    self.assertTrue(final["tailUnknown"])
+                else:
+                    with self.assertRaisesRegex(collector.DiagnosticError, "source unavailable: receiver"):
+                        await collector.collect_live_records(("localhost", 1), .01, output)
+                    self.assertEqual(["receiver"], json.loads(output.getvalue().splitlines()[-1])["unannouncedSources"])
+            self.assertTrue(client.closed)
+
+    async def test_collects_mixed_records_and_large_receiver_record(self):
+        requests = []
+        watermark = ["live1", "2", "1", "2", "0", [["0", None, None] for _ in range(5)],
+                     [["0", None, None, False] for _ in range(3)]]
+        captures = dict(sender="sender-capture", receiver="receiver-capture")
+        records = {
+            "sender": [dict(kind="LIVE_SUMMARY", data=dict(schema="live_summary_v1", video={"count": "4"}))],
+            "receiver": [dict(kind="SESSION", data=dict(stage="failed", padding="x" * 10000)),
+                         dict(kind="LIVE_SUMMARY", data=dict(schema="live_summary_v1",
+                              video={"count": "3"}, audio={"silenceFrames": "5"}))]
+        }
+        async def serve(reader, writer):
+            try:
+                while line := await reader.readline():
+                    request = json.loads(line)
+                    requests.append(request)
+                    op, args = request["op"], request["args"]
+                    if op == "HELLO":
+                        result = dict(pairedNextCast=1, clockId="clock", liveRecordProxy=1)
+                    elif op == "LIVE_ARM":
+                        result = dict(status="armed")
+                    elif op == "LIVE_INSPECT":
+                        result = dict(session="93")
+                    else:
+                        role = args["role"]
+                        result = dict(status="pending", session="93", captureId=captures[role],
+                                      clockId=role + "-clock", watermarks=watermark)
+                        if role == "receiver":
+                            result["startCoverage"] = "prearmed"
+                        index = int(args["afterSeq"])
+                        if index < len(records[role]):
+                            sequence = index + 1
+                            record = dict(records[role][index], role=role, session="93",
+                                          captureId=captures[role], seq=str(sequence))
+                            raw = json.dumps(record, separators=(",", ":")).encode()
+                            offset = args["offset"]
+                            result["status"] = "available"
+                            result["chunk"] = dict(session="93", captureId=captures[role], seq=str(sequence),
+                                offset=offset, total=len(raw),
+                                data=collector.base64.b64encode(raw[offset:offset + 2048]).decode())
+                    writer.write(json.dumps(dict(v=2, id=request["id"], op=op, ok=True,
+                                                 result=result)).encode() + b"\n")
+                    await writer.drain()
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        output = io.StringIO()
+        try:
+            await collector.collect_live_records(server.sockets[0].getsockname()[:2], 1.6, output)
+            lines = [json.loads(line) for line in output.getvalue().splitlines()]
+            observed = [line for line in lines if line["type"] == "live-record"]
+            self.assertEqual(["LIVE_SUMMARY"], [line["record"]["kind"] for line in observed
+                                                 if line["role"] == "sender"])
+            receiver = [line["record"] for line in observed if line["role"] == "receiver"]
+            self.assertEqual(["SESSION", "LIVE_SUMMARY"], [line["kind"] for line in receiver])
+            self.assertEqual(10000, len(receiver[0]["data"]["padding"]))
+            self.assertEqual("5", receiver[1]["data"]["audio"]["silenceFrames"])
+            self.assertTrue(lines[-1]["tailUnknown"])
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    def test_rejects_reordered_and_wrong_capture_chunks(self):
+        source = collector.LiveRecordAssembler("93", "receiver")
+        watermark = ["live1", "1", "1", "1", "0", [["0", None, None] for _ in range(5)],
+                     [["0", None, None, False] for _ in range(3)]]
+        page = dict(status="available", session="93", captureId="capture", clockId="clock",
+                    watermarks=watermark, chunk=dict(session="93", captureId="capture", seq="1",
+                    offset=2048, total=3000, data=collector.base64.b64encode(b"x" * 952).decode()))
+        with self.assertRaises(collector.DiagnosticError):
+            source.accept(page)
+        page["chunk"]["offset"] = 0
+        page["chunk"]["captureId"] = "other"
+        with self.assertRaises(collector.DiagnosticError):
+            source.accept(page)
 
 
 if __name__ == "__main__":

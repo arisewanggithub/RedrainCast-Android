@@ -86,6 +86,20 @@ numeric row; newer summaries decode it. The existing causal BUILD row and
 its unavailable source revision remain unchanged. As with all current state,
 missing or omitted publications are not evidence of a particular build.
 
+Receiver final batches may reserve one `SESSION/SAMPLE` event (track/generation
+0, value `-20261129`) with three nonnegative decimal int64 details:
+`observerDropped`, `observerPending`, and `evidenceUncertain`. These describe
+optional control-observer notifications at the retirement cutoff, not media
+loss or the telemetry `dropped`/`unsent` counters. Pending is a conservative
+upper bound including admission in progress and accepted callbacks not yet
+completed; it does not prove a notification was lost. Evidence uncertainty
+counts potentially ambiguous publication/admission instances, not distinct
+messages or confirmed missing evidence. Attempts after the cutoff are not in
+this snapshot, and pending callbacks may subsequently complete. A missing row
+or final batch means unknown, not zero; a row alone does not prove final
+delivery. Older Android v2 readers accept the numeric row without decoding it;
+acceptance by other implementations is not established.
+
 ## Control priority and terminal transaction
 
 Telemetry uses a separate bounded, replaceable control-writer slot: at most one

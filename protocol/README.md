@@ -4,6 +4,43 @@ Authority: current RedrainCast Windows `ScrcpySend.Core/SenderSession.cs`,
 `ScrcpyReceive.Core/ReceiverServer.cs`, `Protocol.cs`, and `Discovery.cs`.
 The sibling checkout is not modified by the Android build or protocol probe.
 
+## Mandatory v4 foundation (not yet active)
+
+The target replacement is mandatory SCPY v4, with no v3 negotiation or fallback.
+Android production still runs the v3 endpoints described below. An internal,
+test-only v4 sender and receiver exercise independent lanes and lifecycle
+fencing, but cross-platform interoperability is not yet established. Switching
+the advertised version requires both peers to adopt and validate this contract.
+The Android test-only sender waits for a raw PCM packet starting at or after
+its initial proof cutoff. For initial AAC/Opus it accepts qualified presentation
+within a submitted startup packet, including codec preroll before the sender's
+local boundary; retries still require proof at or after their communicated
+cutoff. Deterministic simulated-codec tests preserve initial Opus pre-skip;
+physical codecs and cross-platform behavior remain unvalidated.
+Receiver audio proof requires a fresh qualified native presentation timestamp
+covering submitted source samples; injected silence and submission alone do not
+qualify. This proof is independent of the continuous source coverage needed for
+discard cutoffs, which can become unavailable after a FIFO discard or source gap.
+
+V4 retains the 40-byte header, existing message types, limits, and header
+generation field. Generation identifies encoder/source configuration, not the
+socket lifetime. A lane has a positive signed-int32 `incarnation`, scoped by
+accepted session, track and `mediaToken`; a replacement must use an incarnation
+strictly greater than the scope's previous high-water mark. Exhaustion at
+signed-int32 maximum fails rather than wrapping. Media HELLO adds JSON
+`incarnation` alongside its role, channel and token. Its HELLO acknowledgement
+echoes channel and incarnation on the same session. Each lane STREAM_CONFIG and control
+STREAM_READY includes that incarnation in its JSON payload, while track and
+encoder/source generation remain in the header. READY must match the pending
+configuration's session, track, generation and lane incarnation. Socket
+replacement must not itself be treated as an encoder-generation change.
+Malformed, missing, non-integer, zero, negative and out-of-range incarnation
+values are errors. Implementations must reject mismatched or retired identities
+before admitting a lane or accepting configuration/readiness. The isolated
+codec rejects non-v4 headers; it is not wired to production endpoints.
+`fixtures/v4-lane.json` and `fixtures/v4-ready.hex` illustrate a lane with
+incarnation 2 and generation 7.
+
 Optional Android [remote diagnostics v2](REMOTE_DIAGNOSTICS.md) uses one locally
 enabled, unauthenticated plain LAN collector listener on the sender. Explicit
 START arms the next cast. SCPY HELLO negotiates the distinct optional proxy
@@ -14,6 +51,59 @@ An armed cast requires validated receiver bootstrap before media; unarmed casts
 remain independent. Anyone on the LAN can read bounded metadata or control
 captures while enabled: `--lan` is mandatory and there is no authentication.
 Neither diagnostic consent nor this capability changes media permissions.
+
+Active-cast **live-summary v1** is a distinct draft13 protocol, not a v2 mode or
+an alias for `CAPTURE_ENDED`. Its Android codecs, bounded lifecycle and
+live-only listener/UDP code remain experimental and are not activated by the
+saved diagnostics checkbox. The app does not request per-cast live opt-in or
+start that listener. Android raw-FD binding, exclusive permitted-interface
+behavior and cross-network/platform operation remain unvalidated. Local
+deterministic fixtures are not shared interoperability evidence; the frozen
+parser/ID corpus is not full conformance or a device result. Every v1
+final file is `incomplete`, and publication on an unverified filesystem fails
+closed. See [collector limits](../tools/LIVE-SUMMARY.md).
+
+An internal collector handoff is available for the already-negotiated receiver
+session-telemetry STATUS stream: `TelemetryRegistry.liveReceiver(session, permitted)`
+returns a handle fenced to the exact sender owner and the supplied revocable
+permission predicate. `latest(afterSequence)` returns at most one defensive
+copy of the latest accepted receiver batch, its arrival time, sequence gap
+and sender staging-drop count. The first read has an unknown sequence gap.
+The existing saved-diagnostics listener also offers this handoff, together
+with sender telemetry, via `LIVE_INSPECT`/`LIVE_FETCH`; see
+[remote diagnostics](REMOTE_DIAGNOSTICS.md). This is a lossy latest-value
+handoff, not a live-summary v1 record stream.
+Consumers must recheck `current()` immediately before delivery and close their
+transport on revocation. The handoff does not itself grant network access.
+
+The same saved setting also permits `LIVE_RECORD_FETCH`: a separately
+negotiated admitted STATUS proxy carries bounded chunks of receiver structured
+records and cumulative audio/video summaries alongside sender records. The
+collector's `--live-records --lan` mode reports source loss and incomplete
+tails; it does not activate the experimental live-summary v1 listener. See
+[remote diagnostics](REMOTE_DIAGNOSTICS.md) for limits and plaintext risks.
+
+The Android-only `testIdentity:1` revision is **not** part of the frozen draft13
+hash or Windows agreement. It adds owner-issued control-admission identities,
+read-only collector `INSPECT`, and conditional ATTACH with the complete expected
+identity checked before receiver source reservation and again at commit.
+Empty collector ATTACH is rejected. Independent confirmation uses the current
+identity displayed in the collection-permission dialog on both intended phones,
+not caller-supplied IDs alone. This is correlation on a trusted isolated network,
+not peer authentication or a distributed atomic transaction. Production collector
+wire authorization remains false. A separate Windows-hosted Android-pair test
+entry requires explicit test authorization, two locally confirmed matching
+snapshots, one configured sender/interface and bound discovery/TCP; it is not
+Windows production activation or physical-device validation.
+See the [revised schemas and remaining boundaries](../tools/LIVE-SUMMARY.md#implemented-android-only-identity-profile-testidentity1).
+
+The sender seam defaults to no provider unless that cast explicitly opts in.
+It prepares an ordinary HELLO per connection, admits
+any socket-bound offer synchronously after acquiring the control writer gate,
+and independently rechecks cast viability before writing. A consumed logical
+cast probe is never reset by connection replacement. Admission is not proof
+of the OS's first-byte timing; subsequent revocation cannot retract in-flight
+bytes. No admitted live cast or network interoperability is claimed.
 
 The implemented replacement for automatic incident diagnostics is
 [sender-owned session telemetry](PRESSURE_INCIDENTS.md). Compatible Android
@@ -135,6 +225,10 @@ reconfiguration. Missing queue-limit support is an explicit upgrade error, not
 a coupled-clock or default-buffer fallback. The per-track settings default to
 250 ms and persist independently; playback statistics remain default-off.
 Selections are per cast and do not change a future session's preferences.
+Panel-specific worker observations and sampling run only while the negotiated
+panel is shown in the foreground. Reopening waits for fresh worker observations;
+playback clocks, safety counters and separately enabled LAN diagnostics continue
+independently when the panel is hidden.
 
 Version is an exact positive signed-int32 JSON integer token (not `1.0`, `1e0`,
 a string, zero, negative or overflow). Supported is a required array in capability
@@ -629,6 +723,12 @@ release rather than silently
 ignoring it or converting HDR to SDR. Rotation extension acknowledgement covers
 the SDR presentation path; it is not a claim of rotating native HDR output.
 The decoder is configured with KEY_ROTATION=0 for every initial format.
+SDR rotation layout is asynchronous and latest-only within the current
+session/generation. A changed rotation is posted no earlier than its submitted
+picture's presentation deadline, without delaying codec submission. UI scheduling
+and compositor commits are not atomic with the picture, so layout can lag it.
+New session ownership resets geometry to zero; same-session recovery retains it.
+Video presentation does not wait for UI layout or frame commit.
 Both surfaces remain attached across mode selection; an opaque SDR panel covers
 inactive native output, while HDR makes that panel and its TextureView
 transparent/non-opaque. MediaCodec retains ownership of HDR buffers/crop.
@@ -961,7 +1061,10 @@ Track generation exhaustion at signed-int32 maximum is fatal, never wraparound.
 Sender queue byte limits are track-local: video 8 MiB and audio 512 KiB, matching
 receiver track capacity. Their aggregate queued-media bound is 8.5 MiB; neither
 lane borrows the other's capacity. Existing PTS/count caps, independent
-heartbeats and socket deadlines remain.
+heartbeats and socket deadlines remain. Sender configuration queues also have
+separate per-track limits of 64 records and 256 KiB; the control queue has its
+own 64-record and 256 KiB budget. Configuration pressure on one track cannot
+consume the sibling's or control lane's queue budget.
 
 Stop serializes resource retirement with reconstruction. Every worker install,
 failure/proof callback and READY must still own its accepted session and current

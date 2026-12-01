@@ -745,6 +745,48 @@ class StatisticsPanelRendererTest {
         }
     }
 
+    @Test fun productionSurfaceKeepsUnavailableGridWithoutRetainingPriorSessionOrGeneration() {
+        val controller = protectedActivity()
+        val targets = BitmapTargets()
+        val view = PlaybackStatisticsSurface(controller.get(), false, targets)
+        view.getChildAt(0).visibility = View.GONE
+        controller.get().setContentView(view)
+        view.bindWindow(StatisticsWindowProtection.forWindow(controller.get().window))
+        val latest = AtomicReference<PlaybackStatisticsSnapshot?>(null)
+        view.start { latest.get() }
+        view.surfaceCreated(view.holder)
+        view.surfaceChanged(view.holder, 0, 800, 900)
+        val worker = renderer(view)
+        val target = targets.outputs.single()
+        try {
+            shadowOf(worker.looper).idle()
+            val unavailable = target.pixels()
+            assertTrue("An unavailable snapshot must retain the panel background",
+                unavailable.count { Color.alpha(it) > 0 } > 10000)
+            for ((session, generation) in listOf(1L to 1L, 1L to 2L, 2L to 1L)) {
+                val value = snapshot().let {
+                    it.copy(input = it.input.copy(session = session, generation = generation,
+                        videoCodec = "codec-$session-$generation"))
+                }
+                latest.set(value)
+                shadowOf(worker.looper).idleFor(Duration.ofSeconds(1))
+                assertFalse("A valid snapshot must replace the unavailable grid",
+                    unavailable.contentEquals(target.pixels()))
+                latest.set(null)
+                shadowOf(worker.looper).idleFor(Duration.ofSeconds(1))
+                assertArrayEquals("Unavailable output must not retain old session or generation values",
+                    unavailable, target.pixels())
+                assertFalse(target.detached)
+                assertSame(worker, renderer(view))
+            }
+        } finally {
+            view.stop()
+            assertTrue(target.released.await(2, TimeUnit.SECONDS))
+            target.bitmap.recycle()
+            controller.pause().stop().destroy()
+        }
+    }
+
     @Test fun ownLooperKeepsDrawingGridWithoutDispatchingPlayerUiAndShowsStaleness() {
         val controller = Robolectric.buildActivity(Activity::class.java).setup()
         val activity = controller.get()

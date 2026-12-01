@@ -11,7 +11,7 @@ internal fun interface AudioDiagnosticSnapshot {
 /**
  * One process-wide daemon and a fixed queue. Admission never waits for the queue lock.
  * Accepted snapshots retain their callback and order across player retirement; callbacks
- * must therefore use only process-lifetime resources. All summaries, including final ones,
+ * must therefore use only process-lifetime resources. Reports and typed diagnostic callbacks
  * are routine and may be dropped. Failure telemetry is independent of this dispatcher.
  */
 internal class AudioDiagnosticDispatcher(
@@ -21,7 +21,10 @@ internal class AudioDiagnosticDispatcher(
         System.err.println("Audio diagnostic callback failed: ${it.javaClass.name}")
     }
 ) {
-    private data class Item(val snapshot: AudioDiagnosticSnapshot, val callback: (String) -> Unit)
+    private sealed interface Item {
+        data class Snapshot(val snapshot: AudioDiagnosticSnapshot, val callback: (String) -> Unit) : Item
+        data class Action(val callback: () -> Unit) : Item
+    }
     private val lock = ReentrantLock()
     private val queue = ArrayDeque<Item>()
     private val dropped = AtomicLong()
@@ -33,11 +36,16 @@ internal class AudioDiagnosticDispatcher(
         start()
     }
 
-    fun publish(snapshot: AudioDiagnosticSnapshot, callback: (String) -> Unit): Boolean {
+    fun publish(snapshot: AudioDiagnosticSnapshot, callback: (String) -> Unit): Boolean =
+        admit(Item.Snapshot(snapshot, callback))
+
+    fun publishAction(callback: () -> Unit): Boolean = admit(Item.Action(callback))
+
+    private fun admit(item: Item): Boolean {
         if (!lock.tryLock()) { dropped.incrementAndGet(); return false }
         try {
             if (queue.size == capacity) { dropped.incrementAndGet(); return false }
-            queue.addLast(Item(snapshot, callback))
+            queue.addLast(item)
         } finally { lock.unlock() }
         LockSupport.unpark(worker)
         return true
@@ -71,12 +79,17 @@ internal class AudioDiagnosticDispatcher(
                 continue
             }
             try {
-                val lines = item.snapshot.lines()
-                val lost = dropped.get()
-                val failures = failed.get()
-                lines.forEachIndexed { index, line ->
-                    item.callback(if (index == 0)
-                        "$line dispatcher_dropped_total=$lost dispatcher_failed_total=$failures" else line)
+                when (item) {
+                    is Item.Action -> item.callback()
+                    is Item.Snapshot -> {
+                        val lines = item.snapshot.lines()
+                        val lost = dropped.get()
+                        val failures = failed.get()
+                        lines.forEachIndexed { index, line ->
+                            item.callback(if (index == 0)
+                                "$line dispatcher_dropped_total=$lost dispatcher_failed_total=$failures" else line)
+                        }
+                    }
                 }
             } catch (failure: Exception) {
                 failed.incrementAndGet()

@@ -37,7 +37,12 @@ object SharingSettings {
 
     internal const val PREFERENCES = "sharing_settings"
     internal const val REQUEST = "request"
+    internal const val ALLOW_REMOTE_DIAGNOSTICS = "allow_remote_diagnostics"
     private var appContext: Context? = null
+
+    internal fun remoteDiagnosticsAllowed(context: Context): Boolean =
+        context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+            .getBoolean(ALLOW_REMOTE_DIAGNOSTICS, false)
 
     fun load(context: Context, onError: (Exception) -> Unit): Settings {
         appContext = context.applicationContext
@@ -607,20 +612,10 @@ object SharingSettings {
         }
         val remoteDiagnostics = CheckBox(activity).apply {
             tag = "allowRemoteDiagnostics"
-            text = "Allow unpaired LAN / VPN diagnostics (this process only)"
-            isChecked = dev.redrain.cast.diagnostics.DiagnosticAccess.enabled
+            text = "Allow unpaired LAN / VPN diagnostics"
+            isChecked = remoteDiagnosticsAllowed(activity)
             minimumHeight = dp(48)
             advanced.addView(this, spacing(8))
-        }
-        TextView(activity).apply {
-            tag = "remoteDiagnosticsWarning"
-            text = dev.redrain.cast.diagnostics.DiagnosticAccess.warning
-            textSize = 14f
-            setTextColor(activity.getColor(R.color.rc_text_secondary))
-            advanced.addView(this, spacing(8))
-        }
-        remoteDiagnostics.setOnCheckedChangeListener { _, checked ->
-            if (!checked) dev.redrain.cast.diagnostics.DiagnosticAccess.setEnabled(activity, false)
         }
         Button(activity).apply {
             tag = "remoteDiagnosticsStatus"
@@ -785,7 +780,8 @@ object SharingSettings {
                 fun persist() {
                     try {
                         val saved = activity.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
-                            .edit().putString(REQUEST, next.saved().toString()).commit()
+                            .edit().putString(REQUEST, next.saved().toString())
+                            .putBoolean(ALLOW_REMOTE_DIAGNOSTICS, remoteDiagnostics.isChecked).commit()
                         if (!saved) throw IOException(activity.getString(R.string.rc_settings_write_error))
                         onSave(next)
                         dev.redrain.cast.diagnostics.DiagnosticAccess.setEnabled(activity,

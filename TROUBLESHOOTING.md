@@ -59,6 +59,12 @@ builds; no outcome alone proves a hardware or scheduler cause.
   new cast; a capped FPS or 1920x1080@60 retry is an experiment, not a guarantee.
   HDR requires a supported native HDR path; retry SDR if unavailable. Protected
   content can be black by Android policy. Do not bypass capture protections.
+* A pending or quarantined capture cleanup means an earlier native owner has
+  not yet proved it released its resources. A delayed GPU cleanup can finish
+  later and allow retry; a failed native release remains fenced. Cleanup errors
+  are logged even when only listener or mute restoration failed and the native
+  owner was safely retired. These messages alone do not identify a device root
+  cause.
 * A diagnostic-armed cast needs a compatible receiver proxy and successful
   bootstrap before media. If it fails, save the collector's final `status`
   and `setupFailure` code/provenance if available. An ordinary unarmed cast
@@ -93,12 +99,27 @@ bounded decoded-FIFO regulation resumes; it does not wait for a live queue to
 become empty. These changes do not shorten audio already submitted to hardware
 or reinterpret presentation timestamps.
 
-Rotation waits for earlier ordered Surface submission deadlines and an acknowledged
-hardware-rendered UI frame commit before releasing the new orientation.
-Informational MediaCodec callbacks may be missing or delayed and never gate rotation.
-A missing UI acknowledgement fails explicitly after three seconds; retired-session
-UI work cannot authorize presentation. UI frame commit proves swap-chain submission,
-not optical scanout or that every older Surface picture was displayed.
+Rotation preserves earlier ordered Surface submission deadlines but does not wait
+for UI layout or frame commit before releasing the new orientation. The receiver
+coalesces pending rotation layout work into one latest update and rejects work
+from retired sessions/generations. Decoding and presentation continue while that
+UI work is pending; a brief mismatch between picture orientation and layout is
+accepted. Informational MediaCodec callbacks may be missing or delayed and never
+gate rotation. Layout changes do not reset video timestamps or the video clock.
+Once earlier submission deadlines have passed, the new rotation can be posted
+before its own picture deadline; timed codec release still uses the original
+deadline. Waiting for the new picture to become due can otherwise starve rotation:
+catch-up repeatedly replaces that newly late picture with the next future picture.
+Raster-size updates preserve the latest picture rotation, including when a
+coalesced rotation update reaches the UI before its queued size update.
+
+Fixed-natural sender rotation reuses the already validated encoder raster and
+does not query native codec capabilities on the encoder-drain path. Actual raster
+changes still validate capabilities before constructing a replacement encoder.
+`TIMEOUT: native track 1 epoch ... did not progress` identifies the sender video
+progress watchdog, not a receiver layout timeout.
+It means no configuration/media submission completed within the progress window;
+it does not by itself distinguish capture silence, resize, codec, or sink delays.
 
 Enable **Show playback statistics on receiver (next cast)** in sender Settings →
 Advanced and save before starting. During playback with statistics active,
@@ -486,7 +507,7 @@ Store privately, review before sharing, and delete when no longer needed; there
 is no automatic upload. Do not port-forward or scan.
 
 1. Before the cast, on the sender open Settings → Advanced, read the warning
-   and select **Allow unpaired LAN / VPN diagnostics (this process only)**, then
+   and select **Allow unpaired LAN / VPN diagnostics**, then
    Save. Once applied, reopen Settings → Advanced → **LAN / VPN diagnostics endpoints
    / status** and note the appropriate displayed endpoint, or use the local
    `DIAGNOSTIC_LISTENER_STARTED` log event. The status dialog is read-only.

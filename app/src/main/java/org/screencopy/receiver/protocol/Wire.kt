@@ -38,7 +38,10 @@ object Wire {
 
     fun read(input: InputStream, started: () -> Unit = {}): Message = read(input, started) {}
 
-    fun read(input: InputStream, started: () -> Unit, received: (Type) -> Unit): Message {
+    fun read(input: InputStream, started: () -> Unit, received: (Type) -> Unit): Message =
+        readVersion(input, VERSION, started, received)
+
+    internal fun readVersion(input: InputStream, version: Int, started: () -> Unit, received: (Type) -> Unit): Message {
         val first = input.read()
         if (first < 0) throw EOFException()
         started()
@@ -46,7 +49,7 @@ object Wire {
         val magic = (first shl 24) or (stream.readUnsignedByte() shl 16) or
             (stream.readUnsignedByte() shl 8) or stream.readUnsignedByte()
         protocolRequire(magic == MAGIC, "Invalid protocol magic")
-        protocolRequire(stream.readUnsignedShort() == VERSION, "Unsupported protocol version", "VERSION")
+        protocolRequire(stream.readUnsignedShort() == version, "Unsupported protocol version", "VERSION")
         val number = stream.readUnsignedShort()
         val type = Type.entries.firstOrNull { it.number == number }
             ?: throw ProtocolException("PROTOCOL", "Unknown message type")
@@ -65,11 +68,13 @@ object Wire {
         }
     }
 
-    fun write(output: OutputStream, message: Message) {
-        validate(message.type, message.payload.size.toLong(), message.flags, message.session, message.track, message.generation, message.ptsUs)
+    fun write(output: OutputStream, message: Message) = writeVersion(output, message, VERSION)
+
+    internal fun writeVersion(output: OutputStream, message: Message, version: Int) {
+        validateMessage(message)
         val stream = DataOutputStream(output)
         stream.writeInt(MAGIC)
-        stream.writeShort(VERSION)
+        stream.writeShort(version)
         stream.writeShort(message.type.number)
         stream.writeInt(message.payload.size)
         stream.writeInt(message.flags)
@@ -80,6 +85,9 @@ object Wire {
         stream.write(message.payload)
         stream.flush()
     }
+
+    internal fun validateMessage(message: Message) =
+        validate(message.type, message.payload.size.toLong(), message.flags, message.session, message.track, message.generation, message.ptsUs)
 
     private fun validate(type: Type, length: Long, flags: Int, session: Long, track: Int, generation: Long, pts: Long) {
         val media = type == Type.VIDEO_FRAME || type == Type.AUDIO_PACKET

@@ -35,7 +35,8 @@ class VideoAdmissionPipelineTest {
         val callbackInterrupted = CountDownLatch(1)
         val callbackGate = CountDownLatch(1)
         try {
-            ReceiverServer.forProtocolTests("Receiver", onFailure = { errors.add(it.logMessage()) },
+            ReceiverServer.forProtocolTests("Receiver", bindAddress = InetAddress.getLoopbackAddress(),
+                discoveryEnabled = false, onFailure = { errors.add(it.logMessage()) },
                 videoFactory = { format, clock, failed, generation ->
                     val decoder = BoundedDecoder(System::nanoTime).also(decoders::add)
                     VideoPlayer(format, clock, failed, decoder, generation).also {
@@ -103,7 +104,8 @@ class VideoAdmissionPipelineTest {
         val decodedVideo = CountDownLatch(1)
         val decodedAudio = CountDownLatch(1)
         val errors = ConcurrentLinkedQueue<String>()
-        ReceiverServer.forProtocolTests("Receiver", onFailure = { errors.add(it.logMessage()) },
+        ReceiverServer.forProtocolTests("Receiver", bindAddress = InetAddress.getLoopbackAddress(),
+            discoveryEnabled = false, onFailure = { errors.add(it.logMessage()) },
             videoFactory = { format, clock, failed, generation ->
                 val decoder = BoundedDecoder(now)
                 VideoPlayer(format, clock, failed, object : VideoDecoder by decoder {
@@ -181,7 +183,8 @@ class VideoAdmissionPipelineTest {
         val rotations = ConcurrentLinkedQueue<Int>()
         val decoders = mutableListOf<BoundedDecoder>()
         val sizes = AtomicInteger()
-        ReceiverServer.forProtocolTests("Receiver", onFailure = { errors.add(it.logMessage()) },
+        ReceiverServer.forProtocolTests("Receiver", bindAddress = InetAddress.getLoopbackAddress(),
+            discoveryEnabled = false, onFailure = { errors.add(it.logMessage()) },
             onVideoSize = { width, height -> assertEquals(1080, width); assertEquals(1920, height); sizes.incrementAndGet() },
             videoFactory = { format, clock, failed, generation ->
                 assertEquals(1L, generation)
@@ -313,7 +316,8 @@ class VideoAdmissionPipelineTest {
         val pcmFrames = 48000 / fps
         var sourceFrames = 0L
         var generation = 1L
-        ReceiverServer.forProtocolTests("Receiver", onFailure = { errors.add(it.logMessage()) },
+        ReceiverServer.forProtocolTests("Receiver", bindAddress = InetAddress.getLoopbackAddress(),
+            discoveryEnabled = false, onFailure = { errors.add(it.logMessage()) },
             onStatus = { title, detail -> statuses.add("$title: $detail") },
             onDiscoveryDiagnostic = events::add,
             clockFactory = { clock },
@@ -421,6 +425,7 @@ class VideoAdmissionPipelineTest {
                         previousClock = current
                     }
                 }
+                await { corrections.any { it.afterOffsetUs == -149_651L } || errors.isNotEmpty() }
                 assertTrue(corrections.any { it.afterOffsetUs == -149_651L })
                 assertTrue(errors.toString(), errors.isEmpty())
                 await { decoders.sumOf { it.inputs.get() } == fps * 12 }

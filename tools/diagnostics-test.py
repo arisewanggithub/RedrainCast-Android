@@ -84,6 +84,8 @@ class VideoFlagTests(unittest.TestCase):
             "receiver", None, ["video.progress", "video.timing"]))
         self.assertEqual(["video.progress"], collector.select_flags(
             "receiver", None, ["video.progress"]))
+        with self.assertRaisesRegex(collector.DiagnosticError, "Unsupported requested flags"):
+            collector.select_flags("receiver", ["video.progress", "video.timing"], ["video.progress"])
 
     def test_default_does_not_invent_flags_or_accept_empty_capabilities(self):
         self.assertEqual(["session"], collector.select_flags("sender", None, ["session", "future.flag"]))
@@ -490,6 +492,16 @@ class ParsingTests(unittest.TestCase):
             mutate(invalid)
             with self.assertRaises(collector.DiagnosticError):
                 collector.validate_page(sender_pair(invalid), "pair", {"sender": 0, "receiver": 0})
+
+    def test_unknown_admission_loss_is_not_interpreted_as_zero(self):
+        source = page([event("3")], "3")
+        admission = source["lossWatermarks"]["admission"]
+        admission["routine_capacity"].update(count=None, firstMonoNs=None, lastMonoNs=None)
+        admission["total"] = source["droppedBeforeRetention"] = None
+        collector.validate_page(sender_pair(source), "pair", {"sender": 0, "receiver": 0})
+        admission["total"] = "0"
+        with self.assertRaises(collector.DiagnosticError):
+            collector.validate_page(sender_pair(source), "pair", {"sender": 0, "receiver": 0})
 
     def test_compact_source_loss_preserves_ranges_and_rejects_malformed_arrays(self):
         source = page([event("3")], "3")

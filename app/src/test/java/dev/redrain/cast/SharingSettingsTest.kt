@@ -227,7 +227,11 @@ class SharingSettingsTest {
         assertEquals("View or clear session telemetry reports",
             settingsView.findViewWithTag<Button>("sessionTelemetryReports").text.toString())
         assertNull(settingsView.findViewWithTag<View>("playbackStatisticsHint"))
-        assertNotNull(settingsView.findViewWithTag<View>("remoteDiagnosticsWarning"))
+        assertNull(settingsView.findViewWithTag<View>("remoteDiagnosticsWarning"))
+        assertNull(settingsView.findViewWithTag<View>("liveSummaryWarning"))
+        assertNull(settingsView.findViewWithTag<View>("liveSummaryCollection"))
+        assertSame(field<Button>(dialog, "remoteDiagnosticsStatus"),
+            (remote.parent as ViewGroup).let { it.getChildAt(it.indexOfChild(remote) + 1) })
         assertEquals(controller.get().getString(R.string.rc_playback_statistics),
             statistics.text.toString())
         assertTrue(remote.text.contains("unpaired LAN"))
@@ -236,6 +240,7 @@ class SharingSettingsTest {
         statistics.isChecked = true
         click(dialog, AlertDialog.BUTTON_NEGATIVE)
         assertFalse(dev.redrain.cast.diagnostics.DiagnosticAccess.enabled)
+        assertFalse(SharingSettings.remoteDiagnosticsAllowed(controller.get()))
         assertFalse(dev.redrain.cast.diagnostics.RemoteDiagnostics.recorder.collecting)
         val second = show(controller.get(), Settings().apply { showPlaybackStatistics = true }, {}, {})
         latestDialog()
@@ -249,28 +254,22 @@ class SharingSettingsTest {
         controller.pause().stop().destroy()
     }
 
-    @Test fun remoteConsentShowsInlineWarningBeforeSavingWithoutPlaybackStatistics() {
+    @Test fun remoteConsentAppliesOnlyAfterSavingWithoutPlaybackStatistics() {
         val controller = activity()
         val activity = controller.get()
         dev.redrain.cast.diagnostics.DiagnosticAccess.setEnabled(activity, false)
         var saved: Settings? = null
-        val dialog = show(activity, Settings(), { saved = it }, {})
+        val dialog = show(activity, Settings(), {
+            assertFalse(dev.redrain.cast.diagnostics.DiagnosticAccess.enabled)
+            saved = it
+        }, {})
         assertSame(dialog, latestDialog())
         try {
             field<Button>(dialog, "advancedToggle").performClick()
             val remote = field<CheckBox>(dialog, "allowRemoteDiagnostics")
-            val warning = field<TextView>(dialog, "remoteDiagnosticsWarning")
-            val parent = remote.parent as LinearLayout
-            assertSame(warning, parent.getChildAt(parent.indexOfChild(remote) + 1))
-            assertTrue(warning.isShown)
-            assertTrue(warning.text.contains("LAN or VPN"))
-            assertTrue(warning.text.contains("unencrypted and unauthenticated"))
-            assertTrue(warning.text.contains("without a receiver settings change"))
-            assertTrue(warning.text.contains("diagnostic captures"))
             assertFalse(field<CheckBox>(dialog, "showPlaybackStatistics").isChecked)
             remote.performClick()
             assertTrue(remote.isChecked)
-            assertTrue(warning.isShown)
             assertFalse(dev.redrain.cast.diagnostics.DiagnosticAccess.enabled)
             val generation = dev.redrain.cast.diagnostics.DiagnosticAccess.consentGeneration
             assertTrue(dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled)
@@ -279,10 +278,48 @@ class SharingSettingsTest {
             assertNotNull(field<TextView>(dialog, "settingsError").text.toString(), saved)
             assertFalse(checkNotNull(saved).showPlaybackStatistics)
             assertFalse(dialog.isShowing)
+            assertTrue(SharingSettings.remoteDiagnosticsAllowed(activity))
             assertEquals(generation + 1, dev.redrain.cast.diagnostics.DiagnosticAccess.consentGeneration)
         } finally {
             dev.redrain.cast.diagnostics.DiagnosticAccess.setEnabled(activity, false)
             dialog.dismiss()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test fun savedRemoteConsentSurvivesRuntimeStopAndCanceledChangesUntilSavedOff() {
+        val controller = activity()
+        val activity = controller.get()
+        val preferences = activity.getSharedPreferences(SharingSettings.PREFERENCES, Context.MODE_PRIVATE)
+        preferences.edit().putBoolean(SharingSettings.ALLOW_REMOTE_DIAGNOSTICS, true).commit()
+        dev.redrain.cast.diagnostics.DiagnosticAccess.setEnabled(activity, false)
+        val generation = dev.redrain.cast.diagnostics.DiagnosticAccess.consentGeneration
+        var saves = 0
+        val canceled = show(activity, Settings(), { saves++ }, {})
+        try {
+            val remote = field<CheckBox>(canceled, "allowRemoteDiagnostics")
+            assertTrue(remote.isChecked)
+            assertFalse(remote.text.contains("process only"))
+            remote.isChecked = false
+            assertEquals(generation, dev.redrain.cast.diagnostics.DiagnosticAccess.consentGeneration)
+            click(canceled, AlertDialog.BUTTON_NEGATIVE)
+            assertEquals(0, saves)
+            assertTrue(SharingSettings.remoteDiagnosticsAllowed(activity))
+            val reopened = show(activity, Settings(), { saves++ }, {})
+            try {
+                assertTrue(field<CheckBox>(reopened, "allowRemoteDiagnostics").isChecked)
+                field<CheckBox>(reopened, "allowRemoteDiagnostics").isChecked = false
+                click(reopened, AlertDialog.BUTTON_POSITIVE)
+                assertEquals(1, saves)
+                assertFalse(SharingSettings.remoteDiagnosticsAllowed(activity))
+                assertFalse(dev.redrain.cast.diagnostics.DiagnosticAccess.enabled)
+            } finally {
+                reopened.dismiss()
+            }
+        } finally {
+            canceled.dismiss()
+            preferences.edit().clear().commit()
+            dev.redrain.cast.diagnostics.DiagnosticAccess.setEnabled(activity, false)
             controller.pause().stop().destroy()
         }
     }
@@ -436,6 +473,10 @@ class SharingSettingsTest {
                     return object : SharedPreferences.Editor by editor {
                         override fun putString(key: String?, value: String?): SharedPreferences.Editor {
                             editor.putString(key, value)
+                            return this
+                        }
+                        override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor {
+                            editor.putBoolean(key, value)
                             return this
                         }
                         override fun commit() = false
@@ -1436,22 +1477,31 @@ class SharingSettingsTest {
         val activity = controller.get()
         val preferences = activity.getSharedPreferences(SharingSettings.PREFERENCES, Context.MODE_PRIVATE)
         preferences.edit().clear().commit()
+        dev.redrain.cast.diagnostics.DiagnosticAccess.setEnabled(activity, false)
         activity.failWrites = true
         var saves = 0
         show(activity, Settings(), { saves++ }, {})
         val dialog = latestDialog()
         try {
+            field<CheckBox>(dialog, "allowRemoteDiagnostics").isChecked = true
+            val generation = dev.redrain.cast.diagnostics.DiagnosticAccess.consentGeneration
             click(dialog, AlertDialog.BUTTON_POSITIVE)
             assertTrue(dialog.isShowing)
             assertEquals(0, saves)
             assertFalse(preferences.contains(SharingSettings.REQUEST))
+            assertFalse(SharingSettings.remoteDiagnosticsAllowed(activity))
+            assertFalse(dev.redrain.cast.diagnostics.DiagnosticAccess.enabled)
+            assertEquals(generation, dev.redrain.cast.diagnostics.DiagnosticAccess.consentGeneration)
             assertTrue(field<TextView>(dialog, "settingsError").text.contains(activity.getString(R.string.rc_settings_write_error)))
             activity.failWrites = false
             click(dialog, AlertDialog.BUTTON_POSITIVE)
             assertFalse(dialog.isShowing)
             assertEquals(1, saves)
             assertTrue(preferences.contains(SharingSettings.REQUEST))
+            assertTrue(SharingSettings.remoteDiagnosticsAllowed(activity))
+            assertEquals(generation + 1, dev.redrain.cast.diagnostics.DiagnosticAccess.consentGeneration)
         } finally {
+            dev.redrain.cast.diagnostics.DiagnosticAccess.setEnabled(activity, false)
             dialog.dismiss()
             controller.pause().stop().destroy()
         }

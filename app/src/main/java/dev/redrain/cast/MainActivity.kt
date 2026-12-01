@@ -40,13 +40,14 @@ import org.screencopy.receiver.protocol.ReceiverOrientation
 import org.screencopy.receiver.ui.ReceiverScreenEvent
 import org.screencopy.receiver.ui.SessionOrientation
 import org.screencopy.receiver.ui.VideoPresentation
-import org.screencopy.receiver.ui.VideoLayoutAcknowledgement
+import org.screencopy.receiver.ui.LatestVideoRotation
 import org.screencopy.receiver.ui.PlaybackStatisticsSurface
 import org.screencopy.receiver.ui.PlaybackStatisticsDetails
 import org.screencopy.receiver.ui.StatisticsWindowProtection
 import org.screencopy.receiver.ui.InlineStatisticsHost
 import java.util.concurrent.CountDownLatch
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -153,7 +154,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
     private lateinit var sdrBox: FrameLayout
     private lateinit var hdrView: SurfaceView
     private var presentationMode = VideoPresentation.Mode.SDR_TEXTURE
-    private var pendingVideoLayout: AutoCloseable? = null
+    private val videoRotationUpdates = LatestVideoRotation { action -> main.post { action() } }
     private val nativeHdrDisplay = AtomicReference<Boolean?>(null)
     private val receiveCapabilities = AtomicReference(org.screencopy.receiver.protocol.ReceiveCapabilities())
     private lateinit var playbackStatistics: PlaybackStatisticsSurface
@@ -399,7 +400,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
             endpoints = if (role == RoleOwner.Role.SEND) emptyList() else endpoints,
             sending = role == RoleOwner.Role.SEND,
             receiving = role == RoleOwner.Role.RECEIVE,
-            outgoing = request?.target, status = CastState.message,
+            outgoing = request?.target, status = CastState.message +
+                dev.redrain.cast.diagnostics.LiveSummaryRuntime.display.let { if (it.isEmpty()) "" else "\n$it" },
             error = problem ?: CastState.failure, settingsSummary = SharingSettings.summary(settings),
             localNetworkPermissionRequired = !LocalNetworkPermission.granted(this)))
         home.setReceivers(self.visible(receivers))
@@ -407,9 +409,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
 
     private fun reconcile() {
         if (!foreground || isDestroyed) return
+        dev.redrain.cast.diagnostics.DiagnosticAccess.initialize(this)
+        dev.redrain.cast.diagnostics.LiveSummaryRuntime.permissionChanged(this)
         if (CastState.roles.role() != RoleOwner.Role.SEND) statisticsWindowProtection.secureForReceiving()
         if (!LocalNetworkPermission.granted(this)) {
-            dev.redrain.cast.diagnostics.DiagnosticAccess.setEnabled(this, false)
             if (listenerRun != null) retireListener()
             closeDiscovery()
             readiness = "PERMISSION REQUIRED"
@@ -482,8 +485,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
                     onVideoSize = { width, height -> main.post {
                         if (current(run)) {
                             aspect = width.toDouble() / height
-                            rotation = 0
-                            hasPresentation = false
                             fitVideo()
                         }
                     } },
@@ -497,32 +498,23 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
                             showPlayer()
                         }
                     } },
-                    prepareVideoRotation = { degrees, owns, applied -> main.post {
-                        if (current(run) && owns()) {
-                            pendingVideoLayout?.close()
-                            pendingVideoLayout = null
-                            rotation = degrees; hasPresentation = true; fitVideo()
-                            if (current(run) && owns()) {
-                                if (!videoBox.isHardwareAccelerated) {
-                                    listenerFault = true
-                                    showError(IllegalStateException("Video rotation requires hardware-rendered layout acknowledgement"))
-                                    retireListener()
-                                    return@post
-                                }
-                                lateinit var pending: AutoCloseable
-                                pending = VideoLayoutAcknowledgement(videoBox, { current(run) && owns() }, {
-                                    if (pendingVideoLayout === pending) pendingVideoLayout = null
-                                    if (current(run) && owns()) applied()
-                                }, { action -> main.post { action() } })
-                                pendingVideoLayout = pending
-                            }
+                    onVideoRotation = { degrees, owns ->
+                        videoRotationUpdates.offerSession({ current(run) && owns() }) {
+                            rotation = degrees
+                            hasPresentation = true
+                            fitVideo()
                         }
-                    } },
+                    },
                     acquireSession = {
                         if (!current(run)) null else CastState.roles.tryAcquire(RoleOwner.Role.RECEIVE)?.let { lease ->
+                            val geometryOwner = videoRotationUpdates.beginSession({ current(run) }) {
+                                rotation = 0
+                                fitVideo()
+                            }
                             AutoCloseable {
                                 CastState.roles.release(lease)
-                                main.post { if (current(run)) { hidePlayer(); render() } }
+                                videoRotationUpdates.endSession(geometryOwner)
+                                main.post { if (current(run) && !videoRotationUpdates.hasSession()) { hidePlayer(); render() } }
                             }
                         }
                     },
@@ -535,8 +527,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
                             showPlayer()
                         }
                     } }, supportsPlaybackStatistics = true, receiveCapabilities = { receiveCapabilities.get() },
-                    videoSurface = { format -> presentationSurface(format, run) })
+                    videoSurface = { format -> presentationSurface(format, run) },
+                    liveCastAccess = dev.redrain.cast.diagnostics.LiveSummaryRuntime.receiver(this, run) { current(run) })
                 checkNotNull(run.server).start()
+                dev.redrain.cast.diagnostics.LiveSummaryRuntime.receiverStarted(run)
                 run.port = checkNotNull(run.server).listeningPort
                 self.remember(checkNotNull(run.server).addresses(), checkNotNull(run.server).listeningPort)
             } catch (error: Exception) {
@@ -603,10 +597,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
     }
 
     private fun retireListener(after: (Boolean) -> Unit = {}) {
-        pendingVideoLayout?.close()
-        pendingVideoLayout = null
+        videoRotationUpdates.clear()
         val run = listenerRun
         listenerRun = null
+        run?.let { dev.redrain.cast.diagnostics.LiveSummaryRuntime.receiverStopped(it) }
         if (run != null) retiringRuns.add(run)
         endpoints = emptyList()
         hidePlayer()
@@ -749,6 +743,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
     private fun cancelPending(reason: String) {
         val id = pendingRequestId ?: return
         val cancelled = CastState.requests.cancel(id)
+        if (cancelled) dev.redrain.cast.diagnostics.LiveSummaryRuntime.finishRequest(id)
         pendingRequestId = null
         if (cancelled) CastState.message = reason
         if (foreground) reconcile()
@@ -757,7 +752,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
     private fun stopSending() {
         val request = CastState.requests.snapshot() ?: return
         if (!request.adopted) {
-            CastState.requests.cancel(request.id)
+            if (CastState.requests.cancel(request.id))
+                dev.redrain.cast.diagnostics.LiveSummaryRuntime.finishRequest(request.id)
             pendingRequestId = null
             CastState.message = getString(R.string.flow_send_cancelled)
             reconcile()
@@ -784,7 +780,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
         error.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
         content.addView(error); content.addView(host); content.addView(port)
         val prompt = AlertDialog.Builder(this).setTitle(R.string.flow_manual_title).setView(content)
-            .setPositiveButton(R.string.flow_send, null).setNegativeButton(android.R.string.cancel, null).create()
+            .setPositiveButton(R.string.flow_send, null).setNegativeButton(android.R.string.cancel, null)
+            .create()
         prompt.setOnShowListener {
             prompt.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 try {
@@ -1071,7 +1068,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
         main.post(statisticsRefresh)
         if (muteRecoveryPending) {
             muteRecoveryPending = false
-            try { PlaybackMute.create(this).restore() } catch (error: Exception) { showError(error) }
+            val activity = WeakReference(this)
+            PlaybackMute.recoverAsync(applicationContext) { error ->
+                activity.get()?.let { target ->
+                    target.runOnUiThread {
+                        if (!target.isFinishing && !target.isDestroyed) target.showError(error)
+                    }
+                }
+            }
         }
         showUpdateIfIdle()
     }

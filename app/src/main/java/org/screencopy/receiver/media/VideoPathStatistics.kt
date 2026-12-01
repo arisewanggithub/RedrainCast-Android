@@ -28,16 +28,32 @@ internal class VideoPathStatisticsCache(initial: DecodedVideoStatistics? = null)
     private var video = initial
     private var presentation: VideoPresentationStatistics? = null
     @Volatile private var latest = VideoPathStatistics(initial, null)
+    @Volatile private var epoch = 1L
 
-    @Synchronized fun decoded(path: VideoPathStatistics) {
-        if (!closed) {
+    private fun advanceEpoch(value: Long): Boolean {
+        if (value < epoch || closed) return false
+        if (value != epoch) {
+            pending.clear()
+            rendered.clear()
+            lastScheduledPtsUs = null
+            presentedAtNs = Long.MIN_VALUE
+            video = null
+            presentation = null
+            latest = VideoPathStatistics(null, null)
+            epoch = value
+        }
+        return true
+    }
+
+    @Synchronized fun decoded(path: VideoPathStatistics, epoch: Long = 1L) {
+        if (advanceEpoch(epoch)) {
             video = path.video
             latest = VideoPathStatistics(video, presentation)
         }
     }
 
-    @Synchronized fun scheduled(ptsUs: Long, path: VideoPathStatistics) {
-        if (closed) return
+    @Synchronized fun scheduled(ptsUs: Long, path: VideoPathStatistics, epoch: Long = 1L) {
+        if (!advanceEpoch(epoch)) return
         val ambiguous = ptsUs == lastScheduledPtsUs || pending.containsKey(ptsUs)
         pending[ptsUs] = if (ambiguous) VideoPathStatistics(null, null) else path
         if (ambiguous) rendered.remove(ptsUs)
@@ -45,8 +61,8 @@ internal class VideoPathStatisticsCache(initial: DecodedVideoStatistics? = null)
         if (pending.size > 64) pending.remove(pending.keys.first())
     }
 
-    @Synchronized fun rendered(ptsUs: Long, atNs: Long) {
-        if (closed) return
+    @Synchronized fun rendered(ptsUs: Long, atNs: Long, epoch: Long = 1L) {
+        if (!advanceEpoch(epoch)) return
         val path = pending.remove(ptsUs)
         if (atNs < presentedAtNs) return
         if (!rendered.add(ptsUs)) return
@@ -57,6 +73,8 @@ internal class VideoPathStatisticsCache(initial: DecodedVideoStatistics? = null)
     }
 
     fun snapshot() = latest
+    fun snapshot(epoch: Long): VideoPathStatistics =
+        if (epoch != 0L && this.epoch == epoch) latest else VideoPathStatistics(null, null)
 
     @Synchronized fun close() {
         closed = true

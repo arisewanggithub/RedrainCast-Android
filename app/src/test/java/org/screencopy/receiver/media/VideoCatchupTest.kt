@@ -8,6 +8,49 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 class VideoCatchupTest {
+    @Test fun rotatedFuturePictureChangesGeometryOnlyAtItsOwnDeadline() {
+        Fixture(listOf(0)).use { fixture ->
+            fixture.decode()
+            fixture.step()
+            fixture.offerAndDecode(8_000_020_000L, rotation = 90)
+            fixture.step()
+            assertEquals(listOf(0), fixture.rotations)
+            assertEquals(listOf(1_000_000_000L, 1_020_000_000L), fixture.decoder.renderTimes)
+            fixture.now.set(1_019_999_999L)
+            fixture.step()
+            assertEquals(listOf(0), fixture.rotations)
+            fixture.now.set(1_020_000_000L)
+            fixture.step()
+            assertEquals(listOf(0, 90), fixture.rotations)
+        }
+    }
+
+    @Test fun rotatedPicturesCannotBePerpetuallyReplacedByTheNextFuturePicture() {
+        Fixture(listOf(0)).use { fixture ->
+            fixture.player.dropStaleOutput = true
+            fixture.decode()
+            fixture.step()
+            fixture.offerAndDecode(8_000_020_000L, rotation = 90)
+            fixture.offerAndDecode(8_000_040_000L, rotation = 90)
+
+            for (index in 2..301) {
+                // Every step has a newly late picture and a decoded successor still 20 ms ahead.
+                fixture.now.set(1_000_000_000L + (index - 1) * 20_000_000L + 1_000L)
+                fixture.offerAndDecode(8_000_000_000L + (index + 1) * 20_000L, rotation = 90)
+            }
+
+            assertEquals("Rotation must not stall render submissions during continuous decode", 302,
+                fixture.decoder.rendered.size)
+            assertTrue(fixture.decoder.skipped.isEmpty())
+            assertEquals(listOf(0, 90), fixture.rotations)
+            assertEquals((0..302).map { 8_000_000_000L + it * 20_000L }, fixture.decoder.inputs)
+            assertEquals((0..301).map { 1_000_000_000L + it * 20_000_000L }, fixture.decoder.renderTimes)
+            assertTrue(fixture.decoder.maximumOutstanding <= 2)
+            assertEquals(0L, fixture.timeline.revision())
+            assertTrue(fixture.errors.isEmpty())
+        }
+    }
+
     @Test fun futurePicturesKeepEveryPresentationDeadline() {
         Fixture(listOf(20_000, 40_000, 60_000)).use { fixture ->
             fixture.decode()
@@ -438,16 +481,18 @@ class VideoCatchupTest {
         val timeline = VideoSchedulingTimeline(now::get)
         val decoder = Decoder(offsets, indices)
         val errors = mutableListOf<String>()
+        val rotations = mutableListOf<Int>()
         var onFailure: () -> Unit = {}
         val player = VideoPlayer(VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), 50),
-            clock, { code, detail -> errors.add("$code: $detail"); onFailure() }, decoder, videoTimeline = timeline)
+            clock, { code, detail -> errors.add("$code: $detail"); onFailure() }, decoder,
+            onRotation = rotations::add, videoTimeline = timeline)
         private val step = VideoPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
         fun decode() {
             player.offer(AccessUnit(8_000_000_000, byteArrayOf(1), true))
             step()
         }
-        fun offerAndDecode(ptsUs: Long) {
-            player.offer(AccessUnit(ptsUs, byteArrayOf(1)))
+        fun offerAndDecode(ptsUs: Long, rotation: Int = 0) {
+            player.offer(AccessUnit(ptsUs, byteArrayOf(1), rotation = rotation))
             step()
         }
         fun step() { step.invoke(player) }

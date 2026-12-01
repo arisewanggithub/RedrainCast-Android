@@ -182,6 +182,484 @@ class DiagnosticListenerTest {
         .put("durationMs", 10000).put("samplePeriodMs", 1000))
         .getJSONObject("result").getString("pairId")
 
+    @Test fun retiredSenderTailIsDeliveredAndReplacementOrRevocationFencesIt() {
+        val now = java.util.concurrent.atomic.AtomicLong(10L)
+        val recorder = DiagnosticRecorder { now.get() }
+        recorder.sessionStarted("sender", 933)
+        val permitted = AtomicBoolean(true)
+        val sender = SenderTelemetrySession(true, {}, clock = now::get,
+            storageExecutor = java.util.concurrent.Executor { it.run() })
+        sender.configureLiveDiagnostics({}, LiveTrackApplicability("enabled", "disabled")) { null }
+        TelemetryRegistry.beginSender(933, sender)
+        val handle = checkNotNull(TelemetryRegistry.liveSession(permitted::get))
+        val source = handle.openLocalRecords(recorder)
+        val replacement = SenderTelemetrySession(false, {})
+        try {
+            recorder.observe("sender", 933, DiagnosticKind.SESSION, DiagnosticStage.ENDED)
+            recorder.sessionEnded("sender", 933)
+            TelemetryRegistry.end("sender", sender)
+            sender.finish()
+            assertTrue(handle.retired())
+            val records = source.snapshot(0, 32).records.map { JSONObject(String(it, Charsets.UTF_8)) }
+            assertTrue(records.any { it.optString("kind") == "LIVE_SUMMARY" &&
+                it.getJSONObject("data").optBoolean("final") })
+            assertTrue(records.any { it.optString("kind") == "diagnostic_stopped" })
+            val after = records.maxOf { it.getString("seq").toLong() }
+            assertEquals("ended", source.chunk(after, null, 0).getString("status"))
+            permitted.set(false)
+            assertFalse(handle.current())
+            assertFalse(source.current())
+            permitted.set(true)
+            TelemetryRegistry.fenceForNewSender()
+            assertFalse(handle.current())
+            assertFalse(source.current())
+            TelemetryRegistry.beginSender(934, replacement)
+            assertFalse(handle.current())
+            assertFalse(source.current())
+        } finally {
+            source.cleanup()
+            TelemetryRegistry.end("sender", sender)
+            TelemetryRegistry.end("sender", replacement)
+            sender.finish()
+            replacement.finish()
+        }
+    }
+
+    @Test fun uninspectedPrearmedTailIsFencedByRevocationAndReplacement() {
+        for (replacement in listOf(false, true)) {
+            val recorder = DiagnosticRecorder()
+            val permitted = AtomicBoolean(true)
+            val protocol = DiagnosticProtocol(recorder, livePermitted = permitted::get)
+            val sender = SenderTelemetrySession(true, {})
+            val successor = SenderTelemetrySession(true, {})
+            var serial = 0
+            fun command(op: String, args: JSONObject = JSONObject()) = protocol.handle(
+                JSONObject().put("v", 2).put("id", "r${++serial}").put("op", op).put("args", args)
+                    .toString().toByteArray())
+            try {
+                assertTrue(command("HELLO").getBoolean("ok"))
+                assertTrue(command("LIVE_ARM", JSONObject().put("waitMs", 30_000)).getBoolean("ok"))
+                recorder.sessionStarted("sender", 935)
+                val arm = checkNotNull(recorder.senderPrearm(935))
+                sender.configureLiveDiagnostics({}, LiveTrackApplicability("enabled", "disabled")) { null }
+                sender.bindLivePrearm(arm)
+                TelemetryRegistry.beginSender(935, sender)
+                recorder.sessionEnded("sender", 935)
+                TelemetryRegistry.end("sender", sender)
+                sender.finish()
+                if (replacement) {
+                    TelemetryRegistry.beginSender(936, successor)
+                    val response = command("LIVE_INSPECT")
+                    assertFalse(response.getBoolean("ok"))
+                    assertEquals("ARMED_SESSION_ENDED", response.getJSONObject("error").getString("code"))
+                } else {
+                    val response = command("LIVE_INSPECT")
+                    assertTrue(response.toString(), response.getBoolean("ok"))
+                    assertTrue(protocol.beforeWrite(response))
+                    permitted.set(false)
+                    assertFalse(protocol.beforeWrite(response))
+                    val fetch = command("LIVE_RECORD_FETCH", JSONObject().put("session", "935")
+                        .put("role", "sender").put("afterSeq", "0").put("sequence", JSONObject.NULL).put("offset", 0))
+                    assertFalse(fetch.getBoolean("ok"))
+                    assertEquals("SESSION_ENDED", fetch.getJSONObject("error").getString("code"))
+                }
+            } finally {
+                protocol.closeLiveRecords()
+                TelemetryRegistry.end("sender", sender)
+                TelemetryRegistry.end("sender", successor)
+                sender.finish()
+                successor.finish()
+            }
+        }
+    }
+
+    @Test fun senderLiveFinalizationDoesNotWaitForRecorder() {
+        val recorder = DiagnosticRecorder { 10L }
+        recorder.sessionStarted("sender", 930)
+        val source = AdmittedLiveDiagnosticSource.attach(recorder, 930, { true },
+            setOf("session"), LiveTrackApplicability("disabled", "disabled"), null, null, role = "sender")
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val holder = Thread {
+            synchronized(recorder) {
+                entered.countDown()
+                release.await(2, TimeUnit.SECONDS)
+            }
+        }.apply { start() }
+        try {
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            TelemetryRegistry.endLiveSender(recorder, 930, finished::countDown)
+            assertEquals(1L, finished.count)
+        } finally {
+            release.countDown()
+            holder.join(2000)
+        }
+        assertTrue(finished.await(2, TimeUnit.SECONDS))
+        val records = source.snapshot(0, 32).records.map { JSONObject(String(it, Charsets.UTF_8)) }
+        assertTrue(records.any { it.optString("kind") == "LIVE_SUMMARY" &&
+            it.getJSONObject("data").optBoolean("final") })
+        source.cleanup()
+    }
+
+    @Test fun retiredSenderTailExpiresWithoutDelivering() {
+        val now = java.util.concurrent.atomic.AtomicLong(100)
+        TelemetryRegistry.tailClock = now::get
+        val recorder = DiagnosticRecorder { 100L }
+        recorder.sessionStarted("sender", 932)
+        val sender = SenderTelemetrySession(false, {})
+        sender.configureLiveDiagnostics({}, LiveTrackApplicability("disabled", "disabled")) { null }
+        TelemetryRegistry.beginSender(932, sender)
+        try {
+            listener(recorder).use { server ->
+                client(server).use { socket ->
+                    command(socket, "HELLO")
+                    command(socket, "LIVE_INSPECT")
+                    val handle = checkNotNull(TelemetryRegistry.liveSession { true })
+                    recorder.sessionEnded("sender", 932)
+                    TelemetryRegistry.end("sender", sender)
+                    assertTrue(handle.retired())
+                    now.addAndGet(10_000_000_000L)
+                    assertTrue(handle.expired())
+                    assertFalse(handle.current())
+                    val response = command(socket, "LIVE_RECORD_FETCH", JSONObject()
+                        .put("session", "932").put("role", "sender").put("afterSeq", "0")
+                        .put("sequence", JSONObject.NULL).put("offset", 0))
+                    assertEquals("TAIL_TIMEOUT", response.getJSONObject("error").getString("code"))
+                }
+            }
+        } finally {
+            sender.finish()
+            TelemetryRegistry.tailClock = System::nanoTime
+        }
+    }
+
+    @Test fun liveEndpointDrainsRetiredSenderAndReportsMissingReceiverTail() {
+        val now = java.util.concurrent.atomic.AtomicLong(10L)
+        val recorder = DiagnosticRecorder { now.get() }
+        recorder.sessionStarted("sender", 931)
+        val sender = SenderTelemetrySession(true, {}, clock = now::get,
+            storageExecutor = java.util.concurrent.Executor { it.run() })
+        sender.configureLiveDiagnostics({}, LiveTrackApplicability("enabled", "disabled")) { null }
+        TelemetryRegistry.beginSender(931, sender)
+        try {
+            listener(recorder).use { server ->
+                client(server).use { socket ->
+                    command(socket, "HELLO")
+                    command(socket, "LIVE_INSPECT")
+                    fun fetch(role: String, after: Long, seq: Long? = null, offset: Int = 0) =
+                        command(socket, "LIVE_RECORD_FETCH", JSONObject().put("session", "931")
+                            .put("role", role).put("afterSeq", after.toString())
+                            .put("sequence", seq?.toString() ?: JSONObject.NULL).put("offset", offset))
+                    fetch("sender", 0)
+                    recorder.observe("sender", 931, DiagnosticKind.SESSION, DiagnosticStage.ENDED)
+                    recorder.sessionEnded("sender", 931)
+                    TelemetryRegistry.end("sender", sender)
+                    sender.finish()
+                    assertEquals("TAIL_TRUNCATED", fetch("receiver", 0).getJSONObject("error").getString("code"))
+                    var after = 0L
+                    var sequence: Long? = null
+                    var offset = 0
+                    var assembled = java.io.ByteArrayOutputStream()
+                    val records = mutableListOf<JSONObject>()
+                    repeat(64) {
+                        val page = fetch("sender", after, sequence, offset).getJSONObject("result")
+                        assertEquals("draining", page.getString("tailState"))
+                        if (page.getString("status") == "ended") {
+                            assertTrue(records.any { it.optString("kind") == "LIVE_SUMMARY" &&
+                                it.getJSONObject("data").optBoolean("final") })
+                            assertTrue(records.any { it.optString("kind") == "diagnostic_stopped" })
+                            return@use
+                        }
+                        val chunk = LiveDiagnosticChunks.parse(page.getJSONObject("chunk"))
+                        sequence = chunk.sequence
+                        assembled.write(chunk.bytes)
+                        offset += chunk.bytes.size
+                        if (offset == chunk.total) {
+                            records.add(JSONObject(assembled.toString("UTF-8")))
+                            after = chunk.sequence
+                            sequence = null
+                            offset = 0
+                            assembled = java.io.ByteArrayOutputStream()
+                        }
+                    }
+                    fail("Sender tail did not end")
+                }
+            }
+        } finally {
+            TelemetryRegistry.end("sender", sender)
+            sender.finish()
+        }
+    }
+
+    @Test fun queuedRetiredTailIsFencedBeforeWriteOnReplacementOrCancellation() {
+        val recorder = DiagnosticRecorder { 10L }
+        recorder.sessionStarted("sender", 929)
+        val sender = SenderTelemetrySession(true, {})
+        sender.configureLiveDiagnostics({}, LiveTrackApplicability("disabled", "disabled")) { null }
+        TelemetryRegistry.beginSender(929, sender)
+        val permitted = AtomicBoolean(true)
+        val protocol = DiagnosticProtocol(recorder, livePermitted = permitted::get)
+        fun request(id: String, op: String, args: JSONObject = JSONObject()) =
+            protocol.handle(JSONObject().put("v", 2).put("id", id).put("op", op).put("args", args)
+                .toString().toByteArray())
+        val args = JSONObject().put("session", "929").put("role", "sender").put("afterSeq", "0")
+            .put("sequence", JSONObject.NULL).put("offset", 0)
+        try {
+            request("a", "HELLO")
+            request("b", "LIVE_INSPECT")
+            request("c", "LIVE_RECORD_FETCH", args)
+            recorder.sessionEnded("sender", 929)
+            TelemetryRegistry.end("sender", sender)
+            sender.finish()
+            val response = request("d", "LIVE_RECORD_FETCH", args)
+            assertTrue(response.getBoolean("ok"))
+            assertTrue(protocol.beforeWrite(response))
+            permitted.set(false)
+            assertFalse(protocol.beforeWrite(response))
+            permitted.set(true)
+            TelemetryRegistry.fenceForNewSender()
+            assertFalse(protocol.beforeWrite(response))
+        } finally {
+            protocol.closeLiveRecords()
+            TelemetryRegistry.end("sender", sender)
+            sender.finish()
+        }
+    }
+
+    @Test fun liveRecordEndpointProxiesAdmittedReceiverAndOwnSenderRecords() {
+        val now = java.util.concurrent.atomic.AtomicLong(10L)
+        val senderRecorder = DiagnosticRecorder { now.get() }
+        val receiverRecorder = DiagnosticRecorder { now.get() }
+        senderRecorder.sessionStarted("sender", 934)
+        receiverRecorder.sessionStarted("receiver", 934)
+        val active = AtomicBoolean(true)
+        val received = java.util.concurrent.LinkedBlockingQueue<Unit>()
+        val stopped = CountDownLatch(1)
+        val sender = SenderTelemetrySession(true, {}, clock = now::get,
+            storageExecutor = java.util.concurrent.Executor { it.run() })
+        lateinit var receiver: ReceiverLiveDiagnosticBridge
+        receiver = ReceiverLiveDiagnosticBridge(active::get, {
+            AdmittedLiveDiagnosticSource.attach(receiverRecorder, 934, active::get,
+                setOf("session", "video.progress"), LiveTrackApplicability("enabled", "disabled"), null, null)
+                .also {
+                    receiverRecorder.observe("receiver", 934, DiagnosticKind.SESSION, DiagnosticStage.FAILED)
+                    receiverRecorder.video("receiver", 934, 1, DiagnosticVideoStage.DECODED, 10)
+                    now.addAndGet(5_000_000_000L)
+                }
+        }, { frame, fence ->
+            if (fence() && sender.acceptLiveDiagnostics(frame)) received.offer(Unit)
+        })
+        sender.configureLiveDiagnostics({ frame ->
+            when (frame.getString("state")) {
+                "live-diagnostic-request" -> receiver.request(frame)
+                "live-diagnostic-stop" -> if (receiver.matchesRun(frame.optString("run"))) {
+                    receiver.close()
+                    stopped.countDown()
+                }
+            }
+        }, LiveTrackApplicability("enabled", "disabled")) { null }
+        TelemetryRegistry.beginSender(934, sender)
+        try {
+            listener(senderRecorder).use { server ->
+                client(server).use { socket ->
+                    command(socket, "HELLO")
+                    command(socket, "LIVE_INSPECT")
+                    fun fetch(role: String, after: String = "0") = command(socket, "LIVE_RECORD_FETCH",
+                        JSONObject().put("session", "934").put("role", role).put("afterSeq", after)
+                            .put("sequence", JSONObject.NULL).put("offset", 0))
+                    assertEquals("pending", fetch("sender").getJSONObject("result").getString("status"))
+                    senderRecorder.observe("sender", 934, DiagnosticKind.SESSION, DiagnosticStage.FAILED)
+                    senderRecorder.video("sender", 934, 1, DiagnosticVideoStage.WRITTEN, 1)
+                    now.addAndGet(5_000_000_000L)
+                    val local = fetch("sender").getJSONObject("result")
+                    assertEquals("available", local.getString("status"))
+                    val localChunk = LiveDiagnosticChunks.parse(local.getJSONObject("chunk"))
+                    assertEquals("sender", JSONObject(String(localChunk.bytes)).getString("role"))
+                    assertEquals("pending", fetch("receiver").getJSONObject("result").getString("status"))
+                    assertNotNull(received.poll(2, TimeUnit.SECONDS))
+                    val proxied = fetch("receiver").getJSONObject("result")
+                    assertEquals("available", proxied.getString("status"))
+                    val remoteChunk = LiveDiagnosticChunks.parse(proxied.getJSONObject("chunk"))
+                    val record = JSONObject(String(remoteChunk.bytes))
+                    assertEquals("receiver", record.getString("role"))
+                    assertEquals("SESSION", record.getString("kind"))
+                    assertEquals("failed", record.getJSONObject("data").getString("stage"))
+                }
+                assertTrue(stopped.await(2, TimeUnit.SECONDS))
+            }
+        } finally {
+            active.set(false)
+            receiver.close()
+            TelemetryRegistry.end("sender", sender)
+            sender.finish()
+        }
+    }
+
+    @Test fun pythonLiveRecordsCollectsActualSenderAndReceiverSources() {
+        val now = java.util.concurrent.atomic.AtomicLong(10L)
+        val senderRecorder = DiagnosticRecorder { now.get() }
+        val receiverRecorder = DiagnosticRecorder { now.get() }
+        val active = AtomicBoolean(true)
+        val sender = SenderTelemetrySession(true, {}, clock = now::get,
+            storageExecutor = java.util.concurrent.Executor { it.run() })
+        val preparedReceiver = receiverRecorder.prepareLiveReceiver(AtomicBoolean(true))
+        val receiver = ReceiverLiveDiagnosticBridge(active::get, {
+            AdmittedLiveDiagnosticSource.adoptReceiver(receiverRecorder, 936, preparedReceiver, active::get)
+                .also {
+                    receiverRecorder.observe("receiver", 936, DiagnosticKind.SESSION, DiagnosticStage.FAILED)
+                    receiverRecorder.video("receiver", 936, 1, DiagnosticVideoStage.DECODED, 10)
+                    now.addAndGet(5_000_000_000L)
+                }
+        }, { frame, fence -> if (fence()) sender.acceptLiveDiagnostics(frame) },
+            initialFence = { preparedReceiver.owner.set(false) },
+            initialCleanup = { receiverRecorder.retireLiveCapture(preparedReceiver.capture.id, preparedReceiver.owner) })
+        val injected = AtomicBoolean()
+        sender.configureLiveDiagnostics({ frame ->
+            when (frame.getString("state")) {
+                "live-diagnostic-request" -> {
+                    if (injected.compareAndSet(false, true)) {
+                        senderRecorder.observe("sender", 936, DiagnosticKind.SESSION, DiagnosticStage.FAILED)
+                        senderRecorder.video("sender", 936, 1, DiagnosticVideoStage.WRITTEN, 1)
+                    }
+                    receiver.request(frame)
+                }
+                "live-diagnostic-stop" -> if (receiver.matchesRun(frame.optString("run"))) receiver.close()
+            }
+        }, LiveTrackApplicability("enabled", "enabled"), startCoverage = "prearmed") { null }
+        try {
+            listener(senderRecorder).use { server ->
+                val python = System.getenv("DIAGNOSTIC_TEST_PYTHON") ?: "python"
+                val collector = File("..", "tools${File.separator}collect-diagnostics.py").absoluteFile
+                val process = ProcessBuilder(python, "-B", collector.path, "--live-records", "--lan",
+                    "--sender", server.endpoint, "--duration", "4").start()
+                val reader = Executors.newSingleThreadExecutor()
+                try {
+                    val waiting = CountDownLatch(1)
+                    val output = reader.submit<List<String>> {
+                        process.inputStream.bufferedReader().lineSequence().map {
+                            if (JSONObject(it).optString("type") == "live-records-waiting") waiting.countDown()
+                            it
+                        }.toList()
+                    }
+                    assertTrue("Python collector did not start waiting", waiting.await(5, TimeUnit.SECONDS))
+                    senderRecorder.sessionStarted("sender", 936)
+                    senderRecorder.observe("sender", 936, DiagnosticKind.SESSION, DiagnosticStage.ADMITTED)
+                    senderRecorder.senderAudioRead(936, 3840)
+                    assertTrue(receiverRecorder.bindPreparedReceiver(preparedReceiver, 936,
+                        LiveTrackApplicability("enabled", "disabled"), null, null))
+                    receiver.startInitialLease()
+                    receiverRecorder.observe("receiver", 936, DiagnosticKind.SESSION, DiagnosticStage.ADMITTED)
+                    sender.bindLivePrearm(checkNotNull(senderRecorder.senderPrearm(936)))
+                    TelemetryRegistry.beginSender(936, sender)
+                    assertTrue("Python live collector did not finish", process.waitFor(12, TimeUnit.SECONDS))
+                    val stdout = output.get(2, TimeUnit.SECONDS)
+                    val stderr = process.errorStream.bufferedReader().readText()
+                    assertEquals(stderr, 0, process.exitValue())
+                    val events = stdout.map(::JSONObject).filter { it.optString("type") == "live-record" }
+                    assertTrue(stdout.map(::JSONObject).any {
+                        it.optString("type") == "live-record-source" && it.optString("role") == "receiver" &&
+                            it.optString("startCoverage") == "prearmed"
+                    })
+                    for (role in listOf("sender", "receiver")) {
+                        val kinds = events.filter { it.getString("role") == role }
+                            .map { it.getJSONObject("record").getString("kind") }
+                        assertTrue("$role SESSION missing: $kinds", "SESSION" in kinds)
+                        assertTrue("$role LIVE_SUMMARY missing: $kinds", "LIVE_SUMMARY" in kinds)
+                    }
+                    val senderEvents = events.filter { it.getString("role") == "sender" }
+                    assertTrue(events.filter { it.getString("role") == "receiver" }.any {
+                        it.getJSONObject("record").let { record -> record.getString("kind") == "SESSION" &&
+                            record.getJSONObject("data").optString("stage") == "admitted" }
+                    })
+                    assertTrue(senderEvents.any { it.getJSONObject("record").let { record ->
+                        record.getString("kind") == "SESSION" &&
+                            record.getJSONObject("data").optString("stage") == "admitted"
+                    } })
+                    assertTrue(senderEvents.any { it.getJSONObject("record").let { record ->
+                        record.getString("kind") == "LIVE_SUMMARY" &&
+                            record.getJSONObject("data").optJSONObject("senderAudio")?.optString("frames") == "960"
+                    } })
+                } finally {
+                    if (process.isAlive) process.destroyForcibly()
+                    reader.shutdownNow()
+                }
+            }
+        } finally {
+            active.set(false)
+            receiver.close()
+            TelemetryRegistry.end("sender", sender)
+            sender.finish()
+        }
+    }
+
+    @Test fun liveTelemetryEndpointServesBoundedSenderAndReceiverData() {
+        val worker = object : java.util.concurrent.ScheduledThreadPoolExecutor(1) {
+            lateinit var tick: Runnable
+            override fun scheduleWithFixedDelay(command: Runnable, initialDelay: Long, delay: Long,
+                                                unit: TimeUnit): java.util.concurrent.ScheduledFuture<*> {
+                tick = command
+                return super.scheduleWithFixedDelay(command, 1, 1, TimeUnit.DAYS)
+            }
+        }
+        val sender = SenderTelemetrySession(true, {}, worker = worker,
+            storageExecutor = java.util.concurrent.Executor { it.run() })
+        TelemetryRegistry.beginSender(932, sender)
+        try {
+            worker.submit(worker.tick).get(2, TimeUnit.SECONDS)
+            val peer = SessionTelemetryCollector { 1 }
+            assertTrue(sender.acceptPeer(peer.publish()))
+            assertTrue(sender.acceptPeer(peer.publish()))
+            listener(DiagnosticRecorder()).use { server ->
+                client(server).use { socket ->
+                    assertEquals(1, command(socket, "HELLO").getJSONObject("result").getInt("liveTelemetry"))
+                    val inspect = command(socket, "LIVE_INSPECT").getJSONObject("result")
+                    assertEquals("932", inspect.getString("session"))
+                    assertFalse(inspect.getJSONObject("coverage").getBoolean("liveSummaryV1"))
+                    fun fetch(role: String, after: String) = command(socket, "LIVE_FETCH",
+                        JSONObject().put("session", "932").put("role", role).put("afterSeq", after))
+                        .getJSONObject("result")
+                    assertEquals("1", fetch("sender", "0").getJSONObject("batch").getString("seq"))
+                    val received = fetch("receiver", "1")
+                    assertEquals("2", received.getJSONObject("batch").getString("seq"))
+                    assertEquals("0", received.getString("sequenceGap"))
+                    assertEquals("pending", fetch("receiver", "2").getString("status"))
+                }
+            }
+        } finally {
+            TelemetryRegistry.end("sender", sender)
+            sender.finish()
+            worker.shutdown()
+        }
+    }
+
+    @Test fun liveTelemetryResponseIsFencedOnOwnerReplacementAndPermissionLoss() {
+        val allowed = AtomicBoolean(true)
+        val first = SenderTelemetrySession(true, {})
+        val second = SenderTelemetrySession(false, {})
+        TelemetryRegistry.beginSender(933, first)
+        try {
+            val protocol = DiagnosticProtocol(DiagnosticRecorder(), livePermitted = allowed::get)
+            fun request(id: String, op: String) = protocol.handle(JSONObject().put("v", 2)
+                .put("id", id).put("op", op).put("args", JSONObject()).toString().toByteArray())
+            request("r1", "HELLO")
+            val response = request("r2", "LIVE_INSPECT")
+            assertTrue(protocol.beforeWrite(response))
+            allowed.set(false)
+            assertFalse(protocol.beforeWrite(response))
+            allowed.set(true)
+            TelemetryRegistry.beginSender(933, second)
+            assertFalse(protocol.beforeWrite(response))
+            val unsupported = request("r3", "LIVE_INSPECT").getJSONObject("result")
+            assertEquals("unsupported", unsupported.getString("receiver"))
+        } finally {
+            TelemetryRegistry.end("sender", first)
+            TelemetryRegistry.end("sender", second)
+            first.finish()
+            second.finish()
+        }
+    }
+
     @Test fun unexpectedConnectionIncludesShutdownDiagnostics() {
         val before = diagnosticAcceptThreads()
         listener(DiagnosticRecorder()).use { server ->
@@ -265,14 +743,17 @@ class DiagnosticListenerTest {
                     "--output", output.absolutePath).redirectErrorStream(true).start()
                 try {
                     val lines = process.inputStream.bufferedReader()
+                    val collectorOutput = StringBuilder()
                     val armed = reader.submit<Boolean> {
                         while (true) {
                             val line = lines.readLine() ?: return@submit false
+                            if (collectorOutput.length < 16_384) collectorOutput.appendLine(line)
                             if (line.contains("Capture armed")) return@submit true
                         }
                         @Suppress("UNREACHABLE_CODE") false
                     }
-                    assertTrue("Python collector did not arm", armed.get(8, TimeUnit.SECONDS))
+                    val didArm = armed.get(8, TimeUnit.SECONDS)
+                    assertTrue("Python collector did not arm: $collectorOutput", didArm)
                     val claim = checkNotNull(registry.claim(77))
                     val stages = JSONArray()
                     org.screencopy.receiver.protocol.DiagnosticProxyNegotiation.stages.forEachIndexed { index, stage ->

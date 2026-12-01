@@ -14,6 +14,7 @@ internal data class VideoOutput(val index: Int, val ptsUs: Long, val size: Int, 
 internal interface VideoDecoder : AutoCloseable {
     val supportsRenderedStatistics: Boolean get() = false
     fun renderedStatistics(listener: (Long, Long) -> Unit) {}
+    fun statisticsDemand(enabled: () -> Boolean) {}
     val description: String
     fun dequeueInput(): Int
     fun input(index: Int): ByteBuffer?
@@ -38,6 +39,9 @@ internal class AndroidVideoDecoder(format: VideoFormat, surface: Surface, onPres
     private val color = format.videoColor
     private val toneMapToSdr = format.toneMapToSdr
     private val mime = format.mime
+    private var statisticsEnabled: () -> Boolean = { false }
+    override fun statisticsDemand(enabled: () -> Boolean) { statisticsEnabled = enabled }
+    private var pendingStatisticsFormat: MediaFormat? = null
     private var outputPath = VideoPathStatistics(
         if (color != null) DecodedVideoStatistics(VideoStreamFormat.Hdr10, null, null, null) else null, null)
 
@@ -80,7 +84,11 @@ internal class AndroidVideoDecoder(format: VideoFormat, surface: Surface, onPres
             val actual = decoder.outputFormat
             validateRaster(actual, expectedWidth, expectedHeight)
             if (color != null) validateColor(actual, toneMapToSdr)
-            outputPath = outputStatistics(actual, mime, color != null, toneMapToSdr)
+            pendingStatisticsFormat = actual
+        }
+        if (index >= 0 && statisticsEnabled()) pendingStatisticsFormat?.let {
+            outputPath = outputStatistics(it, mime, color != null, toneMapToSdr)
+            pendingStatisticsFormat = null
         }
         if (index >= 0) VideoOutput(index, info.presentationTimeUs, info.size, info.flags, outputPath) else null
     }

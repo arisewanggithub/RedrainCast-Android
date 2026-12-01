@@ -159,6 +159,8 @@ internal class AudioPresentationTimeline(private val rate: Int) {
     private var sourcePresented = 0L
     private data class OriginalSpan(val start: Long, val end: Long, val sourceStart: Long, val sourceUnits: Long)
     private val original = ArrayDeque<OriginalSpan>()
+    private val proofSpans = ArrayDeque<OriginalSpan>()
+    private var proofComplete = false
     private var exactMapping = true
     internal data class Coverage(val startUnits: Long, val endUnits: Long)
     private var originalPresentedStart: Long? = null
@@ -186,6 +188,30 @@ internal class AudioPresentationTimeline(private val rate: Int) {
         val end = originalPresentedEnd ?: return null
         return Coverage(start, end) to !hadGap
     }
+    @Synchronized fun presentedSourceProof(timing: AudioOutputTiming, observedAtNs: Long? = null): Long? {
+        val frame = timing.qualifiedTimestampFrames ?: return null
+        if (proofComplete || timing.virtualDiscard || timing.clockSource != AudioClockSource.TIMESTAMP ||
+            timing.timestampAgeUs?.let { it in 0..AudioPosition.TIMESTAMP_VALID_NS / 1000 } != true ||
+            frame !in 1..deviceWritten) return null
+        if (observedAtNs != null && timing.timestampAtNs != null &&
+            (observedAtNs < timing.timestampAtNs ||
+                observedAtNs - timing.timestampAtNs > AudioPosition.TIMESTAMP_VALID_NS)) return null
+        while (proofSpans.isNotEmpty()) {
+            val span = proofSpans.first()
+            if (frame <= span.start) return null
+            val end = span.sourceStart + (minOf(frame, span.end) - span.start) *
+                span.sourceUnits / (span.end - span.start)
+            val firstUs = span.sourceStart / rate + if (span.sourceStart % rate == 0L) 0 else 1
+            if (end > 0 && firstUs <= (end - 1) / rate) {
+                proofComplete = true
+                proofSpans.clear()
+                return firstUs
+            }
+            if (frame < span.end) return null
+            proofSpans.removeFirst()
+        }
+        return null
+    }
     private fun cover(start: Long, end: Long) {
         if (end <= start) return
         val previousEnd = originalPresentedEnd
@@ -206,6 +232,11 @@ internal class AudioPresentationTimeline(private val rate: Int) {
         if (samples > 0) {
             val accepted = samples / channels
             val units = if (source) sourceUnits(accepted) else 0
+            if (!proofComplete && source && units > 0 && originalSourceStartUnits != null) {
+                if (proofSpans.size >= rate / 4 + 2) proofSpans.removeFirst()
+                proofSpans.addLast(OriginalSpan(deviceWritten, deviceWritten + accepted,
+                    originalSourceStartUnits, units))
+            }
             if (exactMapping) {
                 if (source && originalSourceStartUnits == null || original.size >= rate / 4 + 2)
                     disableDiscardMapping()
@@ -269,6 +300,8 @@ internal class AudioPresentationTimeline(private val rate: Int) {
         sourceWritten = 0
         sourcePresented = 0
         original.clear()
+        proofSpans.clear()
+        proofComplete = false
         exactMapping = true
         originalPresentedStart = null
         originalPresentedEnd = null

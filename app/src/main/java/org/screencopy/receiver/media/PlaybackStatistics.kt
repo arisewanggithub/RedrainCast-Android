@@ -18,7 +18,7 @@ data class PlaybackStatisticsInput(
     val session: Long, val generation: Long, val audioEpoch: Long, val state: String,
     val videoCodec: String, val audioCodec: String?, val encodedWidth: Int?, val encodedHeight: Int?,
     val requestedFps: Int, val configuredVideoBps: Int, val configuredAudioBps: Int?,
-    val rotation: Int, val orientation: String, val receivedVideo: Long, val receivedAudio: Long,
+    val rotation: Int?, val orientation: String, val receivedVideo: Long, val receivedAudio: Long,
     val videoBytes: Long, val audioBytes: Long, val video: VideoStatistics?, val audio: AudioStatistics?,
     val videoQueue: EncodedQueueStatistics?, val audioQueue: EncodedQueueStatistics?,
     val rttMs: Long?, val controlAgeMs: Long,
@@ -50,7 +50,7 @@ data class PlaybackStatisticsSnapshot(val input: PlaybackStatisticsInput, val rx
 
 /** One consumer samples typed counters at 1 Hz; native output is never queried by the UI. */
 class PlaybackStatisticsSampler {
-    private data class Baseline(val atMs: Long, val input: PlaybackStatisticsInput)
+    private data class Baseline(val atMs: Long, val input: PlaybackStatisticsInput, val owner: Any? = null)
     private var session: Long? = null
     private var videoTransport: Baseline? = null
     private var videoOutput: Baseline? = null
@@ -64,7 +64,8 @@ class PlaybackStatisticsSampler {
         audioOutput = null
     }
 
-    @Synchronized fun sample(nowMs: Long, input: PlaybackStatisticsInput): PlaybackStatisticsSnapshot {
+    @Synchronized fun sample(nowMs: Long, input: PlaybackStatisticsInput,
+        videoOwner: Any? = null, audioOwner: Any? = null): PlaybackStatisticsSnapshot {
         if (session != input.session) reset()
         session = input.session
         fun videoTransportValid(old: PlaybackStatisticsInput): Boolean =
@@ -92,19 +93,19 @@ class PlaybackStatisticsSampler {
             if (elapsed != null && before != null && value >= before) (value - before) / elapsed else null
 
         val priorVideoTransport = videoTransport?.takeIf { videoTransportValid(it.input) }
-        val priorVideoOutput = videoOutput?.takeIf { videoOutputValid(it.input) }
+        val priorVideoOutput = videoOutput?.takeIf { it.owner === videoOwner && videoOutputValid(it.input) }
         val priorAudioTransport = audioTransport?.takeIf { audioTransportValid(it.input) }
-        val priorAudioOutput = audioOutput?.takeIf { audioOutputValid(it.input) }
+        val priorAudioOutput = audioOutput?.takeIf { it.owner === audioOwner && audioOutputValid(it.input) }
         val videoTransportSeconds = seconds(priorVideoTransport)
         val videoOutputSeconds = seconds(priorVideoOutput)
         val audioTransportSeconds = seconds(priorAudioTransport)
         val audioOutputSeconds = seconds(priorAudioOutput)
         videoTransport = input.takeIf { it.videoEnabled }?.let { Baseline(nowMs, it) }
-        if (input.video != null) videoOutput = Baseline(nowMs, input)
+        if (input.video != null) videoOutput = Baseline(nowMs, input, videoOwner)
         else if (videoOutput?.input?.generation != input.generation ||
             videoOutput?.input?.videoEnabled != input.videoEnabled) videoOutput = null
         audioTransport = input.takeIf { it.audioCodec != null }?.let { Baseline(nowMs, it) }
-        if (input.audio != null) audioOutput = Baseline(nowMs, input)
+        if (input.audio != null) audioOutput = Baseline(nowMs, input, audioOwner)
         else if (audioOutput?.input?.audioEpoch != input.audioEpoch ||
             audioOutput?.input?.audioCodec != input.audioCodec) audioOutput = null
         return PlaybackStatisticsSnapshot(input,
@@ -241,7 +242,8 @@ object PlaybackStatisticsText {
                 field("displayRefreshHz", "Display refresh", measurements.displayRefreshHz
                     ?.takeIf { it.isFinite() && it > 0f }
                     ?.let { String.format(Locale.ROOT, "%.2f Hz", it) } ?: "N/A"),
-                field("rotation", "Rotation", if (s.videoEnabled) "${s.rotation}° · $orientation" else "N/A"),
+                field("rotation", "Rotation", if (s.videoEnabled)
+                    s.rotation?.let { "$it° · $orientation" } ?: "N/A" else "N/A"),
                 field("videoBitrate", "Video bitrate", videoValue(number(snapshot.videoMbps, " Mbps"))),
                 field("configuredBitrate", "Configured bitrate",
                     videoValue(number(s.configuredVideoBps.takeIf { it > 0 }?.div(1_000_000.0), " Mbps"))),

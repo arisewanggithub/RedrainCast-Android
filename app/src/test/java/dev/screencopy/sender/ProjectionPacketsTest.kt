@@ -108,4 +108,45 @@ class ProjectionPacketsTest {
         assertThrows(IOException::class.java) { aac.packet(WireTest.unhex("fff150"), 2_000_000, false) }
         assertThrows(IOException::class.java) { aac.configure(WireTest.unhex("2990")) }
     }
+
+    @Test fun rejectedConfigurationDoesNotCommitSourceGenerationOrCsd() {
+        val accepted = Sink()
+        var reject = true
+        val sink = object : ScrcpyAdapter.Sink {
+            override fun config(track: Int, generation: Int, config: JSONObject) {
+                if (reject) throw IOException("Rejected source")
+                accepted.config(track, generation, config)
+            }
+            override fun packet(packet: Wire.Message) = accepted.packet(packet)
+        }
+        val output = EncodedOutput(1, "h264", 123, sink)
+        val first = BackendTest().sps(640, 480)
+        val replacement = BackendTest().sps(480, 640)
+        assertThrows(IOException::class.java) { output.configure(first) }
+        assertThrows(IOException::class.java) { output.packet(WireTest.unhex("000000016588"), 1, true) }
+        reject = false
+        output.configure(first)
+        reject = true
+        assertThrows(IOException::class.java) { output.configure(replacement) }
+        output.configure(first)
+        reject = false
+        output.configure(replacement)
+        output.packet(WireTest.unhex("000000016588"), 2, true)
+        assertEquals(listOf(1, 2), accepted.configs.map { it.second })
+        assertEquals(2, accepted.packets.single().generation)
+    }
+
+    @Test fun v4NativeRestartKeepsSourceGenerationForIdenticalCsd() {
+        val sink = Sink()
+        val output = EncodedOutput(1, "h264", 123, sink, preserveConfiguration = true)
+        val csd = BackendTest().sps(640, 480)
+        output.configure(csd)
+        output.restart()
+        output.configure(csd)
+        output.packet(WireTest.unhex("000000016588"), 1, true)
+        output.configure(BackendTest().sps(480, 640))
+        output.packet(WireTest.unhex("000000016588"), 2, true)
+        assertEquals(listOf(1, 2), sink.configs.map { it.second })
+        assertEquals(listOf(1, 2), sink.packets.map { it.generation })
+    }
 }

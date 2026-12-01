@@ -1,0 +1,77 @@
+package org.screencopy.receiver.net
+
+import android.view.Surface
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.mockito.Mockito
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.screencopy.receiver.protocol.Message
+import org.screencopy.receiver.protocol.ReceiverOptionProtocol
+import org.screencopy.receiver.protocol.ReceiverOptions
+import org.screencopy.receiver.protocol.Type
+import org.screencopy.receiver.protocol.Wire
+import java.net.InetAddress
+import java.net.Socket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [31])
+class ProductionLiveIsolationTest {
+    @Test(timeout = 15_000) fun legacyUdpHooksCannotDelayProductionAcceptMediaOrStop() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val access = object : LiveReceiverCastAccess {
+            override fun accepted(socket: Socket, owner: Any, acceptedNs: Long): LiveReceiverCastAccess.Control? {
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+                return null
+            }
+        }
+        try {
+            ReceiverServer("Receiver", Mockito.mock(Surface::class.java), { _, _ -> },
+                { _, _ -> }, {}, port = 0, liveCastAccess = access).use { server ->
+                server.start()
+                fun connect() = Socket(InetAddress.getLoopbackAddress(), server.listeningPort).apply { soTimeout = 3000 }
+                fun send(socket: Socket, type: Type, json: JSONObject, session: Long = 0) =
+                    Wire.write(socket.outputStream, Message.json(type, json, session))
+                connect().use { control ->
+                    send(control, Type.HELLO, JSONObject().put("role", "sender")
+                        .put("versions", JSONArray().put(3)).put("name", "test").put("audioOnlyVersion", 1)
+                        .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())
+                        .put("liveSummary", JSONObject().put("version", 1)))
+                    val hello = Wire.read(control.inputStream)
+                    assertEquals(Type.HELLO, hello.type)
+                    assertFalse(hello.json().has("liveSummary"))
+                    val request = JSONObject("""{"video":{"enabled":false,"codec":"h264","encoder":"","bitrate":8000000,"maxSize":1920,"maxFps":0,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":true,"codec":"raw","encoder":"","bitrate":192000,"source":"playback","codecOptions":""}}""")
+                    ReceiverOptionProtocol.apply(request, ReceiverOptions(audioQueueLimitMs = 250), false, true)
+                    send(control, Type.SESSION_REQUEST, request, 71)
+                    val accepted = Wire.read(control.inputStream)
+                    assertEquals(Type.SESSION_ACCEPT, accepted.type)
+                    val token = accepted.json().getString("mediaToken")
+                    connect().use { video ->
+                        send(video, Type.HELLO, JSONObject().put("role", "media").put("channel", "video")
+                            .put("token", token), 71)
+                        assertEquals(Type.HELLO, Wire.read(video.inputStream).type)
+                        connect().use { audio ->
+                            send(audio, Type.HELLO, JSONObject().put("role", "media").put("channel", "audio")
+                                .put("token", token), 71)
+                            assertEquals(Type.HELLO, Wire.read(audio.inputStream).type)
+                            send(control, Type.PING, JSONObject().put("nonce", 12), 71)
+                            assertEquals(Type.PONG, Wire.read(control.inputStream).type)
+                            send(control, Type.STOP, JSONObject().put("reason", "test"), 71)
+                            assertEquals(Type.SESSION_END, Wire.read(control.inputStream).type)
+                        }
+                    }
+                    assertEquals(1L, entered.count)
+                }
+            }
+        } finally {
+            release.countDown()
+        }
+    }
+}

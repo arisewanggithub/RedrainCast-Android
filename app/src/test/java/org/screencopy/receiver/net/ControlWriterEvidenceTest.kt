@@ -11,6 +11,475 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
 class ControlWriterEvidenceTest {
+    private fun assertObserverAccounting(
+        writer: ControlWriter,
+        lock: Any,
+        boundaries: MutableList<Pair<Type, ControlWriter.Boundary>>,
+        expected: List<Pair<Type, ControlWriter.Boundary>>
+    ) {
+        synchronized(lock) {
+            val delivered = boundaries.toList()
+            val loss = writer.retirementMetrics().snapshot()
+            var next = 0
+            delivered.forEach { event ->
+                while (next < expected.size && expected[next] != event) next++
+                assertTrue("Unexpected or out-of-order observer event: $event", next < expected.size)
+                next++
+            }
+            val completed = expected.size.toLong() - loss.dropped - loss.pending
+            assertTrue("Invalid observer loss accounting: $loss", loss.dropped >= 0 && loss.pending >= 0)
+            // The serial observer can have recorded one callback before completing its pending count.
+            assertTrue("Unaccounted observer events: $loss, delivered=$delivered",
+                completed >= 0 && completed <= delivered.size && completed >= delivered.size - 1)
+        }
+    }
+
+    @Test(timeout = 10_000) fun closeDrainsTerminalAdmittedAfterEmptyWriterPoll() {
+        val idle = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val closedAdmission = CountDownLatch(1)
+        val writes = CopyOnWriteArrayList<Type>()
+        val socket = Socket()
+        val writer = ControlWriter(socket, { writes.add(it.type) }, { fail(it) },
+            writeFrame = { _, _ -> },
+            beforeIdleWaitForTests = {
+                idle.countDown()
+                check(resume.await(3, TimeUnit.SECONDS))
+            }, afterCloseFenceForTests = { closedAdmission.countDown() })
+        try {
+            assertTrue(idle.await(2, TimeUnit.SECONDS))
+            assertTrue(writer.offerTerminalTransaction(Type.SESSION_END, null,
+                System.nanoTime() / 1_000_000 + 2000,
+                { Message.json(Type.SESSION_END, JSONObject().put("reason", "done"), 41) }))
+            val closing = java.util.concurrent.CompletableFuture.runAsync { writer.close() }
+            try {
+                assertTrue(closedAdmission.await(2, TimeUnit.SECONDS))
+            } finally { resume.countDown() }
+            closing.get(3, TimeUnit.SECONDS)
+            assertEquals(listOf(Type.SESSION_END), writes.toList())
+        } finally { resume.countDown(); writer.close(); socket.close() }
+    }
+
+    @Test(timeout = 15_000) fun producerPausedBeforeTrackAdmissionIsCountedAtCutoff() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val stopped = CountDownLatch(1)
+        val writes = CopyOnWriteArrayList<Type>()
+        val socket = Socket()
+        val writer = ControlWriter(socket, {
+            writes.add(it.type)
+            if (it.type == Type.STOP) stopped.countDown()
+        }, { fail(it) }, writeFrame = { _, _ -> }, beforeTrackOffer = {
+            entered.countDown()
+            check(release.await(5, TimeUnit.SECONDS))
+        })
+        try {
+            val producer = java.util.concurrent.CompletableFuture.runAsync {
+                writer.offerTrack(1, Message(Type.STREAM_READY, session = 996, track = 1,
+                    generation = 1, payload = byteArrayOf()), { true })
+            }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            writer.fenceTrackPublications()
+            assertTrue(writer.offerTerminalTransaction(Type.STOP, null,
+                System.nanoTime() / 1_000_000 + 5000, { Message(Type.STOP, payload = byteArrayOf()) },
+                prepareFinal = {
+                    assertTrue(writer.sealRetirementMetrics().uncertain > 0)
+                    null
+                }))
+            assertTrue(stopped.await(2, TimeUnit.SECONDS))
+            release.countDown()
+            producer.get(2, TimeUnit.SECONDS)
+            assertEquals(listOf(Type.STOP), writes.toList())
+        } finally { release.countDown(); writer.close(); socket.close() }
+    }
+
+    @Test(timeout = 15_000) fun startedTrackWriteIsNotFalselyCancelledAtCutoff() {
+        val session = 997L
+        val capture = dev.redrain.cast.diagnostics.ReceiverTelemetrySession({ true })
+        dev.redrain.cast.diagnostics.TelemetryRegistry.beginReceiver(session, capture)
+        val writing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val stopped = CountDownLatch(1)
+        val socket = Socket()
+        val writer = ControlWriter(socket, { if (it.type == Type.STOP) stopped.countDown() }, { fail(it) },
+            writeFrame = { _, message ->
+                if (message.type == Type.STREAM_READY) {
+                    writing.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                }
+            })
+        try {
+            writer.offerTrack(1, Message.json(Type.STREAM_READY, JSONObject().put("ok", true), session, 1, 1), { true })
+            assertTrue(writing.await(2, TimeUnit.SECONDS))
+            writer.fenceTrackPublications()
+            assertTrue(writer.offerTerminalTransaction(Type.STOP, null,
+                System.nanoTime() / 1_000_000 + 5000,
+                { Message.json(Type.STOP, JSONObject().put("reason", "done"), session) },
+                prepareFinal = {
+                    val loss = writer.sealRetirementMetrics()
+                    assertTrue(loss.uncertain > 0)
+                    assertTrue(capture.setControlRetirementLoss(loss.dropped, loss.pending, loss.uncertain))
+                    val final = checkNotNull(capture.requestFinal(true, System.nanoTime() + 1_000_000_000L))
+                    val stages = dev.redrain.cast.diagnostics.SessionTelemetryProtocol.parse(final.payload).events
+                        .filter { it.kind == dev.redrain.cast.diagnostics.TelemetryRow.EVIDENCE_KIND }.map { it.stage }
+                    assertTrue(dev.redrain.cast.diagnostics.IncidentEvidence.Stage.READY_WRITING.ordinal in stages)
+                    assertFalse(dev.redrain.cast.diagnostics.IncidentEvidence.Stage.READY_CANCELLED.ordinal in stages)
+                    null
+                }))
+            release.countDown()
+            assertTrue(stopped.await(2, TimeUnit.SECONDS))
+        } finally {
+            release.countDown(); writer.close(); socket.close()
+            dev.redrain.cast.diagnostics.TelemetryRegistry.end("receiver", capture)
+            capture.requestFinal(false, System.nanoTime())
+        }
+    }
+
+    @Test(timeout = 15_000) fun selectedReadyHandoffsAreCancelledBeforeFinal() {
+        for (trackQueue in listOf(false, true)) {
+            val session = if (trackQueue) 995L else 994L
+            val capture = dev.redrain.cast.diagnostics.ReceiverTelemetrySession({ true })
+            dev.redrain.cast.diagnostics.TelemetryRegistry.beginReceiver(session, capture)
+            val selected = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val stopped = CountDownLatch(1)
+            val writes = CopyOnWriteArrayList<Type>()
+            val socket = Socket()
+            val pause = {
+                selected.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+                Unit
+            }
+            val writer = ControlWriter(socket, {
+                writes.add(it.type)
+                if (it.type == Type.STOP) stopped.countDown()
+            }, { fail(it) }, writeFrame = { _, _ -> },
+                beforeTrackPoll = if (trackQueue) pause else ({}),
+                beforeOrdinaryWrite = if (trackQueue) ({}) else pause)
+            try {
+                val ready = Message.json(Type.STREAM_READY, JSONObject().put("ok", true), session, 1, 1)
+                if (trackQueue) writer.offerTrack(1, ready, { true }) else writer.offer(ready)
+                assertTrue(selected.await(2, TimeUnit.SECONDS))
+                writer.fenceTrackPublications()
+                assertTrue(writer.offerTerminalTransaction(Type.STOP, null,
+                    System.nanoTime() / 1_000_000 + 5000,
+                    { Message.json(Type.STOP, JSONObject().put("reason", "done"), session) },
+                    prepareFinal = {
+                        val loss = writer.sealRetirementMetrics()
+                        assertTrue(capture.setControlRetirementLoss(loss.dropped, loss.pending, loss.uncertain))
+                        val final = checkNotNull(capture.requestFinal(true, System.nanoTime() + 1_000_000_000L))
+                        val parsed = dev.redrain.cast.diagnostics.SessionTelemetryProtocol.parse(final.payload)
+                        val stages = parsed.events.filter {
+                            it.kind == dev.redrain.cast.diagnostics.TelemetryRow.EVIDENCE_KIND
+                        }.map { it.stage }
+                        assertTrue(dev.redrain.cast.diagnostics.IncidentEvidence.Stage.READY_ENQUEUED.ordinal in stages)
+                        assertTrue(dev.redrain.cast.diagnostics.IncidentEvidence.Stage.READY_CANCELLED.ordinal in stages)
+                        assertNotNull(parsed.controlRetirementLoss)
+                        null
+                    }))
+                release.countDown()
+                assertTrue(stopped.await(2, TimeUnit.SECONDS))
+                assertEquals(listOf(Type.STOP), writes.toList())
+            } finally {
+                release.countDown()
+                writer.close()
+                socket.close()
+                dev.redrain.cast.diagnostics.TelemetryRegistry.end("receiver", capture)
+                capture.requestFinal(false, System.nanoTime())
+            }
+        }
+    }
+
+    @Test(timeout = 15_000) fun blockedOrdinaryObserverDoesNotBlockStopAndFinalReportsOutstanding() {
+        val capture = dev.redrain.cast.diagnostics.ReceiverTelemetrySession({ true })
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val stopped = CountDownLatch(1)
+        val socket = Socket()
+        val writer = ControlWriter(socket, { if (it.type == Type.STOP) stopped.countDown() }, { fail(it) },
+            writeFrame = { _, _ -> }, observed = { message, boundary, _, _, _ ->
+                if (message.type == Type.PING && boundary == ControlWriter.Boundary.ENQUEUED) {
+                    entered.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                }
+            })
+        try {
+            writer.offer(Message(Type.PING, payload = byteArrayOf()))
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            val retained = writer.retirementMetrics()
+            assertTrue(writer.offerTerminalTransaction(Type.STOP, null,
+                System.nanoTime() / 1_000_000 + 5000, { Message(Type.STOP, payload = byteArrayOf()) },
+                prepareFinal = {
+                    val loss = writer.sealRetirementMetrics()
+                    assertTrue(loss.pending > 0)
+                    assertTrue(capture.setControlRetirementLoss(loss.dropped, loss.pending, loss.uncertain))
+                    val final = checkNotNull(capture.requestFinal(true, System.nanoTime() + 1_000_000_000L))
+                    val row = checkNotNull(
+                        dev.redrain.cast.diagnostics.SessionTelemetryProtocol.parse(final.payload).controlRetirementLoss)
+                    assertTrue(row.observerPending > 0)
+                    null
+                }))
+            assertTrue(stopped.await(2, TimeUnit.SECONDS))
+                writer.close()
+            assertTrue(retained.snapshot().pending > 0)
+        } finally {
+            release.countDown()
+            writer.close()
+            socket.close()
+        }
+    }
+
+    @Test(timeout = 15_000) fun blockedCancellationSubscriberDoesNotDelayStopOrFinalEvidenceAndLossIsObservable() {
+        val capture = dev.redrain.cast.diagnostics.ReceiverTelemetrySession({ true })
+        dev.redrain.cast.diagnostics.TelemetryRegistry.beginReceiver(993, capture)
+        val writing = CountDownLatch(1)
+        val releaseWrite = CountDownLatch(1)
+        val subscriberEntered = CountDownLatch(1)
+        val releaseSubscriber = CountDownLatch(1)
+        val stopped = CountDownLatch(1)
+        val socket = Socket()
+        val writer = ControlWriter(socket, { if (it.type == Type.STOP) stopped.countDown() }, { fail(it) },
+            writeFrame = { _, message ->
+                if (message.type == Type.PING) {
+                    writing.countDown()
+                    check(releaseWrite.await(5, TimeUnit.SECONDS))
+                }
+            }, observed = { message, boundary, _, _, _ ->
+                if (message.type == Type.STREAM_READY && boundary == ControlWriter.Boundary.CANCELLED) {
+                    subscriberEntered.countDown()
+                    check(releaseSubscriber.await(5, TimeUnit.SECONDS))
+                }
+            })
+        try {
+            writer.offer(Message.json(Type.PING, JSONObject().put("nonce", 1), 993))
+            assertTrue(writing.await(2, TimeUnit.SECONDS))
+            repeat(64) {
+                writer.offer(Message.json(Type.STREAM_READY, JSONObject().put("ok", true), 993, 1, 1))
+            }
+            val stop = java.util.concurrent.CompletableFuture.supplyAsync {
+                writer.offerTerminalTransaction(Type.STOP, null, System.nanoTime() / 1_000_000 + 5000,
+                    { Message.json(Type.STOP, JSONObject().put("reason", "done"), 993) },
+                    prepareFinal = {
+                        val final = checkNotNull(capture.requestFinal(true, System.nanoTime() + 1_000_000_000L))
+                        val rows = dev.redrain.cast.diagnostics.SessionTelemetryProtocol.parse(final.payload).events
+                            .filter { it.kind == dev.redrain.cast.diagnostics.TelemetryRow.EVIDENCE_KIND }.map { it.stage }
+                        assertTrue(dev.redrain.cast.diagnostics.IncidentEvidence.Stage.READY_ENQUEUED.ordinal in rows)
+                        assertTrue(dev.redrain.cast.diagnostics.IncidentEvidence.Stage.READY_CANCELLED.ordinal in rows)
+                        null
+                    })
+            }
+            assertTrue(subscriberEntered.await(2, TimeUnit.SECONDS))
+            assertTrue(stop.get(2, TimeUnit.SECONDS))
+            assertTrue(writer.retirementLoss().first > 0)
+            releaseWrite.countDown()
+            assertTrue(stopped.await(2, TimeUnit.SECONDS))
+        } finally {
+            releaseSubscriber.countDown(); releaseWrite.countDown(); writer.close(); socket.close()
+            dev.redrain.cast.diagnostics.TelemetryRegistry.end("receiver", capture)
+            capture.requestFinal(false, System.nanoTime())
+        }
+    }
+
+    @Test fun stalledOrdinaryAdmissionSubscriberDoesNotHoldMonitorOrBlockAnotherProducer() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val ended = CountDownLatch(1)
+        val events = CopyOnWriteArrayList<Pair<Type, ControlWriter.Boundary>>()
+        val writes = CopyOnWriteArrayList<Type>()
+        val socket = Socket()
+        lateinit var writer: ControlWriter
+        writer = ControlWriter(socket, {
+            writes.add(it.type)
+            if (it.type == Type.STOP) ended.countDown()
+        }, { fail(it) }, writeFrame = { _, _ -> }, observed = { message, boundary, _, _, _ ->
+            assertFalse(Thread.holdsLock(writer))
+            events.add(message.type to boundary)
+            if (message.type == Type.PING && boundary == ControlWriter.Boundary.ENQUEUED) {
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+        })
+        try {
+            writer.offer(Message(Type.PING, payload = byteArrayOf()))
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            java.util.concurrent.CompletableFuture.runAsync {
+                writer.offer(Message(Type.PONG, payload = byteArrayOf()))
+                assertTrue(writer.offerTerminalTransaction(Type.STOP, null,
+                    System.nanoTime() / 1_000_000 + 5000, { Message(Type.STOP, payload = byteArrayOf()) },
+                    prepareFinal = {
+                        assertFalse(Thread.holdsLock(writer))
+                        null
+                    }))
+            }.get(1, TimeUnit.SECONDS)
+            release.countDown()
+            assertTrue(ended.await(2, TimeUnit.SECONDS))
+            assertEquals(Type.PING, writes.first())
+            assertEquals(Type.STOP, writes.last())
+        } finally { release.countDown(); writer.close(); socket.close() }
+    }
+
+    @Test fun blockedTelemetryCancellationSubscriberLeavesAdmissionMonitorFree() {
+        val writing = CountDownLatch(1)
+        val releaseWrite = CountDownLatch(1)
+        val entered = CountDownLatch(1)
+        val releaseSubscriber = CountDownLatch(1)
+        val socket = Socket()
+        lateinit var writer: ControlWriter
+        writer = ControlWriter(socket, {}, { fail(it) }, writeFrame = { _, _ ->
+            writing.countDown()
+            check(releaseWrite.await(5, TimeUnit.SECONDS))
+        }, observed = { message, boundary, _, _, _ ->
+            assertFalse(Thread.holdsLock(writer))
+            if (message.type == Type.STATUS && boundary == ControlWriter.Boundary.CANCELLED) {
+                entered.countDown()
+                check(releaseSubscriber.await(5, TimeUnit.SECONDS))
+            }
+        })
+        try {
+            writer.offer(Message(Type.PING, payload = byteArrayOf()))
+            assertTrue(writing.await(2, TimeUnit.SECONDS))
+            writer.offerTelemetry(Message(Type.STATUS, payload = byteArrayOf()))
+            val discarding = java.util.concurrent.CompletableFuture.supplyAsync { writer.discardTelemetry() }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            java.util.concurrent.CompletableFuture.runAsync {
+                writer.offer(Message(Type.PONG, payload = byteArrayOf()))
+            }.get(1, TimeUnit.SECONDS)
+            releaseSubscriber.countDown()
+            assertTrue(discarding.get(1, TimeUnit.SECONDS))
+        } finally { releaseSubscriber.countDown(); releaseWrite.countDown(); writer.close(); socket.close() }
+    }
+
+    @Test(timeout = 15_000) fun stalledTrackObservationDoesNotBlockSiblingPublicationOrReplacementFence() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val delivered = CountDownLatch(2)
+        val writes = CopyOnWriteArrayList<Message>()
+        val generation = java.util.concurrent.atomic.AtomicLong(1)
+        val trackLocks = Array(2) { Any() }
+        val executor = java.util.concurrent.Executors.newFixedThreadPool(2)
+        val socket = Socket()
+        val writer = ControlWriter(socket, {
+            writes.add(it)
+            delivered.countDown()
+        }, { fail(it) }, writeFrame = { _, _ -> }, beforeTrackPoll = {
+            if (entered.count > 0) {
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+        })
+        try {
+            synchronized(trackLocks[0]) {
+                writer.offerTrack(1, Message(Type.STREAM_READY, track = 1, generation = 1, payload = byteArrayOf()),
+                    { generation.get() == 1L })
+            }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            val video = executor.submit {
+                synchronized(trackLocks[0]) {
+                    generation.set(2)
+                    writer.offerTrack(1, Message(Type.STREAM_READY, track = 1, generation = 2, payload = byteArrayOf()),
+                        { generation.get() == 2L })
+                }
+            }
+            val audio = executor.submit {
+                synchronized(trackLocks[1]) {
+                    writer.offerTrack(2, Message(Type.STREAM_READY, track = 2, generation = 1, payload = byteArrayOf()), { true })
+                }
+            }
+            video.get(1, TimeUnit.SECONDS)
+            audio.get(1, TimeUnit.SECONDS)
+            release.countDown()
+            assertTrue(delivered.await(3, TimeUnit.SECONDS))
+            assertEquals(2, writes.size)
+            assertFalse(writes.any { it.track == 1 && it.generation == 1L })
+            assertTrue(writes.any { it.track == 1 && it.generation == 2L })
+            assertTrue(writes.any { it.track == 2 && it.generation == 1L })
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+            writer.close()
+            socket.close()
+        }
+    }
+
+    @Test(timeout = 15_000) fun stopFencesSelectedAndPendingTrackPublicationsWithoutWaitingForObservation() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val stopped = CountDownLatch(1)
+        val writes = CopyOnWriteArrayList<Type>()
+        val live = java.util.concurrent.atomic.AtomicBoolean(true)
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val socket = Socket()
+        val writer = ControlWriter(socket, {
+            writes.add(it.type)
+            if (it.type == Type.STOP) stopped.countDown()
+        }, { fail(it) }, writeFrame = { _, _ -> }, beforeTrackPoll = {
+            if (entered.count > 0) {
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+        })
+        try {
+            writer.offerTrack(1, Message(Type.STREAM_READY, track = 1, generation = 1, payload = byteArrayOf()), live::get)
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            writer.offerTrack(2, Message(Type.STREAM_READY, track = 2, generation = 1, payload = byteArrayOf()), live::get)
+            executor.submit {
+                live.set(false)
+                writer.fenceTrackPublications()
+                writer.offerTerminalTransaction(Type.STOP, null,
+                    System.nanoTime() / 1_000_000 + 5000, { Message(Type.STOP, payload = byteArrayOf()) })
+            }.get(1, TimeUnit.SECONDS)
+            writer.offerTrack(1, Message(Type.STREAM_READY, track = 1, generation = 2, payload = byteArrayOf()), { true })
+            release.countDown()
+            assertTrue(stopped.await(3, TimeUnit.SECONDS))
+            assertEquals(listOf(Type.STOP), writes.toList())
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+            writer.close()
+            socket.close()
+        }
+    }
+
+    @Test(timeout = 15_000) fun perTrackBacklogIsBoundedAndDoesNotConsumeSiblingCapacity() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val stopped = CountDownLatch(1)
+        val socket = Socket()
+        val writer = ControlWriter(socket, { if (it.type == Type.STOP) stopped.countDown() }, { fail(it) },
+            writeFrame = { _, message ->
+                if (message.type == Type.PING) {
+                    entered.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                }
+            })
+        try {
+            writer.offer(Message(Type.PING, payload = byteArrayOf()))
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            repeat(TrackControlQueue.CAPACITY) {
+                writer.offerTrack(1, Message(Type.STREAM_READY, track = 1, generation = 1, payload = byteArrayOf()), { true })
+            }
+            try {
+                writer.offerTrack(1, Message(Type.STREAM_READY, track = 1, generation = 1, payload = byteArrayOf()), { true })
+                fail("An unconsumed track queue must remain bounded")
+            } catch (error: org.screencopy.receiver.media.QueueCongestionException) {
+                assertEquals(TrackControlQueue.CAPACITY, error.pressure.queuedPackets)
+                assertEquals(40 * TrackControlQueue.CAPACITY, error.pressure.queuedBytes)
+            }
+            repeat(TrackControlQueue.CAPACITY) {
+                writer.offerTrack(2, Message(Type.STREAM_READY, track = 2, generation = 1, payload = byteArrayOf()), { true })
+            }
+            writer.fenceTrackPublications()
+            writer.offerTerminalTransaction(Type.STOP, null,
+                System.nanoTime() / 1_000_000 + 5000, { Message(Type.STOP, payload = byteArrayOf()) })
+            release.countDown()
+            assertTrue(stopped.await(3, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            writer.close()
+            socket.close()
+        }
+    }
+
     @Test fun reservedTerminalCancelsFullQueueBeforePreparationWithoutHoldingWriterMonitor() {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -38,7 +507,6 @@ class ControlWriterEvidenceTest {
                 System.nanoTime() / 1_000_000 + 5000, { Message(Type.STOP, payload = byteArrayOf()) },
                 prepareFinal = { discarded ->
                     assertTrue(discarded)
-                    assertEquals(64, cancelled.count { it.type == Type.STREAM_READY })
                     val admission = java.util.concurrent.CompletableFuture.supplyAsync {
                         writer.offer(Message(Type.PONG, payload = byteArrayOf()))
                         writer.offerTelemetry(Message(Type.STATUS, payload = byteArrayOf()))
@@ -386,7 +854,7 @@ class ControlWriterEvidenceTest {
                 entered.countDown()
                 check(release.await(5, TimeUnit.SECONDS))
             }
-        }, observed = { message, boundary, _, _, _ -> ControlWriter.observeReadyBoundary(message, boundary) })
+        })
         try {
             writer.offer(Message.json(Type.PING, JSONObject().put("nonce", 1), 992))
             assertTrue(entered.await(5, TimeUnit.SECONDS))
@@ -408,17 +876,80 @@ class ControlWriterEvidenceTest {
     }
 
     @Test fun failedReadyWriteHasNoSuccessfulWrittenBoundary() {
+        val telemetryWorker = object : java.util.concurrent.ScheduledThreadPoolExecutor(1, { action ->
+            Thread(action, "telemetry-evidence-test").apply { isDaemon = true }
+        }) {
+            override fun scheduleWithFixedDelay(
+                command: Runnable, initialDelay: Long, delay: Long, unit: TimeUnit
+            ): java.util.concurrent.ScheduledFuture<*> =
+                super.scheduleWithFixedDelay(command, 1, 1, TimeUnit.DAYS)
+        }
+        val capture = dev.redrain.cast.diagnostics.ReceiverTelemetrySession({ true }, worker = telemetryWorker)
+        dev.redrain.cast.diagnostics.TelemetryRegistry.beginReceiver(993, capture)
         val failed = CountDownLatch(1)
-        val boundaries = CopyOnWriteArrayList<ControlWriter.Boundary>()
+        val observerLock = Any()
+        val boundaries = mutableListOf<Pair<Type, ControlWriter.Boundary>>()
+        val attempts = CopyOnWriteArrayList<Message>()
+        val targets = CopyOnWriteArrayList<Socket>()
+        val successes = CopyOnWriteArrayList<Message>()
+        val failures = CopyOnWriteArrayList<String>()
         val socket = Socket()
-        val writer = ControlWriter(socket, { fail("Unexpected successful write") }, { failed.countDown() },
-            writeFrame = { _, _ -> throw java.io.IOException() },
+        val ready = Message.json(Type.STREAM_READY, JSONObject().put("ok", true), 993, 2, 12)
+        val writer = ControlWriter(socket, successes::add, {
+            failures.add(it)
+            failed.countDown()
+        }, writeFrame = { target, message ->
+            targets.add(target)
+            attempts.add(message)
+            throw java.io.IOException()
+        }, observed = { message, boundary, _, _, _ ->
+            synchronized(observerLock) { boundaries.add(message.type to boundary) }
+        })
+        try {
+            writer.offer(ready)
+            assertTrue(failed.await(5, TimeUnit.SECONDS))
+            assertEquals(listOf(ready), attempts.toList())
+            assertEquals(listOf(socket), targets.toList())
+            assertTrue(successes.isEmpty())
+            assertEquals(listOf("Control write failed (IOException)"), failures.toList())
+            assertThrows(IllegalStateException::class.java) { writer.offer(ready) }
+            val final = checkNotNull(capture.requestFinal(true, System.nanoTime() + 1_000_000_000L))
+            val stages = dev.redrain.cast.diagnostics.SessionTelemetryProtocol.parse(final.payload).events
+                .filter { it.kind == dev.redrain.cast.diagnostics.TelemetryRow.EVIDENCE_KIND }.map { it.stage }
+            assertEquals(listOf(
+                dev.redrain.cast.diagnostics.IncidentEvidence.Stage.READY_ENQUEUED.ordinal,
+                dev.redrain.cast.diagnostics.IncidentEvidence.Stage.READY_WRITING.ordinal,
+                dev.redrain.cast.diagnostics.IncidentEvidence.Stage.READY_WRITE_FAILED.ordinal
+            ), stages)
+            assertObserverAccounting(writer, observerLock, boundaries, listOf(
+                Type.STREAM_READY to ControlWriter.Boundary.ENQUEUED,
+                Type.STREAM_READY to ControlWriter.Boundary.WRITING,
+                Type.STREAM_READY to ControlWriter.Boundary.FAILED))
+        } finally {
+            writer.close()
+            socket.close()
+            dev.redrain.cast.diagnostics.TelemetryRegistry.end("receiver", capture)
+            capture.requestFinal(false, System.nanoTime())
+        }
+    }
+
+    @Test fun sealedObserverDropsDoNotPreventSuccessfulWrite() {
+        val written = CountDownLatch(1)
+        val boundaries = CopyOnWriteArrayList<ControlWriter.Boundary>()
+        val failures = CopyOnWriteArrayList<String>()
+        val socket = Socket()
+        val writer = ControlWriter(socket, { written.countDown() }, failures::add,
+            writeFrame = { _, _ -> },
             observed = { _, boundary, _, _, _ -> boundaries.add(boundary) })
         try {
+            writer.sealRetirementMetrics()
             writer.offer(Message.json(Type.STREAM_READY, JSONObject().put("ok", true), 1, 2, 12))
-            assertTrue(failed.await(5, TimeUnit.SECONDS))
-            assertEquals(listOf(ControlWriter.Boundary.ENQUEUED, ControlWriter.Boundary.WRITING,
-                ControlWriter.Boundary.FAILED), boundaries.toList())
+            assertTrue(written.await(5, TimeUnit.SECONDS))
+            val loss = writer.retirementMetrics().snapshot()
+            assertEquals(3L, loss.dropped)
+            assertEquals(0L, loss.pending)
+            assertTrue(boundaries.isEmpty())
+            assertTrue(failures.isEmpty())
         } finally { writer.close(); socket.close() }
     }
 
@@ -426,29 +957,34 @@ class ControlWriterEvidenceTest {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val readyWritten = CountDownLatch(1)
-        val boundaries = CopyOnWriteArrayList<ControlWriter.Boundary>()
+        val observerLock = Any()
+        val boundaries = mutableListOf<Pair<Type, ControlWriter.Boundary>>()
         val failures = CopyOnWriteArrayList<String>()
         val socket = Socket()
-        val writer = ControlWriter(socket, {}, failures::add, writeFrame = { _, message ->
+        val writer = ControlWriter(socket, { if (it.type == Type.STREAM_READY) readyWritten.countDown() },
+            failures::add, writeFrame = { _, message ->
             if (message.type == Type.PING) {
                 entered.countDown()
                 check(release.await(5, TimeUnit.SECONDS))
             }
         }, observed = { message, boundary, _, _, _ ->
-            if (message.type == Type.STREAM_READY) {
-                boundaries.add(boundary)
-                if (boundary == ControlWriter.Boundary.WRITTEN) readyWritten.countDown()
-            }
+            synchronized(observerLock) { boundaries.add(message.type to boundary) }
         })
         try {
             writer.offer(Message.json(Type.PING, JSONObject().put("nonce", 1), 1))
             assertTrue(entered.await(5, TimeUnit.SECONDS))
             writer.offer(Message.json(Type.STREAM_READY, JSONObject().put("ok", true), 1, 2, 12))
-            assertEquals(listOf(ControlWriter.Boundary.ENQUEUED), boundaries.toList())
+            // Admission metadata travels with the bounded queue entry; no subscriber runs on its producer.
+            synchronized(observerLock) { assertTrue(boundaries.none { it.first == Type.STREAM_READY }) }
             release.countDown()
             assertTrue(readyWritten.await(5, TimeUnit.SECONDS))
-            assertEquals(listOf(ControlWriter.Boundary.ENQUEUED, ControlWriter.Boundary.WRITING,
-                ControlWriter.Boundary.WRITTEN), boundaries.toList())
+            assertObserverAccounting(writer, observerLock, boundaries, listOf(
+                Type.PING to ControlWriter.Boundary.ENQUEUED,
+                Type.PING to ControlWriter.Boundary.WRITING,
+                Type.PING to ControlWriter.Boundary.WRITTEN,
+                Type.STREAM_READY to ControlWriter.Boundary.ENQUEUED,
+                Type.STREAM_READY to ControlWriter.Boundary.WRITING,
+                Type.STREAM_READY to ControlWriter.Boundary.WRITTEN))
             assertTrue(failures.isEmpty())
         } finally { release.countDown(); writer.close(); socket.close() }
     }

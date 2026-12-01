@@ -1,8 +1,10 @@
 package dev.redrain.cast.diagnostics
 
+import dev.redrain.cast.BuildConfig
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 
@@ -36,7 +38,7 @@ class DiagnosticProtocolTest {
         val result = command("HELLO").getJSONObject("result")
         assertEquals(1, result.getInt("pairedNextCast"))
         assertEquals(recorder.clockId, result.getString("clockId"))
-        assertTrue(result.getJSONArray("receiverFlags").toString().contains("video.timing"))
+        assertEquals(BuildConfig.DEBUG, result.getJSONArray("receiverFlags").toString().contains("video.timing"))
         assertTrue(result.getJSONArray("senderFlags").toString().contains("video.progress"))
         assertFalse(result.getJSONObject("metricAvailability").getBoolean("physicalDisplay"))
         assertFalse(result.toString().contains("secret"))
@@ -57,7 +59,8 @@ class DiagnosticProtocolTest {
     @Test fun startIsAtomicStrictAndEndIsIdempotent() {
         assertTrue(command("HELLO").getBoolean("ok"))
         val invalid = startArgs().put("receiverFlags", JSONArray(listOf("video.timing")))
-        assertEquals("INVALID_ARGUMENT", code(command("START", invalid)))
+        assertEquals(if (BuildConfig.DEBUG) "INVALID_ARGUMENT" else "UNSUPPORTED_FLAG",
+            code(command("START", invalid)))
         assertEquals("idle", recorder.status().getString("state"))
         val started = command("START", startArgs(), "start").getJSONObject("result")
         val pair = started.getString("pairId")
@@ -165,6 +168,7 @@ class DiagnosticProtocolTest {
     }
 
     @Test fun deliveryByteLimitIncludesErrorEnvelopeAndNewline() {
+        assumeTrue(BuildConfig.DEBUG)
         val hello = command("HELLO")
         assertTrue(hello.getBoolean("ok"))
         val start = command("START", startArgs().put("receiverFlags",

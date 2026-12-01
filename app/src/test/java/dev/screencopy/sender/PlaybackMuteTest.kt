@@ -12,7 +12,10 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
 import org.robolectric.annotation.GraphicsMode
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30])
@@ -96,10 +99,47 @@ class PlaybackMuteTest {
         } finally { owner.close() }
     }
 
-    private class Fixture(initiallyMuted: Boolean = false, volume: Int = 7) {
+    @Test fun recoveryRequestedDuringAnotherRecoveryIsNotLost() {
+        val first = Fixture(name = "mute-recovery-first")
+        val second = Fixture(initiallyMuted = true, name = "mute-recovery-second")
+        second.preferences.edit().putBoolean("restore-media-mute", true).commit()
+        val firstEntered = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val recovered = CountDownLatch(1)
+        val recoveryThread = AtomicReference<Thread?>()
+        val firstContext = Mockito.mock(Context::class.java)
+        val secondContext = Mockito.mock(Context::class.java)
+        Mockito.`when`(firstContext.getSystemService(AudioManager::class.java)).thenAnswer {
+            firstEntered.countDown()
+            releaseFirst.await()
+            first.audio
+        }
+        Mockito.`when`(firstContext.getSharedPreferences(Mockito.anyString(), Mockito.anyInt())).thenReturn(first.preferences)
+        Mockito.`when`(secondContext.getSystemService(AudioManager::class.java)).thenReturn(second.audio)
+        Mockito.`when`(secondContext.getSharedPreferences(Mockito.anyString(), Mockito.anyInt())).thenReturn(second.preferences)
+        Mockito.doAnswer {
+            recoveryThread.set(Thread.currentThread())
+            second.muted.set(false)
+            recovered.countDown()
+            null
+        }.`when`(second.audio).adjustStreamVolume(
+            AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+        try {
+            PlaybackMute.recoverAsync(firstContext) { throw AssertionError(it) }
+            assertTrue(firstEntered.await(2, TimeUnit.SECONDS))
+            PlaybackMute.recoverAsync(secondContext) { throw AssertionError(it) }
+        } finally { releaseFirst.countDown() }
+        assertTrue(recovered.await(2, TimeUnit.SECONDS))
+        recoveryThread.get()!!.join(2000)
+        assertFalse(recoveryThread.get()!!.isAlive)
+        assertFalse(second.marker())
+        assertFalse(second.muted.get())
+    }
+
+    private class Fixture(initiallyMuted: Boolean = false, volume: Int = 7, name: String = "mute-test") {
         val audio = Mockito.mock(AudioManager::class.java)
         val muted = AtomicBoolean(initiallyMuted)
-        val preferences = RuntimeEnvironment.getApplication().getSharedPreferences("mute-test", Context.MODE_PRIVATE)
+        val preferences = RuntimeEnvironment.getApplication().getSharedPreferences(name, Context.MODE_PRIVATE)
         var denyNextUnmute = false
 
         init {

@@ -25,15 +25,95 @@ import java.io.Closeable
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.Semaphore
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
+internal object NativeCaptureSlots {
+    private class Slot(val owner: Any) { val quarantined = AtomicBoolean() }
+    private val slots = Array(3) { AtomicReference<Slot?>() }
+    fun occupied(track: Int): Boolean = slots[track].get() != null
+    fun quarantined(track: Int): Boolean = slots[track].get()?.quarantined?.get() == true
+    internal fun claim(track: Int, owner: Any): Boolean = slots[track].compareAndSet(null, Slot(owner))
+    internal fun quarantine(track: Int, owner: Any) {
+        slots[track].get()?.takeIf { it.owner === owner }?.quarantined?.set(true)
+    }
+    internal fun release(track: Int, owner: Any) {
+        val slot = slots[track].get()
+        if (slot?.owner === owner) slots[track].compareAndSet(slot, null)
+    }
+}
+
+internal class CaptureRetirement {
+    var safe = true
+        private set
+    var failure: Exception? = null
+        private set
+
+    fun warning(action: () -> Unit) {
+        try { action() } catch (error: Exception) { record(error) }
+    }
+
+    fun required(action: () -> Unit): Boolean {
+        return try { action(); true } catch (error: Exception) {
+            safe = false
+            record(error)
+            false
+        }
+    }
+
+    private fun record(error: Exception) {
+        if (failure == null) failure = error else if (failure !== error) failure?.addSuppressed(error)
+    }
+}
+
+/** Each track owns native startup, draining and release; cancellation never waits for startup. */
 internal class ProjectionCapture(
     private val context: Context, private val owner: ProjectionOwner,
     private val fail: (Exception) -> Unit,
     private val frameTrace: VideoFrameTrace? = null,
-    private val audioStartForTests: ((Settings, Long, ScrcpyAdapter.Sink) -> Unit)? = null
+    private val audioStartForTests: ((Settings, Long, ScrcpyAdapter.Sink) -> Unit)? = null,
+    private val videoStartForTests: ((Settings, Long, ScrcpyAdapter.Sink) -> Unit)? = null,
+    private val closeTimeoutMillis: Long = 2000,
+    private val trackStarting: ((Int, Long) -> Unit)? = null,
+    private val trackStarted: ((Int, Long) -> Unit)? = null,
+    private val trackFailed: ((Int, Long, Exception) -> Unit)? = null,
+    private val captureLeaseForTests: ((Int) -> AutoCloseable)? = null,
+    private val nativeStartupTimeoutMillis: Long = 10_000,
+    private val nativeProgressTimeoutMillis: Long = 10_000,
+    private val retryMinMillis: Long = 100,
+    private val retryMaxMillis: Long = 2000,
+    private val cleanupForTests: ((Int) -> CaptureRetirement)? = null,
+    private val clockNanosForTests: (() -> Long)? = null,
+    private val scheduleDeadlinesForTests: Boolean = true
 ) : Closeable {
+    private class Attempt(val capture: ProjectionCapture, val track: Int, val epoch: Long) {
+        val cancelled = AtomicBoolean()
+        val reported = AtomicBoolean()
+        val started = AtomicBoolean()
+        val progress = AtomicLong(capture.clockNanos())
+        val error = AtomicReference<Exception?>()
+        var lease: AutoCloseable? = null
+        var slot = false
+    }
+    private class Track(track: Int) {
+        val epoch = AtomicLong()
+        val attempt = AtomicReference<Attempt?>()
+        val wake = Semaphore(0)
+        val finished = AtomicBoolean()
+        val timer = ScheduledThreadPoolExecutor(1) { action ->
+            Thread(action, "capture-deadline-$track").apply { isDaemon = true }
+        }.apply { removeOnCancelPolicy = true }
+    }
+    private val tracks = Array(3) { Track(it) }
+    private val currentAttempt = ThreadLocal<Attempt?>()
     private val closed = AtomicBoolean()
+    private val started = AtomicBoolean()
+    private val closeStarted = AtomicBoolean()
+    private val cleanupFailure = AtomicReference<Exception?>()
     private val workers = mutableListOf<Thread>()
+    private val workerGate = Any()
     private var video: MediaCodec? = null
     private var audio: MediaCodec? = null
     private var recorder: AudioRecord? = null
@@ -43,10 +123,14 @@ internal class ProjectionCapture(
     private var audioStarted = false
     private var videoSource: CaptureDisplay? = null
     private var videoGeometry: VideoGeometry? = null
-    private val pendingSource = AtomicReference<CaptureDisplay?>()
+    private val pendingSource = AtomicReference<Pair<Attempt, CaptureDisplay>?>()
     private var displayListener: DisplayManager.DisplayListener? = null
     private val rotations = VideoRotationTimeline()
     private val keyFrameRequested = AtomicBoolean()
+    init {
+        require(closeTimeoutMillis > 0 && nativeStartupTimeoutMillis > 0 && nativeProgressTimeoutMillis > 0)
+        require(retryMinMillis > 0 && retryMaxMillis >= retryMinMillis)
+    }
 
     fun validate(settings: Settings) = ProjectionInventory.validate(context, settings)
 
@@ -55,91 +139,143 @@ internal class ProjectionCapture(
         keyFrameRequested.set(true)
     }
 
-    @Synchronized fun start(settings: Settings, session: Long, sink: ScrcpyAdapter.Sink) {
+    fun start(settings: Settings, session: Long, sink: ScrcpyAdapter.Sink) {
         if (closed.get()) throw SessionCancelledException()
-        if (settings.video) {
+        check(started.compareAndSet(false, true)) { "Capture already started" }
+        val videoOutput = if (settings.video) EncodedOutput(1, settings.videoCodec, session, sink,
+            rotations::at, frameTrace, ::checkOpen, ::progress, trackFailed != null) else null
+        val audioOutput = if (settings.audio) EncodedOutput(2, settings.audioCodec, session, sink,
+            active = ::checkOpen, progress = ::progress) else null
+        if (settings.video) worker("projection-video", MediaThreadRole.VIDEO, ::closeVideo) {
+            val testStarter = videoStartForTests
+            if (testStarter != null) {
+                testStarter(settings, session, sink)
+                return@worker
+            }
             configureVideo(settings, ProjectionInventory.displays(context).displays.single())
-            val videoOutput = EncodedOutput(1, settings.videoCodec, session, sink, rotations::at, frameTrace)
+            checkOpen()
+            val output = checkNotNull(videoOutput)
+            val attempt = checkNotNull(currentAttempt.get())
             val listener = object : DisplayManager.DisplayListener {
                 override fun onDisplayAdded(displayId: Int) = Unit
                 override fun onDisplayRemoved(displayId: Int) {
-                    if (displayId == Display.DEFAULT_DISPLAY) report(IOException("CAPTURE_FAILED: capture display was removed"))
+                    if (displayId == Display.DEFAULT_DISPLAY) reportAttempt(attempt, IOException("CAPTURE_FAILED: capture display was removed"))
                 }
                 override fun onDisplayChanged(displayId: Int) {
-                    if (displayId == Display.DEFAULT_DISPLAY) refreshSource()
+                    if (displayId == Display.DEFAULT_DISPLAY) refreshSource(attempt)
                 }
             }
             context.getSystemService(DisplayManager::class.java).registerDisplayListener(listener, Handler(Looper.getMainLooper()))
             displayListener = listener
-            if (settings.audio) startAudioTrack(settings, session, sink)
+            checkOpen()
             attachVideo()
-            worker("projection-video", MediaThreadRole.VIDEO) {
-                while (!closed.get()) {
-                    pendingSource.getAndSet(null)?.let { source ->
-                        val geometry = VideoEncoderPreflight.validate(settings, DisplayInventory(listOf(source)))
-                        val latest = if (geometry.output != videoGeometry?.output) {
-                            sink.awaitVideoDrain()
-                            pendingSource.getAndSet(null) ?: source
-                        } else source
-                        synchronized(this@ProjectionCapture) {
-                            if (!closed.get()) updateVideo(settings, latest, videoOutput)
-                        }
-                    }
-                    if (!closed.get()) {
-                        if (keyFrameRequested.getAndSet(false))
-                            checkNotNull(video).setParameters(android.os.Bundle().apply {
-                                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
-                            })
-                        videoOutput.drain(checkNotNull(video), 10_000)
-                    }
+            markStarted(1)
+            while (!closed.get()) {
+                checkOpen()
+                pendingSource.getAndSet(null)?.takeIf { it.first === attempt }?.second?.let { source ->
+                    val geometry = ScrcpyVideoSizing.calculate(settings, DisplayInventory(listOf(source)))
+                    val latest = if (geometry.output != videoGeometry?.output) {
+                        sink.awaitVideoDrain()
+                        pendingSource.getAndSet(null)?.takeIf { it.first === attempt }?.second ?: source
+                    } else source
+                    if (!closed.get()) updateVideo(settings, latest, output)
+                }
+                if (!closed.get()) {
+                    if (keyFrameRequested.getAndSet(false))
+                        checkNotNull(video).setParameters(android.os.Bundle().apply {
+                            putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                        })
+                    output.drain(checkNotNull(video), 10_000)
                 }
             }
-        } else if (settings.audio) startAudioTrack(settings, session, sink)
+        }
+        if (settings.audio) worker("projection-audio", MediaThreadRole.AUDIO, ::closeAudio) {
+            startAudioTrack(settings, session, sink, checkNotNull(audioOutput))
+        }
     }
 
-    private fun startAudioTrack(settings: Settings, session: Long, sink: ScrcpyAdapter.Sink) {
+    private fun checkOpen() {
+        if (closed.get()) throw SessionCancelledException()
+        if (owner.retired) throw IOException("CAPTURE_FAILED: projection ownership has ended")
+        currentAttempt.get()?.let {
+            if (it.cancelled.get()) throw it.error.get() ?: SessionCancelledException()
+        }
+    }
+
+    internal fun cancel() {
+        closed.set(true)
+        for (track in 1..2) {
+            tracks[track].attempt.get()?.let {
+                it.cancelled.set(true)
+                if (it.slot) NativeCaptureSlots.quarantine(track, it)
+            }
+            tracks[track].wake.release()
+        }
+    }
+
+    private fun clockNanos() = clockNanosForTests?.invoke() ?: System.nanoTime()
+    internal fun progress() { currentAttempt.get()?.progress?.set(clockNanos()) }
+    internal fun markStarted(track: Int) {
+        checkOpen()
+        val attempt = checkNotNull(currentAttempt.get())
+        check(attempt.track == track)
+        if (attempt.started.compareAndSet(false, true)) {
+            progress()
+            trackStarted?.invoke(track, attempt.epoch)
+        }
+    }
+
+    private fun startAudioTrack(settings: Settings, session: Long, sink: ScrcpyAdapter.Sink, output: EncodedOutput) {
         val testStarter = audioStartForTests
-        if (testStarter == null) startAudio(settings, session, sink)
+        if (testStarter == null) startAudio(settings, session, output)
         else testStarter(settings, session, sink)
     }
 
     private fun configureVideo(settings: Settings, source: CaptureDisplay) {
         val geometry = VideoEncoderPreflight.validate(settings, DisplayInventory(listOf(source)))
         val encoder = MediaCodec.createByCodecName(settings.videoEncoder).also { video = it }
+        checkOpen()
         val format = videoEncoderFormat(settings, geometry.output)
         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        checkOpen()
         val surface = encoder.createInputSurface().also { input = it }
+        checkOpen()
         encoder.start(); videoStarted = true
+        checkOpen()
         videoSource = source
         videoGeometry = geometry
         android.util.Log.i("ScreenCopySender", "event=PROJECTION_VIDEO_GEOMETRY source_width=${source.width} source_height=${source.height}" +
             " source_rotation=${source.rotation} width=${geometry.output.width} height=${geometry.output.height}")
+        val attempt = checkNotNull(currentAttempt.get())
         renderer = ProjectionRenderer(context, surface, geometry.output, settings, source,
-            onFrame = rotations::offer, frameTrace = frameTrace, fail = ::report)
+            onFrame = rotations::offer, frameTrace = frameTrace, fail = { reportAttempt(attempt, it) })
     }
 
     private fun attachVideo() {
         val source = checkNotNull(videoSource)
-        val resize: (Int, Int) -> Unit = { width, height -> refreshSource(width, height) }
+        val attempt = checkNotNull(currentAttempt.get())
+        val resize: (Int, Int) -> Unit = { width, height -> refreshSource(attempt, width, height) }
         val captureSurface = checkNotNull(renderer).start()
+        checkOpen()
         owner.attach(captureSurface, source.width, source.height, resize)
     }
 
-    private fun refreshSource(width: Int? = null, height: Int? = null) {
-        if (closed.get()) return
+    private fun refreshSource(attempt: Attempt, width: Int? = null, height: Int? = null) {
+        if (!isCurrent(attempt)) return
         try {
             val metadata = ProjectionInventory.displays(context).displays.single()
             if (width != null && (metadata.width != width || metadata.height != height))
                 android.util.Log.i("ScreenCopySender", "event=PROJECTION_RESIZE_SUPERSEDED callback_width=$width callback_height=$height" +
                     " source_width=${metadata.width} source_height=${metadata.height} source_rotation=${metadata.rotation}")
             // A queued callback can precede another rotation; never combine its old size with a newer rotation.
-            pendingSource.set(metadata)
-        } catch (e: Exception) { report(IOException("CAPTURE_FAILED: capture content size update failed", e)) }
+            pendingSource.updateAndGet { previous -> if (isCurrent(attempt)) attempt to metadata else previous }
+        } catch (e: Exception) { reportAttempt(attempt, IOException("CAPTURE_FAILED: capture content size update failed", e)) }
     }
 
     private fun updateVideo(settings: Settings, source: CaptureDisplay, output: EncodedOutput) {
         if (source == videoSource) return
-        val geometry = VideoEncoderPreflight.validate(settings, DisplayInventory(listOf(source)))
+        // Rotation keeps the validated encoder raster; native codec queries must not pause draining.
+        val geometry = ScrcpyVideoSizing.calculate(settings, DisplayInventory(listOf(source)))
         if (geometry.output == videoGeometry?.output) {
             renderer?.let {
                 it.resize(source)
@@ -150,16 +286,18 @@ internal class ProjectionCapture(
         }
         owner.detach()
         renderer?.close(); renderer = null
+        checkOpen()
         video?.stop(); videoStarted = false
         video?.release(); video = null
         input?.release(); input = null
+        checkOpen()
         output.restart()
         configureVideo(settings, source)
         attachVideo()
     }
 
     @SuppressLint("MissingPermission")
-    private fun startAudio(settings: Settings, session: Long, sink: ScrcpyAdapter.Sink) {
+    private fun startAudio(settings: Settings, session: Long, output: EncodedOutput) {
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             throw IOException("AUDIO_FAILED: Allow audio recording or explicitly disable audio in Settings.")
         val audioFormat = AudioFormat.Builder().setSampleRate(48000).setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
@@ -172,11 +310,12 @@ internal class ProjectionCapture(
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA).addMatchingUsage(AudioAttributes.USAGE_GAME)
             .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN).build())
         val record = builder.build().also { recorder = it }
+        checkOpen()
         if (record.state != AudioRecord.STATE_INITIALIZED) throw IOException("AUDIO_FAILED: audio capture initialization failed")
-        val output = EncodedOutput(2, settings.audioCodec, session, sink)
         val codec = if (settings.audioCodec == "raw") null else {
             MediaCodec.createByCodecName(settings.audioEncoder).also { encoder ->
                 audio = encoder
+                checkOpen()
                 val format = MediaFormat.createAudioFormat(checkNotNull(HardwareEncoderPolicy.mimeTypes[settings.audioCodec]), 48000, 2).apply {
                     setInteger(MediaFormat.KEY_BIT_RATE, settings.audioBitrate)
                     setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 3840)
@@ -184,15 +323,19 @@ internal class ProjectionCapture(
                     ProjectionPackets.options(this, settings.audioOptions)
                 }
                 encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                checkOpen()
                 encoder.start(); audioStarted = true
+                checkOpen()
             }
         }
-        if (codec == null) output.configure(byteArrayOf())
         record.startRecording()
+        checkOpen()
         if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) throw IOException("AUDIO_FAILED: audio recording did not start")
         owner.mutePlayback(settings)
+        markStarted(2)
+        if (codec == null) output.configure(byteArrayOf())
         val start = System.nanoTime() / 1000
-        worker("projection-audio", MediaThreadRole.AUDIO) {
+        run {
             var frames = 0L
             var origin: Long? = null
             var rawPackets: RawPcmPackets? = null
@@ -204,6 +347,8 @@ internal class ProjectionCapture(
                 RemoteDiagnostics.recorder.observe("sender", session, DiagnosticKind.AUDIO_CAPTURE,
                     DiagnosticStage.BEGIN, 2, output.generation, operation = operation, count = frames, point = DiagnosticPoint.READ)
                 val count = record.read(bytes, 0, bytes.size, AudioRecord.READ_NON_BLOCKING)
+                RemoteDiagnostics.recorder.senderAudioRead(session, count)
+                checkOpen()
                 RemoteDiagnostics.recorder.observe("sender", session, DiagnosticKind.AUDIO_CAPTURE,
                     if (count < 0) DiagnosticStage.FAILED else DiagnosticStage.COMPLETE,
                     2, output.generation, operation = operation, pts = origin?.let { it + frames * 1_000_000L / 48000 } ?: -1,
@@ -247,6 +392,7 @@ internal class ProjectionCapture(
                 } else {
                     var offset = 0
                     while (offset < count && !closed.get()) {
+                        checkOpen()
                         val slot = codec.dequeueInputBuffer(10_000)
                         if (slot >= 0) {
                             val buffer = checkNotNull(codec.getInputBuffer(slot)).apply { clear() }
@@ -285,61 +431,220 @@ internal class ProjectionCapture(
 
     }
 
-    private fun worker(name: String, role: MediaThreadRole, action: () -> Unit) {
-        workers += Thread({
+    private fun worker(name: String, role: MediaThreadRole, cleanup: () -> CaptureRetirement, action: () -> Unit) {
+        val track = if (role == MediaThreadRole.VIDEO) 1 else 2
+        val state = tracks[track]
+        val testTrack = if (track == 1) videoStartForTests != null else audioStartForTests != null
+        val thread = Thread({
             try {
-                MediaThreadDiagnostic.report(role)
-                action()
-            } catch (e: Exception) {
-                if (e is InterruptedException) Thread.currentThread().interrupt()
-                if (!closed.get()) report(if (SessionOutcome.errorCode(e) != "INTERNAL" ||
-                    e is SessionCancelledException || e is SenderProtocolException) e
-                    else IOException("${if (name.endsWith("audio")) "AUDIO_FAILED" else "CAPTURE_FAILED"}: Android capture worker failed", e))
+                if (!testTrack) MediaThreadDiagnostic.report(role)
+                var backoff = retryMinMillis
+                while (!closed.get()) {
+                    val attempt = Attempt(this, track, state.epoch.get() + 1)
+                    val claim = !testTrack || trackFailed != null || captureLeaseForTests != null
+                    if (claim && !NativeCaptureSlots.claim(track, attempt)) {
+                        val status = if (NativeCaptureSlots.quarantined(track)) "quarantined" else "active or retiring"
+                        val error = IOException("${if (track == 2) "AUDIO_FAILED" else "CAPTURE_FAILED"}: previous native track is $status")
+                        if (trackFailed == null || owner.retired) { report(error); break }
+                        trackFailed.invoke(track, state.epoch.get(), error)
+                        waitRetry(state, backoff)
+                        backoff = nextBackoff(backoff)
+                        continue
+                    }
+                    attempt.slot = claim
+                    state.epoch.incrementAndGet()
+                    state.attempt.set(attempt)
+                    currentAttempt.set(attempt)
+                    var failure: Exception? = null
+                    var released = false
+                    try {
+                        attempt.lease = captureLeaseForTests?.invoke(track)
+                            ?: if (!testTrack) owner.acquireCaptureLease(track) else null
+                        checkOpen()
+                        trackStarting?.invoke(track, attempt.epoch)
+                        action()
+                        if (!closed.get() && trackFailed != null)
+                            throw IOException("CAPTURE_FAILED: native track ended unexpectedly")
+                    } catch (error: Exception) {
+                        if (error is InterruptedException) Thread.currentThread().interrupt()
+                        failure = if (SessionOutcome.errorCode(error) != "INTERNAL" ||
+                            error is SessionCancelledException || error is SenderProtocolException) error
+                        else IOException("${if (track == 2) "AUDIO_FAILED" else "CAPTURE_FAILED"}: Android capture worker failed", error)
+                        retireAttempt(attempt, failure)
+                    } finally {
+                        val interrupted = Thread.interrupted()
+                        try {
+                            val result = cleanupForTests?.invoke(track) ?: cleanup()
+                            result.failure?.let {
+                                recordCleanupFailure(it)
+                                android.util.Log.e("ScreenCopySender", "Capture track $track epoch ${attempt.epoch} cleanup failed", it)
+                            }
+                            if (result.safe) {
+                                attempt.lease?.close()
+                                if (attempt.slot) NativeCaptureSlots.release(track, attempt)
+                                released = true
+                            } else {
+                                if (attempt.slot) NativeCaptureSlots.quarantine(track, attempt)
+                                retireAttempt(attempt, IOException("Capture cleanup remains quarantined", result.failure))
+                            }
+                        } catch (error: Exception) {
+                            if (error is InterruptedException) Thread.currentThread().interrupt()
+                            recordCleanupFailure(error)
+                            android.util.Log.e("ScreenCopySender", "Capture track $track epoch ${attempt.epoch} cleanup failed", error)
+                            if (attempt.slot) NativeCaptureSlots.quarantine(track, attempt)
+                            retireAttempt(attempt, IOException("Capture cleanup remains quarantined", error))
+                        } finally {
+                            state.attempt.compareAndSet(attempt, null)
+                            currentAttempt.remove()
+                            if (interrupted) Thread.currentThread().interrupt()
+                        }
+                    }
+                    if (!released || failure == null || closed.get() || trackFailed == null || owner.retired) break
+                    if (attempt.started.get()) backoff = retryMinMillis
+                    waitRetry(state, backoff)
+                    backoff = nextBackoff(backoff)
+                }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } finally {
+                state.finished.set(true)
+                state.timer.shutdownNow()
             }
-        }, name).apply { start() }
+        }, name)
+        synchronized(workerGate) {
+            checkOpen()
+            thread.start()
+            workers += thread
+        }
+        val period = minOf(500L, maxOf(10L, minOf(nativeStartupTimeoutMillis, nativeProgressTimeoutMillis) / 4))
+        if (scheduleDeadlinesForTests) {
+            try {
+                state.timer.scheduleWithFixedDelay({ nativeDeadline(state) }, period, period, TimeUnit.MILLISECONDS)
+            } catch (error: java.util.concurrent.RejectedExecutionException) {
+                if (!closed.get() && !state.finished.get()) throw error
+            }
+        }
+    }
+
+    private fun nextBackoff(value: Long) =
+        if (value >= retryMaxMillis / 2) retryMaxMillis else value * 2
+
+    private fun recordCleanupFailure(error: Exception) {
+        synchronized(cleanupFailure) {
+            val previous = cleanupFailure.get()
+            if (previous == null) cleanupFailure.set(error) else if (previous !== error) previous.addSuppressed(error)
+        }
+    }
+
+    private fun waitRetry(state: Track, delay: Long) {
+        if (closed.get()) return
+        val ready = try { state.timer.schedule({ state.wake.release() }, delay, TimeUnit.MILLISECONDS) }
+        catch (error: java.util.concurrent.RejectedExecutionException) {
+            if (closed.get()) return else throw error
+        }
+        try { state.wake.acquire() } finally { ready.cancel(false) }
+    }
+
+    private fun nativeDeadline(state: Track) {
+        if (closed.get()) return
+        val attempt = state.attempt.get() ?: return
+        val limit = if (attempt.started.get()) nativeProgressTimeoutMillis else nativeStartupTimeoutMillis
+        if (clockNanos() - attempt.progress.get() >= limit * 1_000_000 &&
+            attempt.cancelled.compareAndSet(false, true)) {
+            val error = IOException("TIMEOUT: native track ${attempt.track} epoch ${attempt.epoch} did not progress")
+            attempt.error.set(error)
+            if (attempt.slot) NativeCaptureSlots.quarantine(attempt.track, attempt)
+            retireAttempt(attempt, error)
+        }
+    }
+
+    internal fun checkNativeDeadlineForTests(track: Int) = nativeDeadline(tracks[track])
+
+    private fun retireAttempt(attempt: Attempt, error: Exception) {
+        attempt.cancelled.set(true)
+        if (!closed.get() && attempt.reported.compareAndSet(false, true)) {
+            if (trackFailed != null && !owner.retired) trackFailed.invoke(attempt.track, attempt.epoch, error)
+            else { cancel(); fail(error) }
+        }
+    }
+    private fun isCurrent(attempt: Attempt) =
+        !closed.get() && !attempt.cancelled.get() && tracks[attempt.track].attempt.get() === attempt
+    private fun reportAttempt(attempt: Attempt, error: Exception) {
+        if (isCurrent(attempt)) retireAttempt(attempt, error)
     }
     private fun report(error: Exception) { if (!closed.get()) fail(error) }
 
     override fun close() {
-        val threads = synchronized(this) {
-            if (!closed.compareAndSet(false, true)) return
+        cancel()
+        for (track in 1..2) tracks[track].timer.shutdownNow()
+        val threads = synchronized(workerGate) {
             workers.toList()
         }
+        if (closeStarted.compareAndSet(false, true)) threads.forEach(Thread::interrupt)
+        val deadline = System.nanoTime() + closeTimeoutMillis * 1_000_000
         var failure: Exception? = null
-        fun cleanup(action: () -> Unit) {
-            try { action() } catch (e: Exception) {
-                if (failure == null) failure = e else failure?.addSuppressed(e)
+        for (thread in threads) if (thread !== Thread.currentThread()) {
+            try {
+                val remaining = deadline - System.nanoTime()
+                if (remaining > 0) thread.join(maxOf(1, remaining / 1_000_000))
+                if (thread.isAlive) {
+                    for (track in 1..2) tracks[track].attempt.get()?.let {
+                        if (it.slot) NativeCaptureSlots.quarantine(track, it)
+                    }
+                    throw IOException("Capture worker did not stop; resources remain with its owner")
+                }
+            } catch (error: Exception) {
+                if (error is InterruptedException) Thread.currentThread().interrupt()
+                if (failure == null) failure = error else failure.addSuppressed(error)
             }
         }
-        cleanup { displayListener?.let { context.getSystemService(DisplayManager::class.java).unregisterDisplayListener(it) } }
+        val cleanup = cleanupFailure.get()
+        if (failure != null && cleanup != null && failure !== cleanup) failure.addSuppressed(cleanup)
+        (failure ?: cleanup)?.let { throw IOException("Capture cleanup failed", it) }
+    }
+
+    private fun closeVideo(): CaptureRetirement {
+        val result = CaptureRetirement()
+        result.warning { displayListener?.let { context.getSystemService(DisplayManager::class.java).unregisterDisplayListener(it) } }
         displayListener = null
-        cleanup { owner.detach() }
-        cleanup { renderer?.close() }
-        cleanup { recorder?.let { if (it.recordingState == AudioRecord.RECORDSTATE_RECORDING) it.stop() } }
-        threads.forEach(Thread::interrupt)
-        threads.forEach { thread -> if (thread !== Thread.currentThread()) cleanup {
-            thread.join(2000)
-            if (thread.isAlive) throw IOException("Capture worker did not stop")
-        } }
-        cleanup { recorder?.release() }
-        cleanup { video?.let { if (videoStarted) it.stop() } }
-        cleanup { video?.release() }
-        cleanup { audio?.let { if (audioStarted) it.stop() } }
-        cleanup { audio?.release() }
-        cleanup { input?.release() }
-        failure?.let { throw IOException("Capture cleanup failed", it) }
+        if (!result.required { if (video != null || renderer != null) owner.detach() }) return result
+        if (!result.required { renderer?.close(); renderer = null }) return result
+        result.warning { video?.let { if (videoStarted) it.stop() } }
+        if (!result.required { video?.release(); video = null; videoStarted = false }) return result
+        result.required { input?.release(); input = null }
+        if (result.safe) {
+            videoSource = null; videoGeometry = null
+            pendingSource.set(null)
+        }
+        return result
+    }
+
+    private fun closeAudio(): CaptureRetirement {
+        val result = CaptureRetirement()
+        result.warning { recorder?.let { if (it.recordingState == AudioRecord.RECORDSTATE_RECORDING) it.stop() } }
+        result.required { recorder?.release(); recorder = null }
+        result.warning { audio?.let { if (audioStarted) it.stop() } }
+        result.required { audio?.release(); audio = null; audioStarted = false }
+        return result
     }
 }
 
 internal class EncodedOutput(
     val track: Int, private val codec: String, private val session: Long, private val sink: ScrcpyAdapter.Sink,
     private val rotation: (Long) -> Int = { 0 },
-    private val frameTrace: VideoFrameTrace? = null
+    private val frameTrace: VideoFrameTrace? = null,
+    private val active: () -> Unit = {},
+    private val progress: () -> Unit = {},
+    private val preserveConfiguration: Boolean = false
 ) {
     private var previous: ByteArray? = null
+    private var videoFrameProduced = false
     var generation = 0
         private set
-    fun restart() { previous = null }
+    fun restart() {
+        if (!preserveConfiguration) previous = null
+        videoFrameProduced = false
+    }
     fun drain(encoder: MediaCodec, timeout: Long) {
         val info = MediaCodec.BufferInfo()
         val index = encoder.dequeueOutputBuffer(info, timeout)
@@ -364,15 +669,24 @@ internal class EncodedOutput(
                     throw IOException("CAPTURE_FAILED: Android encoder ended unexpectedly")
             } finally { encoder.releaseOutputBuffer(index, false) }
         }
+        // Once video is initialized, a completed drain is worker progress even when the
+        // source is static. A blocked dequeue or release never reaches this point.
+        if (track == 1 && videoFrameProduced) { active(); progress() }
     }
     fun configure(raw: ByteArray) {
+        active()
         val bytes = if (codec == "opus") ProjectionPackets.opusHead(raw) else raw
-        if (previous?.contentEquals(bytes) == true) return
+        if (previous?.contentEquals(bytes) == true) { progress(); return }
         val configuration = if (track == 1) CodecConfig.video(codec, bytes) else CodecConfig.audio(codec, bytes)
-        sink.config(track, ++generation, configuration)
-        previous = bytes
+        if (generation == Int.MAX_VALUE) throw IOException("CAPTURE_FAILED: source generation exhausted")
+        val next = generation + 1
+        sink.config(track, next, configuration)
+        generation = next
+        previous = bytes.copyOf()
+        progress()
     }
     fun packet(bytes: ByteArray, pts: Long, key: Boolean) {
+        active()
         if (track == 1) frameTrace?.record(VideoFrameStage.ENCODED, pts, generation)
         if (generation == 0) throw IOException("CAPTURE_FAILED: encoder output preceded initialization")
         if (pts < 0 || bytes.isEmpty() || bytes.size > if (track == 1) Wire.MAX_VIDEO else Wire.MAX_AUDIO)
@@ -390,5 +704,7 @@ internal class EncodedOutput(
             DiagnosticVideoStage.ENCODED, pts, bytes.size.toLong(), keyFrame = key)
         sink.packet(Wire.Message(if (track == 1) Wire.VIDEO_FRAME else Wire.AUDIO_PACKET,
             flags, session, track, generation, pts, bytes))
+        if (track == 1) videoFrameProduced = true
+        progress()
     }
 }

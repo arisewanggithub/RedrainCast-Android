@@ -13,6 +13,7 @@ import android.widget.TableRow
 import android.widget.TextView
 import dev.redrain.cast.R
 import org.screencopy.receiver.media.PlaybackStatisticsDisplay
+import org.screencopy.receiver.media.PlaybackStatisticsInput
 import org.screencopy.receiver.media.PlaybackStatisticsSnapshot
 import org.screencopy.receiver.media.PlaybackStatisticsText
 import org.screencopy.receiver.media.StatisticsField
@@ -357,10 +358,27 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
         })
     }
 
+    private fun unavailableModel(): PlaybackStatisticsDisplay {
+        val unknown = context.getString(R.string.rc_stats_unknown)
+        val input = PlaybackStatisticsInput(0, 0, 0, "", "", null, null, null, 0, 0, null,
+            null, "", 0, 0, 0, 0, null, null, null, null, null, 0)
+        val snapshot = PlaybackStatisticsSnapshot(input, null, null, null, null, null, null, null, null)
+        val model = localizedModel(snapshot, 0, 0, PlaybackDisplayMeasurements())
+        fun clear(fields: List<StatisticsField>) = fields.map {
+            it.copy(value = if (it.id == "state") context.getString(R.string.rc_statistics_data_unavailable) else unknown)
+        }
+        return model.copy(kpis = clear(model.kpis), totals = clear(model.totals),
+            video = clear(model.video), audio = clear(model.audio), footer = clear(model.footer),
+            diagnostics = clear(model.diagnostics), connections = model.connections.map {
+                it.copy(queued = unknown, span = unknown, limits = unknown, lastActivity = unknown, rtt = unknown)
+            })
+    }
+
     fun show(snapshot: PlaybackStatisticsSnapshot?, canvasWidth: Int, canvasHeight: Int,
         availableWidth: Int = canvasWidth, availableHeight: Int = canvasHeight,
-        measurements: PlaybackDisplayMeasurements = PlaybackDisplayMeasurements()) {
-        if (snapshot == null) {
+        measurements: PlaybackDisplayMeasurements = PlaybackDisplayMeasurements(),
+        unavailableWhenNull: Boolean = false) {
+        if (snapshot == null && !unavailableWhenNull) {
             display = null
             values.values.forEach { it.text = "" }
             visibility = View.GONE
@@ -383,7 +401,8 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
             panelWidth / density < 600 -> 1
             else -> 0
         }
-        val model = localizedModel(snapshot, canvasWidth, canvasHeight, measurements)
+        val model = if (snapshot == null) unavailableModel()
+            else localizedModel(snapshot, canvasWidth, canvasHeight, measurements)
         if (mode != layoutMode) {
             mode = layoutMode
             build(model, layoutMode)
@@ -402,7 +421,7 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
             }
         }
         model.kpis.take(3).forEach { values[it.id]?.setTextColor(blue) }
-        values["skippedRecent"]?.setTextColor(if (snapshot.recentSkippedPercent?.let { it > 0 } == true) amber else foregroundColor)
+        values["skippedRecent"]?.setTextColor(if (snapshot?.recentSkippedPercent?.let { it > 0 } == true) amber else foregroundColor)
         visibility = View.VISIBLE
     }
 }

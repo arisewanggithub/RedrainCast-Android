@@ -10,8 +10,15 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import org.screencopy.receiver.protocol.LaneV4
+import org.screencopy.receiver.protocol.WireV4
+import org.screencopy.receiver.protocol.Message as V4Message
+import org.screencopy.receiver.protocol.Type as V4Type
 import org.screencopy.receiver.protocol.StreamRecoveryProtocol
 import org.screencopy.receiver.protocol.ReceiverOptionProtocol
 import org.screencopy.receiver.protocol.ReceiverOptionCapabilities
@@ -20,17 +27,352 @@ import dev.redrain.cast.diagnostics.DiagnosticArmRegistry
 import org.screencopy.receiver.protocol.DiagnosticProxyNegotiation
 import org.screencopy.receiver.protocol.VideoClockProtocol
 import org.json.JSONObject
+import dev.redrain.cast.diagnostics.LiveHelloAdmission
+import dev.redrain.cast.diagnostics.LiveSummaryFeature
+import dev.redrain.cast.diagnostics.LiveRemoteCapability
+
+internal interface LiveCastHelloGate {
+    fun createControlConnection(deadlineNs: Long): Socket? = null
+    fun prepareHello(connection: Socket)
+    fun admitHello(connection: Socket): LiveHelloAdmission
+    fun finishHello(connection: Socket, payload: ByteArray, validatedHello: JSONObject): LiveRemoteCapability? = null
+    fun retireConnection(connection: Socket)
+}
+
+/**
+ * Transport foundation for a single v4 lane, not an advertised session endpoint.
+ * The session/core must supply config replay and audio preroll before adopting it.
+ */
+internal class SenderV4Lane(
+    private val target: ReceiverTarget,
+    private val session: Long,
+    private val track: Int,
+    private val token: String,
+    private val timeoutMillis: Long = 10_000,
+    private val retryMinMillis: Long = 100,
+    private val retryMaxMillis: Long = 2000
+) : Closeable {
+    internal data class WriteReceipt(val track: Int, val incarnation: Int, val sourceGeneration: Int)
+    private data class Configuration(val generation: Int, val ready: Boolean = false)
+    private class Connection(val identity: LaneV4, val socket: Socket) {
+        val configuration = AtomicReference<Configuration?>()
+        val acknowledged = AtomicBoolean()
+        val readyTimeout = AtomicReference<ScheduledFuture<*>?>()
+        val retirementCause = AtomicReference<Exception?>()
+        val keyWritten = AtomicBoolean()
+    }
+    private val current = AtomicReference<Connection?>()
+    private val incarnation = AtomicInteger()
+    private val closed = AtomicBoolean()
+    private val attaching = AtomicBoolean()
+    private val managed = AtomicBoolean()
+    private val retryDelay = AtomicLong(retryMinMillis)
+    private val writes = Any()
+    private val timer = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
+    private val owner = Executors.newSingleThreadExecutor()
+    internal val activeIncarnation: Int? get() = current.get()?.identity?.incarnation
+
+    init {
+        LaneV4(session, track, token, 1)
+        require(timeoutMillis > 0)
+        require(retryMinMillis > 0 && retryMaxMillis >= retryMinMillis)
+    }
+
+    /** Core callbacks enqueue lane work; native capture never runs on this transport owner. */
+    internal fun start(
+        onAttached: (LaneV4) -> Unit,
+        onRetired: (Int, Exception) -> Unit,
+        canAttach: () -> Boolean = { true }
+    ) {
+        check(managed.compareAndSet(false, true)) { "Lane retry owner already started" }
+        fun schedule(delay: Long) {
+            if (closed.get()) return
+            try {
+                timer.schedule(task@{
+                    if (closed.get()) return@task
+                    val allowed = try { canAttach() } catch (_: Exception) { false }
+                    if (!allowed) {
+                        schedule(retryDelay.get())
+                        return@task
+                    }
+                    if (!closed.get()) try {
+                        owner.execute {
+                            var identity: LaneV4? = null
+                            var observed: Connection? = null
+                            try {
+                                val stillAllowed = try { canAttach() } catch (_: Exception) { false }
+                                if (!stillAllowed) {
+                                    schedule(retryDelay.get())
+                                    return@execute
+                                }
+                                identity = attach()
+                                val connection = current.get() ?: throw SessionCancelledException()
+                                observed = connection
+                                onAttached(identity)
+                                requireCurrent(connection)
+                                val reply = connection.socket.inputStream.read()
+                                connection.retirementCause.get()?.let { throw it }
+                                if (reply < 0) throw EOFException("Receiver closed media track $track")
+                                throw IOException("PROTOCOL: unexpected media track reply")
+                            } catch (error: Exception) {
+                                val failure = observed?.retirementCause?.get() ?: error
+                                val failed = identity?.incarnation ?: incarnation.get()
+                                if (failed > 0) retire(failed, failure)
+                                if (!closed.get()) {
+                                    try { onRetired(failed, failure) } finally {
+                                        val backoff = retryDelay.get()
+                                        retryDelay.set(if (backoff >= retryMaxMillis / 2)
+                                            retryMaxMillis else backoff * 2)
+                                        schedule(backoff)
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: java.util.concurrent.RejectedExecutionException) { }
+                }, delay, TimeUnit.MILLISECONDS)
+            } catch (_: java.util.concurrent.RejectedExecutionException) { }
+        }
+        schedule(0)
+    }
+
+    internal fun attach(): LaneV4 {
+        if (closed.get()) throw SessionCancelledException()
+        check(attaching.compareAndSet(false, true)) { "Lane attachment already in progress" }
+        var connection: Connection? = null
+        try {
+            check(current.get() == null) { "Retire the previous lane before attaching" }
+            val next = incarnation.updateAndGet {
+                if (it == Int.MAX_VALUE) throw IOException("PROTOCOL: lane incarnation exhausted")
+                it + 1
+            }
+            val created = Connection(LaneV4(session, track, token, next), Socket())
+            connection = created
+            check(current.compareAndSet(null, created))
+            if (closed.get()) throw SessionCancelledException()
+            bounded(created) {
+                val socket = created.socket
+                socket.tcpNoDelay = true
+                socket.soTimeout = minOf(timeoutMillis, Int.MAX_VALUE.toLong()).toInt()
+                socket.connect(InetSocketAddress(target.host, target.port), socket.soTimeout)
+                WireV4.write(socket.outputStream, V4Message.json(V4Type.HELLO,
+                    Wire.obj("role" to "media", "channel" to if (track == 1) "video" else "audio",
+                        "token" to token, "incarnation" to next), session))
+                created.identity.requireAcknowledgement(WireV4.read(socket.inputStream))
+                socket.soTimeout = 0
+            }
+            created.acknowledged.set(true)
+            requireCurrent(created)
+            return created.identity
+        } catch (error: Exception) {
+            connection?.let { retire(it) }
+            throw error
+        } finally {
+            attaching.set(false)
+        }
+    }
+
+    internal fun configure(generation: Int, config: JSONObject) {
+        require(generation > 0)
+        val connection = current.get() ?: throw IOException("Lane is not attached")
+        configure(connection, generation, config)
+    }
+
+    private fun configure(connection: Connection, generation: Int, config: JSONObject) {
+        if (!connection.acknowledged.get()) throw IOException("Lane acknowledgement is still pending")
+        val payload = JSONObject(config.toString()).put("incarnation", connection.identity.incarnation)
+        val message = V4Message.json(V4Type.STREAM_CONFIG, payload, session, track, generation.toLong())
+        connection.identity.requireConfig(message)
+        synchronized(writes) {
+            requireCurrent(connection)
+            if (connection.configuration.get() != null)
+                throw IOException("PROTOCOL: source configuration requires a new lane incarnation")
+            val pending = Configuration(generation)
+            connection.readyTimeout.getAndSet(null)?.cancel(false)
+            connection.configuration.set(pending)
+            try { bounded(connection) { WireV4.write(connection.socket.outputStream, message) } }
+            catch (error: Exception) { retire(connection); throw error }
+            val timeout = timer.schedule({
+                if (connection.configuration.get() === pending) retire(connection,
+                    SocketTimeoutException("TIMEOUT: track $track incarnation ${connection.identity.incarnation} source $generation READY"))
+            }, timeoutMillis, TimeUnit.MILLISECONDS)
+            connection.readyTimeout.set(timeout)
+            if (connection.configuration.get() !== pending) timeout.cancel(false)
+        }
+    }
+
+    internal fun send(expectedIncarnation: Int, message: Wire.Message): WriteReceipt {
+        val connection = current.get() ?: throw IOException("Lane is not attached")
+        if (connection.identity.incarnation != expectedIncarnation) throw SessionCancelledException()
+        if (message.session != session || message.track != track)
+            throw IOException("PROTOCOL: media message does not belong to this lane")
+        Wire.validate(message.type, message.flags, message.session, message.track,
+            message.generation, message.pts, message.payload.size)
+        if (message.type == Wire.STREAM_CONFIG) {
+            connection.identity.requireConfig(adapt(message))
+            configure(connection, message.generation, message.json())
+        } else {
+            if (message.type != if (track == 1) Wire.VIDEO_FRAME else Wire.AUDIO_PACKET)
+                throw IOException("PROTOCOL: unexpected media message")
+            synchronized(writes) {
+                requireCurrent(connection)
+                val config = connection.configuration.get()
+                if (config == null || !config.ready || config.generation != message.generation)
+                    throw IOException("PROTOCOL: media preceded exact lane READY")
+                val key = track == 1 && message.flags and 1 != 0
+                if (track == 1 && !connection.keyWritten.get() && !key)
+                    throw IOException("PROTOCOL: video lane requires a fresh keyframe")
+                try {
+                    bounded(connection) { WireV4.write(connection.socket.outputStream, adapt(message)) }
+                    if (key) connection.keyWritten.set(true)
+                } catch (error: Exception) { retire(connection, error); throw error }
+            }
+        }
+        return WriteReceipt(track, connection.identity.incarnation, message.generation)
+    }
+
+    private fun adapt(message: Wire.Message) = V4Message(
+        V4Type.entries.first { it.number == message.type }, message.session, message.track,
+        message.generation.toLong(), message.pts, message.flags, message.payload)
+
+    /** Stale READY is ignored; only the exact installed lane/config can open its gate. */
+    internal fun ready(message: Wire.Message): Boolean {
+        Wire.validate(message.type, message.flags, message.session, message.track,
+            message.generation, message.pts, message.payload.size)
+        if (message.type != Wire.STREAM_READY || message.session != session || message.track != track)
+            throw IOException("PROTOCOL: READY does not belong to this lane")
+        val connection = current.get() ?: return false
+        val value = message.json().opt("incarnation")
+        if (value !is Int || value <= 0) throw IOException("PROTOCOL: invalid READY incarnation")
+        if (value < connection.identity.incarnation) return false
+        val config = connection.configuration.get() ?: return false
+        if (message.generation < config.generation) return false
+        connection.identity.requireReady(adapt(message), config.generation.toLong())
+        val accepted = connection.configuration.compareAndSet(config, config.copy(ready = true)) &&
+            current.get() === connection && !closed.get()
+        if (accepted) {
+            connection.readyTimeout.getAndSet(null)?.cancel(false)
+            retryDelay.set(retryMinMillis)
+        }
+        return accepted
+    }
+
+    internal fun isReady(generation: Int): Boolean = current.get()?.let { connection ->
+        connection.configuration.get()?.let { it.generation == generation && it.ready } == true &&
+            current.get() === connection && !closed.get()
+    } == true
+
+    internal fun retire(expectedIncarnation: Int, cause: Exception? = null): Boolean {
+        val connection = current.get() ?: return false
+        if (connection.identity.incarnation != expectedIncarnation) return false
+        return retire(connection, cause)
+    }
+
+    private fun retire(connection: Connection, cause: Exception? = null): Boolean {
+        if (cause != null) connection.retirementCause.compareAndSet(null, cause)
+        val retired = current.compareAndSet(connection, null)
+        connection.readyTimeout.getAndSet(null)?.cancel(false)
+        connection.socket.close()
+        return retired
+    }
+
+    private fun requireCurrent(connection: Connection) {
+        if (closed.get() || current.get() !== connection) throw SessionCancelledException()
+    }
+
+    private fun bounded(connection: Connection, action: () -> Unit) {
+        requireCurrent(connection)
+        val state = AtomicInteger(0)
+        val deadline = timer.schedule({
+            if (state.compareAndSet(0, 2)) retire(connection)
+        }, timeoutMillis, TimeUnit.MILLISECONDS)
+        try {
+            action()
+            if (!state.compareAndSet(0, 1)) throw SocketTimeoutException("TIMEOUT: media lane deadline")
+            requireCurrent(connection)
+        } catch (error: Exception) {
+            if (state.get() == 2 && error !is SocketTimeoutException)
+                throw SocketTimeoutException("TIMEOUT: media lane deadline").apply { initCause(error) }
+            throw error
+        } finally {
+            state.compareAndSet(0, 1)
+            deadline.cancel(false)
+        }
+    }
+
+    override fun close() {
+        closed.set(true)
+        current.get()?.let { retire(it) }
+        timer.shutdownNow()
+        owner.shutdownNow()
+    }
+}
+
+internal class LiveAdmittedCast(
+    val connection: Socket,
+    val session: Long,
+    val mediaOwnerToken: String,
+    val acceptedTracks: Set<Int>
+)
+
+internal fun writeCastHello(
+    connection: Any,
+    ordinaryFields: JSONObject,
+    checkCast: () -> Unit,
+    admit: () -> LiveHelloAdmission,
+    write: (Wire.Message) -> Unit
+) {
+    val connectionFields = JSONObject(ordinaryFields.toString()).apply { remove("liveSummary") }
+    checkCast()
+    when (val admission = admit()) {
+        LiveHelloAdmission.CastNotViable -> throw SessionCancelledException()
+        LiveHelloAdmission.Ordinary -> Unit
+        is LiveHelloAdmission.Offered -> admission.takeNonce(connection)?.let { nonce ->
+            connectionFields.put("liveSummary", dev.redrain.cast.diagnostics.LiveUdpCodec.offer(nonce,
+                dev.redrain.cast.diagnostics.RemoteDiagnostics.recorder.clockId))
+        }
+    }
+    write(Wire.control(Wire.HELLO, 0, connectionFields))
+}
 
 /** Three plain TCP connections on a trusted LAN; the media token binds them to one session. */
-class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEnabled: Boolean = true) : Closeable {
+class ReceiverLink internal constructor(
+    private val target: ReceiverTarget, private val senderVideoEnabled: Boolean,
+    offeredHelloGate: LiveCastHelloGate?, recordLiveAdmission: Boolean = false,
+    private val checkCastBeforeHelloWrite: () -> Unit
+) : Closeable {
+    constructor(target: ReceiverTarget, senderVideoEnabled: Boolean = true) :
+        this(target, senderVideoEnabled, null, checkCastBeforeHelloWrite = {})
+
+    private var v4Control = false
+    internal val usesV4 get() = v4Control
+    internal companion object {
+        /** Explicit endpoint construction only; ordinary casts are not advertised as partially implemented v4. */
+        fun v4Control(target: ReceiverTarget, senderVideoEnabled: Boolean = true,
+                      helloGate: LiveCastHelloGate? = null, recordLiveAdmission: Boolean = false,
+                      checkBeforeHello: () -> Unit = {}) =
+            ReceiverLink(target, senderVideoEnabled, helloGate, recordLiveAdmission, checkBeforeHello)
+                .apply { v4Control = true }
+    }
+
+    private val liveHelloGate = if (LiveSummaryFeature.available) offeredHelloGate else null
+    private val cacheLiveAdmission = LiveSummaryFeature.available && (recordLiveAdmission || liveHelloGate != null)
     private val sockets = Array(3) { Socket() }
+    @Volatile private var controlSocket = sockets[0]
+    private val controlLifecycle = Any()
+    private val controlConnectionPrepared = AtomicBoolean()
     private val gates = Array(3) { Any() }
     private val timer = Executors.newSingleThreadScheduledExecutor()
     private val closed = AtomicBoolean()
     private val mediaClosed = AtomicBoolean()
+    @Volatile private var controlHelloStarted = false
+    @Volatile private var liveAdmission: LiveAdmittedCast? = null
+    @Volatile private var remoteCapability: LiveRemoteCapability? = null
+    internal val liveRemoteCapability: LiveRemoteCapability?
+        get() = remoteCapability?.takeIf { !closed.get() }
     @Volatile private var attached = false
     internal val mediaAttached get() = attached
     @Volatile private var activeSession = 0L
+    @Volatile private var v4Media: SenderV4Tracks? = null
     var videoRotation: Boolean = false
         private set
     var streamRecovery: Boolean = false
@@ -47,7 +389,22 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
         private set
     internal var sessionTelemetry = false
         private set
-    val connectedHost: String get() = checkNotNull(sockets[0].inetAddress?.hostAddress)
+    internal var liveDiagnostics = false
+        private set
+    internal var liveDiagnosticTail = false
+        private set
+    internal var diagnosticPrearm: dev.redrain.cast.diagnostics.LiveSenderPrearm? = null
+    private var diagnosticPrearmSupported = false
+    internal var requestedDiagnosticPrearm: dev.redrain.cast.diagnostics.LiveSenderPrearm? = null
+        private set
+    val connectedHost: String get() = checkNotNull(controlSocket.inetAddress?.hostAddress)
+    internal val liveControlSocket: Socket
+        get() = controlSocket
+    internal val liveNoHelloBytes: Boolean get() = !controlHelloStarted
+    internal fun liveAdmittedCast(): LiveAdmittedCast? = liveAdmission?.takeIf {
+        !closed.get() && attached && activeSession == it.session &&
+            controlSocket === it.connection && !it.connection.isClosed
+    }
 
     private fun connectSocket(socket: Socket) {
         if (closed.get()) throw SessionCancelledException()
@@ -56,6 +413,25 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
         socket.sendBufferSize = 64 * 1024
         socket.receiveBufferSize = 64 * 1024
         socket.connect(InetSocketAddress(target.host, target.port), 10_000)
+    }
+
+    private fun prepareControlConnection(deadlineNs: Long) {
+        val gate = liveHelloGate ?: return
+        if (!controlConnectionPrepared.compareAndSet(false, true)) return
+        val created = gate.createControlConnection(deadlineNs) ?: return
+        var previous: Socket? = null
+        val transferred = synchronized(controlLifecycle) {
+            if (closed.get()) false else {
+                previous = controlSocket
+                controlSocket = created
+                true
+            }
+        }
+        if (!transferred) {
+            try { gate.retireConnection(created) } finally { created.close() }
+            throw SessionCancelledException()
+        }
+        if (previous !== created) previous?.close()
     }
 
     private fun <T> deadline(timeoutMillis: Long, action: () -> T): T {
@@ -116,8 +492,19 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
     private fun connectInternal(timeoutMillis: Long, claim: DiagnosticArmRegistry.Claim?,
                                 remainingMs: (() -> Int)?) {
         try {
+            val liveHelloDeadlineNs = liveHelloGate?.let {
+                Math.addExact(System.nanoTime(), Math.multiplyExact(timeoutMillis, 1_000_000L))
+            }
             deadline(timeoutMillis) {
-                connectSocket(sockets[0])
+                if (liveHelloGate != null) {
+                    val helloDeadline = checkNotNull(liveHelloDeadlineNs)
+                    prepareControlConnection(helloDeadline)
+                    checkCastBeforeHelloWrite()
+                    if (System.nanoTime() >= helloDeadline)
+                        throw SocketTimeoutException("TIMEOUT: receiver operation exceeded its deadline")
+                }
+                connectSocket(controlSocket)
+                liveHelloGate?.prepareHello(controlSocket)
                 val proxy = DiagnosticProxyNegotiation.capability()
                 if (claim != null) {
                     val remaining = checkNotNull(remainingMs).invoke()
@@ -128,16 +515,20 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
                         .put("durationMs", remaining).put("samplePeriodMs", claim.samplePeriodMs))
                 }
                 val senderHello = Wire.obj(
-                    "role" to "sender", "versions" to JSONArray().put(3),
+                    "role" to "sender", "versions" to JSONArray().put(if (v4Control) WireV4.VERSION else Wire.VERSION),
                     "name" to "RedrainCast", "videoRotation" to true, "streamRecovery" to true, "uncappedFps" to true,
                     "streamRecoveryVersion" to StreamRecoveryProtocol.VERSION,
                     "receiverOptions" to ReceiverOptionProtocol.IMPLEMENTED.wireValue(),
                     "diagProxy" to proxy,
-                    "sessionTelemetry" to SessionTelemetryProtocol.capability()
+                    "sessionTelemetry" to SessionTelemetryProtocol.capability(),
+                    "liveDiagnostics" to 1, "liveDiagnosticTail" to 1
                 )
+                diagnosticPrearm?.takeIf { it.owner.get() }?.let {
+                    senderHello.put("liveDiagnosticArm", JSONObject().put("id", it.id))
+                }
                 VideoClockProtocol.offer(senderHello)
                 if (!senderVideoEnabled) senderHello.put("audioOnlyVersion", 1)
-                send(Wire.control(Wire.HELLO, 0, senderHello))
+                sendHello(senderHello, liveHelloDeadlineNs)
                 val hello = receive()
                 reject(hello)
                 if (hello.type != Wire.HELLO || hello.session != 0L)
@@ -166,6 +557,12 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
                     if (!supported) throw IOException("UNSUPPORTED_CONFIG: receiver does not support requested diagnostics")
                 }
                 sessionTelemetry = telemetrySupported(org.screencopy.receiver.protocol.StrictJson.decode(hello.payload))
+                liveDiagnostics = sessionTelemetry && json.opt("liveDiagnostics") is Int &&
+                    json.optInt("liveDiagnostics") == 1
+                liveDiagnosticTail = liveDiagnostics && json.opt("liveDiagnosticTail") is Int &&
+                    json.optInt("liveDiagnosticTail") == 1
+                diagnosticPrearmSupported = liveDiagnostics && json.opt("liveDiagnosticArm") is Int &&
+                    json.optInt("liveDiagnosticArm") == 1
                 receiverOptions = try {
                     ReceiverOptionProtocol.capabilities(org.screencopy.receiver.protocol.StrictJson.decode(hello.payload))
                         .intersect(ReceiverOptionProtocol.IMPLEMENTED)
@@ -178,8 +575,9 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
                 val versions = json.getJSONArray("versions")
                 if (versions.length() !in 1..16 || (0 until versions.length()).any { versions.get(it) !is Int })
                     throw IOException("PROTOCOL: invalid version list")
-                if ((0 until versions.length()).none { versions.getInt(it) == 3 })
-                    throw IOException("VERSION: receiver must support version 3")
+                val requiredVersion = if (v4Control) WireV4.VERSION else Wire.VERSION
+                if ((0 until versions.length()).none { versions.getInt(it) == requiredVersion })
+                    throw IOException("VERSION: receiver must support version $requiredVersion")
                 if (json.has("videoRotation") && json.opt("videoRotation") !is Boolean)
                     throw IOException("PROTOCOL: videoRotation must be boolean")
                 videoRotation = json.opt("videoRotation") == true
@@ -199,13 +597,20 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
                 } catch (error: org.screencopy.receiver.protocol.ProtocolException) {
                     throw IOException("${error.code}: ${error.message}", error)
                 }
-                if (streamRecovery) sockets[0].soTimeout = 0
+                remoteCapability = liveHelloGate?.finishHello(controlSocket, hello.payload, json)
+                if (streamRecovery) controlSocket.soTimeout = 0
             }
         } catch (error: Exception) { close(); throw error }
     }
 
     internal fun selectSessionTelemetry(request: JSONObject) {
         if (sessionTelemetry) request.put("sessionTelemetry", SessionTelemetryProtocol.capability())
+        if (liveDiagnostics) request.put("liveDiagnostics", 1)
+        if (liveDiagnosticTail) request.put("liveDiagnosticTail", 1)
+        if (diagnosticPrearmSupported) diagnosticPrearm?.takeIf { it.owner.get() }?.let {
+            requestedDiagnosticPrearm = it
+            request.put("liveDiagnosticArm", JSONObject().put("id", it.id))
+        }
     }
 
     internal fun requireVideoClock(settings: Settings) {
@@ -283,6 +688,7 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
     internal fun attachTracks(session: Long, acceptance: Wire.Message, withVideo: Boolean, withAudio: Boolean,
                timeoutMillis: Long = 10_000, onFailure: (Exception) -> Unit = {},
                onValidated: () -> Unit = {}) {
+        if (v4Control) throw IOException("PROTOCOL: v4 media requires incarnation-owned track assembly")
         val failureGate = Any()
         var failurePublished = false
         fun publishFailure(error: Exception) = synchronized(failureGate) {
@@ -293,35 +699,7 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
         }
         try {
             attachmentDeadline(timeoutMillis, ::publishFailure) {
-                reject(acceptance)
-                if (session <= 0 || acceptance.session != session || acceptance.type != Wire.SESSION_ACCEPT || attached)
-                    throw IOException("PROTOCOL: invalid SESSION_ACCEPT")
-                val json = acceptance.json()
-                val acceptedPayload = try {
-                    org.screencopy.receiver.protocol.StrictJson.decode(acceptance.payload)
-                } catch (error: org.screencopy.receiver.protocol.ProtocolException) {
-                    throw IOException("PROTOCOL: ${error.message}", error)
-                }
-                if (json.has("mediaTransport"))
-                    throw IOException("PROTOCOL: media transport overrides are not supported")
-                val tracks = json.getJSONArray("tracks")
-                val actual = (0 until tracks.length()).map {
-                    if (tracks.get(it) !is Int) throw IOException("PROTOCOL: track must be an integer")
-                    tracks.getInt(it)
-                }.sorted()
-                val expected = listOfNotNull(1.takeIf { withVideo }, 2.takeIf { withAudio })
-                if (actual.size != actual.toSet().size || actual != expected)
-                    throw IOException("PROTOCOL: receiver did not accept exactly the requested tracks")
-                val selected = selectedReceiverOptions
-                    ?: throw IOException("PROTOCOL: sender did not select receiver options")
-                try {
-                    ReceiverOptionProtocol.accepted(acceptedPayload, selected, withVideo, withAudio)
-                } catch (error: org.screencopy.receiver.protocol.ProtocolException) {
-                    throw IOException("${error.code}: ${error.message}", error)
-                }
-                val token = Json.string(json, "mediaToken")
-                if (!token.matches(Regex("[0-9A-Fa-f]{64}")))
-                    throw IOException("PROTOCOL: invalid media connection token")
+                val (token, actual) = validateAcceptance(session, acceptance, withVideo, withAudio)
                 activeSession = session
                 onValidated()
                 for (track in 1..2) {
@@ -337,6 +715,8 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
                     socket.soTimeout = 0
                 }
                 attached = true
+                if (cacheLiveAdmission)
+                    liveAdmission = LiveAdmittedCast(controlSocket, session, token, actual.toSet())
             }
         } catch (error: Exception) {
             // Publish the attachment failure before closing control wakes its concurrent reader.
@@ -345,19 +725,112 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
         }
     }
 
+    private fun validateAcceptance(session: Long, acceptance: Wire.Message, withVideo: Boolean, withAudio: Boolean):
+        Pair<String, Set<Int>> {
+        reject(acceptance)
+        if (session <= 0 || acceptance.session != session || acceptance.type != Wire.SESSION_ACCEPT || attached)
+            throw IOException("PROTOCOL: invalid SESSION_ACCEPT")
+        val json = acceptance.json()
+        val acceptedPayload = try {
+            org.screencopy.receiver.protocol.StrictJson.decode(acceptance.payload)
+        } catch (error: org.screencopy.receiver.protocol.ProtocolException) {
+            throw IOException("PROTOCOL: ${error.message}", error)
+        }
+        if (json.has("mediaTransport")) throw IOException("PROTOCOL: media transport overrides are not supported")
+        val tracks = json.getJSONArray("tracks")
+        val actual = (0 until tracks.length()).map {
+            if (tracks.get(it) !is Int) throw IOException("PROTOCOL: track must be an integer")
+            tracks.getInt(it)
+        }.sorted()
+        val expected = listOfNotNull(1.takeIf { withVideo }, 2.takeIf { withAudio })
+        if (actual.size != actual.toSet().size || actual != expected)
+            throw IOException("PROTOCOL: receiver did not accept exactly the requested tracks")
+        val selected = selectedReceiverOptions ?: throw IOException("PROTOCOL: sender did not select receiver options")
+        try {
+            ReceiverOptionProtocol.accepted(acceptedPayload, selected, withVideo, withAudio)
+        } catch (error: org.screencopy.receiver.protocol.ProtocolException) {
+            throw IOException("${error.code}: ${error.message}", error)
+        }
+        val token = Json.string(json, "mediaToken")
+        if (!token.matches(Regex("[0-9A-Fa-f]{64}"))) throw IOException("PROTOCOL: invalid media connection token")
+        return token to actual.toSet()
+    }
+
+    internal fun prepareV4Media(session: Long, acceptance: Wire.Message, settings: Settings, budget: MediaBudget,
+                                requestKeyFrame: () -> Unit): SenderV4Tracks {
+        check(v4Control && !closed.get() && !mediaClosed.get() && controlSocket.isConnected)
+        try {
+            val (token, actual) = validateAcceptance(session, acceptance, settings.video, settings.audio)
+            activeSession = session
+            val created = SenderV4Tracks(session, ReceiverTarget(connectedHost, target.port), token, budget,
+                settings.video, settings.audio, requestKeyFrame)
+            val installed = synchronized(controlLifecycle) {
+                if (closed.get() || mediaClosed.get() || v4Media != null) false else {
+                    v4Media = created
+                    attached = true
+                    if (cacheLiveAdmission)
+                        liveAdmission = LiveAdmittedCast(controlSocket, session, token, actual)
+                    true
+                }
+            }
+            if (!installed) {
+                created.close()
+                throw SessionCancelledException()
+            }
+            return created
+        } catch (error: Exception) {
+            close()
+            throw error
+        }
+    }
+
+    private fun sendHello(ordinaryFields: JSONObject, liveHelloDeadlineNs: Long?) {
+        val gate = liveHelloGate
+        if (gate == null) {
+            send(Wire.control(Wire.HELLO, 0, ordinaryFields))
+            return
+        }
+        val connection = controlSocket
+        synchronized(gates[0]) {
+            deadline(10_000) {
+                val output = connection.outputStream
+                writeCastHello(connection, ordinaryFields, checkCast = {
+                    checkCastBeforeHelloWrite()
+                    if (closed.get() || controlHelloStarted || controlSocket !== connection ||
+                        connection.isClosed || !connection.isConnected)
+                        throw SessionCancelledException()
+                    if (System.nanoTime() >= checkNotNull(liveHelloDeadlineNs))
+                        throw SocketTimeoutException("TIMEOUT: receiver operation exceeded its deadline")
+                }, admit = {
+                    // Admission is synchronous after writer acquisition, not proof of kernel first-byte timing.
+                    gate.admitHello(connection)
+                }, write = {
+                    controlHelloStarted = true
+                    writeFrame(output, it)
+                })
+            }
+        }
+    }
+
     fun send(message: Wire.Message) {
         val media = message.type in setOf(Wire.STREAM_CONFIG, Wire.VIDEO_FRAME, Wire.AUDIO_PACKET)
+        if (media && v4Control) throw IOException("PROTOCOL: v4 media requires incarnation-owned track assembly")
         val lane = if (media) message.track else 0
         if (media && (!attached || lane !in 1..2 || message.session != activeSession))
             throw IOException("PROTOCOL: media connections are not attached to this session")
         if (message.type == Wire.VIDEO_FRAME && message.flags and 6 != 0 && !videoRotation)
             throw IOException("UNSUPPORTED_CONFIG: receiver did not negotiate videoRotation")
-        synchronized(gates[lane]) {
-            if (closed.get()) throw SessionCancelledException()
-            if (message.type == Wire.STREAM_CONFIG)
-                dev.redrain.cast.diagnostics.TelemetryRegistry.evidence("sender", message.session, message.track,
-                    message.generation, dev.redrain.cast.diagnostics.IncidentEvidence.Stage.CONFIG_WRITING)
-            deadline(10_000) { Wire.write(sockets[lane].outputStream, message) }
+        try {
+            synchronized(gates[lane]) {
+                if (closed.get()) throw SessionCancelledException()
+                if (message.type == Wire.STREAM_CONFIG)
+                    dev.redrain.cast.diagnostics.TelemetryRegistry.evidence("sender", message.session, message.track,
+                        message.generation, dev.redrain.cast.diagnostics.IncidentEvidence.Stage.CONFIG_WRITING)
+                deadline(10_000) { writeFrame((if (lane == 0) controlSocket else sockets[lane]).outputStream, message) }
+            }
+        } catch (error: Exception) {
+            if (v4Control) try { close() } catch (cleanup: Exception) { error.addSuppressed(cleanup) }
+            throw error
         }
         if (message.type == Wire.STREAM_CONFIG)
             dev.redrain.cast.diagnostics.TelemetryRegistry.evidence("sender", message.session, message.track,
@@ -384,12 +857,13 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
             diagnostics.observe("sender", activeSession, dev.redrain.cast.diagnostics.DiagnosticKind.TRANSPORT_HEALTH,
                 dev.redrain.cast.diagnostics.DiagnosticStage.FAILED, operation = operation,
                 point = dev.redrain.cast.diagnostics.DiagnosticPoint.READ)
+            if (v4Control) try { close() } catch (cleanup: Exception) { error.addSuppressed(cleanup) }
             throw error
         }
     }
 
     private fun readControl(): Wire.Message {
-        if (!streamRecovery) return Wire.read(sockets[0].inputStream).also { message ->
+        if (!streamRecovery) return readFrame(controlSocket.inputStream).also { message ->
             if (message.type == Wire.STREAM_READY)
                 dev.redrain.cast.diagnostics.TelemetryRegistry.evidence("sender", message.session, message.track,
                     message.generation, dev.redrain.cast.diagnostics.IncidentEvidence.Stage.READY_RECEIVED)
@@ -397,7 +871,7 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
         val expired = AtomicBoolean()
         var timeout: ScheduledFuture<*>? = null
         try {
-            val message = Wire.read(sockets[0].inputStream) {
+            val message = readFrame(controlSocket.inputStream) {
                 timeout = timer.schedule({ expired.set(true); close() }, 10_000, TimeUnit.MILLISECONDS)
             }
             if (expired.get()) throw SocketTimeoutException("TIMEOUT: control frame exceeded its deadline")
@@ -411,6 +885,19 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
         } finally { timeout?.cancel(false) }
     }
 
+    private fun readFrame(input: java.io.InputStream, started: () -> Unit = {}): Wire.Message {
+        if (!v4Control) return Wire.read(input, started)
+        val message = WireV4.read(input, started)
+        return Wire.Message(message.type.number, message.flags, message.session, message.track,
+            message.generation.toInt(), message.ptsUs, message.payload)
+    }
+
+    private fun writeFrame(output: java.io.OutputStream, message: Wire.Message) {
+        if (!v4Control) Wire.write(output, message)
+        else WireV4.write(output, V4Message(V4Type.entries.first { it.number == message.type },
+            message.session, message.track, message.generation.toLong(), message.pts, message.flags, message.payload))
+    }
+
     internal fun watchMedia(track: Int) {
         require(track in 1..2 && attached)
         val count = sockets[track].inputStream.read()
@@ -421,6 +908,7 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
     internal fun closeMedia() {
         if (!mediaClosed.compareAndSet(false, true)) return
         var failure: IOException? = null
+        try { v4Media?.close() } catch (error: IOException) { failure = error }
         for (lane in 1..2) try { sockets[lane].close() } catch (error: IOException) {
             if (failure == null) failure = error else failure?.addSuppressed(error)
         }
@@ -429,8 +917,20 @@ class ReceiverLink(private val target: ReceiverTarget, private val senderVideoEn
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        try { closeMedia() } finally {
-            try { sockets[0].close() } finally { timer.shutdownNow() }
+        liveAdmission = null
+        remoteCapability = null
+        // Join any transfer that checked closed before it was set, then close its exact socket.
+        val connection = synchronized(controlLifecycle) { controlSocket }
+        try { liveHelloGate?.retireConnection(connection) } finally {
+            if (v4Control) {
+                try { connection.close() } finally {
+                    try { closeMedia() } finally { timer.shutdownNow() }
+                }
+            } else {
+                try { closeMedia() } finally {
+                    try { connection.close() } finally { timer.shutdownNow() }
+                }
+            }
         }
     }
 

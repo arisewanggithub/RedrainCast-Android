@@ -2,6 +2,14 @@ package dev.screencopy.sender
 
 import java.io.IOException
 import java.util.ArrayDeque
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicIntegerArray
+import java.util.concurrent.atomic.AtomicLongArray
+import java.util.concurrent.atomic.AtomicReferenceArray
+import java.util.concurrent.locks.ReentrantLock
 import org.screencopy.receiver.protocol.AudioPacketTiming
 import dev.redrain.cast.diagnostics.*
 
@@ -15,39 +23,292 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
         this(withAudio, clock, 500_000_000L, withVideo)
     init { require(admissionNanos in 1..500_000_000L) }
     private data class Entry(val message: Wire.Message, val admitted: Long)
+    private class LaneSignal(val incarnation: Int = 0) {
+        private val semaphore = Semaphore(0)
+        private val signalled = AtomicBoolean()
+        fun wake() {
+            if (signalled.compareAndSet(false, true)) semaphore.release()
+        }
+        fun await(waitNanos: Long?): Boolean {
+            val acquired = if (waitNanos == null) {
+                semaphore.acquire()
+                true
+            } else semaphore.tryAcquire(waitNanos, TimeUnit.NANOSECONDS)
+            if (acquired) signalled.set(false)
+            return acquired
+        }
+    }
     private val controls = ArrayDeque<Entry>()
     private val video = ArrayDeque<Entry>()
     private val audio = ArrayDeque<Entry>()
-    private val monitor = Object()
-    private var mediaBytes = 0
-    private var controlBytes = 0
-    private var configCount = 0
-    private var turn = 1
-    private val generation = IntArray(3)
+    private val laneLocks = Array(3) { ReentrantLock() }
+    private val conditions = Array(3) { laneLocks[it].newCondition() }
+    private val signals = Array(3) { Semaphore(0) }
+    private val signalled = Array(3) { AtomicBoolean() }
+    private val pendingWake = Array(3) { AtomicBoolean() }
+    internal var afterLaneSignalForTest: ((Int) -> Unit)? = null
+    internal var beforeVideoDrainWaitForTest: (() -> Unit)? = null
+    private val videoDrainWaiters = mutableSetOf<LaneSignal>()
+    private val anySignal = Semaphore(0)
+    private val anySignalled = AtomicBoolean()
+    private val mediaBytes = AtomicInteger()
+    private val controlBytes = IntArray(3)
+    private val controlCount = IntArray(3)
+    private val turn = AtomicInteger(1)
+    private val generation = AtomicIntegerArray(3)
+    private val v4Incarnation = AtomicIntegerArray(3)
+    private val v4Signals = AtomicReferenceArray<LaneSignal?>(3)
+    private val v4LastIncarnation = IntArray(3)
+    @Volatile private var v4Mode = false
     private val announced = IntArray(3)
-    private val ready = IntArray(3)
-    private val forwarded = BooleanArray(3)
-    private val readinessDeadline = LongArray(3)
+    private val ready = AtomicIntegerArray(3)
+    private val forwarded = AtomicIntegerArray(3)
+    private val readinessDeadline = AtomicLongArray(3)
     private val lastPts = LongArray(3) { -1 }
     private val opusSourcePts = BooleanArray(3)
-    private var started = false
-    private var trackLocalStartup = false
-    private var ending = false
-    private var drainStartedMedia = false
+    private val initialReadyMask = AtomicInteger()
+    @Volatile private var started = false
+    @Volatile private var trackLocalStartup = false
+    private val ending = AtomicBoolean()
+    @Volatile private var drainStartedMedia = false
+    @Volatile private var terminalPublished = false
+    @Volatile private var terminal: Wire.Message? = null
+    private val retired = AtomicIntegerArray(3)
+    private val retiringTracks = AtomicInteger(2)
     private var recoveryAudioHeld = false
     private var evictedRecoveryCutoffUs: Long? = null
     private var initialAudioPrefixRetired = false
-    private val pendingWrites = arrayOfNulls<Entry>(3)
+    private val pendingWrites = AtomicReferenceArray<Entry?>(3)
     private val writing = BooleanArray(3)
+    private val writeIdentity = arrayOfNulls<Wire.Message>(3)
     private val writerBytes = IntArray(3)
     private val writeBegin = LongArray(3)
     private val writeAdmitted = LongArray(3)
     private val lastWriteMs = LongArray(3)
     @Volatile internal var diagnosticSession = 0L
+    private val liveQueues = arrayOf(LiveQueueSource(), LiveQueueSource())
+    internal fun checkActive() {
+        if (ending.get()) throw SessionCancelledException()
+    }
+    internal fun isActive(): Boolean = !ending.get()
 
-    internal fun enableTrackLocalStartup() = synchronized(monitor) {
-        check(generation.all { it == 0 }) { "Track-local startup must be selected before configuration" }
+    internal fun liveQueueSource(track: Int): LiveQueueSource? = when (track) {
+        1 -> liveQueues[0].takeIf { withVideo }
+        2 -> liveQueues[1].takeIf { withAudio }
+        else -> null
+    }
+
+    private fun sampleLiveQueue(track: Int) {
+        val source = liveQueueSource(track) ?: return
+        val request = source.beginSample() ?: return
+        val queue = if (track == 1) video else audio
+        source.publish(request, diagnosticSession, generation.get(track), clock(), queue.size, null,
+            queue.peek()?.admitted, 1024, mediaByteLimit(track))
+    }
+
+    internal fun enableTrackLocalStartup() {
+        check(generation.get(1) == 0 && generation.get(2) == 0) {
+            "Track-local startup must be selected before configuration"
+        }
         trackLocalStartup = true
+    }
+
+    internal fun enableV4() {
+        checkActive()
+        check(!v4Mode)
+        check(generation.get(1) == 0 && generation.get(2) == 0)
+        v4Mode = true
+        trackLocalStartup = true
+    }
+
+    internal fun registerV4Source(track: Int, gen: Int, opus: Boolean = false) = withLane(track.coerceIn(0, 2)) {
+        check(v4Mode)
+        checkActive()
+        require(track in 1..2 && (track != 1 || withVideo) && (track != 2 || withAudio))
+        require(gen > 0 && gen == generation.get(track) + 1)
+        check(v4Incarnation.get(track) == 0)
+        clearV4Queue(track, preserveAudio = false)
+        generation.set(track, gen)
+        lastPts[track] = -1
+        opusSourcePts[track] = track == 2 && opus
+        if (track == 2) {
+            recoveryAudioHeld = true
+            evictedRecoveryCutoffUs = null
+            initialAudioPrefixRetired = false
+        }
+    }
+
+    internal fun attachV4(track: Int, incarnation: Int, config: Wire.Message) = withLane(track.coerceIn(0, 2)) {
+        check(v4Mode)
+        checkActive()
+        require(track in 1..2 && (track != 1 || withVideo) && (track != 2 || withAudio))
+        require(incarnation > v4LastIncarnation[track] && config.type == Wire.STREAM_CONFIG &&
+            config.track == track && config.session > 0 && config.generation == generation.get(track) &&
+            config.generation > 0 && config.payload.size <= 256 * 1024)
+        require(config.json().opt("incarnation") == incarnation)
+        clearV4Lane(track)
+        clearV4Queue(track, preserveAudio = track == 2)
+        val queue = if (track == 1) video else audio
+        if (queue.size >= 1024) {
+            val oldest = queue.removeFirst()
+            mediaBytes.addAndGet(-oldest.message.payload.size)
+            initialAudioPrefixRetired = true
+        }
+        queue.addFirst(Entry(config, clock()))
+        controlCount[track]++
+        controlBytes[track] += config.payload.size
+        if (track == 2) {
+            recoveryAudioHeld = true
+            evictedRecoveryCutoffUs = null
+        }
+        v4LastIncarnation[track] = incarnation
+        v4Signals.getAndSet(track, LaneSignal(incarnation))?.wake()
+        v4Incarnation.set(track, incarnation)
+        updateIncidentQueue(track)
+        signal(track)
+        checkActive()
+    }
+
+    internal fun retireV4(track: Int, incarnation: Int): Boolean = withLane(track.coerceIn(0, 2)) {
+        check(v4Mode)
+        require(track in 1..2)
+        if (ending.get() || incarnation <= 0 || v4Incarnation.get(track) != incarnation) return@withLane false
+        v4Incarnation.set(track, 0)
+        v4Signals.getAndSet(track, null)?.wake()
+        clearV4Lane(track)
+        clearV4Queue(track, preserveAudio = track == 2)
+        if (track == 2) recoveryAudioHeld = true
+        updateIncidentQueue(track)
+        signal(track)
+        true
+    }
+
+    internal fun readyV4(track: Int, incarnation: Int, gen: Int): Boolean = withLane(track.coerceIn(0, 2)) {
+        check(v4Mode)
+        checkActive()
+        require(track in 1..2)
+        if (incarnation <= 0 || v4Incarnation.get(track) != incarnation || gen != generation.get(track))
+            return@withLane false
+        readyInternal(track, gen)
+        true
+    }
+
+    internal fun takeV4(track: Int, incarnation: Int): Wire.Message? = withLane(track.coerceIn(0, 2)) {
+        check(v4Mode)
+        checkActive()
+        require(track in 1..2)
+        if (incarnation <= 0 || v4Incarnation.get(track) != incarnation ||
+            pendingWrites.get(track) != null) return@withLane null
+        take(track)
+    }
+
+    internal fun pollV4(track: Int, incarnation: Int, waitMs: Long): Wire.Message? {
+        require(track in 1..2 && incarnation > 0 && waitMs >= 0)
+        check(v4Mode)
+        val signal = v4Signals.get(track) ?: return null
+        if (signal.incarnation != incarnation) return null
+        val start = System.nanoTime()
+        val timeout = if (waitMs == 0L) null else TimeUnit.MILLISECONDS.toNanos(waitMs)
+        while (v4Signals.get(track) === signal && v4Incarnation.get(track) == incarnation) {
+            takeV4(track, incarnation)?.let { return it }
+            val remaining = timeout?.let { it - (System.nanoTime() - start) }
+            if (remaining != null && remaining <= 0 || !signal.await(remaining)) return null
+        }
+        return null
+    }
+
+    internal fun beginWriteV4(track: Int, incarnation: Int, message: Wire.Message): Boolean =
+        withLane(track.coerceIn(0, 2)) {
+            check(v4Mode)
+            checkActive()
+            require(track in 1..2 && message.track == track)
+            if (ending.get() || incarnation <= 0 || v4Incarnation.get(track) != incarnation ||
+                pendingWrites.get(track)?.message !== message) return@withLane false
+            beginWriteInternal(message)
+            true
+        }
+
+    internal fun endWriteV4(track: Int, incarnation: Int, message: Wire.Message): Boolean =
+        withLane(track.coerceIn(0, 2)) {
+            check(v4Mode)
+            require(track in 1..2 && message.track == track)
+            if (incarnation <= 0 || v4Incarnation.get(track) != incarnation ||
+                pendingWrites.get(track)?.message !== message) return@withLane false
+            endWriteInternal(message)
+            true
+        }
+
+    private fun clearV4Lane(track: Int) {
+        if (track == 2 && pendingWrites.get(track)?.message?.type == Wire.AUDIO_PACKET)
+            initialAudioPrefixRetired = true
+        announced[track] = 0
+        ready.set(track, 0)
+        forwarded.set(track, 0)
+        readinessDeadline.set(track, 0)
+        pendingWrites.set(track, null)
+        writing[track] = false
+        writeIdentity[track] = null
+        writerBytes[track] = 0
+    }
+
+    private fun clearV4Queue(track: Int, preserveAudio: Boolean) {
+        val queue = if (track == 1) video else audio
+        val entries = queue.iterator()
+        while (entries.hasNext()) {
+            val message = entries.next().message
+            if (preserveAudio && message.type == Wire.AUDIO_PACKET) continue
+            if (message.type == Wire.STREAM_CONFIG) {
+                controlCount[track]--
+                controlBytes[track] -= message.payload.size
+            } else {
+                mediaBytes.addAndGet(-message.payload.size)
+            }
+            entries.remove()
+        }
+    }
+
+    private inline fun <T> withLane(lane: Int, action: () -> T): T {
+        val lock = laneLocks[lane]
+        lock.lock()
+        try {
+            return action()
+        } finally {
+            val notify = lock.holdCount == 1 && pendingWake[lane].getAndSet(false)
+            lock.unlock()
+            if (notify) wake(lane)
+            if (!lock.isHeldByCurrentThread && ending.get()) {
+                if (lane != 0) retireLane(lane)
+                publishTerminal()
+            }
+        }
+    }
+
+    private fun signal(lane: Int) {
+        conditions[lane].signalAll()
+        pendingWake[lane].set(true)
+        afterLaneSignalForTest?.invoke(lane)
+    }
+
+    private fun wake(lane: Int) {
+        if (signalled[lane].compareAndSet(false, true)) signals[lane].release()
+        if (anySignalled.compareAndSet(false, true)) anySignal.release()
+        if (lane in 1..2) v4Signals.get(lane)?.wake()
+        if (lane == 1) synchronized(videoDrainWaiters) { videoDrainWaiters.forEach { it.wake() } }
+    }
+
+    private fun awaitSignal(lane: Int?, waitNanos: Long?): Boolean {
+        fun acquire(semaphore: Semaphore): Boolean {
+            if (waitNanos == null) {
+                semaphore.acquire()
+                return true
+            }
+            return semaphore.tryAcquire(waitNanos, TimeUnit.NANOSECONDS)
+        }
+        val acquired = if (lane == null) acquire(anySignal) else acquire(signals[lane])
+        if (acquired) {
+            if (lane == null) anySignalled.set(false) else signalled[lane].set(false)
+        }
+        return acquired
     }
 
     private fun diagnosticQueue(stage: DiagnosticStage, cutoff: Long = -1,
@@ -59,19 +320,22 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
         if (!queueSelected && !windowSelected) return
         val first = audio.firstOrNull { it.message.type == Wire.AUDIO_PACKET }?.message
         val last = audio.lastOrNull { it.message.type == Wire.AUDIO_PACKET }?.message
-        if (queueSelected) diagnostics.observe("sender", session, DiagnosticKind.AUDIO_QUEUE, stage, 2, generation[2],
+        if (queueSelected) diagnostics.observe("sender", session, DiagnosticKind.AUDIO_QUEUE, stage, 2, generation.get(2),
             pts = first?.pts ?: -1, endPts = last?.let { timing?.endPts(it.pts, it.payload) ?: it.pts } ?: -1,
             count = audio.size.toLong(), bytes = audio.sumOf { it.message.payload.size.toLong() }, cutoff = cutoff, reason = reason,
             metadata = DiagnosticQueue(audio.size, 1024, queuedMediaBytes(audio), mediaByteLimit(2),
                 audio.peek()?.let { (clock() - it.admitted).coerceAtLeast(0) }, sourceSpan(audio), 500_000))
-        if (windowSelected) diagnostics.observe("sender", session, DiagnosticKind.RECOVERY, stage, 2, generation[2],
+        if (windowSelected) diagnostics.observe("sender", session, DiagnosticKind.RECOVERY, stage, 2, generation.get(2),
             pts = first?.pts ?: -1, endPts = last?.let { timing?.endPts(it.pts, it.payload) ?: it.pts } ?: -1,
             cutoff = cutoff, reason = reason,
             metadata = timing?.let { DiagnosticWindow(DiagnosticCodec.from(it.codec),
                 it.prerollUs, it.windowStart(cutoff)) })
     }
 
-    fun offer(message: Wire.Message) = offerInternal(message, admissionNanos)
+    fun offer(message: Wire.Message) {
+        check(!v4Mode || message.type != Wire.STREAM_CONFIG)
+        offerInternal(message, admissionNanos)
+    }
 
     internal fun tryOfferMedia(message: Wire.Message): SenderQueueFailure? {
         require(message.type in setOf(Wire.VIDEO_FRAME, Wire.AUDIO_PACKET))
@@ -79,8 +343,9 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
         catch (pressure: SenderCongestionException) { pressure.snapshot }
     }
 
-    internal fun discardMediaForRecovery(track: Int) = synchronized(monitor) {
+    internal fun discardMediaForRecovery(track: Int) = withLane(track.coerceIn(0, 2)) {
         require(track in 1..2 && (track != 2 || withAudio))
+        checkActive()
         if (track == 2) diagnosticQueue(DiagnosticStage.RESET)
         if (track == 2) {
             recoveryAudioHeld = true
@@ -93,17 +358,18 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
                 val entry = entries.next()
                 if (entry.message.type in setOf(Wire.VIDEO_FRAME, Wire.AUDIO_PACKET)) {
                     if (track == 1) diagnosticVideo(entry.message, DiagnosticVideoStage.QUEUE_DROPPED, DiagnosticReason.STALE)
-                    mediaBytes -= entry.message.payload.size
+                    mediaBytes.addAndGet(-entry.message.payload.size)
                     entries.remove()
                 }
             }
         }
         updateIncidentQueue(track)
-        monitor.notifyAll()
+        signal(track)
     }
 
     internal fun holdRecoveryAudio(message: Wire.Message, timing: AudioPacketTiming,
-                                   recoveryCutoffUs: Long? = null): SenderQueueFailure? = synchronized(monitor) {
+                                   recoveryCutoffUs: Long? = null): SenderQueueFailure? = withLane(2) {
+        checkActive()
         require(message.type == Wire.AUDIO_PACKET && message.track == 2)
         timing.endPts(message.pts, message.payload)
         var pressure = tryOfferMedia(message)
@@ -116,24 +382,30 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
             audio.remove(oldest)
             diagnosticQueue(DiagnosticStage.EVICTED, recoveryCutoffUs ?: -1, DiagnosticReason.CAPACITY, timing)
             if (oldest.message.generation == 1) initialAudioPrefixRetired = true
-            mediaBytes -= oldest.message.payload.size
+            mediaBytes.addAndGet(-oldest.message.payload.size)
             updateIncidentQueue(2)
             pressure = tryOfferMedia(message)
         }
         pressure
     }
 
-    internal fun firstQueuedAudioPts(): Long? = synchronized(monitor) {
+    internal fun firstQueuedAudioPts(): Long? = withLane(2) {
+        checkActive()
         audio.firstOrNull { it.message.type == Wire.AUDIO_PACKET }?.message?.pts
     }
 
-    internal fun initialAudioPrefixRetired(): Boolean = synchronized(monitor) { initialAudioPrefixRetired }
+    internal fun initialAudioPrefixRetired(): Boolean = withLane(2) {
+        checkActive()
+        initialAudioPrefixRetired
+    }
 
     internal fun releaseRecoveryAudio(cutoff: Long, timing: AudioPacketTiming,
-                                     freshRawWindow: Boolean = false): RecoveryAudioCoverage = synchronized(monitor) {
+                                     freshRawWindow: Boolean = false,
+                                     requireRawPacketAtCutoff: Boolean = false): RecoveryAudioCoverage = withLane(2) {
+        checkActive()
         if (evictedRecoveryCutoffUs == cutoff) {
             diagnosticQueue(DiagnosticStage.REJECTED, cutoff, DiagnosticReason.PREROLL_MISSING, timing)
-            return@synchronized RecoveryAudioCoverage.LOST
+            return@withLane RecoveryAudioCoverage.LOST
         }
         // PCM has no decode dependency; the receiver owns precise clock/sample trimming.
         if (timing.prerollUs == 0L && freshRawWindow) {
@@ -142,7 +414,7 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
             while (entries.hasNext()) {
                 val entry = entries.next()
                 if (entry !== newest && entry.message.type == Wire.AUDIO_PACKET) {
-                    mediaBytes -= entry.message.payload.size
+                    mediaBytes.addAndGet(-entry.message.payload.size)
                     entries.remove()
                 }
             }
@@ -150,22 +422,24 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
         val start = timing.windowStart(cutoff)
         while (true) {
             val oldest = audio.firstOrNull { it.message.type == Wire.AUDIO_PACKET } ?: break
-            if (timing.endPts(oldest.message.pts, oldest.message.payload) > start) break
+            // A v4 receiver may prove the first PCM sample, so an overlapping old packet is insufficient.
+            if (timing.endPts(oldest.message.pts, oldest.message.payload) > start &&
+                !(requireRawPacketAtCutoff && timing.prerollUs == 0L && oldest.message.pts < cutoff)) break
             audio.remove(oldest)
             if (oldest.message.generation == 1) initialAudioPrefixRetired = true
-            mediaBytes -= oldest.message.payload.size
+            mediaBytes.addAndGet(-oldest.message.payload.size)
         }
         updateIncidentQueue(2)
         val packets = audio.filter { it.message.type == Wire.AUDIO_PACKET }
         if (packets.isEmpty()) {
             diagnosticQueue(DiagnosticStage.HOLD, cutoff, DiagnosticReason.SOURCE_PENDING, timing)
-            return@synchronized RecoveryAudioCoverage.WAITING
+            return@withLane RecoveryAudioCoverage.WAITING
         }
         val missingCoverage = if (timing.codec == "opus") RecoveryAudioCoverage.WAITING else RecoveryAudioCoverage.LOST
         if (timing.prerollUs > 0 && packets.first().message.pts > start)
             {
                 diagnosticQueue(DiagnosticStage.REJECTED, cutoff, DiagnosticReason.SOURCE_WINDOW_LOST, timing)
-                return@synchronized missingCoverage
+                return@withLane missingCoverage
             }
         if (timing.prerollUs > 0) {
             var covered = start
@@ -173,34 +447,35 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
             for (entry in packets) {
                 if (entry.message.pts > covered && entry.message.pts - covered > sampleUs) {
                     diagnosticQueue(DiagnosticStage.REJECTED, cutoff, DiagnosticReason.WINDOW_GAP, timing)
-                    return@synchronized missingCoverage
+                    return@withLane missingCoverage
                 }
                 covered = maxOf(covered, timing.endPts(entry.message.pts, entry.message.payload))
                 if (covered > cutoff) break
             }
         }
         if (packets.none { timing.endPts(it.message.pts, it.message.payload) > cutoff })
-            return@synchronized RecoveryAudioCoverage.WAITING
+            return@withLane RecoveryAudioCoverage.WAITING
         recoveryAudioHeld = false
         diagnosticQueue(DiagnosticStage.READY, cutoff, timing = timing)
-        monitor.notifyAll()
+        signal(2)
         RecoveryAudioCoverage.READY
     }
 
-    private fun offerInternal(message: Wire.Message, waitNanos: Long) = synchronized(monitor) {
+    private fun offerInternal(message: Wire.Message, waitNanos: Long) = withLane(laneFor(message)) {
+        val lane = laneFor(message)
         val begin = System.nanoTime()
         val track = message.track
         val opusConfig = message.type == Wire.STREAM_CONFIG && track == 2 &&
             message.json().opt("codec") == "opus"
         while (true) {
-            if (ending) throw SessionCancelledException()
+            if (ending.get()) throw SessionCancelledException()
             if (message.type in setOf(Wire.STREAM_CONFIG, Wire.VIDEO_FRAME, Wire.AUDIO_PACKET) &&
                 (track !in 1..2 || track == 1 && !withVideo || track == 2 && !withAudio))
                 throw protocol(message, CaptureProtocolReason.INVALID_TRACK)
-            if (message.type == Wire.STREAM_CONFIG && message.generation != generation[track] + 1)
+            if (message.type == Wire.STREAM_CONFIG && message.generation != generation.get(track) + 1)
                 throw protocol(message, CaptureProtocolReason.CONFIG_SEQUENCE)
             if (message.type in setOf(Wire.VIDEO_FRAME, Wire.AUDIO_PACKET)) {
-                if (message.generation != generation[track]) throw protocol(message, CaptureProtocolReason.MEDIA_GENERATION)
+                if (message.generation != generation.get(track)) throw protocol(message, CaptureProtocolReason.MEDIA_GENERATION)
                 val opus = message.type == Wire.AUDIO_PACKET && track == 2 && opusSourcePts[track]
                 if (message.pts < 0 || !opus && message.pts < lastPts[track])
                     throw protocol(message, CaptureProtocolReason.PTS_DECREASE)
@@ -226,32 +501,35 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
                             pressure.lastWriteMs), pressure = true)
                     throw SenderCongestionException(pressure)
                 }
-            monitor.wait(remaining / 1_000_000, (remaining % 1_000_000).toInt())
+            conditions[lane].awaitNanos(remaining)
         }
         val entry = Entry(message, clock())
+        if (ending.get()) throw SessionCancelledException()
         if (message.type == Wire.STREAM_CONFIG) {
             TelemetryRegistry.evidence("sender", diagnosticSession, track, message.generation,
                 IncidentEvidence.Stage.CONFIG_ENQUEUED)
-            generation[track] = message.generation; lastPts[track] = -1
-            forwarded[track] = false
+            generation.set(track, message.generation); lastPts[track] = -1
+            forwarded.set(track, 0)
             opusSourcePts[track] = opusConfig
             val queue = if (track == 1) video else audio
-            queue.add(entry); configCount++; controlBytes += message.payload.size
+            queue.add(entry); controlCount[track]++; controlBytes[track] += message.payload.size
             updateIncidentQueue(track, entry.admitted)
         } else if (message.type != Wire.VIDEO_FRAME && message.type != Wire.AUDIO_PACKET) {
-            controls.add(entry); controlBytes += message.payload.size
+            controls.add(entry); controlCount[0]++; controlBytes[0] += message.payload.size
         } else {
             lastPts[track] = message.pts
             val queue = if (track == 1) video else audio
-            queue.add(entry); mediaBytes += message.payload.size
+            queue.add(entry); mediaBytes.addAndGet(message.payload.size)
             updateIncidentQueue(track, entry.admitted)
             if (track == 2) diagnosticQueue(DiagnosticStage.ADMITTED)
             if (track == 1) diagnosticVideo(message, DiagnosticVideoStage.QUEUED)
         }
-        monitor.notifyAll()
+        signal(laneFor(message))
+        if (ending.get()) throw SessionCancelledException()
     }
 
     private fun updateIncidentQueue(track: Int, at: Long? = null) {
+        sampleLiveQueue(track)
         if (!TelemetryRegistry.has("sender", diagnosticSession)) return
         val now = at ?: clock()
         val queue = if (track == 1) video else audio
@@ -259,14 +537,14 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
         val first = queue.firstOrNull { it.message.type == Wire.VIDEO_FRAME || it.message.type == Wire.AUDIO_PACKET }
         val bytes = queuedMediaBytes(queue)
         val span = sourceSpan(queue)
-        val isReady = generation[track] > 0 && ready[track] == generation[track]
-        TelemetryRegistry.evidence("sender", diagnosticSession, track, generation[track], IncidentEvidence.Stage.QUEUE_STATE,
+        val isReady = generation.get(track) > 0 && ready.get(track) == generation.get(track)
+        TelemetryRegistry.evidence("sender", diagnosticSession, track, generation.get(track), IncidentEvidence.Stage.QUEUE_STATE,
             queue.size.toLong(), bytes.toLong(), span,
             first?.admitted ?: -1, if (isReady) 1 else 0,
             if (writing[lane]) writeBegin[lane] else -1, lastWriteMs[lane])
         TelemetryRegistry.state("sender", diagnosticSession, 60 + track,
             DiagnosticKind.entries.size + 1, DiagnosticStage.SAMPLE.ordinal,
-            track, generation[track], span,
+            track, generation.get(track), span,
             detail = listOf(queue.size.toLong(), 1024, bytes.toLong(),
                 mediaByteLimit(track).toLong(), first?.let { ((now - it.admitted) / 1_000_000).coerceAtLeast(0) } ?: -1,
                 if (isReady) 1L else 0L,
@@ -283,13 +561,13 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
             else -> CaptureProtocolStage.MUX_MEDIA
         }
 
-        val current = if (valid) generation[track] else 0
+        val current = if (valid) generation.get(track) else 0
         val delta = if (valid && message.type in setOf(Wire.VIDEO_FRAME, Wire.AUDIO_PACKET) && lastPts[track] >= 0)
             message.pts - lastPts[track] else 0
         val sourceTrack = when (track) { 1 -> CaptureTrack.VIDEO; 2 -> CaptureTrack.AUDIO; else -> CaptureTrack.UNKNOWN }
         return SenderProtocolException(CaptureProtocolFailure(reason, stage, sourceTrack, message.generation,
             if (message.type == Wire.STREAM_CONFIG) current + 1 else if (message.type == Wire.STREAM_READY && valid) announced[track] else current,
-            current, if (valid) announced[track] else 0, if (valid) ready[track] else 0, delta))
+            current, if (valid) announced[track] else 0, if (valid) ready.get(track) else 0, delta))
     }
     private fun diagnosticVideo(message: Wire.Message, stage: DiagnosticVideoStage,
                                 reason: DiagnosticReason = DiagnosticReason.NONE) {
@@ -301,8 +579,9 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
         val media = message.type in setOf(Wire.VIDEO_FRAME, Wire.AUDIO_PACKET)
         val queue = if (message.track == 1) video else audio
         if (!media) {
-            if (controls.size + configCount >= 64) return SenderLimit.CONTROL_COUNT
-            if (controlBytes.toLong() + message.payload.size > 256 * 1024) return SenderLimit.CONTROL_BYTES
+            val lane = if (message.type == Wire.STREAM_CONFIG) message.track else 0
+            if (controlCount[lane] >= 64) return SenderLimit.CONTROL_COUNT
+            if (controlBytes[lane].toLong() + message.payload.size > 256 * 1024) return SenderLimit.CONTROL_BYTES
         }
         if (media || message.type == Wire.STREAM_CONFIG) {
             if (queue.size >= 1024) return SenderLimit.TRACK_COUNT
@@ -318,15 +597,16 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
         val media = message.type in setOf(Wire.VIDEO_FRAME, Wire.AUDIO_PACKET)
         val queue = when (message.track) { 1 -> video; 2 -> audio; else -> controls }
         val lane = kind(message).ordinal
+        val controlLane = if (message.type == Wire.STREAM_CONFIG) message.track else 0
         val frames = queue.filter { it.message.type in setOf(Wire.VIDEO_FRAME, Wire.AUDIO_PACKET) }
-        return SenderQueueFailure(kind(message), limit, if (control) controls.size + configCount else queue.size,
-            if (control) 64 else 1024, if (control) controlBytes else queuedMediaBytes(queue),
+        return SenderQueueFailure(kind(message), limit, if (control) controlCount[controlLane] else queue.size,
+            if (control) 64 else 1024, if (control) controlBytes[controlLane] else queuedMediaBytes(queue),
             if (control) 256 * 1024 else mediaByteLimit(message.track), message.payload.size, queue.size,
             frames.sumOf { it.message.payload.size }, sourceSpan(queue),
             if (media) sourceSpan(queue, message.pts) else 0,
             if (media && message.track in 1..2 && lastPts[message.track] >= 0) message.pts - lastPts[message.track] else 0,
             queue.peek()?.let { ((clock() - it.admitted) / 1_000_000).coerceAtLeast(0) } ?: 0,
-            waited, started && (message.track == 0 || ready[message.track] == message.generation),
+            waited, started && (message.track == 0 || ready.get(message.track) == message.generation),
             if (writing[lane]) kind(message) else null, writerBytes[lane],
             if (writing[lane]) ((clock() - writeBegin[lane]) / 1_000_000).coerceAtLeast(0) else 0,
             if (writing[lane]) ((clock() - writeAdmitted[lane]) / 1_000_000).coerceAtLeast(0) else 0,
@@ -335,12 +615,21 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
     private fun kind(message: Wire.Message) = when (message.track) {
         1 -> SenderQueue.VIDEO; 2 -> SenderQueue.AUDIO; else -> SenderQueue.CONTROL
     }
+    private fun laneFor(message: Wire.Message): Int =
+        if (message.type in setOf(Wire.STREAM_CONFIG, Wire.VIDEO_FRAME, Wire.AUDIO_PACKET) &&
+            message.track in 1..2) message.track else 0
     private fun mediaByteLimit(track: Int) = if (track == 2) 512 * 1024 else 8 * 1024 * 1024
     private fun queuedMediaBytes(queue: ArrayDeque<Entry>) =
         queue.sumOf { if (it.message.type in setOf(Wire.VIDEO_FRAME, Wire.AUDIO_PACKET)) it.message.payload.size else 0 }
 
-    internal fun writingAudio(): Wire.Message? = synchronized(monitor) {
-        if (writing[2]) pendingWrites[2]?.message?.takeIf { it.type == Wire.AUDIO_PACKET } else null
+    internal fun writingAudio(): Wire.Message? = withLane(2) {
+        if (ending.get()) return@withLane null
+        if (writing[2]) pendingWrites.get(2)?.message?.takeIf { it.type == Wire.AUDIO_PACKET } else null
+    }
+    internal fun isCurrentWrite(message: Wire.Message): Boolean = withLane(kind(message).ordinal) {
+        val lane = kind(message).ordinal
+        !ending.get() && writing[lane] && writeIdentity[lane] === message &&
+            pendingWrites.get(lane)?.message === message
     }
     private fun sourceSpan(queue: ArrayDeque<Entry>, incoming: Long? = null): Long {
         var minimum = incoming ?: Long.MAX_VALUE
@@ -352,133 +641,241 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
         }
         return if (maximum == Long.MIN_VALUE) 0 else maximum - minimum
     }
-    fun beginWrite(message: Wire.Message) = synchronized(monitor) {
+    fun beginWrite(message: Wire.Message) {
+        check(!v4Mode || message.track == 0)
+        beginWriteInternal(message)
+    }
+    private fun beginWriteInternal(message: Wire.Message) = withLane(kind(message).ordinal) {
         val lane = kind(message).ordinal
+        val pending = pendingWrites.get(lane)
+        if (pending != null && pending.message !== message) return@withLane
         writing[lane] = true
+        writeIdentity[lane] = message
         writerBytes[lane] = message.payload.size
         writeBegin[lane] = clock()
-        writeAdmitted[lane] = pendingWrites[lane]?.takeIf { it.message === message }?.admitted ?: writeBegin[lane]
+        writeAdmitted[lane] = pendingWrites.get(lane)?.takeIf { it.message === message }?.admitted ?: writeBegin[lane]
         if (lane in 1..2) updateIncidentQueue(lane, writeBegin[lane])
     }
-    fun endWrite(message: Wire.Message? = null) = synchronized(monitor) {
+    fun endWrite(message: Wire.Message? = null) {
+        check(!v4Mode || message?.track == 0)
+        endWriteInternal(message)
+    }
+    private fun endWriteInternal(message: Wire.Message? = null) {
         val lanes = if (message == null) 0..2 else kind(message).ordinal..kind(message).ordinal
-        for (lane in lanes) {
+        for (lane in lanes) withLane(lane) {
+            val pending = pendingWrites.get(lane)
+            if (message != null && (pending != null && pending.message !== message ||
+                    writing[lane] && writeIdentity[lane] !== message)) return@withLane
             val wasWriting = writing[lane]
             val at = if (wasWriting) clock() else 0
             if (wasWriting) lastWriteMs[lane] = ((at - writeBegin[lane]) / 1_000_000).coerceAtLeast(0)
             writing[lane] = false
+            writeIdentity[lane] = null
             writerBytes[lane] = 0
-            pendingWrites[lane] = null
+            pendingWrites.set(lane, null)
             if (wasWriting && lane in 1..2) updateIncidentQueue(lane, at)
+            signal(lane)
         }
-        monitor.notifyAll()
+        wake(0)
     }
 
-    fun awaitVideoDrain() = synchronized(monitor) {
+    fun awaitVideoDrain() {
         val deadline = System.nanoTime() + 10_000_000_000L
-        while (true) {
-            if (ending) throw SessionCancelledException()
-            if (video.isEmpty() && ready[1] == generation[1] &&
-                pendingWrites[1] == null) break
-            val remaining = deadline - System.nanoTime()
-            if (remaining <= 0)
-                throw IOException("CONGESTION: previous video generation did not drain within 10000 ms before encoder restart")
-            monitor.wait(remaining / 1_000_000, (remaining % 1_000_000).toInt())
-        }
+        val waiter = LaneSignal()
+        synchronized(videoDrainWaiters) { videoDrainWaiters.add(waiter) }
+        try {
+            while (true) {
+                val drained = withLane(1) {
+                    if (ending.get()) throw SessionCancelledException()
+                    val complete = video.isEmpty() && ready.get(1) == generation.get(1) &&
+                        pendingWrites.get(1) == null
+                    if (!complete) beforeVideoDrainWaitForTest?.invoke()
+                    complete
+                }
+                if (drained) return
+                val remaining = deadline - System.nanoTime()
+                if (remaining <= 0)
+                    throw IOException("CONGESTION: previous video generation did not drain within 10000 ms before encoder restart")
+                waiter.await(remaining)
+            }
+        } finally { synchronized(videoDrainWaiters) { videoDrainWaiters.remove(waiter) } }
     }
 
-    fun ready(track: Int, gen: Int) = synchronized(monitor) {
-        if (track !in 1..2 || track == 1 && !withVideo || track == 2 && !withAudio ||
-            gen != announced[track] || ready[track] == gen)
-            throw protocol(Wire.Message(Wire.STREAM_READY, 0, 0, track, gen, -1, byteArrayOf()), CaptureProtocolReason.READY_MISMATCH)
-        ready[track] = gen
-        readinessDeadline[track] = 0
-        if ((!withVideo || ready[1] > 0) && (!withAudio || ready[2] > 0)) started = true
-        updateIncidentQueue(track)
-        monitor.notifyAll()
+    fun ready(track: Int, gen: Int) {
+        check(!v4Mode)
+        readyInternal(track, gen)
     }
-    fun poll(waitMs: Long): Wire.Message? = synchronized(monitor) {
-        take() ?: run { monitor.wait(waitMs); take() }
+    private fun readyInternal(track: Int, gen: Int) = withLane(track.coerceIn(0, 2)) {
+        if (ending.get()) throw SessionCancelledException()
+        if (track !in 1..2 || track == 1 && !withVideo || track == 2 && !withAudio ||
+            gen != announced[track] || ready.get(track) == gen)
+            throw protocol(Wire.Message(Wire.STREAM_READY, 0, 0, track, gen, -1, byteArrayOf()), CaptureProtocolReason.READY_MISMATCH)
+        ready.set(track, gen)
+        readinessDeadline.set(track, 0)
+        val mask = initialReadyMask.updateAndGet { it or (1 shl track) }
+        if ((!withVideo || mask and 2 != 0) && (!withAudio || mask and 4 != 0)) started = true
+        updateIncidentQueue(track)
+        signal(track)
+        if (started) wake(3 - track)
+    }
+    fun poll(waitMs: Long): Wire.Message? {
+        check(!v4Mode)
+        require(waitMs >= 0)
+        return pollUntil(null, waitMs, ::takeAny)
     }
     /** One consumer per TCP lane, so a blocked media write never delays heartbeat/control. */
-    fun pollLane(lane: Int, waitMs: Long): Wire.Message? = synchronized(monitor) {
+    fun pollLane(lane: Int, waitMs: Long): Wire.Message? {
+        check(!v4Mode || lane == 0)
         require(lane in 0..2)
-        take(lane) ?: run { monitor.wait(waitMs); take(lane) }
+        require(waitMs >= 0)
+        return pollUntil(lane, waitMs) { take(lane) }
     }
-    fun finish(message: Wire.Message, drainStartedMedia: Boolean = false) = synchronized(monitor) {
-        require(message.type in setOf(Wire.STOP, Wire.SESSION_END, Wire.ERROR))
-        if (ending) return
-        // Explicit session termination abandons unsent media, never normal congestion recovery.
-        ending = true
-        this.drainStartedMedia = drainStartedMedia
-        if (RemoteDiagnostics.recorder.enabled("sender", diagnosticSession, DiagnosticKind.VIDEO_PROGRESS))
-            video.forEach { if (it.message.type == Wire.VIDEO_FRAME)
-                diagnosticVideo(it.message, DiagnosticVideoStage.QUEUE_DROPPED, DiagnosticReason.STOPPED) }
-        controls.clear(); video.clear(); audio.clear()
-        mediaBytes = 0; controlBytes = message.payload.size; configCount = 0
-        controls.add(Entry(message, clock()))
-        updateIncidentQueue(1)
-        if (withAudio) updateIncidentQueue(2)
-        monitor.notifyAll()
-    }
-    private fun take(lane: Int? = null): Wire.Message? {
-        if ((lane == null || lane == 0) && controls.isNotEmpty()) {
-            if (drainStartedMedia && (pendingWrites[1] != null || pendingWrites[2] != null)) return null
-            val entry = controls.remove()
-            controlBytes -= entry.message.payload.size; pendingWrites[0] = entry; monitor.notifyAll()
-            return entry.message
+    private inline fun pollUntil(lane: Int?, waitMs: Long, take: () -> Wire.Message?): Wire.Message? {
+        val start = System.nanoTime()
+        val timeout = if (waitMs == 0L) null else TimeUnit.MILLISECONDS.toNanos(waitMs)
+        while (true) {
+            take()?.let { return it }
+            val remaining = timeout?.let { it - (System.nanoTime() - start) }
+            if (remaining != null && remaining <= 0 || !awaitSignal(lane, remaining)) return null
         }
-        repeat(2) {
-            val track = turn
-            turn = if (turn == 1) 2 else 1
-            if (lane != null && lane != track) return@repeat
+    }
+    fun finish(message: Wire.Message, drainStartedMedia: Boolean = false) {
+        require(message.type in setOf(Wire.STOP, Wire.SESSION_END, Wire.ERROR))
+        if (!ending.compareAndSet(false, true)) return
+        this.drainStartedMedia = drainStartedMedia
+        terminal = message
+        for (lane in 0..2) wake(lane)
+        for (track in 1..2) retireLane(track)
+        publishTerminal()
+    }
+
+    private fun retireLane(track: Int) {
+        if (retired.get(track) != 0 || !laneLocks[track].tryLock()) return
+        var dropped: List<Wire.Message> = emptyList()
+        try {
+            if (retired.get(track) != 0) return
             val queue = if (track == 1) video else audio
-            val entry = queue.peek()
-            val message = entry?.message
-            if (message != null) {
-                if (message.type == Wire.STREAM_CONFIG) {
-                    if (announced[track] == ready[track]) {
-                        queue.remove(); announced[track] = message.generation
-                        readinessDeadline[track] = clock() + 10_000_000_000L
-                        configCount--; controlBytes -= message.payload.size
-                        updateIncidentQueue(track)
-                        pendingWrites[track] = entry; monitor.notifyAll()
-                        return message
-                    }
-                } else if ((started || trackLocalStartup) && ready[track] == message.generation &&
-                    (track != 2 || !recoveryAudioHeld)) {
-                    queue.remove(); mediaBytes -= message.payload.size
-                    if (track == 1) diagnosticVideo(message, DiagnosticVideoStage.QUEUE_REMOVED)
-                    updateIncidentQueue(track)
-                    pendingWrites[track] = entry; monitor.notifyAll()
-                    return message
-                }
+            if (track == 1 && RemoteDiagnostics.recorder.enabled("sender", diagnosticSession, DiagnosticKind.VIDEO_PROGRESS))
+                dropped = queue.mapNotNull { it.message.takeIf { message -> message.type == Wire.VIDEO_FRAME } }
+            mediaBytes.addAndGet(-queuedMediaBytes(queue))
+            queue.clear()
+            controlBytes[track] = 0; controlCount[track] = 0
+            if (track == 1 || withAudio) updateIncidentQueue(track)
+            retired.set(track, 1)
+            retiringTracks.decrementAndGet()
+            signal(track)
+        } finally {
+            val notify = pendingWake[track].getAndSet(false)
+            laneLocks[track].unlock()
+            if (notify) wake(track)
+        }
+        dropped.forEach { diagnosticVideo(it, DiagnosticVideoStage.QUEUE_DROPPED, DiagnosticReason.STOPPED) }
+    }
+
+    private fun publishTerminal() {
+        val message = terminal ?: return
+        if (terminalPublished || drainStartedMedia && retiringTracks.get() != 0 || !laneLocks[0].tryLock()) return
+        try {
+            if (terminalPublished) return
+            controls.clear()
+            controlBytes[0] = message.payload.size; controlCount[0] = 1
+            controls.add(Entry(message, clock()))
+            terminalPublished = true
+            signal(0)
+        } finally {
+            val notify = pendingWake[0].getAndSet(false)
+            laneLocks[0].unlock()
+            if (notify) wake(0)
+        }
+    }
+    private fun takeAny(): Wire.Message? {
+        tryTake(0)?.let { return it }
+        val first = turn.getAndUpdate { if (it == 1) 2 else 1 }
+        return tryTake(first) ?: tryTake(3 - first)
+    }
+    private fun tryTake(lane: Int): Wire.Message? {
+        val lock = laneLocks[lane]
+        if (!lock.tryLock()) return null
+        try {
+            return take(lane)
+        } finally {
+            val notify = pendingWake[lane].getAndSet(false)
+            lock.unlock()
+            if (notify) wake(lane)
+            if (ending.get()) {
+                if (lane != 0) retireLane(lane)
+                publishTerminal()
             }
         }
-        return null
     }
-    fun queuedBytes(): Int = synchronized(monitor) { mediaBytes }
-    internal fun queuedSpanUs(track: Int): Long = synchronized(monitor) {
+    private fun take(lane: Int): Wire.Message? = withLane(lane) {
+        if (lane == 0) {
+            if (ending.get() && !terminalPublished) return@withLane null
+            if (drainStartedMedia && (pendingWrites.get(1) != null || pendingWrites.get(2) != null)) return@withLane null
+            val entry = controls.poll() ?: return@withLane null
+            controlBytes[0] -= entry.message.payload.size; controlCount[0]--
+            pendingWrites.set(0, entry); signal(0)
+            return@withLane entry.message
+        }
+        sampleLiveQueue(lane)
+        if (ending.get()) return@withLane null
+        val queue = if (lane == 1) video else audio
+        val entry = queue.peek() ?: return@withLane null
+        val message = entry.message
+        if (message.type == Wire.STREAM_CONFIG) {
+            if (announced[lane] != ready.get(lane)) return@withLane null
+            queue.remove(); announced[lane] = message.generation
+            readinessDeadline.set(lane, clock() + 10_000_000_000L)
+            controlCount[lane]--; controlBytes[lane] -= message.payload.size
+        } else {
+            if (!(started || trackLocalStartup) || ready.get(lane) != message.generation ||
+                lane == 2 && recoveryAudioHeld) return@withLane null
+            queue.remove(); mediaBytes.addAndGet(-message.payload.size)
+            if (lane == 1) diagnosticVideo(message, DiagnosticVideoStage.QUEUE_REMOVED)
+        }
+        updateIncidentQueue(lane)
+        pendingWrites.set(lane, entry); signal(lane)
+        if (ending.get()) {
+            pendingWrites.set(lane, null)
+            signal(lane)
+            return@withLane null
+        }
+        message
+    }
+    fun queuedBytes(): Int = mediaBytes.get()
+    internal fun queuedSpanUs(track: Int): Long = withLane(track) {
         sourceSpan(if (track == 1) video else audio)
     }
-    fun allReady(): Boolean = synchronized(monitor) {
-        (!withVideo || ready[1] == generation[1] && generation[1] > 0) &&
-            (!withAudio || ready[2] == generation[2] && generation[2] > 0)
+    fun allReady(): Boolean = !ending.get() && (!withVideo || trackReady(1)) && (!withAudio || trackReady(2))
+    internal fun markForwarded(message: Wire.Message) {
+        check(!v4Mode || message.track == 0)
+        markForwardedInternal(message)
     }
-    internal fun markForwarded(message: Wire.Message) = synchronized(monitor) {
+    internal fun markForwardedV4(track: Int, incarnation: Int, message: Wire.Message): Boolean =
+        withLane(track.coerceIn(0, 2)) {
+            check(v4Mode)
+            require(track in 1..2 && message.track == track)
+            if (ending.get() || incarnation <= 0 || v4Incarnation.get(track) != incarnation ||
+                pendingWrites.get(track)?.message !== message) return@withLane false
+            markForwardedInternal(message)
+            true
+        }
+    private fun markForwardedInternal(message: Wire.Message) = withLane(message.track.coerceIn(0, 2)) {
         if (message.type in setOf(Wire.VIDEO_FRAME, Wire.AUDIO_PACKET) &&
-            message.track in 1..2 && message.generation == generation[message.track] &&
+            !ending.get() &&
+            pendingWrites.get(message.track.coerceIn(0, 2))?.message === message &&
+            message.track in 1..2 && message.generation == generation.get(message.track) &&
             (message.track != 1 || withVideo) && (message.track != 2 || withAudio))
-            forwarded[message.track] = true
+            forwarded.set(message.track, 1)
     }
-    fun allForwarding(): Boolean = synchronized(monitor) {
-        (!withVideo || forwarded[1]) && (!withAudio || forwarded[2])
-    }
-    internal fun trackReady(track: Int): Boolean = synchronized(monitor) {
+    fun allForwarding(): Boolean = !ending.get() && (!withVideo || forwarded.get(1) != 0) && (!withAudio || forwarded.get(2) != 0)
+    internal fun trackReady(track: Int): Boolean {
         require(track in 1..2)
-        generation[track] > 0 && ready[track] == generation[track]
+        val current = generation.get(track)
+        return !ending.get() && current > 0 && ready.get(track) == current
     }
-    fun expiredTrack(): Int? = synchronized(monitor) {
-        (1..2).firstOrNull { readinessDeadline[it] != 0L && clock() >= readinessDeadline[it] }
+    fun expiredTrack(): Int? = (1..2).firstOrNull {
+        val deadline = readinessDeadline.get(it)
+        deadline != 0L && clock() >= deadline
     }
 }

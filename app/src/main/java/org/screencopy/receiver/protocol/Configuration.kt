@@ -158,6 +158,7 @@ object Configuration {
 
 class TrackState(private val tracks: List<Int>, private val trackLocalStartup: Boolean = false) {
     private val generations = mutableMapOf<Int, Long>()
+    private val incarnations = mutableMapOf<Int, Int>()
     private val timestamps = mutableMapOf<Int, Long>()
     private val ready = mutableSetOf<Int>()
     private val codecs = mutableMapOf<Int, String>()
@@ -177,11 +178,37 @@ class TrackState(private val tracks: List<Int>, private val trackLocalStartup: B
         timestamps.remove(track)
     }
 
+    fun configureLane(track: Int, generation: Long, incarnation: Int, codec: String? = null) {
+        protocolRequire(track in tracks, "Track is not enabled")
+        protocolRequire(incarnation > (incarnations[track] ?: 0), "Media incarnation must advance")
+        val previousGeneration = generations[track] ?: 0L
+        protocolRequire(generation >= previousGeneration && generation > 0,
+            "Stale track generation")
+        if (generation == previousGeneration)
+            protocolRequire(codecs[track] == codec, "Source codec changed without a new generation")
+        incarnations[track] = incarnation
+        generations[track] = generation
+        if (codec == null) codecs.remove(track) else codecs[track] = codec
+        ready.remove(track)
+        if (generation != previousGeneration) timestamps.remove(track)
+    }
+
     fun ready(track: Int) {
         protocolRequire(generations.containsKey(track), "Track not configured")
         ready.add(track)
         initiallyReady.add(track)
         if (ready.containsAll(tracks)) initialReady = true
+    }
+
+    fun readyLane(track: Int, incarnation: Int) {
+        protocolRequire(incarnations[track] == incarnation, "Stale media incarnation")
+        ready(track)
+    }
+
+    fun retireLane(track: Int, incarnation: Int): Boolean {
+        if (incarnations[track] != incarnation) return false
+        ready.remove(track)
+        return true
     }
 
     fun media(message: Message) {
@@ -194,5 +221,10 @@ class TrackState(private val tracks: List<Int>, private val trackLocalStartup: B
         if (!opus)
             protocolRequire(message.ptsUs >= (timestamps[message.track] ?: 0), "Decreasing media PTS")
         timestamps[message.track] = message.ptsUs
+    }
+
+    fun mediaLane(message: Message, incarnation: Int) {
+        protocolRequire(incarnations[message.track] == incarnation, "Stale media incarnation")
+        media(message)
     }
 }

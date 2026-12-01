@@ -4,7 +4,6 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.os.Build
 import android.os.Handler
@@ -266,7 +265,7 @@ class PlaybackStatisticsSurface internal constructor(
                 val input = displayInput
                 if (width > 0 && height > 0) {
                     panel.show(snapshot, input.width, input.height, width,
-                        if (detailed) input.height else height, input.measurements)
+                        if (detailed) input.height else height, input.measurements, unavailableWhenNull = true)
                     panel.layoutParams = android.widget.FrameLayout.LayoutParams(
                         panel.layoutParams?.width?.takeIf { it > 0 } ?: width, -2)
                     panel.measure(View.MeasureSpec.makeMeasureSpec(panel.layoutParams.width, View.MeasureSpec.EXACTLY),
@@ -283,13 +282,7 @@ class PlaybackStatisticsSurface internal constructor(
                     }
                     output.draw { canvas ->
                         canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-                        if (snapshot != null) panel.draw(canvas) else if (this.selected?.invoke() == true) {
-                            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                                color = Color.WHITE
-                                textSize = 14 * resources.displayMetrics.scaledDensity
-                            }
-                            canvas.drawText("Statistics unavailable", 8f, paint.textSize + 8f, paint)
-                        }
+                        if (snapshot != null || this.selected?.invoke() == true) panel.draw(canvas)
                     }
                 }
             }
