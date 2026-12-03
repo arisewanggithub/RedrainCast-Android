@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import java.util.ArrayDeque
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30])
@@ -325,6 +326,127 @@ class ProjectionOwnerTest {
         assertNull(workerFailure.get())
         assertFalse(muted.get())
         assertFalse(preferences.getBoolean("restore-media-mute", false))
+    }
+
+    @Test fun heldAsyncResizeDefersRasterRestartAndRetiresEncoderWithoutWaitingForVideoLock() {
+        val f = Fixture()
+        f.createDisplay { f.display }
+        val initial = CaptureDisplay(0, "Main", 1080, 1920, 0, 1)
+        val landscape = initial.copy(width = 1920, height = 1080, rotation = 1)
+        val changedRaster = initial.copy(width = 720, height = 1280)
+        val settings = Settings().apply { audio = false }
+        val nativeEntered = CountDownLatch(1)
+        val nativeRelease = CountDownLatch(1)
+        val detached = CountDownLatch(1)
+        val cleanupReturned = CountDownLatch(1)
+        val encoderReturned = CountDownLatch(1)
+        val leaseReturns = AtomicInteger()
+        val encoderThread = AtomicReference<Thread>()
+        val cleanupThread = AtomicReference<Thread>()
+        val failure = AtomicReference<Throwable?>()
+        val oldResize = AtomicReference<ProjectionResize>()
+        val source = AtomicReference(initial)
+        val scheduler = SourceRotationReconcilerTest.Scheduler()
+        val gl = ArrayDeque<() -> Unit>()
+        val renderer = Mockito.mock(ProjectionRenderer::class.java)
+        val sink = Mockito.mock(ScrcpyAdapter.Sink::class.java)
+        Mockito.`when`(renderer.postResize(Mockito.any<() -> Unit>() ?: {})).thenAnswer {
+            gl.addLast(it.getArgument(0)); true
+        }
+        Mockito.doAnswer {
+            nativeEntered.countDown()
+            check(nativeRelease.await(5, TimeUnit.SECONDS))
+            null
+        }.`when`(f.display).resize(1920, 1080, 160)
+        Mockito.doAnswer {
+            cleanupThread.set(Thread.currentThread())
+            detached.countDown()
+            null
+        }.`when`(f.display).surface = null
+        f.owner.attach(f.surface, 1080, 1920)
+        fun field(name: String) = ProjectionCapture::class.java.getDeclaredField(name).apply { isAccessible = true }
+        lateinit var capture: ProjectionCapture
+        capture = ProjectionCapture(RuntimeEnvironment.getApplication(), f.owner, { failure.set(it) },
+            videoStartForTests = { _, session, _ ->
+                encoderThread.set(Thread.currentThread())
+                try {
+                    val attempt = checkNotNull((field("currentAttempt").get(capture) as ThreadLocal<*>).get())
+                    val bind = ProjectionCapture::class.java.declaredMethods.single { it.name == "bindVideoResize" }
+                        .apply { isAccessible = true }
+                    bind.invoke(capture, attempt, initial, renderer)
+                    oldResize.set((attempt.javaClass.getDeclaredField("resize").apply { isAccessible = true }
+                        .get(attempt) as AtomicReference<*>).get() as ProjectionResize)
+                    val refresh = ProjectionCapture::class.java.declaredMethods.single { it.name == "refreshSource" }
+                        .apply { isAccessible = true }
+                    val consume = ProjectionCapture::class.java.declaredMethods.single { it.name == "updatePendingVideo" }
+                        .apply { isAccessible = true }
+                    val output = EncodedOutput(1, settings.videoCodec, session, sink)
+                    fun publish(updated: CaptureDisplay) {
+                        source.set(updated)
+                        refresh.invoke(capture, attempt, null, null)
+                        scheduler.advanceTo(0)
+                    }
+                    fun drain() { consume.invoke(capture, settings, sink, output, attempt) }
+                    publish(landscape)
+                    drain()
+                    gl.removeFirst().invoke()
+                    drain()
+                    assertTrue(nativeEntered.await(2, TimeUnit.SECONDS))
+                    publish(changedRaster)
+                    repeat(100) { drain() }
+                    assertEquals(initial, field("videoSource").get(capture))
+                    Mockito.verifyNoInteractions(sink)
+                    Mockito.verify(renderer, Mockito.never()).close()
+                    Mockito.verify(f.display, Mockito.never()).surface = null
+                    assertTrue(gl.isEmpty())
+                    capture.cancel()
+                } catch (error: Throwable) {
+                    failure.set(error)
+                    capture.cancel()
+                } finally { encoderReturned.countDown() }
+            },
+            trackFailed = { _, _, error -> failure.set(error) },
+            captureLeaseForTests = {
+                val lease = f.owner.acquireCaptureLease(it)
+                AutoCloseable { lease.close(); leaseReturns.incrementAndGet() }
+            },
+            clockNanosForTests = { scheduler.now * 1_000_000 },
+            sourceReadForTests = source::get, sourceSchedulerForTests = scheduler,
+            scheduleDeadlinesForTests = false)
+        field("videoSource").set(capture, initial)
+        field("videoGeometry").set(capture, ScrcpyVideoSizing.calculate(settings, DisplayInventory(listOf(initial))))
+        field("renderer").set(capture, renderer)
+        val replacement = Any()
+        try {
+            capture.start(settings, 808, sink)
+            assertTrue(encoderReturned.await(3, TimeUnit.SECONDS))
+            failure.get()?.let { throw AssertionError(it) }
+            capture.close()
+            assertFalse(encoderThread.get().isAlive)
+            assertTrue(oldResize.get().nativeInFlight)
+            assertEquals(0, leaseReturns.get())
+            assertTrue(NativeCaptureSlots.quarantined(1))
+            assertFalse(NativeCaptureSlots.claim(1, replacement))
+            assertEquals(1L, detached.count)
+            nativeRelease.countDown()
+            assertTrue(detached.await(2, TimeUnit.SECONDS))
+            assertTrue(f.owner.postVideo { cleanupReturned.countDown() })
+            assertTrue(cleanupReturned.await(2, TimeUnit.SECONDS))
+            assertNotSame(encoderThread.get(), cleanupThread.get())
+            assertEquals(1, leaseReturns.get())
+            assertFalse(NativeCaptureSlots.occupied(1))
+            assertTrue(NativeCaptureSlots.claim(1, replacement))
+            f.owner.attach(Mockito.mock(Surface::class.java), 640, 480)
+            oldResize.get().drain()
+            Mockito.verify(f.display, Mockito.times(1)).resize(1920, 1080, 160)
+            assertFalse(oldResize.get().nativeInFlight)
+            assertNull(field("videoSource").get(capture))
+        } finally {
+            nativeRelease.countDown()
+            NativeCaptureSlots.release(1, replacement)
+            capture.close()
+            f.owner.close()
+        }
     }
 
     private class Fixture(val mute: PlaybackMute = Mockito.mock(PlaybackMute::class.java)) {

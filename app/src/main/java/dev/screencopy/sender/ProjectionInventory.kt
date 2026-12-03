@@ -6,6 +6,9 @@ import android.graphics.Point
 import android.view.Display
 import java.io.IOException
 
+internal class DisplayRotationChangingException :
+    IOException("Capture display rotation is changing. Retry after the display settles.")
+
 object ProjectionInventory {
     data class Snapshot(val capabilities: String, val ready: Boolean = true, val generation: Long = 0)
 
@@ -23,7 +26,7 @@ object ProjectionInventory {
                 return DisplayInventory(listOf(CaptureDisplay(Display.DEFAULT_DISPLAY, display.name,
                     size.x, size.y, rotation, 1)))
         }
-        throw IOException("Capture display rotation is changing. Retry after the display settles.")
+        throw DisplayRotationChangingException()
     }
 
     fun read(context: Context): Snapshot {

@@ -116,6 +116,40 @@ coalesced rotation update reaches the UI before its queued size update.
 Fixed-natural sender rotation reuses the already validated encoder raster and
 does not query native codec capabilities on the encoder-drain path. Actual raster
 changes still validate capabilities before constructing a replacement encoder.
+Display-change and capture-resize events also start asynchronous sender metadata
+checks every 100 ms. Changed snapshots reach the existing video-worker resize
+path without combining callback dimensions with another snapshot's rotation.
+Checks stop after dimensions and rotation stay unchanged for one continuous
+second after the latest event. A reconciliation window lasts at most ten seconds;
+events within it do not extend its deadline, but a real event handled at or after
+the deadline always starts a fresh window and observes its latest metadata.
+`PROJECTION_ROTATION_RECONCILE_TIMEOUT` warns when a window expires. Without a
+later callback, one recovery window starts after a one-second backoff. It too
+lasts at most ten seconds, then reports an explicit `TIMEOUT` for track recovery
+if metadata still cannot stabilize. There is no perpetual playback polling.
+An inventory read that cannot obtain a coherent size/rotation snapshot after its
+three immediate attempts is treated as transient during reconciliation: it
+retries within the same ten-second window and resets the stability interval.
+Other read or scheduling failures remain explicit capture errors.
+Each capture attempt shares one atomic event-token/pending-snapshot state between
+callbacks, reconciliation and the video worker. An event's successful CAS installs
+a new token and clears unclaimed metadata; publication CAS accepts only that token,
+and worker-claim CAS removes only a still-current snapshot. Those CAS operations
+are the handoff's linearization points, without adding playback locks or waits.
+A newer event cannot retroactively revoke a resize already claimed by the worker;
+that transition is in flight, and subsequent metadata reconciles it normally.
+Checks are cancelled when their capture attempt/session retires and do not run
+during ordinary stabilized playback. Metadata stability does not establish that
+the VirtualDisplay or buffer contents are correct; this is not a buffer-health
+probe or an unconditional display/encoder restart.
+When an independently played private pre-decode MP4 already contains the defect,
+preserve the current sender state before restarting anything. Read-only display,
+projection and sender logs can establish geometry, not buffer contents. The
+[explicit debug-only sender GPU collector](tools/PRIVATE_PROJECTION_CAPTURE.md)
+can capture one same-frame full-input/shader-output PNG pair and transform
+metadata over private ADB. This is sensitive screen content and needs separate
+explicit opt-in; GPU readback may stall while triggered. It is not a production
+fix or a LAN diagnostic endpoint. Do not install its build over an active cast.
 `TIMEOUT: native track 1 epoch ... did not progress` identifies the sender video
 progress watchdog, not a receiver layout timeout.
 It means no configuration/media submission completed within the progress window;
@@ -664,7 +698,63 @@ non-execution, success or failure.
 
 ## Tests and limits
 
+For explicitly opted-in, debug-only **private screen-content** evidence during
+an active cast, see [incoming encoded-video collection](tools/PRIVATE_VIDEO_CAPTURE.md).
+This uses local ADB, not the LAN diagnostics endpoint; never include its MP4 in
+ordinary diagnostic uploads. Rotation or generation changes fail the sample.
+
 See [collector fixture generation and tests](tools/REMOTE_DIAGNOSTICS.md).
 Host/JVM and loopback tests do not establish real-device overhead, hardware
 playback, physical scanout or live interoperability. Reproduce only on idle,
 authorized devices; preserve the evidence and report remaining uncertainty.
+
+## Opt-in rotation and receiver geometry investigation
+
+For private debug-only metadata tracing of rotation callbacks, GL buffer requests,
+virtual-display resize ordering and requested-versus-measured receiver geometry,
+see [Private geometry trace](tools/PRIVATE_GEOMETRY_TRACE.md). It requires explicit
+arming, never captures pixels, and does not change normal resize/layout behavior.
+GPU snapshots remain a separate explicitly consented operation.
+
+The sender now hands buffer resizing to the GL thread asynchronously and consumes
+its completion on the existing capture worker **before** dispatching the matching
+VirtualDisplay resize to a bounded native worker. Native completion returns
+atomically to the encoder worker; neither Binder resize nor its diagnostic getters
+run on the codec-drain path. There is one native thread and one queued action per
+projection owner, bounded by the existing two-owner admission limit.
+Pending requests coalesce; an admitted GL/display pair finishes
+before the next GL generation, including rapid A→B→A turns. Retirement fences old
+callbacks, native failures retire the attempt, and an unacknowledged handoff has a
+10-second default deadline without blocking codec draining. The renderer changes
+its source/rotation only after `setDefaultBufferSize` succeeds.
+Raster replacement waits asynchronously for an admitted resize pair to finish;
+it cannot enter the owner's shared attach/detach lock behind an in-flight resize.
+Retirement invalidates queued work atomically. If a native resize is already
+admitted, its track slot and lease remain quarantined, with cleanup queued on that
+same native worker after the call. A stuck call cannot create replacement native
+threads or touch a replacement session; replacement of that track remains blocked
+until its native resources are safely returned. Existing native raster
+construction/teardown remains governed by the capture lifecycle watchdogs.
+Successful deferred cleanup resumes a failed track on its existing bounded
+capture executor, with the normal retry backoff and a new source epoch. The native
+cleanup worker only queues that continuation; it never constructs the replacement
+capture. Serialization also handles cleanup completing before the retired encoder
+task exits. Cancellation, owner retirement, unsafe cleanup and terminal shutdown
+prevent resumption; leases and slots are never released before safe cleanup.
+
+This prevents the app's former independent-queue ordering; it is **not yet proof
+of a Samsung projection cure**. A returned resize call does not acknowledge
+later WindowManager/compositor processing or make vendor size queries atomic.
+Validate with user-controlled repeated rotations and private metadata
+traces, without forcing device rotation, restarting an active cast, or treating
+host/JVM tests as on-device evidence.
+
+Receiver fitting coalesces updates made during a ViewRoot layout and recomputes
+from current aspect, rotation and parent bounds immediately afterward. It does
+not change child LayoutParams while that traversal is laying out the child:
+Android can clear that new layout request before it schedules another measure.
+Fits outside layout remain immediate; queued work is canceled on video retirement,
+view detachment and activity destruction. Fitting never retries just because a
+constrained parent measured a size different from the requested LayoutParams.
+This addresses the captured four-border requested/measured mismatch, not the
+separate possible sender/compositor strip defect; device validation is still required.

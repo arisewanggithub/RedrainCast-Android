@@ -21,6 +21,8 @@ import android.view.Display
 import android.view.Surface
 import dev.redrain.cast.MediaThreadDiagnostic
 import dev.redrain.cast.MediaThreadRole
+import dev.redrain.cast.BuildConfig
+import dev.redrain.cast.capture.GeometryTrace
 import java.io.Closeable
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -29,6 +31,8 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.Semaphore
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 
 internal object NativeCaptureSlots {
     private class Slot(val owner: Any) { val quarantined = AtomicBoolean() }
@@ -86,7 +90,9 @@ internal class ProjectionCapture(
     private val retryMaxMillis: Long = 2000,
     private val cleanupForTests: ((Int) -> CaptureRetirement)? = null,
     private val clockNanosForTests: (() -> Long)? = null,
-    private val scheduleDeadlinesForTests: Boolean = true
+    private val scheduleDeadlinesForTests: Boolean = true,
+    private val sourceReadForTests: (() -> CaptureDisplay)? = null,
+    private val sourceSchedulerForTests: SourceRotationReconciler.Scheduler? = null
 ) : Closeable {
     private class Attempt(val capture: ProjectionCapture, val track: Int, val epoch: Long) {
         val cancelled = AtomicBoolean()
@@ -94,6 +100,19 @@ internal class ProjectionCapture(
         val started = AtomicBoolean()
         val progress = AtomicLong(capture.clockNanos())
         val error = AtomicReference<Exception?>()
+        val resize = AtomicReference<ProjectionResize?>()
+        var pendingSource: CaptureDisplay? = null
+        val sourceChecks = if (track == 1) SourceRotationReconciler(
+            current = { capture.isCurrent(this) },
+            read = { capture.sourceReadForTests?.invoke() ?: ProjectionInventory.displays(capture.context).displays.single() },
+            published = { source, width, height -> capture.logSourceSnapshot(this, source, width, height) },
+            failed = { capture.reportAttempt(this, IOException("CAPTURE_FAILED: capture content size update failed", it)) },
+            timedOut = {
+                android.util.Log.w("ScreenCopySender", "event=PROJECTION_ROTATION_RECONCILE_TIMEOUT epoch=$epoch limit_ms=10000")
+            },
+            clockNanos = capture::clockNanos,
+            scheduler = capture.sourceSchedulerForTests
+        ) else null
         var lease: AutoCloseable? = null
         var slot = false
     }
@@ -102,6 +121,7 @@ internal class ProjectionCapture(
         val attempt = AtomicReference<Attempt?>()
         val wake = Semaphore(0)
         val finished = AtomicBoolean()
+        val executor = AtomicReference<ThreadPoolExecutor?>()
         val timer = ScheduledThreadPoolExecutor(1) { action ->
             Thread(action, "capture-deadline-$track").apply { isDaemon = true }
         }.apply { removeOnCancelPolicy = true }
@@ -123,7 +143,6 @@ internal class ProjectionCapture(
     private var audioStarted = false
     private var videoSource: CaptureDisplay? = null
     private var videoGeometry: VideoGeometry? = null
-    private val pendingSource = AtomicReference<Pair<Attempt, CaptureDisplay>?>()
     private var displayListener: DisplayManager.DisplayListener? = null
     private val rotations = VideoRotationTimeline()
     private val keyFrameRequested = AtomicBoolean()
@@ -162,6 +181,7 @@ internal class ProjectionCapture(
                     if (displayId == Display.DEFAULT_DISPLAY) reportAttempt(attempt, IOException("CAPTURE_FAILED: capture display was removed"))
                 }
                 override fun onDisplayChanged(displayId: Int) {
+                    if (BuildConfig.DEBUG) GeometryTrace.event(this@ProjectionCapture, "sender.display.callback", displayId)
                     if (displayId == Display.DEFAULT_DISPLAY) refreshSource(attempt)
                 }
             }
@@ -172,14 +192,8 @@ internal class ProjectionCapture(
             markStarted(1)
             while (!closed.get()) {
                 checkOpen()
-                pendingSource.getAndSet(null)?.takeIf { it.first === attempt }?.second?.let { source ->
-                    val geometry = ScrcpyVideoSizing.calculate(settings, DisplayInventory(listOf(source)))
-                    val latest = if (geometry.output != videoGeometry?.output) {
-                        sink.awaitVideoDrain()
-                        pendingSource.getAndSet(null)?.takeIf { it.first === attempt }?.second ?: source
-                    } else source
-                    if (!closed.get()) updateVideo(settings, latest, output)
-                }
+                updatePendingVideo(settings, sink, output, attempt)
+                checkOpen()
                 if (!closed.get()) {
                     if (keyFrameRequested.getAndSet(false))
                         checkNotNull(video).setParameters(android.os.Bundle().apply {
@@ -207,9 +221,12 @@ internal class ProjectionCapture(
         for (track in 1..2) {
             tracks[track].attempt.get()?.let {
                 it.cancelled.set(true)
+                it.resize.get()?.close()
+                it.sourceChecks?.close()
                 if (it.slot) NativeCaptureSlots.quarantine(track, it)
             }
             tracks[track].wake.release()
+            tracks[track].executor.get()?.shutdown()
         }
     }
 
@@ -249,6 +266,33 @@ internal class ProjectionCapture(
         val attempt = checkNotNull(currentAttempt.get())
         renderer = ProjectionRenderer(context, surface, geometry.output, settings, source,
             onFrame = rotations::offer, frameTrace = frameTrace, fail = { reportAttempt(attempt, it) })
+        val boundRenderer = checkNotNull(renderer)
+        bindVideoResize(attempt, source, boundRenderer)
+        if (BuildConfig.DEBUG) GeometryTrace.event(this, "sender.renderer.bind", source.width, source.height,
+            source.rotation ?: -1, related = renderer)
+    }
+
+    private fun bindVideoResize(attempt: Attempt, source: CaptureDisplay, boundRenderer: ProjectionRenderer) {
+        attempt.resize.getAndSet(ProjectionResize(source,
+            current = { isCurrent(attempt) },
+            post = boundRenderer::postResize,
+            resizeBuffer = boundRenderer::resizeOnGl,
+            resizeDisplay = { updated ->
+                if (BuildConfig.DEBUG) GeometryTrace.event(boundRenderer, "sender.buffer.resize.ack",
+                    updated.width, updated.height, updated.rotation ?: -1, related = attempt)
+                owner.resize(updated.width, updated.height)
+            },
+            applied = { updated ->
+                videoSource = updated
+                if (BuildConfig.DEBUG) GeometryTrace.event(this, "sender.source.commit",
+                    updated.width, updated.height, updated.rotation ?: -1, related = boundRenderer)
+            },
+            failed = { error -> reportAttempt(attempt, if (SessionOutcome.errorCode(error) == "TIMEOUT") error
+                else IOException("CAPTURE_FAILED: capture resize failed", error)) },
+            clockNanos = ::clockNanos,
+            timeoutNanos = TimeUnit.MILLISECONDS.toNanos(nativeProgressTimeoutMillis),
+            postDisplay = owner::postVideo
+        ))?.close()
     }
 
     private fun attachVideo() {
@@ -256,34 +300,59 @@ internal class ProjectionCapture(
         val attempt = checkNotNull(currentAttempt.get())
         val resize: (Int, Int) -> Unit = { width, height -> refreshSource(attempt, width, height) }
         val captureSurface = checkNotNull(renderer).start()
+        if (BuildConfig.DEBUG) GeometryTrace.event(this, "sender.owner.bind", source.width, source.height, related = owner)
         checkOpen()
         owner.attach(captureSurface, source.width, source.height, resize)
     }
 
     private fun refreshSource(attempt: Attempt, width: Int? = null, height: Int? = null) {
+        if (BuildConfig.DEBUG) GeometryTrace.event(this, "sender.source.request", width ?: -1, height ?: -1, related = attempt)
         if (!isCurrent(attempt)) return
-        try {
-            val metadata = ProjectionInventory.displays(context).displays.single()
-            if (width != null && (metadata.width != width || metadata.height != height))
-                android.util.Log.i("ScreenCopySender", "event=PROJECTION_RESIZE_SUPERSEDED callback_width=$width callback_height=$height" +
-                    " source_width=${metadata.width} source_height=${metadata.height} source_rotation=${metadata.rotation}")
-            // A queued callback can precede another rotation; never combine its old size with a newer rotation.
-            pendingSource.updateAndGet { previous -> if (isCurrent(attempt)) attempt to metadata else previous }
-        } catch (e: Exception) { reportAttempt(attempt, IOException("CAPTURE_FAILED: capture content size update failed", e)) }
+        attempt.sourceChecks?.event(width, height)
+    }
+
+    private fun logSourceSnapshot(attempt: Attempt, metadata: CaptureDisplay, width: Int?, height: Int?) {
+        if (!isCurrent(attempt)) return
+        if (BuildConfig.DEBUG) GeometryTrace.event(this, "sender.source.observed", metadata.width, metadata.height,
+            metadata.rotation ?: -1, related = attempt)
+        if (width != null && (metadata.width != width || metadata.height != height))
+            android.util.Log.i("ScreenCopySender", "event=PROJECTION_RESIZE_SUPERSEDED callback_width=$width callback_height=$height" +
+                " source_width=${metadata.width} source_height=${metadata.height} source_rotation=${metadata.rotation}")
+    }
+
+    private fun updatePendingVideo(settings: Settings, sink: ScrcpyAdapter.Sink, output: EncodedOutput, attempt: Attempt) {
+        val checks = attempt.sourceChecks ?: return
+        checks.claim()?.let { attempt.pendingSource = it }
+        val source = attempt.pendingSource
+        val rasterChange = source != null &&
+            ScrcpyVideoSizing.calculate(settings, DisplayInventory(listOf(source))).output != videoGeometry?.output
+        if (source != null && !rasterChange) {
+            attempt.pendingSource = null
+            updateVideo(settings, source, output)
+        }
+        val resize = attempt.resize.get()
+        resize?.drain(advance = !rasterChange)
+        if (rasterChange && resize?.pending != true && isCurrent(attempt)) {
+            attempt.pendingSource = null
+            val latest = run {
+                sink.awaitVideoDrain()
+                checks.claim() ?: checkNotNull(source)
+            }
+            if (isCurrent(attempt)) updateVideo(settings, latest, output)
+        }
     }
 
     private fun updateVideo(settings: Settings, source: CaptureDisplay, output: EncodedOutput) {
-        if (source == videoSource) return
+        if (BuildConfig.DEBUG) GeometryTrace.event(this, "sender.owner.bind", related = owner)
+        if (BuildConfig.DEBUG) GeometryTrace.event(this, "sender.source.offer", source.width, source.height,
+            source.rotation ?: -1, if (source == videoSource) 1 else 0, related = renderer)
         // Rotation keeps the validated encoder raster; native codec queries must not pause draining.
         val geometry = ScrcpyVideoSizing.calculate(settings, DisplayInventory(listOf(source)))
         if (geometry.output == videoGeometry?.output) {
-            renderer?.let {
-                it.resize(source)
-                owner.resize(source.width, source.height)
-            }
-            videoSource = source
+            checkNotNull(currentAttempt.get()).resize.get()?.offer(source)
             return
         }
+        currentAttempt.get()?.resize?.getAndSet(null)?.close()
         owner.detach()
         renderer?.close(); renderer = null
         checkOpen()
@@ -435,11 +504,31 @@ internal class ProjectionCapture(
         val track = if (role == MediaThreadRole.VIDEO) 1 else 2
         val state = tracks[track]
         val testTrack = if (track == 1) videoStartForTests != null else audioStartForTests != null
-        val thread = Thread({
+        val executor = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(1), { action ->
+            synchronized(workerGate) {
+                checkOpen()
+                Thread(action, name).also { workers += it }
+            }
+        })
+        val retry = AtomicReference<Attempt?>()
+        var backoff = retryMinMillis
+        fun finish() {
+            state.finished.set(true)
+            state.timer.shutdownNow()
+            executor.shutdown()
+        }
+        lateinit var task: Runnable
+        task = Runnable {
+            var deferred = false
             try {
+                if (closed.get() || owner.retired || state.finished.get()) return@Runnable
                 if (!testTrack) MediaThreadDiagnostic.report(role)
-                var backoff = retryMinMillis
-                while (!closed.get()) {
+                retry.getAndSet(null)?.let {
+                    if (it.started.get()) backoff = retryMinMillis
+                    waitRetry(state, backoff)
+                    backoff = nextBackoff(backoff)
+                }
+                while (!closed.get() && !owner.retired && !state.finished.get()) {
                     val attempt = Attempt(this, track, state.epoch.get() + 1)
                     val claim = !testTrack || trackFailed != null || captureLeaseForTests != null
                     if (claim && !NativeCaptureSlots.claim(track, attempt)) {
@@ -472,22 +561,45 @@ internal class ProjectionCapture(
                         else IOException("${if (track == 2) "AUDIO_FAILED" else "CAPTURE_FAILED"}: Android capture worker failed", error)
                         retireAttempt(attempt, failure)
                     } finally {
+                        val resize = attempt.resize.getAndSet(null)
+                        resize?.close()
+                        attempt.sourceChecks?.close()
                         val interrupted = Thread.interrupted()
                         try {
-                            val result = cleanupForTests?.invoke(track) ?: cleanup()
-                            result.failure?.let {
-                                recordCleanupFailure(it)
-                                android.util.Log.e("ScreenCopySender", "Capture track $track epoch ${attempt.epoch} cleanup failed", it)
-                            }
-                            if (result.safe) {
-                                attempt.lease?.close()
-                                if (attempt.slot) NativeCaptureSlots.release(track, attempt)
-                                released = true
-                            } else {
+                            if (resize?.nativeInFlight == true) {
                                 if (attempt.slot) NativeCaptureSlots.quarantine(track, attempt)
-                                retireAttempt(attempt, IOException("Capture cleanup remains quarantined", result.failure))
+                                // The same bounded native worker owns completion and subsequent
+                                // detach/release. Never enter videoLock from the encoder here.
+                                val completed = AtomicBoolean()
+                                deferred = true
+                                if (!owner.postVideo {
+                                    if (completed.compareAndSet(false, true)) {
+                                        var resumed = false
+                                        if (cleanupAttempt(attempt, cleanup) && failure != null && trackFailed != null) {
+                                            try {
+                                                synchronized(workerGate) {
+                                                    if (!closed.get() && !owner.retired && !state.finished.get()) {
+                                                        retry.set(attempt)
+                                                        // The bounded capture executor runs this only after
+                                                        // the retiring task exits, even if cleanup wins the race.
+                                                        executor.execute(task)
+                                                        resumed = true
+                                                    }
+                                                }
+                                            } catch (error: Exception) {
+                                                if (!closed.get() && !owner.retired)
+                                                    report(IOException("CAPTURE_FAILED: capture retry could not be scheduled", error))
+                                            }
+                                        }
+                                        if (!resumed) finish()
+                                    }
+                                })
+                                    throw IOException("Capture native cleanup could not be scheduled; resources remain quarantined")
+                            } else {
+                                released = cleanupAttempt(attempt, cleanup)
                             }
                         } catch (error: Exception) {
+                            deferred = false
                             if (error is InterruptedException) Thread.currentThread().interrupt()
                             recordCleanupFailure(error)
                             android.util.Log.e("ScreenCopySender", "Capture track $track epoch ${attempt.epoch} cleanup failed", error)
@@ -507,14 +619,13 @@ internal class ProjectionCapture(
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             } finally {
-                state.finished.set(true)
-                state.timer.shutdownNow()
+                if (!deferred) finish()
             }
-        }, name)
+        }
         synchronized(workerGate) {
             checkOpen()
-            thread.start()
-            workers += thread
+            state.executor.set(executor)
+            executor.execute(task)
         }
         val period = minOf(500L, maxOf(10L, minOf(nativeStartupTimeoutMillis, nativeProgressTimeoutMillis) / 4))
         if (scheduleDeadlinesForTests) {
@@ -523,6 +634,32 @@ internal class ProjectionCapture(
             } catch (error: java.util.concurrent.RejectedExecutionException) {
                 if (!closed.get() && !state.finished.get()) throw error
             }
+        }
+    }
+
+    private fun cleanupAttempt(attempt: Attempt, cleanup: () -> CaptureRetirement): Boolean {
+        return try {
+            val result = cleanupForTests?.invoke(attempt.track) ?: cleanup()
+            result.failure?.let {
+                recordCleanupFailure(it)
+                android.util.Log.e("ScreenCopySender", "Capture track ${attempt.track} epoch ${attempt.epoch} cleanup failed", it)
+            }
+            if (result.safe) {
+                attempt.lease?.close()
+                if (attempt.slot) NativeCaptureSlots.release(attempt.track, attempt)
+                true
+            } else {
+                if (attempt.slot) NativeCaptureSlots.quarantine(attempt.track, attempt)
+                retireAttempt(attempt, IOException("Capture cleanup remains quarantined", result.failure))
+                false
+            }
+        } catch (error: Exception) {
+            if (error is InterruptedException) Thread.currentThread().interrupt()
+            recordCleanupFailure(error)
+            android.util.Log.e("ScreenCopySender", "Capture track ${attempt.track} epoch ${attempt.epoch} cleanup failed", error)
+            if (attempt.slot) NativeCaptureSlots.quarantine(attempt.track, attempt)
+            retireAttempt(attempt, IOException("Capture cleanup remains quarantined", error))
+            false
         }
     }
 
@@ -562,6 +699,8 @@ internal class ProjectionCapture(
 
     private fun retireAttempt(attempt: Attempt, error: Exception) {
         attempt.cancelled.set(true)
+        attempt.resize.get()?.close()
+        attempt.sourceChecks?.close()
         if (!closed.get() && attempt.reported.compareAndSet(false, true)) {
             if (trackFailed != null && !owner.retired) trackFailed.invoke(attempt.track, attempt.epoch, error)
             else { cancel(); fail(error) }
@@ -604,6 +743,7 @@ internal class ProjectionCapture(
     }
 
     private fun closeVideo(): CaptureRetirement {
+        currentAttempt.get()?.resize?.getAndSet(null)?.close()
         val result = CaptureRetirement()
         result.warning { displayListener?.let { context.getSystemService(DisplayManager::class.java).unregisterDisplayListener(it) } }
         displayListener = null
@@ -614,7 +754,6 @@ internal class ProjectionCapture(
         result.required { input?.release(); input = null }
         if (result.safe) {
             videoSource = null; videoGeometry = null
-            pendingSource.set(null)
         }
         return result
     }

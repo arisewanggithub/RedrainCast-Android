@@ -8,6 +8,8 @@ import android.view.Surface
 import dev.redrain.cast.diagnostics.*
 import dev.redrain.cast.MediaThreadDiagnostic
 import dev.redrain.cast.MediaThreadRole
+import dev.redrain.cast.BuildConfig
+import dev.redrain.cast.capture.GeometryTrace
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicReference
 
@@ -598,6 +600,7 @@ class VideoPlayer private constructor(
                 stage = VideoStage.OUTPUT_RELEASE
                 requireSupportedRotation(format.videoColor != null, heldRotation)
                 if (presentedRotation == -1 && heldRotation == 0) {
+                    if (BuildConfig.DEBUG) GeometryTrace.event(this, "receiver.rotation.callback", 0, related = format)
                     onRotation(0)
                     presentedRotation = 0
                 }
@@ -622,6 +625,8 @@ class VideoPlayer private constructor(
                 var releaseSucceeded = false
                 try {
                     decoder.releaseOutput(heldOutput, renderAtNs)
+                    if (BuildConfig.DEBUG) GeometryTrace.event(this, "receiver.release", heldRotation,
+                        format.width, format.height, ptsUs = heldPtsUs, related = format, timeNs = renderAtNs)
                     releaseSucceeded = true
                     lastSubmittedAtNs = renderAtNs
                     if (presentedRotation != heldRotation) {
@@ -698,6 +703,7 @@ class VideoPlayer private constructor(
         val pending = pendingRotation ?: return
         if (nowNs < pending.first || !running.get()) return
         pendingRotation = null
+        if (BuildConfig.DEBUG) GeometryTrace.event(this, "receiver.rotation.callback", pending.second, related = format)
         onRotation(pending.second)
     }
 
