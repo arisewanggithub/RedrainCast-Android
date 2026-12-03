@@ -8,9 +8,13 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.view.Surface
 import dev.redrain.cast.MediaThreadDiagnostic
 import dev.redrain.cast.MediaThreadRole
+import dev.redrain.cast.BuildConfig
+import dev.redrain.cast.capture.PrivateProjectionCapture
+import dev.redrain.cast.capture.GeometryTrace
 import java.io.Closeable
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -115,22 +119,30 @@ internal class ProjectionRenderer(
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
         surfaceTexture = SurfaceTexture(texture).apply {
+            if (BuildConfig.DEBUG) GeometryTrace.event(this@ProjectionRenderer, "sender.buffer.initial.begin", source.width, source.height)
             setDefaultBufferSize(source.width, source.height)
+            if (BuildConfig.DEBUG) GeometryTrace.event(this@ProjectionRenderer, "sender.buffer.initial.end", source.width, source.height)
             setOnFrameAvailableListener({ if (!closed.get()) try { draw() } catch (e: Exception) {
                 if (closed.compareAndSet(false, true)) fail(IOException("CAPTURE_FAILED: GPU capture failed", e))
             } }, handler)
         }
         input = Surface(checkNotNull(surfaceTexture))
+        if (BuildConfig.DEBUG) PrivateProjectionCapture.attach(this)
     }
 
-    fun resize(updated: CaptureDisplay) {
-        handler.post {
-            if (!closed.get()) try {
-                source = updated
-                DisplayInventory(listOf(source)).validate(settings)
-                surfaceTexture?.setDefaultBufferSize(source.width, source.height)
-            } catch (e: Exception) { fail(IOException("CAPTURE_FAILED: capture resize failed", e)) }
-        }
+    fun postResize(action: () -> Unit): Boolean {
+        if (BuildConfig.DEBUG) GeometryTrace.event(this, "sender.buffer.resize.post")
+        return handler.post { action() }
+    }
+
+    fun resizeOnGl(updated: CaptureDisplay) {
+        check(Looper.myLooper() === handler.looper) { "Capture buffer resize requires the GL thread" }
+        check(!closed.get()) { "Capture GPU is closed" }
+        DisplayInventory(listOf(updated)).validate(settings)
+        if (BuildConfig.DEBUG) GeometryTrace.event(this, "sender.buffer.resize.begin", updated.width, updated.height, updated.rotation ?: -1)
+        checkNotNull(surfaceTexture).setDefaultBufferSize(updated.width, updated.height)
+        source = updated
+        if (BuildConfig.DEBUG) GeometryTrace.event(this, "sender.buffer.resize.end", updated.width, updated.height, updated.rotation ?: -1)
     }
 
     private fun draw() {
@@ -145,6 +157,8 @@ internal class ProjectionRenderer(
         }
         lastFrame = time
         image.getTransformMatrix(matrix)
+        if (BuildConfig.DEBUG) GeometryTrace.senderFrame(this, source.width, source.height,
+            source.rotation ?: -1, time / 1000, matrix)
         val plan = ProjectionTransform.coordinates(settings, source)
         val coordinates = floats(plan.first)
         val ratio = plan.second
@@ -163,6 +177,14 @@ internal class ProjectionRenderer(
         GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "s"), 0)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         check(GLES20.glGetError() == GLES20.GL_NO_ERROR) { "GPU draw failed" }
+        if (BuildConfig.DEBUG) PrivateProjectionCapture.claim(this)?.let { request ->
+            PrivateProjectionCapture.snapshot(request, context, source, settings, size, time,
+                matrix, plan.first, intArrayOf((size.width - width) / 2, (size.height - height) / 2, width, height)) {
+                val full = floats(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f))
+                GLES20.glVertexAttribPointer(uv, 2, GLES20.GL_FLOAT, false, 0, full)
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            }
+        }
         onFrame(time / 1000, VideoRotation.degrees(settings, source))
         frameTrace?.record(VideoFrameStage.SUBMIT_BEGIN, time / 1000)
         check(EGLExt.eglPresentationTimeANDROID(display, window, time) && EGL14.eglSwapBuffers(display, window)) { "GPU frame delivery failed" }
@@ -194,6 +216,7 @@ internal class ProjectionRenderer(
 
     private fun closeOnce() {
         closed.set(true)
+        if (BuildConfig.DEBUG) PrivateProjectionCapture.detach(this)
         awaitGpuCleanup(
             post = { action -> handler.post { action() } },
             cleanup = {

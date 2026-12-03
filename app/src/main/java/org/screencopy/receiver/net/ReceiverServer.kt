@@ -1357,6 +1357,7 @@ class ReceiverServer private constructor(
         }
 
         private fun closeTransport() {
+            dev.redrain.cast.capture.PrivateVideoCapture.invalidate(this)
             retireLive()
             fenceProxyControl()
             socket.close()
@@ -1513,7 +1514,10 @@ class ReceiverServer private constructor(
                 val detached = withTrackLock(track) {
                     trackState(track).retireLane(track, retirement.lease.identity.incarnation)
                     if (worker == null) return@withTrackLock false
-                    if (track == 1 && video === worker) video = null
+                    if (track == 1 && video === worker) {
+                        dev.redrain.cast.capture.PrivateVideoCapture.invalidate(this)
+                        video = null
+                    }
                     else if (track == 2 && audio === worker) { audio = null; audioV4Lease = null }
                     else return@withTrackLock false
                     true
@@ -1707,6 +1711,8 @@ class ReceiverServer private constructor(
                 return
             }
             if (target is AudioPlayer) target.packetReceived(packet.ptsUs, packet.bytes.size)
+            if (target is VideoPlayer) dev.redrain.cast.capture.PrivateVideoCapture.offer(
+                this, session, message.generation, checkNotNull(snapshot?.videoFormat), packet)
             val ingress = (target as? VideoPlayer)?.isolationIngress
             val audioIngress = (target as? AudioPlayer)?.isolationIngress
             fun overlap(value: org.screencopy.receiver.media.VideoIsolationIngress) {
@@ -1932,6 +1938,7 @@ class ReceiverServer private constructor(
         }
 
         private fun closeMedia() {
+            dev.redrain.cast.capture.PrivateVideoCapture.invalidate(this)
             retireLive()
             val channels = synchronized(mediaLock) {
                 accepted = false
@@ -2694,6 +2701,7 @@ class ReceiverServer private constructor(
                         lease.identity.incarnation, codec?.takeIf { json.opt("codec") == it })
                     startPresentation = message.track == 1 && presentation == null
                     return if (message.track == 1) {
+                        dev.redrain.cast.capture.PrivateVideoCapture.invalidate(this)
                         if (lease == null) retiredVideoThrough = maxOf(retiredVideoThrough, videoGeneration)
                         videoGeneration = message.generation
                         (video to null).also { video = null }
@@ -2783,6 +2791,11 @@ class ReceiverServer private constructor(
                             if (videoFormat != null) {
                                 video = createdVideo
                                 activeVideoFormat = videoFormat
+                                dev.redrain.cast.capture.PrivateVideoCapture.configure(
+                                    this@Connection, session, message.generation, videoFormat) {
+                                    liveCastCurrent() && videoGeneration == message.generation &&
+                                        activeVideoFormat === videoFormat
+                                }
                                 actualVideo = "Actual video: ${videoFormat.mime} ${videoFormat.width}x${videoFormat.height}, generation ${message.generation}"
                             } else {
                                 val format = checkNotNull(audioFormat)
@@ -2929,6 +2942,7 @@ class ReceiverServer private constructor(
                 }
                 trackState(track).configure(track, message.generation, if (track == 1) settings.videoCodec else settings.audioCodec)
                 if (track == 1) {
+                    dev.redrain.cast.capture.PrivateVideoCapture.invalidate(this)
                     videoRecovering = true
                     awaitingRecoveryKey = false
                     recoveryKeyPts = null
@@ -3009,6 +3023,11 @@ class ReceiverServer private constructor(
                                     if (track == 1) {
                                         video = createdVideo
                                         activeVideoFormat = videoFormat
+                                        dev.redrain.cast.capture.PrivateVideoCapture.configure(
+                                            this@Connection, session, message.generation, checkNotNull(videoFormat)) {
+                                            liveCastCurrent() && videoGeneration == message.generation &&
+                                                activeVideoFormat === videoFormat
+                                        }
                                         actualVideo = "Actual video: ${checkNotNull(videoFormat).mime} ${videoFormat.width}x${videoFormat.height}, generation ${message.generation}"
                                         framePresented.set(false)
                                         awaitingRecoveryKey = true

@@ -6,6 +6,8 @@ import android.media.projection.MediaProjection
 import android.os.Handler
 import android.os.Looper
 import android.view.Surface
+import dev.redrain.cast.BuildConfig
+import dev.redrain.cast.capture.GeometryTrace
 import java.io.Closeable
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
@@ -27,6 +29,7 @@ class ProjectionOwner private constructor(
     private val gate = Any()
     private val videoLock = ReentrantLock()
     private val audioLock = ReentrantLock()
+    private val videoWorker = NativeVideoWorker()
     private val finished = CountDownLatch(1)
     private val leases = IntArray(3)
     private val active = IntArray(3)
@@ -43,6 +46,7 @@ class ProjectionOwner private constructor(
 
     internal val retired: Boolean get() = synchronized(gate) { closed }
     internal val cleanupFailure: Exception? get() = synchronized(gate) { failure }
+    internal fun postVideo(action: () -> Unit) = videoWorker.post(action)
 
     private val callback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -55,6 +59,7 @@ class ProjectionOwner private constructor(
             stopped(IOException("CAPTURE_FAILED: Android stopped screen sharing. Press Play and approve a new capture session."))
         }
         override fun onCapturedContentResize(width: Int, height: Int) {
+            if (BuildConfig.DEBUG) GeometryTrace.event(this@ProjectionOwner, "sender.content-resize.callback", width, height)
             val listener = synchronized(gate) { if (closed) null else resized }
             listener?.invoke(width, height)
         }
@@ -117,6 +122,7 @@ class ProjectionOwner private constructor(
         operation(1) {
             synchronized(gate) { if (!closed) resized = resize }
             val current = display
+            if (BuildConfig.DEBUG) GeometryTrace.virtualDisplay(this, "sender.vd.attach.begin", width, height, current)
             if (current == null) {
                 display = projection.createVirtualDisplay("RedrainCast", width, height, density,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null)
@@ -125,6 +131,7 @@ class ProjectionOwner private constructor(
                 current.resize(width, height, density)
                 current.surface = surface
             }
+            if (BuildConfig.DEBUG) GeometryTrace.virtualDisplay(this, "sender.vd.attach.end", width, height, display)
         }
 
     fun detach() {
@@ -146,7 +153,12 @@ class ProjectionOwner private constructor(
         }
     }
 
-    fun resize(width: Int, height: Int) = operation(1) { display?.resize(width, height, density) }
+    fun resize(width: Int, height: Int) = operation(1) {
+        if (BuildConfig.DEBUG) GeometryTrace.virtualDisplay(this, "sender.vd.resize.begin", width, height, display)
+        val result = display?.resize(width, height, density)
+        if (BuildConfig.DEBUG) GeometryTrace.virtualDisplay(this, "sender.vd.resize.end", width, height, display)
+        result
+    }
 
     fun mutePlayback(settings: Settings) = operation(2) {
         if (PlaybackMute.applies(settings)) playbackMute.mute()
@@ -178,6 +190,7 @@ class ProjectionOwner private constructor(
         if (released && cleanupDone[1] && cleanupDone[2] && !projectionCleanupStarted) {
             projectionCleanupStarted = true
             if (!displayRetired) {
+                videoWorker.close()
                 if (registrationFailed)
                     android.util.Log.e("ScreenCopySender", "Projection construction cleanup failed", failure)
                 finished.countDown()
@@ -192,6 +205,7 @@ class ProjectionOwner private constructor(
                         if (error == null) error = e else if (error !== e) error.addSuppressed(e)
                     }
                     synchronized(gate) { recordFailure(error) }
+                    videoWorker.close()
                     if (stoppedSafely) releaseAdmission()
                     if (error != null && registrationFailed)
                         android.util.Log.e("ScreenCopySender", "Projection construction cleanup failed", error)

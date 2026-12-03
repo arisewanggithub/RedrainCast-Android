@@ -1,6 +1,14 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <application android:label="@string/rc_app_name" tools:replace="android:label">
+        <receiver android:name="dev.redrain.cast.capture.CaptureControlReceiver"
+            android:exported="true" android:permission="android.permission.DUMP" />
+        <receiver android:name="dev.redrain.cast.capture.ProjectionControlReceiver"
+            android:exported="true" android:permission="android.permission.DUMP" />
+        <receiver android:name="dev.redrain.cast.capture.GeometryControlReceiver"
+            android:exported="true" android:permission="android.permission.DUMP" />
+        <provider android:name="dev.redrain.cast.capture.CaptureInitializer"
+            android:authorities="${applicationId}.private-capture-init" android:exported="false" />
         <activity android:name="org.screencopy.receiver.SyntheticVideoProbeActivity"
             android:exported="false"
             android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden" />

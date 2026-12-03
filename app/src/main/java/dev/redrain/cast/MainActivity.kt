@@ -153,6 +153,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
     private lateinit var texture: TextureView
     private lateinit var sdrBox: FrameLayout
     private lateinit var hdrView: SurfaceView
+    private lateinit var videoFitUpdates: org.screencopy.receiver.ui.VideoFitUpdates
     private var presentationMode = VideoPresentation.Mode.SDR_TEXTURE
     private val videoRotationUpdates = LatestVideoRotation { action -> main.post { action() } }
     private val nativeHdrDisplay = AtomicReference<Boolean?>(null)
@@ -259,14 +260,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
             pendingRequestId = pending.id
             if (!pending.consentStarted) cancelPending(getString(R.string.flow_send_cancelled))
         }
-        root = FrameLayout(this)
-        videoBox = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        root = if (BuildConfig.DEBUG) dev.redrain.cast.capture.GeometryTrace.frameLayout(this, "root") else FrameLayout(this)
+        videoBox = (if (BuildConfig.DEBUG) dev.redrain.cast.capture.GeometryTrace.frameLayout(this, "videoBox") else FrameLayout(this))
+            .apply { setBackgroundColor(Color.BLACK) }
         hdrView = SurfaceView(this).apply { setSecure(true); holder.addCallback(this@MainActivity) }
         videoBox.addView(hdrView, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
-        sdrBox = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        texture = TextureView(this).apply { surfaceTextureListener = this@MainActivity }
+        sdrBox = (if (BuildConfig.DEBUG) dev.redrain.cast.capture.GeometryTrace.frameLayout(this, "sdrBox") else FrameLayout(this))
+            .apply { setBackgroundColor(Color.BLACK) }
+        texture = (if (BuildConfig.DEBUG) dev.redrain.cast.capture.GeometryTrace.textureView(this) else TextureView(this))
+            .apply { surfaceTextureListener = this@MainActivity }
         sdrBox.addView(texture, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         videoBox.addView(sdrBox, FrameLayout.LayoutParams(-1, -1))
+        videoFitUpdates = org.screencopy.receiver.ui.VideoFitUpdates(texture, ::applyVideoFit)
         videoBox.setOnLongClickListener {
             if (playing && listenerRun?.server?.playbackStatisticsRequested == true) {
                 showPlaybackDiagnostics()
@@ -274,7 +279,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
             } else false
         }
         videoBox.isLongClickable = false
-        videoBox.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitVideo() }
+        videoBox.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (BuildConfig.DEBUG) dev.redrain.cast.capture.GeometryTrace.layout("receiver.box.layout", texture, sdrBox, aspect, rotation)
+            fitVideo()
+        }
+        if (BuildConfig.DEBUG) texture.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            dev.redrain.cast.capture.GeometryTrace.layout("receiver.texture.layout", texture, sdrBox, aspect, rotation)
+        }
         root.addView(videoBox, FrameLayout.LayoutParams(-1, -1))
         home = HomeView(this, ::showSettings, ::manualConnect, ::prepareSend, ::stopSending, ::showHelp) {
             problem = null
@@ -484,6 +495,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
                     } },
                     onVideoSize = { width, height -> main.post {
                         if (current(run)) {
+                            if (BuildConfig.DEBUG) dev.redrain.cast.capture.GeometryTrace.event(run,
+                                "receiver.size.apply", width, height, related = texture)
                             aspect = width.toDouble() / height
                             fitVideo()
                         }
@@ -499,7 +512,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
                         }
                     } },
                     onVideoRotation = { degrees, owns ->
+                        if (BuildConfig.DEBUG) dev.redrain.cast.capture.GeometryTrace.event(run, "receiver.rotation.arrive", degrees)
                         videoRotationUpdates.offerSession({ current(run) && owns() }) {
+                            if (BuildConfig.DEBUG) dev.redrain.cast.capture.GeometryTrace.event(run,
+                                "receiver.rotation.apply", degrees, related = texture)
                             rotation = degrees
                             hasPresentation = true
                             fitVideo()
@@ -941,9 +957,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
     }
 
     override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+        if (BuildConfig.DEBUG) dev.redrain.cast.capture.GeometryTrace.event(texture,
+            "receiver.texture.size", width, height, if (decoderTexture === surface) 1 else 0, related = surface)
         if (decoderTexture === surface) fitVideo()
     }
-    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
+        if (BuildConfig.DEBUG) dev.redrain.cast.capture.GeometryTrace.receiverFrame(surface, texture, sdrBox, aspect, rotation)
+    }
 
     internal fun selectVideoSurface(format: org.screencopy.receiver.media.VideoFormat): Surface {
         val mode = VideoPresentation.mode(format)
@@ -1011,11 +1031,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
     }
 
     private fun fitVideo() {
+        if (::videoFitUpdates.isInitialized) videoFitUpdates.update()
+    }
+
+    private fun applyVideoFit() {
         if (!::texture.isInitialized) return
+        if (BuildConfig.DEBUG) dev.redrain.cast.capture.GeometryTrace.layout("receiver.fit.before", texture, sdrBox, aspect, rotation)
         try {
             if (presentationMode == VideoPresentation.Mode.HDR_SURFACE)
                 VideoPresentation.fitHdr(hdrView, videoBox, aspect)
             else VideoPresentation.fit(texture, sdrBox, aspect, rotation)
+            if (BuildConfig.DEBUG) dev.redrain.cast.capture.GeometryTrace.layout("receiver.fit.after", texture, sdrBox, aspect, rotation)
         } catch (error: Exception) {
             listenerFault = true
             showError(error)
@@ -1036,6 +1062,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
     }
 
     private fun hidePlayer() {
+        if (::videoFitUpdates.isInitialized) videoFitUpdates.cancel()
         playing = false
         if (::audioOnlyPanel.isInitialized) audioOnlyPanel.visibility = View.GONE
         hasPresentation = false
@@ -1051,6 +1078,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
 
     override fun onConfigurationChanged(config: Configuration) {
         super.onConfigurationChanged(config)
+        if (BuildConfig.DEBUG) dev.redrain.cast.capture.GeometryTrace.event(this, "receiver.configuration", config.orientation)
         updateDisplayOutput()
         fitVideo()
     }
@@ -1204,6 +1232,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
     }
 
     override fun onDestroy() {
+        if (::videoFitUpdates.isInitialized) videoFitUpdates.close()
         main.removeCallbacks(statisticsRefresh)
         if (::inlineStatisticsHost.isInitialized) inlineStatisticsHost.stop()
         listenerRun?.server?.showPlaybackStatistics(false)
