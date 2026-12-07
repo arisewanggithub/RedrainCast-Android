@@ -60,6 +60,9 @@ Key rotation requires explicit review and a signing-lineage/update plan.
 
 `release-kit.py` produces `android-lgpl-relink.tar.gz` from the same signed build:
 
+- Match its pinned AAR, source and build/compliance materials to the consumed
+  package and shipped FFmpeg notice. `release-test.py` checks these identities
+  agree; a successful link smoke alone is not a substitute for matching materials.
 - SHA-256-pin the public AAR, complete FFmpeg source, configuration/build helpers
   and compliance materials; never compile FFmpeg or access another checkout.
 - Prove each JNI ELF matches the APK after the same stripping operation.

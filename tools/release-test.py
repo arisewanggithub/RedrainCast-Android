@@ -2,6 +2,7 @@
 """Focused release tooling tests; no Gradle, device or private credentials."""
 import importlib.util
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -189,6 +190,35 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(4, len(kit.ASSETS))
         for value in kit.ASSETS.values():
             self.assertRegex(value, r"^[0-9a-f]{64}$")
+
+    def test_relink_materials_match_consumer_and_shipped_receipts(self):
+        root = Path(__file__).resolve().parent.parent
+        dependency = (root / "app/build.gradle.kts").read_text(encoding="utf-8")
+        versions = re.findall(r"dev\.redraincast\.native:ffmpeg-pcm-android:([^\"@]+)@aar", dependency)
+        self.assertEqual(1, len(versions))
+        version = versions[0]
+        checksum = (root / f"third_party/ffmpeg-pcm-android-{version}.sha256").read_text().strip()
+        notice = (root / "app/src/main/assets/licenses/FFmpeg-Build-Source-Relink.txt").read_text(
+            encoding="utf-8")
+
+        def receipt(name):
+            match = re.search(re.escape(name) + r"\s+SHA-256:\s*([0-9a-f]{64})", notice)
+            self.assertIsNotNone(match, "Missing shipped receipt: " + name)
+            return match.group(1)
+
+        source = f"ffmpeg-{version.split('-r')[0]}.tar.xz"
+        materials = f"redraincast-ffmpeg-{version}-build-materials.tar.gz"
+        compliance = f"redraincast-ffmpeg-{version}-compliance.tar.gz"
+        self.assertEqual(receipt("AAR"), checksum)
+        self.assertEqual({
+            f"ffmpeg-pcm-android-{version}.aar": checksum,
+            source: receipt(source),
+            materials: receipt(materials),
+            compliance: receipt(compliance),
+        }, kit.ASSETS)
+        release = f"https://github.com/arisewanggithub/RedrainCast-Native/releases/tag/redraincast-ffmpeg-{version}"
+        self.assertIn(release, notice)
+        self.assertEqual(release.replace("/tag/", "/download/") + "/", kit.BASE)
 
     def elf(self, alignment="0x4000", machine="AArch64", dynamic=""):
         output = [
