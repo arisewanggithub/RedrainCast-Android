@@ -77,6 +77,7 @@ class SenderV4RuntimeTest {
             val sockets = ConcurrentLinkedQueue<Socket>()
             val media = ConcurrentLinkedQueue<CompletableFuture<Void>>()
             val controlWrite = Any()
+            val audioHelloReceived = CountDownLatch(if (blockAudioAcknowledgement) 1 else 0)
             val peer = CompletableFuture.runAsync {
                 server.accept().use { control ->
                     sockets.add(control)
@@ -104,6 +105,7 @@ class SenderV4RuntimeTest {
                         val channel = hello.json().getString("channel")
                         val incarnation = hello.json().getInt("incarnation")
                         assertEquals(1, incarnation)
+                        if (channel == "audio") audioHelloReceived.countDown()
                         media.add(CompletableFuture.runAsync {
                             socket.use {
                                 if (channel == "video") {
@@ -184,6 +186,8 @@ class SenderV4RuntimeTest {
                 val streamingStarted = streaming.await(4, TimeUnit.SECONDS)
                 assertTrue("statuses=$statuses diagnostics=$diagnostics thread=${worker.state} " +
                     "stack=${worker.stackTrace.joinToString(" <- ")}", streamingStarted)
+                assertTrue("The fixture must withhold an actual audio HELLO acknowledgement before Stop",
+                    audioHelloReceived.await(4, TimeUnit.SECONDS))
                 sender.stop()
                 assertTrue(finished.await(4, TimeUnit.SECONDS))
                 peer.get(3, TimeUnit.SECONDS)

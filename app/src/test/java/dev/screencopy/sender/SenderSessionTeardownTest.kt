@@ -62,8 +62,8 @@ class SenderSessionTeardownTest {
                                 "readyNonce" to "b".repeat(32)).toString().toByteArray()))
                         checkNotNull(senderRef.get()).stop()
                         assertEquals(Wire.STOP, terminal(control, request.session).type)
-                        Wire.write(control.outputStream, Wire.control(Wire.SESSION_END, request.session,
-                            Wire.obj("reason" to "user")))
+                        assertEquals("Config-only startup cancellation closes after STOP without awaiting SESSION_END",
+                            -1, control.inputStream.read())
                     }
                 }
             }
@@ -1108,6 +1108,7 @@ class SenderSessionTeardownTest {
             val receiverStatus = java.util.concurrent.CopyOnWriteArrayList<String>()
             val release = CountDownLatch(1)
             val retired = CountDownLatch(1)
+            val nativeRetired = CountDownLatch(1)
             val cleanupEntered = CountDownLatch(1)
             val terminalEntered = CountDownLatch(1)
             val terminalRelease = CountDownLatch(1)
@@ -1127,6 +1128,9 @@ class SenderSessionTeardownTest {
             org.screencopy.receiver.net.ReceiverServer.forProtocolTests("Receiver",
                 onStatus = { state, detail -> receiverStatus.add("$state: $detail") },
                 videoFactory = { _, _, _, _ -> player },
+                v4RetiredForTests = { track, incarnation ->
+                    if (track == 1 && incarnation == 1) nativeRetired.countDown()
+                },
                 v4ControlWriteForTests = { socket, message ->
                     if (message.type == org.screencopy.receiver.protocol.Type.ERROR)
                         receiverStatus.add("ERROR ${message.json()}")
@@ -1211,13 +1215,21 @@ class SenderSessionTeardownTest {
                                 assertTrue(report.getJSONObject("sender").getBoolean("cleanupSucceeded"))
                                 if (cleanupMode in 2..3) {
                                     assertEquals(1L, retired.count)
-                                    val final = dev.redrain.cast.diagnostics.SessionTelemetryProtocol.parse(
-                                        frames[frames.indexOf(terminal) - 1].payload)
-                                    assertTrue(final.final)
-                                    assertFalse(final.events.any { it.value == 991L })
+                                    assertEquals(1L, nativeRetired.count)
+                                    assertTrue(terminal.json().isNull("finalSeq"))
+                                    assertEquals("UNAVAILABLE", terminal.json().getString("finalSkipReason"))
+                                    assertEquals("UNAVAILABLE", remote.getString("finalSkipReason"))
+                                    val batches = frames.take(frames.indexOf(terminal)).filter {
+                                        it.type == org.screencopy.receiver.protocol.Type.STATUS &&
+                                            it.json().optString("state") == "session-telemetry"
+                                    }.map { dev.redrain.cast.diagnostics.SessionTelemetryProtocol.parse(it.payload) }
+                                    assertFalse("Pending native cleanup must not seal a final", batches.any { it.final })
+                                    assertFalse(batches.any { batch -> batch.events.any { it.value == 991L } })
                                     release.countDown()
                                     assertTrue("The retained owner must eventually complete cleanup",
                                         retired.await(3, TimeUnit.SECONDS))
+                                    assertTrue("Late successful native cleanup must settle ownership",
+                                        nativeRetired.await(3, TimeUnit.SECONDS))
                                 } else {
                                     assertEquals(0L, retired.count)
                                     val index = frames.indexOf(terminal)

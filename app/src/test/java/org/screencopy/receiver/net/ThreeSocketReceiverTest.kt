@@ -1576,10 +1576,14 @@ class ThreeSocketReceiverTest {
     @Test(timeout = 30_000) fun mediaMessageFailureCapturesMessageTrackAndGenerationAfterAudioConfiguration() {
         for (case in 0..3) {
             val failures = java.util.concurrent.ConcurrentLinkedQueue<org.screencopy.receiver.ui.FailureDiagnostic>()
+            val statuses = java.util.concurrent.ConcurrentLinkedQueue<String>()
             val session = 280L + case
             ReceiverServer.forProtocolTests("Receiver", onFailure = { failures.add(it) },
+                onStatus = { phase, detail -> statuses.add("$phase: $detail") },
                 videoFactory = { _, _, _, generation ->
                     if (case == 1 && generation == 2L) throw IllegalStateException("fixture")
+                    if (case == 3 && generation == 3L)
+                        throw org.screencopy.receiver.ui.ReceiverOrientationException()
                     mockVideoPlayer()
                 }, audioFactory = { _, _, _ ->
                     mockAudioPlayer().also {
@@ -1593,6 +1597,11 @@ class ThreeSocketReceiverTest {
                             var message: Message
                             do { message = Wire.read(owner.inputStream) } while (message.type == Type.STATUS)
                             assertEquals(Type.STREAM_READY, message.type)
+                            Wire.write(owner.outputStream, Message.json(Type.PING,
+                                JSONObject().put("nonce", 17), session))
+                            do { message = Wire.read(owner.inputStream) } while (message.type == Type.STATUS)
+                            assertEquals(Type.PONG, message.type)
+                            assertEquals(17, message.json().getInt("nonce"))
                         }
                         configure(media.video, session)
                         ready()
@@ -1615,24 +1624,20 @@ class ThreeSocketReceiverTest {
                                 null, 1, 1L, 1L, true))
                             assertTrue(failures.isEmpty())
                         }
-                        val generation = if (case == 2) 3L else 2L
-                        if (case == 3) {
-                            val connection = checkNotNull((server.javaClass.getDeclaredField("active")
-                                .apply { isAccessible = true }.get(server) as AtomicReference<*>).get())
-                            val terminate = connection.javaClass.getDeclaredMethod("terminateMediaFailure",
-                                Exception::class.java, String::class.java, Int::class.javaPrimitiveType,
-                                java.lang.Long::class.java, java.lang.Long::class.java,
-                                Boolean::class.javaPrimitiveType).apply { isAccessible = true }
-                            assertEquals(true, terminate.invoke(connection,
-                                org.screencopy.receiver.ui.ReceiverOrientationException(), null, 1, generation, generation, true))
-                        } else if (case == 1) Wire.write(media.video.outputStream, videoConfig(session).copy(generation = generation))
+                        val generation = if (case in 2..3) 3L else 2L
+                        if (case == 1 || case == 3)
+                            Wire.write(media.video.outputStream, videoConfig(session).copy(generation = generation))
                         else Wire.write(media.video.outputStream, Message(Type.VIDEO_FRAME, session = session,
                             track = 1, generation = generation, flags = if (case == 2) 0 else 2,
                             ptsUs = 0, payload = byteArrayOf(1)))
                         var final: SessionTelemetryProtocol.Batch? = null
                         var message: Message
                         do {
-                            message = Wire.read(owner.inputStream)
+                            message = try {
+                                Wire.read(owner.inputStream)
+                            } catch (error: java.net.SocketTimeoutException) {
+                                throw AssertionError("case=$case failures=$failures statuses=$statuses", error)
+                            }
                             if (message.type == Type.STATUS && message.json().optString("state") == "session-telemetry") {
                                 val batch = SessionTelemetryProtocol.parse(message.payload, "receiver")
                                 if (batch.final) final = batch
