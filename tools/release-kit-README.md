@@ -4,6 +4,8 @@ FFmpeg libswresample and libavutil are used under LGPL 2.1 or later.
 Corresponding upstream source, public build configuration, headers/static
 archives (AAR/Prefab), notices and licenses are in `materials/`. Nothing enables
 GPL, nonfree or version-3 components. The application remains proprietary.
+The matching producer provenance and Prefab consumer validation receipts are
+also in `materials/`; their hashes are bound by `manifest.json`.
 You may modify these LGPL libraries and relink this application for your own
 use; reverse engineering for debugging such modifications is permitted.
 
@@ -28,8 +30,9 @@ link flags and exported JNI symbols. It contains no local build paths.
    ```
 
 4. To change FFmpeg, extract the corresponding source/build-materials archives
-   in `materials/` and follow their public build instructions with the same NDK,
-   API and ABI configuration. Do not enable GPL/nonfree/version-3 components.
+   in `materials/` and follow their public build instructions. The original
+   FFmpeg producer used NDK 27.2.12479018 and API 30; the relink tool uses the
+   application consumer NDK 30.0.16248370. Do not enable GPL/nonfree/version-3 components.
    Provide your modified libraries in
    `<prefix>/<ABI>/lib/libswresample.a` and `libavutil.a`.
    Repeat the command with `--ffmpeg-prefix <prefix>`. This path is required

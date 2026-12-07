@@ -154,10 +154,9 @@ terminal protocol and native-cleanup quarantine.
 AudioTrack stays at nominal rate
 (speed/pitch 1); FFmpeg libswresample performs bounded drift compensation using
 standard `swr_set_compensation`, `swr_convert`, and `swr_get_delay`.
-Android consumes the checksum-pinned historical standard FFmpeg 7.1.3-r3
-package, using its actual ABI/file maps, Prefab interface and source/license
-materials. It does not require newer keyed compiler/helper receipts absent
-from that immutable release. Producer NDK 27.2 and consumer NDK 30 remain
+Android consumes the checksum-pinned standard FFmpeg 7.1.3-r5 package, using
+its actual ABI/file maps, Prefab interface, source/license materials and keyed
+producer receipts. Producer NDK 27.2 and consumer NDK 30 remain
 distinct; package acceptance does not prove native loading or playback.
 `SWR_FLAG_RESAMPLE` remains enabled, including nominal 48 kHz conversion.
 The retained timeline accounts for released admitted INPUT frames as

@@ -620,7 +620,7 @@ Android SDK/API 37 (`compileSdk` and `targetSdk`), Build-Tools 37.0.0,
 NDK 30.0.16248370 and CMake 4.1.2. Minimum Android remains API 30.
 Set `JAVA_HOME` and `ANDROID_HOME` to your installed toolchains.
 FFmpeg's minimal LGPL-only `libavutil`/`libswresample` libraries are consumed
-from the published, three-ABI 7.1.3-r3 Prefab AAR, verified against its pinned
+from the published, three-ABI 7.1.3-r5 Prefab AAR, verified against its pinned
 SHA-256 before native configuration. Python 3 is required for package
 verification. CMake builds the JNI wrapper and bundled Opus locally; FFmpeg is
 not compiled or instrumented by ordinary application builds, and there is no

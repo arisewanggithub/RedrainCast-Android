@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline checks for pinned historical standard packages and private native candidates."""
+"""Offline checks for historical and r5 standard native packages."""
 import argparse
 import hashlib
 import importlib.util

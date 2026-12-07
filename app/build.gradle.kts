@@ -32,8 +32,8 @@ android {
         applicationId = "dev.redrain.cast"
         minSdk = 30
         targetSdk = 37
-        versionCode = 44
-        versionName = "0.5.10"
+        versionCode = 45
+        versionName = "0.5.11"
         buildConfigField("boolean", "VIRTUAL_AUDIO_EXPERIMENT", "false")
         buildConfigField("boolean", "HYBRID_AUDIO_EXPERIMENT", "false")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -78,7 +78,7 @@ android {
     }
 }
 
-val ffmpegPackage = "dev.redraincast.native:ffmpeg-pcm-android:7.1.3-r3@aar"
+val ffmpegPackage = "dev.redraincast.native:ffmpeg-pcm-android:7.1.3-r5@aar"
 val ffmpegVerification by configurations.creating {
     isCanBeConsumed = false
     isTransitive = false
@@ -124,7 +124,7 @@ abstract class VerifyFfmpegPackage : DefaultTask() {
         execOperations.exec {
             commandLine(
                 "python", packageVerifier.get().asFile.absolutePath,
-                "--contract", "historical-standard", "--verify-only",
+                "--contract", "release-candidate", "--verify-only",
                 "--aar", archive.get().asFile.absolutePath, "--sha256", expected,
                 "--ndk", ndkProperties.get().asFile.parentFile.absolutePath
             )
@@ -134,7 +134,7 @@ abstract class VerifyFfmpegPackage : DefaultTask() {
 
 val verifyFfmpegPackage = tasks.register<VerifyFfmpegPackage>("verifyFfmpegPackage") {
     archive.set(layout.file(providers.provider { ffmpegVerification.singleFile }))
-    expectedChecksum.set(rootProject.layout.projectDirectory.file("third_party/ffmpeg-pcm-android-7.1.3-r3.sha256"))
+    expectedChecksum.set(rootProject.layout.projectDirectory.file("third_party/ffmpeg-pcm-android-7.1.3-r5.sha256"))
     packageVerifier.set(rootProject.layout.projectDirectory.file("tools/verify-native-candidate.py"))
     ndkProperties.set(androidComponents.sdkComponents.ndkDirectory.map { it.file("source.properties") })
 }

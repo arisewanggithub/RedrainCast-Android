@@ -317,6 +317,7 @@ class ReceiverServer private constructor(
                     throw error
                 }
                 if (!submitted) {
+                    connection.admissionRejected()
                     observationProducer?.close()
                     if (running.get()) onStatus("Connection limit reached", "At most 32 incoming connections are allowed. Wait and retry.")
                 }
@@ -455,6 +456,7 @@ class ReceiverServer private constructor(
     }
 
     private inner class Connection(private val socket: Socket, private val socketAcceptedNs: Long) {
+        private val setupTrace = SetupTraces.open(socketAcceptedNs)
         private val controlEvidence = controlObservation?.connection(socket)
         private var evidenceHandshakeStage: String? = null
         @Volatile private var recoveryObservationProducer: ReceiverControlObservation.Producer? = null
@@ -2611,14 +2613,9 @@ class ReceiverServer private constructor(
                         failOrderlyStop(ProtocolException("PROTOCOL", detail))
                     else closeTransport()
                 }, { target, message ->
-                    val extension = if (message.type == Type.HELLO)
-                        withLive<JSONObject?>("HELLO_WRITE", null) { it.helloAcknowledgement() } else null
-                    val admitted = if (extension == null) message else
-                        Message.json(Type.HELLO, message.json().put("liveSummary", extension), message.session)
                     if (protocolVersion == WireV4.VERSION)
-                        v4ControlWrite(target, admitted)
-                    else controlWrite(target, admitted)
-                    if (observeWrites) controlEvidence?.written(target, admitted)
+                        v4ControlWrite(target, message)
+                    else controlWrite(target, message)
                 }, ::now, observed@{ message, boundary, packets, bytes, oldestMs ->
                     controlObservedForTests(message, boundary.name)
                     if (active.get() !== this || message.session != session ||
@@ -2641,9 +2638,26 @@ class ReceiverServer private constructor(
                         IncidentEvidence.Stage.QUEUE_STATE, packets.toLong(), bytes.toLong(), -1,
                         if (oldestMs >= 0) oldestMs * 1_000_000 else -1)
                 }, ::closeTransport, beforeTrackPoll = beforeTrackPollForTests,
-                    controlObservation = controlEvidence, queuedForTests = controlQueuedForTests)
+                    controlObservation = controlEvidence, queuedForTests = controlQueuedForTests,
+                    setupTrace = setupTrace,
+                    prepareFrame = { message ->
+                        val extension = if (message.type == Type.HELLO)
+                            withLive<JSONObject?>("HELLO_WRITE", null) { it.helloAcknowledgement() } else null
+                        if (extension == null) message else
+                            Message.json(Type.HELLO, message.json().put("liveSummary", extension), message.session)
+                    },
+                    afterFrameWrite = { target, message ->
+                        if (observeWrites) controlEvidence?.written(target, message)
+                    })
+
+        fun admissionRejected() { setupTrace?.finish(SetupTrace.Terminal.ADMISSION_REJECTED) }
 
         fun run() {
+            try { runConnection() }
+            finally { setupTrace?.finish(SetupTrace.Terminal.CONNECTION_CLOSED) }
+        }
+
+        private fun runConnection() {
             var peerFatalAudioRetirement = false
             try {
                 socket.tcpNoDelay = true
@@ -2663,6 +2677,7 @@ class ReceiverServer private constructor(
                     throw error
                 }
                 if (role == "diagnostic") {
+                    setupTrace?.finish(SetupTrace.Terminal.NON_CONTROL)
                     retireLive()
                     diagnosticLane = true
                     proxyLaneReceived(helloReceivedNs)
@@ -2670,6 +2685,7 @@ class ReceiverServer private constructor(
                     return
                 }
                 if (role == "media") {
+                    setupTrace?.finish(SetupTrace.Terminal.NON_CONTROL)
                     writer = createControlWriter(observeWrites = false)
                     retireLive()
                     val owner = attachMedia(hello)
@@ -3104,6 +3120,7 @@ class ReceiverServer private constructor(
                     controlStatistics.validControl(now())
                 }
             } catch (e: Exception) {
+                setupTrace?.setupFailed(e)
                 evidenceHandshakeStage?.let { stage ->
                     controlEvidence?.rejected(stage, if (stage == "helloOffer") Type.HELLO else Type.SESSION_REQUEST)
                     evidenceHandshakeStage = null
@@ -3269,10 +3286,16 @@ class ReceiverServer private constructor(
             if (observed) RemoteDiagnostics.recorder.observe("receiver", session, DiagnosticKind.TRANSPORT_HEALTH,
                 DiagnosticStage.BEGIN, operation = operation, point = DiagnosticPoint.READ)
             try {
-                val read = if (protocolVersion == WireV4.VERSION)
-                    WireV4.read(socket.inputStream, { readStartedAt = now() }, received)
-                else Wire.read(socket.inputStream, { readStartedAt = now() }, received)
+                val read = try {
+                    if (protocolVersion == WireV4.VERSION)
+                        WireV4.read(socket.inputStream, { readStartedAt = now() }, received)
+                    else Wire.read(socket.inputStream, { readStartedAt = now() }, received)
+                } catch (error: Exception) {
+                    setupTrace?.readFailed(error)
+                    throw error
+                }
                 return read.also {
+                    setupTrace?.received(it)
                     if (liveControl.get() != null && liveFirstMessage.compareAndSet(false, true))
                         withLive("SEAL", Unit) { control -> control.sealFirstMessage() }
                     readStartedAt = null

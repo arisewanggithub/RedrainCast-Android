@@ -17,28 +17,31 @@ f0bf043299db9e3caacb435a712fc541fbb07df613c4b893e8b77e67baf3adbe
 Project: https://github.com/arisewanggithub/RedrainCast-Android
 Native build/package project:
 https://github.com/arisewanggithub/RedrainCast-Native
-The dependency is the immutable standard Android ffmpeg-pcm-android 7.1.3-r3
+The dependency is the published standard Android ffmpeg-pcm-android 7.1.3-r5
 AAR/Prefab package, without the retired custom SWR extension. The JNI uses
 standard SWR APIs. Normal application builds do not compile FFmpeg from source.
 AAR SHA-256:
-dc78b2082dc406030cd985381baede6456dee266e5f0daa69281bf02afc05750
-Producer commit: 1ae010e9981ea091100e8c520bec1c0e212962c2
+615342461ab040ff13ad99c34a9d1434083a144b96d56c1c6d9f682540526db8
+Producer commit: a0832f70f1d57c4003e84f80b0e97fc06db2c22d
 Release and corresponding build/compliance materials:
-https://github.com/arisewanggithub/RedrainCast-Native/releases/tag/redraincast-ffmpeg-7.1.3-r3
-redraincast-ffmpeg-7.1.3-r3-build-materials.tar.gz SHA-256:
-66a733b6a0834472ad57e2c06a522fd3b480feef2543df1d1120ac4d48f5a0eb
-redraincast-ffmpeg-7.1.3-r3-compliance.tar.gz SHA-256:
-44bf92dc4be67a9d9d433afdf4917c8d66273b608b9ec5fb20e9f0edead989f5
-Preserve the actual package NOTICE, licenses, historical provenance/file maps,
-source/configuration and checksums. Newer keyed compiler/helper receipts are
-not required for this historical package and must not be fabricated.
+https://github.com/arisewanggithub/RedrainCast-Native/releases/tag/redraincast-ffmpeg-7.1.3-r5
+redraincast-ffmpeg-7.1.3-r5-build-materials.tar.gz SHA-256:
+53f5219b9fa9d13aed2a9289c20667243cd32ee88a738bbe32ab63f1a443f277
+redraincast-ffmpeg-7.1.3-r5-compliance.tar.gz SHA-256:
+9ab99eeb21b5d4d2084bb93d33e91a975e186e0cec8eb17c9e4dea617e2c4e06
+provenance.json SHA-256:
+367df2b913737fc1c5282807e5b2032806c11382451af7b6cf909c10f5e3a263
+consumer-validation.json SHA-256:
+e1a0df91c0cf429f34ff7f061560021f74ad22a9b56a58f1ad72cc58fb3099ae
+Preserve the actual package NOTICE, licenses, provenance/file maps,
+source/configuration, toolchain/helper receipts and checksums.
 Producer NDK 27.2.12479018 / clang 18.0.3 / API 30 is distinct from the
 application consumer toolchain. Integrity and interface acceptance do not
 prove application linking, native loading, playback or device interoperability.
 
 The corresponding-source materials accompanying a binary release must
 include the checksum-identical upstream ffmpeg-7.1.3.tar.xz, the matching
-historical native build/compliance materials above, application JNI source
+native build/compliance materials above, application JNI source
 app/src/main/cpp/resampler_jni.cpp and CMakeLists.txt, and any modifications.
 The archive preserves individual source-file copyrights/notices.
 Application build/relink: Android NDK 30.0.16248370, CMake 4.1.2,

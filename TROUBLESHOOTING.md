@@ -50,6 +50,110 @@ builds; no outcome alone proves a hardware or scheduler cause.
 
 ## Connection or startup fails
 
+### Debug-only receiver setup trace
+
+Normal debug builds automatically retain a separate, sanitized receiver setup
+trace. No diagnostics START, prearm, admitted cast or settings toggle is needed.
+Release builds have a null trace factory and **no setup-trace provider**.
+This interface exposes only the new in-memory setup records, never logcat,
+existing diagnostic captures, private files or prior inaccessible content.
+
+After an independently authorized reproduction, use an already authorized ADB
+connection and the canonical SDK platform-tools binary. These are read commands,
+not authorization to connect, install, launch, reproduce or change permissions:
+
+```powershell
+& "$env:ANDROID_HOME\platform-tools\adb.exe" -s <authorized-serial> shell content query --uri content://dev.redrain.cast.debug.setup-trace/snapshot
+```
+
+The one-row cursor has `json` (the JSON object) and `utf8Bytes` (the measured
+UTF-8 length of that object; cursor/shell formatting is additional). The exported
+provider requires `android.permission.DUMP` for reads and writes, following the
+existing debug receiver permission pattern. Android normally grants DUMP to the
+authorized shell, not ordinary third-party apps; the device/OEM may restrict it.
+If the command is denied, stop and report that denial. Do not retry logcat,
+grant permissions, use run-as, private files or another access path as a bypass.
+The provider rejects insert/update/delete, non-snapshot paths, URI parameters,
+projections, filters and sorting. Querying does not arm, reset, consume, stop or
+otherwise mutate a connection. It can start the app process if it is not running;
+that new process has no records from an earlier process.
+
+Retention and interpretation:
+
+* A process-local ring retains the latest **8 TCP connection objects**, including
+  media/diagnostic HELLO connections, with the **first 96 event records each**
+  (768 total). New connections evict older ones even if still open. Each object
+  has one separate sticky terminal classification/timing. `truncated` and exact
+  `droppedRecords` count event attempts beyond 96; the earliest records are not
+  overwritten. REQUEST recognition still updates the relation after saturation.
+  No data is persisted. Process death/restart clears everything; there is no
+  reset command, expiration timer, or guarantee an old failed attempt survives
+  later connections.
+  Eviction stops further collection on that owner. The server's existing
+  32-client admission bound also bounds live owner references: at most 32 live
+  owners plus 8 retained objects can hold journals (3840 event slots, with
+  overlap normally reducing this); only the retained 768 slots are exportable.
+* `build`, `versionCode`, and `debug` identify the app build. The randomly
+  generated `processIncarnation` distinguishes process lifetimes without an OS
+  PID, device identity or protocol token. `connection` and `frame` are local
+  opaque ordinals, not protocol identities.
+* Records contain relative monotonic microseconds (`us`, from socket acceptance),
+  numeric frame TYPE, direction and boundary. Only fully read, header-validated,
+  JSON-validated messages get `READ_COMPLETE`. Invalid/incomplete header,
+  truncated payload or invalid JSON produces `READ_FAILED` with **null TYPE and
+  session fields**, even if some header bytes were available. Failure categories
+  are fixed (`TIMEOUT`, `EOF_OR_TRUNCATED`, `PROTOCOL`, `IO`, `INTERNAL`), never
+  exception messages, class names or private paths.
+  Exceptions after the wire-read call returns retain `READ_COMPLETE`, not a
+  false `READ_FAILED`; the existing setup error path records a local
+  `SETUP_FAILED` classification without changing exception/cleanup behavior.
+* `sessionIsZero` is a boolean for known frames. `sessionMatchesRequest` is null
+  until the first fully read REQUEST, then true/false for all retained frames,
+  including earlier PINGs and HELLO. Only bounded raw numeric session metadata is
+  retained in memory to compute these booleans; no raw session, nonce, token,
+  payload, media, address, peer/device name or network identity is exported.
+* Ordinary, telemetry and track queue admissions have `ENQUEUE_BEGIN` followed by
+  `ENQUEUE_COMPLETE` or `ENQUEUE_FAILED`. Replacement/discard can add `CANCELLED`.
+  The same frame ordinal follows the selected item to `WIRE_BEGIN` and
+  `WIRE_COMPLETE` or `WIRE_FAILED`. A transaction-generated terminal frame has
+  `DIRECT_WRITE` instead of a fictional queue admission: its message does not
+  exist until the transaction executes. All writer paths share the wire seam,
+  including pre-ACCEPT telemetry STATUS. Enqueue is **not** write completion;
+  pending or cancelled items need not have any wire event.
+* `WIRE_COMPLETE` means the local wire-write/flush call returned, **not peer
+  receipt, peer parsing, acceptance or rendering**. Projection/subscriber
+  callbacks run after this boundary, so their failure cannot turn a completed
+  write into `WIRE_FAILED`. A failed write may have sent a partial frame.
+  Concurrent queue publication and writing can interleave: sequence numbers
+  order atomic record reservations, not all underlying operations; timestamps
+  are sampled independently and need not increase in sequence order. A track
+  write can begin before its producer records `ENQUEUE_COMPLETE`. There is no
+  total wire order across sockets or concurrent writers.
+* Successful local ACCEPT/REJECT/ERROR writes, or a failed write, stop collection
+  immediately. A setup exception records `SETUP_FAILED` but leaves the trace open
+  for its outgoing error; otherwise connection cleanup closes it. Non-control
+  HELLO roles terminate as `NON_CONTROL` before their payload/media is traced.
+  Subsequent playback produces no trace records. Diagnostics introduce no new
+  locks, waits, file I/O, subscriber calls or JSON serialization on these paths;
+  export serializes on the querying thread. Protocol order, deadlines and
+  backpressure are unchanged.
+* Snapshots are explicitly `NON_ATOMIC`: `inProgress` means setup has not reached
+  a terminal; `pendingRecords` counts reserved slots not yet published, and
+  `snapshotConcurrent` marks observed concurrent changes. Take another
+  independently authorized read if needed; a read never waits for writers.
+  Export enforces a **262144-byte JSON ceiling** and fails explicitly if exceeded,
+  rather than silently cutting JSON. Event count, not a speculative sub-1-KB
+  estimate, is the retention limit. The focused saturation test prints its
+  measured `SETUP_TRACE_SATURATED_JSON_BYTES` and event count; the provider reports
+  the actual size of each requested snapshot. The saturated JVM fixture measured
+  **141651 UTF-8 bytes for 768 events** (including long relative timing values);
+  this is a measured fixture, not the maximum possible schema size. The enforced
+  export maximum remains 262144 bytes.
+
+Desktop seam/manifest tests do not establish device permission availability or
+an incident root cause. In particular, legal pre-REQUEST PING traffic is a
+possibility to observe, not proof of what caused an earlier failure.
+
 * Keep the receiver awake with RedrainCast in the foreground and check that it
   shows READY. On Android 17/API 37+, grant the app local-network access if
   prompted; capture and microphone consent are separate. Check the trusted LAN,

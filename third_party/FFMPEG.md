@@ -2,9 +2,9 @@
 
 The receiver's `screencopy_resampler` JNI library statically links FFmpeg 7.1.3
 `libswresample` and `libavutil` from the published
-`dev.redraincast.native:ffmpeg-pcm-android:7.1.3-r3@aar` Prefab package. The
+`dev.redraincast.native:ffmpeg-pcm-android:7.1.3-r5@aar` Prefab package. The
 complete AAR is SHA-256 pinned at
-`ffmpeg-pcm-android-7.1.3-r3.sha256` and verified by Gradle before native
+`ffmpeg-pcm-android-7.1.3-r5.sha256` and verified by Gradle before native
 configuration. Its standard Prefab modules provide all three Android ABIs.
 CMake uses `find_package(redrain_ffmpeg CONFIG REQUIRED)` and links
 `redrain_ffmpeg::swresample`, whose package metadata declares its `avutil` and
@@ -20,10 +20,9 @@ See the repository [build instructions](../README.md#build-and-tests).
 The unmodified upstream source archive is retained as `ffmpeg-7.1.3.tar.xz`,
 from <https://ffmpeg.org/releases/ffmpeg-7.1.3.tar.xz>, with its SHA-256 in
 `ffmpeg-7.1.3.sha256`. Source/configuration and producer receipt details for
-the package are checked by `tools/verify-native-candidate.py`; the published
-historical r3 receipt does not provide every producer tool identity. Do not
-invent missing provenance or treat the verifier as evidence of a consumer
-application relink.
+the package are checked by `tools/verify-native-candidate.py`. The published
+r5 receipt identifies the producer commit, configuration and toolchain inputs.
+Do not treat the verifier as evidence of a consumer application relink.
 
 ## Linux JVM tests
 
@@ -42,7 +41,7 @@ runner. Configure runs without ambient credentials.
 
 This is Linux host-test preparation only, not a Windows native-load workaround,
 Android ABI build, package publication, device validation, or provenance claim
-for the pinned r3 Android package. Application dependency and package-verification
+for the pinned r5 Android package. Application dependency and package-verification
 rules remain unchanged.
 
 ## Explicit native-package maintenance

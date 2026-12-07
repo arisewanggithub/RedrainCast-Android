@@ -20,17 +20,21 @@ guard_spec = importlib.util.spec_from_file_location("guard", Path(__file__).with
 guard = importlib.util.module_from_spec(guard_spec)
 guard_spec.loader.exec_module(guard)
 ASSETS = {
-    "ffmpeg-pcm-android-7.1.3-r3.aar":
-        "dc78b2082dc406030cd985381baede6456dee266e5f0daa69281bf02afc05750",
+    "ffmpeg-pcm-android-7.1.3-r5.aar":
+        "615342461ab040ff13ad99c34a9d1434083a144b96d56c1c6d9f682540526db8",
     "ffmpeg-7.1.3.tar.xz":
         "f0bf043299db9e3caacb435a712fc541fbb07df613c4b893e8b77e67baf3adbe",
-    "redraincast-ffmpeg-7.1.3-r3-build-materials.tar.gz":
-        "66a733b6a0834472ad57e2c06a522fd3b480feef2543df1d1120ac4d48f5a0eb",
-    "redraincast-ffmpeg-7.1.3-r3-compliance.tar.gz":
-        "44bf92dc4be67a9d9d433afdf4917c8d66273b608b9ec5fb20e9f0edead989f5",
+    "redraincast-ffmpeg-7.1.3-r5-build-materials.tar.gz":
+        "53f5219b9fa9d13aed2a9289c20667243cd32ee88a738bbe32ab63f1a443f277",
+    "redraincast-ffmpeg-7.1.3-r5-compliance.tar.gz":
+        "9ab99eeb21b5d4d2084bb93d33e91a975e186e0cec8eb17c9e4dea617e2c4e06",
+    "provenance.json":
+        "367df2b913737fc1c5282807e5b2032806c11382451af7b6cf909c10f5e3a263",
+    "consumer-validation.json":
+        "e1a0df91c0cf429f34ff7f061560021f74ad22a9b56a58f1ad72cc58fb3099ae",
 }
 BASE = ("https://github.com/arisewanggithub/RedrainCast-Native/releases/download/"
-        "redraincast-ffmpeg-7.1.3-r3/")
+        "redraincast-ffmpeg-7.1.3-r5/")
 
 
 def link_metadata(ninja):

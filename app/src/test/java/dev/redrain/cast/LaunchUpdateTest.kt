@@ -87,10 +87,10 @@ class LaunchUpdateTest {
     @Test fun debugBuildComparesItsBaseVersionWithoutTreatingDebugAsAPrerelease() {
         result = null
         open()
-        assertEquals("0.5.10", checkedVersion)
+        assertEquals("0.5.11", checkedVersion)
         if (BuildConfig.DEBUG)
             assertTrue(BuildConfig.VERSION_NAME.matches(Regex("0\\.5\\.10-debug-\\d{4}-\\d{2}-\\d{2}-\\d{2}-\\d{2}-\\d{2}")))
-        else assertEquals("0.5.10", BuildConfig.VERSION_NAME)
+        else assertEquals("0.5.11", BuildConfig.VERSION_NAME)
         assertEquals(1, checks)
         assertNull(ShadowAlertDialog.getLatestAlertDialog())
     }
