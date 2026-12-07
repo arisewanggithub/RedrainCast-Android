@@ -196,9 +196,7 @@ class CongestionDiagnosticsTest {
                 server.start()
                 Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { peer ->
                     peer.soTimeout = 3000
-                    Wire.write(peer.outputStream, Message.json(Type.HELLO,
-                        JSONObject().put("role", "sender").put("versions", org.json.JSONArray().put(3)).put("name", "Phone")
-                            .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())))
+                    Wire.write(peer.outputStream, Message.json(Type.HELLO, V4Fixtures.hello("sender", "Phone")))
                     assertEquals(Type.HELLO, Wire.read(peer.inputStream).type)
                     val settings = StrictJson.decode(
                         """{"video":{"codec":"h264","encoder":"","bitrate":8000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":false,"codec":"opus","encoder":"","bitrate":192000,"source":"output","codecOptions":""}}""".toByteArray())

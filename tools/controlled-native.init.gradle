@@ -1,0 +1,247 @@
+import groovy.json.JsonSlurper
+import groovy.json.JsonOutput
+import java.security.MessageDigest
+import org.gradle.api.GradleException
+import org.gradle.api.file.FileCollection
+
+// Private snapshots only; never invoked by the shipping build.
+def sha256 = { File file ->
+    def digest = MessageDigest.getInstance("SHA-256")
+    file.withInputStream { stream ->
+        byte[] buffer = new byte[65536]
+        int count
+        while ((count = stream.read(buffer)) != -1) digest.update(buffer, 0, count)
+    }
+    digest.digest().encodeHex().toString()
+}
+def privateRoot = new File(gradle.startParameter.projectProperties["controlledCandidateRoot"] ?: "")
+if (!privateRoot.isAbsolute() || !privateRoot.isDirectory()) {
+    throw new GradleException("Explicit absolute controlledCandidateRoot is required")
+}
+privateRoot = privateRoot.canonicalFile
+def preparationFile = new File(privateRoot, "preparation.json")
+def preparationSha = gradle.startParameter.projectProperties["controlledPreparationSha256"] ?: ""
+if (!(preparationSha ==~ /[0-9a-f]{64}/) || sha256(preparationFile) != preparationSha) {
+    throw new GradleException("Exact reviewed controlledPreparationSha256 is required")
+}
+def preparation = new JsonSlurper().parse(preparationFile)
+if (sha256(new File(privateRoot, "CMakeLists.txt")) != preparation.overlay_sha256 ||
+        sha256(new File(privateRoot, "controlled-native.init.gradle")) != preparation.init_sha256) {
+    throw new GradleException("Reviewed private overlay changed")
+}
+def candidate = new File(privateRoot, "candidate.aar")
+def checksum = new File(privateRoot, "candidate.sha256")
+def expected = checksum.text.trim()
+if (!(expected ==~ /[0-9a-f]{64}/) || sha256(candidate) != expected ||
+        preparation.candidate_sha256 != expected) {
+    throw new GradleException("Exact reviewed controlled candidate SHA-256 is required")
+}
+def approvalFile = new File(privateRoot, "candidate-verification.json")
+if (sha256(approvalFile) != preparation.verification_sha256) {
+    throw new GradleException("Exact verified candidate report is required")
+}
+def approval = new JsonSlurper().parse(approvalFile)
+def packageAbis = ["arm64-v8a", "armeabi-v7a", "x86_64"]
+def historicalMetadata = [
+    source_version: "7.1.3",
+    source_sha256: "f0bf043299db9e3caacb435a712fc541fbb07df613c4b893e8b77e67baf3adbe",
+    required_functions: ["swr_convert", "swr_get_delay", "swr_set_compensation"],
+    abis: packageAbis, api: 30, ndk: "27.2.12479018"
+]
+def candidateMetadata = historicalMetadata + [
+    publication: "release-candidate",
+    validation_scope: "all-three-abi-producer-whole-archive-link-only"
+]
+def reportContract = approval.published == true && approval.metadata == historicalMetadata ?
+        "historical-standard" :
+        approval.published == false && approval.metadata == candidateMetadata ?
+                "release-candidate" : null
+def verifierHash = approval.verifier_sha256
+def preparedVerifierHash = preparation.inputs instanceof Map ?
+        preparation.inputs["tools/verify-native-candidate.py"] : null
+if (!(verifierHash instanceof String) || !(verifierHash ==~ /[0-9a-f]{64}/) ||
+        preparedVerifierHash != verifierHash) {
+    throw new GradleException("The private package task requires its exact verified verifier input")
+}
+if (approval.aar_sha256 != expected || approval.abis != packageAbis ||
+        approval.compatible != true || reportContract == null ||
+        preparation.candidate_contract != reportContract ||
+        preparation.published != approval.published || preparation.abis != packageAbis ||
+        !(approval.inputs instanceof Map) || approval.inputs.isEmpty()) {
+    throw new GradleException("Exact compatible three-ABI verifier report is required")
+}
+approval.inputs.each { relative, expectedHash ->
+    if (!relative.matches("[A-Za-z0-9_./-]+") || relative.startsWith("/") ||
+            relative.tokenize("/").contains("..") ||
+            sha256(new File(privateRoot, "payload/" + relative)) != expectedHash) {
+        throw new GradleException("Verified candidate payload changed: " + relative)
+    }
+}
+gradle.settingsEvaluated { settings ->
+    if (settings.settingsDir.canonicalPath != preparation.snapshot_root ||
+            settings.settingsDir.canonicalFile == new File(preparation.source_root).canonicalFile) {
+        throw new GradleException("Controlled overlay requires its exact fresh private snapshot")
+    }
+    preparation.inputs.each { relative, expectedHash ->
+        if (relative.tokenize("/").any { it == "ThreeSocketReceiverTest.kt" ||
+                it == "TEST-org.screencopy.receiver.net.ThreeSocketReceiverTest.xml" }) {
+            throw new GradleException("Restricted input in preparation manifest")
+        }
+        def source = new File(settings.settingsDir, relative)
+        if (!source.isFile() || sha256(source) != expectedHash) {
+            throw new GradleException("Private source input changed: " + relative)
+        }
+    }
+}
+gradle.beforeProject { project ->
+    project.plugins.withId("com.android.application") {
+        def components = project.extensions.getByName("androidComponents")
+        components.beforeVariants(components.selector().all()) { variant ->
+            variant.enableUnitTest = false
+            variant.enableAndroidTest = false
+        }
+        components.finalizeDsl { android ->
+            android.defaultConfig.ndk.abiFilters.clear()
+            android.defaultConfig.ndk.abiFilters.addAll(packageAbis)
+            android.externalNativeBuild.cmake.path = new File(privateRoot, "CMakeLists.txt")
+            android.lint.checkTestSources = false
+            android.lint.ignoreTestSources = true
+        }
+        project.afterEvaluate {
+            def android = project.extensions.getByName("android")
+            ["main", "debug", "release"].each { name ->
+                android.sourceSets.getByName(name).java.srcDirs.each { directory ->
+                    def allowed = ["java", "kotlin"].collect {
+                        new File(project.projectDir, "src/" + name + "/" + it).canonicalFile
+                    }
+                    if (!allowed.contains(directory.canonicalFile)) {
+                        throw new GradleException("Unexpected actual compiler source root: " + directory)
+                    }
+                }
+            }
+            def actual = project.fileTree("src") {
+                include("main/**", "debug/**", "release/**")
+                exclude("**/ThreeSocketReceiverTest.kt",
+                        "**/TEST-org.screencopy.receiver.net.ThreeSocketReceiverTest.xml")
+            }.files.collect {
+                "app/" + project.projectDir.toPath().relativize(it.toPath()).toString().replace("\\", "/")
+            }.sort()
+            def expectedInputs = preparation.inputs.keySet().findAll {
+                it.startsWith("app/src/main/") || it.startsWith("app/src/debug/") ||
+                        it.startsWith("app/src/release/")
+            }.sort()
+            if (actual != expectedInputs) {
+                throw new GradleException("Actual main/variant compiler input inventory changed")
+            }
+            def implementation = project.configurations.getByName("implementation")
+            implementation.dependencies.removeAll {
+                it.group == "dev.redraincast.native" && it.name == "ffmpeg-pcm-android"
+            }
+            project.dependencies.add("implementation", project.files(candidate))
+        }
+    }
+}
+gradle.taskGraph.whenReady { graph ->
+    if (graph.allTasks.any { it.name.toLowerCase(Locale.ROOT).contains("test") }) {
+        throw new GradleException("Test compilation/execution is prohibited in controlled assembly/lint")
+    }
+    if (graph.allTasks.any { it.name.toLowerCase(Locale.ROOT).contains("ffmpeg") &&
+            it.name != "verifyFfmpegPackage" }) {
+        throw new GradleException("FFmpeg source-build task is prohibited")
+    }
+}
+
+// Actual compiler collections follow the reviewed 9F isolation guard.
+gradle.projectsEvaluated {
+    def app = gradle.rootProject.project(":app")
+    def snapshot = new File(preparation.snapshot_root).canonicalFile
+    def prefix = snapshot.path.toLowerCase(Locale.ROOT) + File.separator
+    def permitted = { File file ->
+        !file.name.equalsIgnoreCase("ThreeSocketReceiverTest.kt") &&
+            !file.name.equalsIgnoreCase("TEST-org.screencopy.receiver.net.ThreeSocketReceiverTest.xml") &&
+            file.canonicalPath.toLowerCase(Locale.ROOT).startsWith(prefix)
+    }
+    def generatedPins = [:]
+    def generatedFor = { variant ->
+        new File(app.layout.buildDirectory.get().asFile,
+            "generated/source/buildConfig/" + variant + "/dev/redrain/cast/BuildConfig.java")
+    }
+    ["debug", "release"].each { variant ->
+        def capitalized = variant.capitalize()
+        app.tasks.named("generate" + capitalized + "BuildConfig").configure {
+            doLast {
+                def generated = generatedFor(variant)
+                if (!permitted(generated) || !generated.isFile()) {
+                    throw new GradleException("Expected generated BuildConfig source is missing: " + variant)
+                }
+                generatedPins[variant] = sha256(generated)
+            }
+        }
+        ["compile" + capitalized + "Kotlin", "compile" + capitalized + "JavaWithJavac"].each { name ->
+            app.tasks.named(name).configure { task ->
+                doFirst {
+                    if (sha256(preparationFile) != preparationSha) {
+                        throw new GradleException("Reviewed preparation changed before compilation")
+                    }
+                    preparation.inputs.each { relative, expectedHash ->
+                        if (relative.tokenize("/").any {
+                            it == "ThreeSocketReceiverTest.kt" ||
+                                it == "TEST-org.screencopy.receiver.net.ThreeSocketReceiverTest.xml"
+                        }) throw new GradleException("Restricted compiler manifest input")
+                        if (sha256(new File(snapshot, relative)) != expectedHash) {
+                            throw new GradleException("Frozen compiler input changed: " + relative)
+                        }
+                    }
+                    ["main", variant].each { sourceSet ->
+                        ["java", "kotlin"].each { language ->
+                            def declared = app.android.sourceSets.getByName(sourceSet)
+                            if (!declared.hasProperty(language) ||
+                                    !declared."$language".srcDirs.every(permitted)) {
+                                throw new GradleException("Actual language source root escapes private snapshot")
+                            }
+                        }
+                    }
+                    def propertyName = task.name.endsWith("Kotlin") ? "sources" : "source"
+                    if (!task.hasProperty(propertyName) || !(task."$propertyName" instanceof FileCollection)) {
+                        throw new GradleException("Unknown actual compiler source collection: " + task.path)
+                    }
+                    def files = new LinkedHashSet(task."$propertyName".files)
+                    if (task.hasProperty("javaSources")) {
+                        if (!(task.javaSources instanceof FileCollection)) {
+                            throw new GradleException("Unknown actual compiler Java collection: " + task.path)
+                        }
+                        files.addAll(task.javaSources.files)
+                    }
+                    if (!files.every(permitted)) {
+                        throw new GradleException("Actual compiler input escapes private snapshot")
+                    }
+                    def production = preparation.inputs.keySet().findAll { relative ->
+                        ["main", variant].any { sourceSet ->
+                            relative.startsWith("app/src/" + sourceSet + "/java/") ||
+                                relative.startsWith("app/src/" + sourceSet + "/kotlin/")
+                        } && (relative.endsWith(".kt") || relative.endsWith(".java"))
+                    }.collect { new File(snapshot, it).canonicalPath.toLowerCase(Locale.ROOT) } as Set
+                    def generated = generatedFor(variant)
+                    if (!generatedPins.containsKey(variant) || sha256(generated) != generatedPins[variant]) {
+                        throw new GradleException("Approved generated BuildConfig changed before compilation")
+                    }
+                    def expectedInputs = task.name.endsWith("Kotlin") ? production :
+                        production.findAll { it.endsWith(".java") } as Set
+                    expectedInputs = (expectedInputs + [generated.canonicalPath.toLowerCase(Locale.ROOT)]) as Set
+                    def actual = files.collect { it.canonicalPath.toLowerCase(Locale.ROOT) } as Set
+                    if (actual != expectedInputs) {
+                        throw new GradleException("Incomplete actual compiler inputs " + task.path +
+                            "; missing=" + (expectedInputs - actual) + "; extra=" + (actual - expectedInputs))
+                    }
+                    def hashes = files.collectEntries { file -> [(file.canonicalPath): sha256(file)] }
+                    def output = new File(privateRoot, "execution/compiler-inputs-" + name + ".json")
+                    output.parentFile.mkdirs()
+                    output.text = JsonOutput.prettyPrint(JsonOutput.toJson(
+                        [task: task.path, count: actual.size(), inputs: hashes,
+                         generated_build_config_sha256: generatedPins[variant]])) + "\n"
+                    app.logger.lifecycle("VERIFIED_COMPLETE_COMPILER " + task.path + " " + actual.size())
+                }
+            }
+        }
+    }
+}

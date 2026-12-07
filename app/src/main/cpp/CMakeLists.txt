@@ -24,10 +24,9 @@ target_compile_features(screencopy_opus PRIVATE cxx_std_17)
 target_compile_options(screencopy_opus PRIVATE -Wall -Wextra -Werror)
 target_link_options(screencopy_opus PRIVATE "-Wl,-z,max-page-size=16384")
 
-find_package(redrain_ffmpeg REQUIRED CONFIG)
+find_package(redrain_ffmpeg CONFIG REQUIRED)
 add_library(screencopy_resampler SHARED resampler_jni.cpp)
-target_link_libraries(screencopy_resampler PRIVATE
-    redrain_ffmpeg::swresample redrain_ffmpeg::avutil m)
+target_link_libraries(screencopy_resampler PRIVATE redrain_ffmpeg::swresample)
 target_compile_features(screencopy_resampler PRIVATE cxx_std_17)
 target_compile_options(screencopy_resampler PRIVATE -Wall -Wextra -Werror)
 target_link_options(screencopy_resampler PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--exclude-libs,ALL")

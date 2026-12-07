@@ -59,6 +59,7 @@ data class Request(val videoCodec: String, val audioCodec: String?, val fps: Int
             protocolRequire(audio.integer("bitrate") > 0, "Invalid audio bitrate")
             audio.string("source", 80)
             audio.string("codecOptions", 8192)
+            protocolRequire(!audio.has("audioOrigin"), "Retired audio origin profile", "UNSUPPORTED_CONFIG")
             return Request(codec, if (enabled) audioCodec else null, fps,
                 (if (videoEnabled) "Requested $codec ${video.integer("bitrate")} bps, max ${video.integer("maxSize")} px, " +
                     (if (fps == 0) "uncapped capture FPS; " else "$fps fps max; ") else "Video disabled; ") +
@@ -92,6 +93,8 @@ object Configuration {
         protocolRequire(requested.audioCodec != null, "Audio configuration was sent for a disabled track")
         val codec = json.string("codec")
         protocolRequire(codec == requested.audioCodec, "Actual audio codec differs from accepted settings", "UNSUPPORTED_CONFIG")
+        protocolRequire(!json.has("audioOrigin") && !json.has("audioOriginEpoch"),
+            "Retired audio origin profile", "UNSUPPORTED_CONFIG")
         val rate = json.integer("sampleRate")
         val channels = json.integer("channels")
         protocolRequire(rate == 48000 && channels in 1..2, "Unsupported audio rate or channels", "UNSUPPORTED_CONFIG")
@@ -180,8 +183,11 @@ class TrackState(private val tracks: List<Int>, private val trackLocalStartup: B
 
     fun configureLane(track: Int, generation: Long, incarnation: Int, codec: String? = null) {
         protocolRequire(track in tracks, "Track is not enabled")
-        protocolRequire(incarnation > (incarnations[track] ?: 0), "Media incarnation must advance")
         val previousGeneration = generations[track] ?: 0L
+        val previousIncarnation = incarnations[track] ?: 0
+        protocolRequire(incarnation > 0 && (incarnation > previousIncarnation ||
+            track == 1 && incarnation == previousIncarnation && generation > previousGeneration),
+            "Media incarnation or video source generation must advance")
         protocolRequire(generation >= previousGeneration && generation > 0,
             "Stale track generation")
         if (generation == previousGeneration)

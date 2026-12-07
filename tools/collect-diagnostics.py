@@ -460,13 +460,24 @@ class Client:
         self.last_bytes = 0
 
     @classmethod
-    async def connect_lan(cls, address):
+    async def connect_lan(cls, address, *, required_capability="pairedNextCast"):
+        feature = {"pairedNextCast": "paired diagnostics", "liveTelemetry": "live telemetry",
+                   "liveRecordProxy": "live record proxy",
+                   "liveIsolationInspection": "passive isolation inspection"}[required_capability]
         reader, writer = await asyncio.wait_for(asyncio.open_connection(*address, limit=MAX_LINE + 2), 8)
         client = cls(reader, writer)
         try:
             hello = await client.request("HELLO")
-            if hello.get("pairedNextCast") != 1 or not isinstance(hello.get("clockId"), str):
-                raise DiagnosticError("Sender lacks paired diagnostics")
+            capability = required_capability
+            if capability not in hello:
+                raise DiagnosticError("Sender lacks " + feature)
+            version = hello[capability]
+            if type(version) is not int or version <= 0:
+                raise DiagnosticError("Malformed " + capability + " capability")
+            if version != 1:
+                raise DiagnosticError("Sender lacks " + feature)
+            if not isinstance(hello.get("clockId"), str):
+                raise DiagnosticError("Invalid diagnostic clock identity")
             return client, hello
         except BaseException:
             writer.close()
@@ -490,6 +501,8 @@ class Client:
                 raise DiagnosticError("Peer exceeded diagnostic frame limit") from error
             if not line or not line.endswith(b"\n") or len(line) - 1 > MAX_LINE:
                 raise DiagnosticError("Invalid diagnostic frame length")
+            if operation == "LIVE_ISOLATION_INSPECT" and len(line) - 1 > 8192:
+                raise DiagnosticError("Isolation inspection envelope exceeds 8192 UTF-8 bytes")
             self.last_bytes = len(line)
             reply = strict_json(line[:-1])
             if type(reply.get("v")) is not int or reply["v"] != 2 or \
@@ -709,12 +722,12 @@ async def drain_frozen(client, pair_id, cursors, budget, deadline, output, ident
 
 
 async def record_clock(client, output, role, pair_id=None):
-    sent = time.monotonic_ns()
+    sent = time.perf_counter_ns()
     args = {"role": role, "clientSendNs": str(sent)}
     if role == "receiver":
         args["pairId"] = pair_id
     sample = await client.request("CLOCK", args)
-    received = time.monotonic_ns()
+    received = time.perf_counter_ns()
     if sample.get("clientSendNs") != str(sent):
         raise DiagnosticError("CLOCK echo mismatch")
     device_received, device_sent = exact_long(sample.get("receiveNs")), exact_long(sample.get("sendNs"))
@@ -2095,11 +2108,197 @@ def validate_live_telemetry(page, session, role, after):
     return sequence
 
 
-async def collect_live_telemetry(address, duration, output=sys.stdout):
-    client, hello = await Client.connect_lan(address)
+def validate_isolation_inspection(result):
+    def bounded_text(value, limit):
+        return isinstance(value, str) and 1 <= len(value) <= limit and not any(
+            ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in value)
+
+    def lease(value):
+        if value is not None and exact_long(value) > 30_000:
+            raise DiagnosticError("Invalid isolation lease")
+
+    if not isinstance(result, dict) or set(result) != {
+            "status", "version", "revision", "session", "acceptedFeatures", "sequence", "experiment", "tracks"} or \
+            result.get("status") != "available" or type(result.get("version")) is not int or result["version"] != 1 or \
+            exact_long(result.get("session")) <= 0 or exact_long(result.get("sequence")) < 0 or \
+            exact_long(result.get("revision")) <= 0:
+        raise DiagnosticError("Invalid isolation inspection response")
+    features = result["acceptedFeatures"]
+    if not isinstance(features, list) or len(features) > 16 or \
+            any(not bounded_text(name, 64) for name in features) or len(set(features)) != len(features):
+        raise DiagnosticError("Invalid isolation features")
+    tracks = result["tracks"]
+    if not isinstance(tracks, list) or len(tracks) != 2:
+        raise DiagnosticError("Invalid isolation tracks")
+    base = {"revision", "mode", "targetMode", "transition", "experimentSequence", "experimentCut", "leaseDeadlineNs",
+            "leaseRemainingMs", "coverage", "coverageEpoch", "coverageRevision", "track", "owner", "normalProof", "normalProofIdentity",
+            "currentProof", "currentProofIdentity", "normalRecoveryConfirmed", "eligibility"}
+    counters = {"rawPcmPreparedUnits", "rawPcmOutputDiscardedFrames",
+                "codecDecodedUnits", "codecOutputDiscardedFrames"}
+    for index, track in enumerate(tracks):
+        if not isinstance(track, dict):
+            raise DiagnosticError("Invalid isolation track")
+        extra = {"codec"} if index == 1 else set()
+        expected = base | extra | (counters if "rawPcmPreparedUnits" in track else set())
+        modes = {"NORMAL", "RECEIVE_DROP", "QUEUE_DROP", "DECODE_DROP" if index == 0 else "OUTPUT_DROP"}
+        coverage = {"unknown"} if index == 0 else {
+            "unknown", "audio_timing_validated_receive", "audio_timing_validated_receive_queue",
+            "audio_raw_pcm_prepared_output", "audio_codec_decoded_output"}
+        proofs = ("none", "video-complete-written") if index == 0 else (
+            "none", "complete-written")
+        if set(track) != expected or type(track["track"]) is not int or track["track"] != index + 1 or \
+                exact_long(track["revision"]) != exact_long(result["revision"]) or not isinstance(track["mode"], str) or \
+                track["mode"] not in modes | {"UNKNOWN"} or not isinstance(track["targetMode"], str) or \
+                track["targetMode"] not in modes | {"UNKNOWN"} or \
+                track["transition"] not in ("idle", "pending", "blocked", "unavailable") or \
+                not isinstance(track["coverage"], str) or track["coverage"] not in coverage or \
+                track["normalProof"] not in proofs or track["currentProof"] not in proofs or \
+                type(track["normalRecoveryConfirmed"]) is not bool:
+            raise DiagnosticError("Invalid isolation track")
+        if track["experimentSequence"] is not None and exact_long(track["experimentSequence"]) <= 0:
+            raise DiagnosticError("Invalid isolation experiment")
+        if exact_long(track["coverageRevision"]) != exact_long(result["revision"]) or \
+                track["coverageEpoch"] is not None and exact_long(track["coverageEpoch"]) <= 0 or \
+                track["coverage"] != "unknown" and (track["coverageEpoch"] is None or
+                                                     track["experimentSequence"] is None):
+            raise DiagnosticError("Invalid isolation coverage identity")
+        if (track["experimentSequence"] is None) != (track["experimentCut"] is None) or \
+                track["experimentCut"] is not None and track["experimentCut"] not in modes - {"NORMAL"}:
+            raise DiagnosticError("Invalid isolation experiment cut")
+        if track["leaseDeadlineNs"] is not None:
+            exact_signed_long(track["leaseDeadlineNs"])
+        lease(track["leaseRemainingMs"])
+        owner = track["owner"]
+        if owner is not None:
+            if not isinstance(owner, dict) or set(owner) != {"generation", "incarnation", "epoch"} or \
+                    any(type(owner[key]) is not int or not 1 <= owner[key] <= 2_147_483_647
+                        for key in ("generation", "incarnation")):
+                raise DiagnosticError("Invalid isolation owner")
+            if owner["epoch"] is not None and exact_long(owner["epoch"]) <= 0:
+                raise DiagnosticError("Invalid isolation epoch")
+        if track["currentProof"] != "none" and (owner is None or track["mode"] != "NORMAL"):
+            raise DiagnosticError("Isolation proof has no current normal owner")
+        proof = track["currentProofIdentity"]
+        if track["currentProof"] == "none":
+            if proof is not None:
+                raise DiagnosticError("Unexpected isolation proof identity")
+        else:
+            if not isinstance(proof, dict) or proof.get("session") != result["session"] or \
+                    owner is None or type(proof.get("generation")) is not int or \
+                    type(proof.get("incarnation")) is not int or proof.get("generation") != owner["generation"] or \
+                    proof.get("incarnation") != owner["incarnation"]:
+                raise DiagnosticError("Mismatched isolation proof identity")
+            if index == 0:
+                if set(proof) != {"session", "generation", "incarnation", "keyPtsUs"}:
+                    raise DiagnosticError("Invalid video proof identity")
+                exact_long(proof["keyPtsUs"])
+            else:
+                if set(proof) != {"session", "generation", "incarnation", "epoch", "audioPtsUs",
+                                  "readyNonce", "audioOrigin", "audioOriginEpoch"} or \
+                        proof["epoch"] != owner["epoch"] or exact_long(proof["epoch"]) <= 0:
+                    raise DiagnosticError("Invalid audio proof identity")
+                exact_long(proof["audioPtsUs"])
+                if any(proof[key] is not None for key in ("audioOrigin", "audioOriginEpoch")):
+                    raise DiagnosticError("Retired audio origin identity")
+                if track["codec"] in ("aac", "opus"):
+                    if not isinstance(proof["readyNonce"], str) or \
+                            not re.fullmatch(r"[0-9a-f]{32}", proof["readyNonce"]):
+                        raise DiagnosticError("Invalid compressed audio lifecycle nonce")
+                elif proof["readyNonce"] is not None:
+                    raise DiagnosticError("RAW audio has no COMMIT nonce")
+        if track["normalRecoveryConfirmed"]:
+            if track["normalProof"] == "none" or track["normalProof"] != track["currentProof"] or \
+                    track["normalProofIdentity"] != proof:
+                raise DiagnosticError("Mismatched restoration proof")
+        elif track["normalProof"] != "none" or track["normalProofIdentity"] is not None:
+            raise DiagnosticError("Unexpected restoration proof")
+        eligibility = track["eligibility"]
+        keys = {"receiveDrop", "queueDrop", "decodeDrop" if index == 0 else "outputDrop"}
+        if not isinstance(eligibility, dict) or set(eligibility) != keys or \
+                any(value not in ("eligible", "unsupported", "unavailable") for value in eligibility.values()):
+            raise DiagnosticError("Invalid isolation eligibility")
+        prefix = "diagnostic.video." if index == 0 else "diagnostic.audio."
+        if any(value == "eligible" and (
+                prefix + key + ".v1" not in features or owner is None or
+                track["mode"] != "NORMAL" or track["transition"] != "idle" or
+                track["currentProof"] == "none" or index == 1 and track["codec"] != "pcm")
+                for key, value in eligibility.items()):
+            raise DiagnosticError("Incoherent isolation eligibility")
+        if index == 1:
+            if track["codec"] not in (None, "pcm", "aac", "opus") or \
+                    type(track["normalRecoveryConfirmed"]) is not bool:
+                raise DiagnosticError("Invalid audio isolation state")
+            if track["normalRecoveryConfirmed"] and (
+                    owner is None or track["mode"] != "NORMAL" or track["normalProof"] == "none"):
+                raise DiagnosticError("Audio restoration lacks current normal proof")
+            for name in counters & set(track):
+                if track[name] is not None:
+                    exact_long(track[name])
+    experiment = result["experiment"]
+    if experiment is not None:
+        if not isinstance(experiment, dict) or set(experiment) != {
+                "sequence", "track", "cut", "transition", "leaseDeadlineNs", "leaseRemainingMs"} or \
+                exact_long(experiment["sequence"]) <= 0 or type(experiment["track"]) is not int or \
+                experiment["track"] not in (1, 2) or experiment["cut"] not in (
+                    "RECEIVE_DROP", "QUEUE_DROP", "DECODE_DROP", "OUTPUT_DROP") or \
+                experiment["transition"] not in ("idle", "pending", "blocked"):
+            raise DiagnosticError("Invalid isolation experiment")
+        if experiment["leaseDeadlineNs"] is not None:
+            exact_signed_long(experiment["leaseDeadlineNs"])
+        lease(experiment["leaseRemainingMs"])
+        selected = tracks[experiment["track"] - 1]
+        if exact_long(experiment["sequence"]) > exact_long(result["sequence"]) or \
+                selected["experimentSequence"] != experiment["sequence"] or selected["experimentCut"] != experiment["cut"] or \
+                selected["targetMode"] not in ("NORMAL", experiment["cut"]) or \
+                selected["mode"] not in ("NORMAL", "UNKNOWN", experiment["cut"]) or \
+                selected["transition"] != experiment["transition"] or \
+                selected["leaseDeadlineNs"] != experiment["leaseDeadlineNs"] or \
+                selected["leaseRemainingMs"] != experiment["leaseRemainingMs"] or \
+                experiment["track"] == 1 and experiment["cut"] == "OUTPUT_DROP" or \
+                experiment["track"] == 2 and experiment["cut"] == "DECODE_DROP" or \
+                tracks[2 - experiment["track"]]["experimentSequence"] is not None:
+            raise DiagnosticError("Mismatched isolation experiment")
+    elif any(track["experimentSequence"] is not None for track in tracks):
+        raise DiagnosticError("Missing isolation experiment")
+    return result
+
+
+async def inspect_live_isolation(address, output=sys.stdout):
+    client, _ = await Client.connect_lan(address, required_capability="liveIsolationInspection")
     try:
-        if type(hello.get("liveTelemetry")) is not int or hello["liveTelemetry"] != 1:
-            raise DiagnosticError("Sender lacks live telemetry")
+        deadline = asyncio.get_running_loop().time() + 4
+        while True:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise DiagnosticError("Isolation inspection timed out", code="STATE_UNAVAILABLE")
+            try:
+                result = await asyncio.wait_for(client.request("LIVE_ISOLATION_INSPECT"), remaining)
+            except asyncio.TimeoutError as error:
+                raise DiagnosticError("Isolation inspection timed out", code="STATE_UNAVAILABLE") from error
+            if len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 8192:
+                raise DiagnosticError("Isolation inspection result exceeds 8192 UTF-8 bytes")
+            if result == {"status": "pending"}:
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise DiagnosticError("Isolation inspection timed out", code="STATE_UNAVAILABLE")
+                await asyncio.sleep(min(0.1, deadline - asyncio.get_running_loop().time()))
+                continue
+            if result.get("status") == "error":
+                code = result.get("code")
+                if set(result) != {"status", "code"} or code not in (
+                        "STATE_UNAVAILABLE", "SESSION_ENDED", "UNSUPPORTED", "INVALID_ARGUMENT"):
+                    raise DiagnosticError("Invalid isolation inspection error")
+                raise DiagnosticError("Isolation inspection unavailable: " + code, code=code)
+            validate_isolation_inspection(result)
+            print(json.dumps({"type": "live-isolation-inspection", **result},
+                             separators=(",", ":")), file=output, flush=True)
+            return
+    finally:
+        client.close()
+
+
+async def collect_live_telemetry(address, duration, output=sys.stdout):
+    client, _ = await Client.connect_lan(address, required_capability="liveTelemetry")
+    try:
         inspect = await client.request("LIVE_INSPECT")
         session = inspect.get("session")
         if set(inspect) != {"session", "delivery", "receiver", "coverage"} or \
@@ -2292,7 +2491,7 @@ async def collect_live_records(address, duration, output=sys.stdout, wait=180, v
         raise DiagnosticError("Only one track may be isolated")
     cut = audio_cut if audio_cut is not None else video_cut
     track = 2 if audio_cut is not None else 1
-    client, hello = await Client.connect_lan(address)
+    client, _ = await Client.connect_lan(address, required_capability="liveRecordProxy")
     sources = {}
     announced = set()
     pending_requests = set()
@@ -2300,8 +2499,6 @@ async def collect_live_records(address, duration, output=sys.stdout, wait=180, v
     session = None
     end_reason = "error"
     try:
-        if type(hello.get("liveRecordProxy")) is not int or hello["liveRecordProxy"] != 1:
-            raise DiagnosticError("Sender lacks live record proxy")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait
         arm = await client.request("LIVE_ARM", {"waitMs": int(wait * 1000)})
@@ -2331,7 +2528,7 @@ async def collect_live_records(address, duration, output=sys.stdout, wait=180, v
                           "tailUnknown": True}, separators=(",", ":")), file=output, flush=True)
         deadline = loop.time() + duration
         experiment_start = loop.time()
-        cut_requested = cut_complete = normal_requested = normal_complete = False
+        cut_requested = cut_complete = cut_effective = normal_requested = normal_complete = False
         cut_requested_at = None
         initial_normal_confirmed = False
         mode_sequence = 1
@@ -2370,9 +2567,11 @@ async def collect_live_records(address, duration, output=sys.stdout, wait=180, v
                     initial_mode = await request_mode(mode_sequence, "NORMAL")
                     if initial_mode.get("code") == "STALE_SEQUENCE" and initial_mode.get("nextSequence") is not None:
                         mode_sequence = exact_long(initial_mode["nextSequence"])
-                    initial_normal_confirmed = initial_mode.get("effectiveMode") == "NORMAL" and \
+                    initial_normal_confirmed = initial_mode.get("status") == "accepted" and \
+                        initial_mode.get("effectiveMode") == "NORMAL" and \
                         initial_mode.get("pending") is False and \
-                        initial_mode.get("metrics", {}).get("normalRecoveryConfirmed") is True
+                        (initial_mode.get("metrics", {}).get("normalRecoveryConfirmed") is True or
+                         initial_mode.get("metrics", {}).get("normalOutputReady") is True)
                     next_mode_poll = loop.time() + .25
                     if initial_normal_confirmed:
                         print(json.dumps({"type": "live-isolation-phase", "phase": "A1", "mode": "NORMAL",
@@ -2402,6 +2601,9 @@ async def collect_live_records(address, duration, output=sys.stdout, wait=180, v
                     if mode_result.get("pending") is not True and not cut_stale and \
                             mode_result.get("status") != "error":
                         cut_complete = True
+                    if mode_result.get("pending") is False and mode_result.get("status") == "accepted" and \
+                            mode_result.get("effectiveMode") == cut:
+                        cut_effective = True
                     if cut_complete and not was_complete:
                         effective = mode_result.get("effectiveMode") == cut
                         print(json.dumps({"type": "live-isolation-phase", "phase": "B",
@@ -2434,6 +2636,13 @@ async def collect_live_records(address, duration, output=sys.stdout, wait=180, v
                     if mode_result.get("code") == "BUSY" and mode_result.get("pending") is True and \
                             tail_deadline is None:
                         outstanding = await request_mode(cut_sequence, cut)
+                        if outstanding.get("status") == "accepted" and \
+                                outstanding.get("pending") is False and outstanding.get("effectiveMode") == cut:
+                            cut_effective = True
+                            print(json.dumps({"type": "live-isolation", "phase": "B", "session": session,
+                                              "sequence": str(cut_sequence), "track": track, "cut": cut,
+                                              "result": outstanding, "comparison": "unknown"},
+                                             separators=(",", ":")), file=output, flush=True)
                         if outstanding.get("code") == "STALE_SEQUENCE" and outstanding.get("nextSequence") is not None:
                             mode_sequence = max(mode_sequence, exact_long(outstanding["nextSequence"]))
                     print(json.dumps({"type": "live-isolation", "phase": "A2", "session": session,
@@ -2446,7 +2655,8 @@ async def collect_live_records(address, duration, output=sys.stdout, wait=180, v
                     next_mode_poll = loop.time() + .25
                     if normal_stale:
                         next_mode_poll = loop.time()
-                    normal_complete = mode_result.get("pending") is False and not normal_stale and \
+                    normal_complete = cut_effective and mode_result.get("status") == "accepted" and \
+                        mode_result.get("pending") is False and not normal_stale and \
                         mode_result.get("effectiveMode") == "NORMAL" and \
                         mode_result.get("metrics", {}).get("normalRecoveryConfirmed") is True
                     if normal_complete:
@@ -2607,19 +2817,36 @@ def main(argv=None):
     parser.add_argument("--live", action="store_true",
                         help="draft-13 current-cast summaries, never next-cast diagnostics (default off)")
     parser.add_argument("--live-telemetry", action="store_true",
-                        help="current-cast lossy telemetry to stdout; not live-summary v1")
+                        help="current-cast lossy telemetry to stdout; requires liveTelemetry:1, not pairedNextCast; not live-summary v1")
     parser.add_argument("--live-records", action="store_true",
-                        help="wait for a cast, then collect sender and receiver records to stdout")
+                        help="wait for a cast, then collect records; requires liveRecordProxy:1 and LIVE_ARM, not pairedNextCast")
+    parser.add_argument("--inspect-isolation", action="store_true",
+                        help="read current isolation state without arming or creating a capture")
     cuts = parser.add_mutually_exclusive_group()
     cuts.add_argument("--video-cut", choices=("RECEIVE_DROP", "QUEUE_DROP", "DECODE_DROP"),
                       help="run a live-records NORMAL/cut/NORMAL video isolation experiment")
-    cuts.add_argument("--audio-cut", choices=("RECEIVE_DROP", "QUEUE_DROP", "DECODE_DROP"),
+    cuts.add_argument("--audio-cut", choices=("RECEIVE_DROP", "QUEUE_DROP", "DECODE_DROP", "OUTPUT_DROP"),
                       help="run a live-records NORMAL/cut/NORMAL audio isolation experiment")
     parser.add_argument("--expected-identity", type=Path,
                         help="private JSON identity independently confirmed on both Android test phones")
     parser.add_argument("--confirmed-test-pair", action="store_true",
                         help="acknowledge independent current identity confirmation on both test phones")
     options = parser.parse_args(argv)
+    if options.inspect_isolation:
+        if not options.sender or not options.lan or options.live or options.live_telemetry or \
+                options.live_records or options.discover_sender or options.output or options.wait is not None or \
+                options.sender_flags or options.receiver_flags or options.video_cut or options.audio_cut or \
+                options.expected_identity or options.confirmed_test_pair:
+            parser.error("--inspect-isolation requires only --sender and --lan")
+        print("WARNING: unauthenticated plaintext; stdout may contain sensitive metadata.", file=sys.stderr)
+        try:
+            asyncio.run(inspect_live_isolation(options.sender))
+            return 0
+        except (DiagnosticError, OSError, asyncio.TimeoutError) as error:
+            print("Isolation inspection unavailable: " + str(error), file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            return 130
     if options.live_records:
         wait = 180 if options.wait is None else options.wait
         if options.live_telemetry or options.live or options.discover_sender or options.output or \

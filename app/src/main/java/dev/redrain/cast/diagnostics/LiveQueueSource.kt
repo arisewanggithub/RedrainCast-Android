@@ -1,6 +1,7 @@
 package dev.redrain.cast.diagnostics
 
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 internal data class LiveQueueSnapshot(
     val requestId: Long,
@@ -14,11 +15,12 @@ internal data class LiveQueueSnapshot(
     val maxBytes: Int
 )
 
-/** Requests never acquire a media lock. Only the queue owner publishes while already holding it. */
+/** Requests and publication never acquire a media lock. */
 internal class LiveQueueSource(initialRequestId: Long = 0) {
     init { require(initialRequestId >= 0) }
     private val requested = AtomicLong(initialRequestId)
-    @Volatile private var published: LiveQueueSnapshot? = null
+    private data class Published(val snapshot: LiveQueueSnapshot, val sequence: Long)
+    private val published = AtomicReference<Published?>()
 
     fun request(): Long? {
         while (true) {
@@ -28,17 +30,22 @@ internal class LiveQueueSource(initialRequestId: Long = 0) {
         }
     }
 
-    fun latest(): LiveQueueSnapshot? = published
+    fun latest(): LiveQueueSnapshot? = published.get()?.snapshot
     /** Capture before reading the observation clock or any queue state. */
     fun beginSample(): Long? {
         val request = requested.get()
-        return request.takeIf { it > (published?.requestId ?: 0L) }
+        return request.takeIf { it > (published.get()?.snapshot?.requestId ?: 0L) }
     }
 
     fun publish(request: Long, session: Long, generation: Int, at: Long, entries: Int, bytes: Int?,
-                oldestAt: Long?, maxEntries: Int, maxBytes: Int) {
-        if (request <= (published?.requestId ?: 0L)) return
-        published = LiveQueueSnapshot(request, session, generation, at, entries, bytes,
-            oldestAt, maxEntries, maxBytes)
+                oldestAt: Long?, maxEntries: Int, maxBytes: Int, sequence: Long = 0) {
+        val candidate = Published(LiveQueueSnapshot(request, session, generation, at, entries, bytes,
+            oldestAt, maxEntries, maxBytes), sequence)
+        while (true) {
+            val old = published.get()
+            if (old != null && (request < old.snapshot.requestId ||
+                    request == old.snapshot.requestId && sequence <= old.sequence)) return
+            if (published.compareAndSet(old, candidate)) return
+        }
     }
 }

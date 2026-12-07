@@ -10,6 +10,16 @@ import java.util.concurrent.atomic.AtomicReferenceArray
 
 internal sealed interface TelemetryState
 
+private data class ReceiverRejectionState(
+    val generation: Int, val pressure: org.screencopy.receiver.media.QueuePressure
+) : TelemetryState {
+    fun row() = TelemetryRow(DiagnosticKind.AUDIO_QUEUE.ordinal + 1,
+        DiagnosticStage.REJECTED.ordinal, 2, generation, pressure.detectedAtNs.coerceAtLeast(0),
+        pressure.incomingPtsUs, listOf(pressure.encodedBytes.toLong(),
+            pressure.retainedDecodedBytes.toLong(), pressure.queuedPackets.toLong(),
+            pressure.attemptedBytes, pressure.spanUs, pressure.limit.ordinal.toLong()))
+}
+
 internal data class ControlRetirementLoss(
     val observerDropped: Long, val observerPending: Long, val evidenceUncertain: Long
 ) {
@@ -76,12 +86,12 @@ internal data class ReceiverQueueSnapshot(
 ) : TelemetryState {
     fun row(slot: Int): TelemetryRow = if (slot == 48 + track) {
         TelemetryRow(TelemetryRow.EVIDENCE_KIND, IncidentEvidence.Stage.QUEUE_STATE.ordinal,
-            track, generation, evidenceAtNs.coerceAtLeast(0), 0,
+            track, generation, ageAtNs.coerceAtLeast(0), 0,
             listOf(count.toLong(), bytes.toLong(), spanUs, oldestAtNs ?: -1))
     } else {
         check(slot == 60 + track)
         TelemetryRow(DiagnosticKind.entries.size + 1, DiagnosticStage.SAMPLE.ordinal,
-            track, generation, sampleAtNs.coerceAtLeast(0), spanUs,
+            track, generation, ageAtNs.coerceAtLeast(0), spanUs,
             listOf(count.toLong(), maximumCount.toLong(), bytes.toLong(), maximumBytes.toLong(),
                 oldestAtNs?.let { (ageAtNs - it).coerceAtLeast(0) / 1_000_000 } ?: -1))
     }
@@ -141,7 +151,7 @@ internal class SenderQueueState(val track: Int) : TelemetryState {
 
 internal data class ReceiverQueueObservation(
     val stage: DiagnosticStage, val generation: Int, val atNs: Long, val pts: Long,
-    val bytes: Int, val reason: DiagnosticReason
+    val bytes: Int, val reason: DiagnosticReason, val sequence: Long = 0
 ) : TelemetryState {
     fun row() = TelemetryRow(DiagnosticKind.AUDIO_QUEUE.ordinal + 1, stage.ordinal, 2, generation,
         atNs.coerceAtLeast(0), pts,
@@ -336,9 +346,24 @@ internal class SessionTelemetryCollector(private val clock: () -> Long = System:
 
     fun receiverQueueState(snapshot: ReceiverQueueSnapshot) {
         require(snapshot.track in 1..2 && snapshot.generation >= 0)
-        // The queue monitor orders publication; the telemetry consumer builds the rows.
-        if (states.getAndSet(48 + snapshot.track, snapshot) != null) coalesced.incrementAndGet()
-        if (states.getAndSet(60 + snapshot.track, snapshot) != null) coalesced.incrementAndGet()
+        fun publish(slot: Int) {
+            repeat(4) {
+                val old = states.get(slot)
+                if (old is ReceiverQueueSnapshot &&
+                    (old.generation > snapshot.generation ||
+                        old.generation == snapshot.generation && old.ageAtNs >= snapshot.ageAtNs)) {
+                    coalesced.incrementAndGet()
+                    return
+                }
+                if (states.compareAndSet(slot, old, snapshot)) {
+                    if (old != null) coalesced.incrementAndGet()
+                    return
+                }
+            }
+            dropped.incrementAndGet()
+        }
+        publish(48 + snapshot.track)
+        publish(60 + snapshot.track)
     }
 
     fun senderQueueState(state: SenderQueueState) {
@@ -347,8 +372,23 @@ internal class SessionTelemetryCollector(private val clock: () -> Long = System:
     }
 
     fun receiverQueueObservation(snapshot: ReceiverQueueObservation) {
-        if (states.getAndSet(33, snapshot) != null) coalesced.incrementAndGet()
+        repeat(4) {
+            val old = states.get(33)
+            if (old is ReceiverQueueObservation &&
+                (old.generation > snapshot.generation ||
+                    old.generation == snapshot.generation &&
+                    (old.atNs > snapshot.atNs || old.atNs == snapshot.atNs && old.sequence >= snapshot.sequence))) {
+                coalesced.incrementAndGet()
+                return
+            }
+            if (states.compareAndSet(33, old, snapshot)) {
+                if (old != null) coalesced.incrementAndGet()
+                return
+            }
+        }
+        dropped.incrementAndGet()
     }
+    fun queueObservationLost() { dropped.incrementAndGet() }
 
     private fun stateRow(slot: Int): TelemetryRow? = when (val state = states.get(slot)) {
         null -> null
@@ -359,10 +399,20 @@ internal class SessionTelemetryCollector(private val clock: () -> Long = System:
         }
         is SenderQueueState -> state.row(slot)?.also { lastSenderQueueRows[slot] = it } ?: lastSenderQueueRows[slot]
         is ReceiverQueueObservation -> state.row()
+        is ReceiverRejectionState -> state.row()
     }
 
     fun firstRejection(row: TelemetryRow) {
         states.compareAndSet(65, null, row.copy(detail = row.detail.toList()))
+    }
+
+    fun reserveRejection(generation: Int, pressure: org.screencopy.receiver.media.QueuePressure,
+                         inputAtNs: Long?, inputSequence: Long, input: LongArray?,
+                         workerAtNs: Long?, workerSequence: Long,
+                         workerValues: LongArray?): CausalEvidence.Cache.Frozen? {
+        states.compareAndSet(65, null, ReceiverRejectionState(generation, pressure))
+        return causal.reserve(generation, pressure.detectedAtNs.coerceAtLeast(0), inputAtNs, inputSequence, input,
+            workerAtNs, workerSequence, workerValues)
     }
 
     fun operation(slot: Int, row: TelemetryRow, unknownGeneration: Boolean = false) {

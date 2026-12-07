@@ -330,9 +330,15 @@ statistics.
   or inserted silence.
   New video settings default to uncapped H.264 capture at 8 Mbps with a
   1920-pixel maximum size; existing saved codec, bitrate and FPS selections
-  are preserved. New audio settings default to Opus at 192 kbps; saved AAC and
-  raw PCM choices remain unchanged. Opus requires a compatible encoder, with no
-  automatic codec fallback. Uncapped capture requires a receiver advertising
+  are preserved. New audio settings default to raw PCM at 48 kHz stereo s16le
+  (1.536 Mbps payload plus transport overhead), subject to the receiver accepting
+  the actual request and configuration. Saved Opus, AAC and raw PCM choices remain
+  unchanged. When HELLO negotiates stream recovery, generic compressed encoders
+  without verified captured-source and encoder-delay mapping fail before capture
+  or SESSION_REQUEST with an explicit choose-PCM-or-disable-audio error. No codec
+  fallback, mid-track switch or prepared software profile is enabled. Generic
+  compressed encoding without negotiated recovery remains unchanged.
+  Uncapped capture requires a receiver advertising
   `uncappedFps:true` in HELLO. Older Android/Windows receivers need an explicit
   FPS cap until updated; unsupported uncapped selections fail clearly without
   silently imposing a cap.
@@ -614,10 +620,11 @@ Android SDK/API 37 (`compileSdk` and `targetSdk`), Build-Tools 37.0.0,
 NDK 30.0.16248370 and CMake 4.1.2. Minimum Android remains API 30.
 Set `JAVA_HOME` and `ANDROID_HOME` to your installed toolchains.
 FFmpeg's minimal LGPL-only `libavutil`/`libswresample` libraries are consumed
-as a pinned, SHA-256-verified public AAR/Prefab package. Fresh clones and cleared
-native caches download the package rather than compile FFmpeg. Local and app-CI
-builds compile the small JNI wrapper and existing bundled Opus only. Missing
-prebuilts fail explicitly; there is no automatic slow source-build fallback. See
+from the published, three-ABI 7.1.3-r3 Prefab AAR, verified against its pinned
+SHA-256 before native configuration. Python 3 is required for package
+verification. CMake builds the JNI wrapper and bundled Opus locally; FFmpeg is
+not compiled or instrumented by ordinary application builds, and there is no
+fallback to another package or source build. See
 [FFmpeg build and source/relink information](third_party/FFMPEG.md).
 
 ```powershell
@@ -675,6 +682,12 @@ to respect Android 17's background-audio restrictions.
 Mute ownership is process-wide: Activity recovery must not unmute a live
 projection or clear its durable restoration marker. Owner cleanup restores the
 previous state; failed cleanup leaves the marker available for a later recovery.
+When V4 audio becomes permanently unavailable, its capture retires independently
+of healthy video and releases its mute after capture cleanup settles. A blocked
+native cleanup can delay restoration; retryable audio failures remain recoverable.
+An unresolved V4 recovery started on active video ends the entire cast with
+fatal TIMEOUT once its original ten-second deadline expires, including healthy audio;
+until then the tracks remain independent. Initial video retries are unchanged.
 
 ### Startup update checks
 

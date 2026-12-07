@@ -24,7 +24,7 @@ class SelfReceiversTest {
     @Test fun discoveryPreservesAndValidatesStableInstanceIdentity() {
         val identity = "a".repeat(32)
         fun advertisement(id: String) =
-            """{"protocol":"screencopy","version":3,"name":"Receiver","port":50100,"state":"available","instanceId":"$id"}""".toByteArray()
+            """{"protocol":"screencopy","version":4,"name":"Receiver","port":50100,"state":"available","instanceId":"$id"}""".toByteArray()
         assertEquals(identity, Discovery.decode(advertisement(identity), "192.0.2.1", 1).instanceId)
         assertThrows(java.io.IOException::class.java) { Discovery.decode(advertisement("invalid"), "192.0.2.1", 1) }
     }

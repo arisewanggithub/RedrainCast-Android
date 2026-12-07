@@ -10,6 +10,7 @@ import org.screencopy.receiver.protocol.ReceiverOptions
 import org.screencopy.receiver.protocol.StrictJson
 import org.screencopy.receiver.protocol.Type
 import org.screencopy.receiver.protocol.Wire
+import org.screencopy.receiver.protocol.V4Fixtures
 import java.net.InetAddress
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
@@ -54,9 +55,7 @@ class LiveReceiverCastIntegrationTest {
         Socket(InetAddress.getLoopbackAddress(), server.listeningPort).apply { soTimeout = 3000 }
     private fun send(peer: Socket, type: Type, fields: JSONObject, session: Long = 0) =
         Wire.write(peer.outputStream, Message.json(type, fields, session))
-    private fun hello(offer: Boolean) = JSONObject().put("role", "sender")
-        .put("versions", JSONArray().put(3)).put("name", "Phone")
-        .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue()).apply {
+    private fun hello(offer: Boolean) = V4Fixtures.hello("sender", "Phone").apply {
             if (offer) put("liveSummary", JSONObject().put("version", 1)
                 .put("probeNonce", "0123456789abcdef0123456789abcdef"))
         }

@@ -103,6 +103,9 @@ internal object TelemetryRegistry {
         fun openRecords(arm: LiveSenderPrearm? = null): SenderLiveDiagnosticBridge =
             owner.openLiveDiagnostics(session, arm) { current() }
         fun closeRecords(bridge: SenderLiveDiagnosticBridge) = owner.closeLiveDiagnostics(bridge)
+        fun openInspection(): SenderLiveDiagnosticBridge =
+            owner.openLiveInspection(session) { active() }
+        fun closeInspection(bridge: SenderLiveDiagnosticBridge) = owner.closeLiveInspection(bridge)
         fun openLocalRecords(recorder: DiagnosticRecorder, armed: Pair<String, java.util.concurrent.atomic.AtomicBoolean>? = null):
             AdmittedLiveDiagnosticSource =
             owner.openLocalLiveDiagnostics(recorder, session, { current() }, armed)
@@ -146,10 +149,10 @@ internal object TelemetryRegistry {
     }
 
     fun causalProgress(session: Long, stage: CausalEvidence.Stage, generation: Int,
-                       values: LongArray, atNs: Long) {
+                       values: LongArray, atNs: Long, sequence: Long = 0) {
         val owner = find("receiver", session)?.owner as? ReceiverTelemetrySession ?: return
         if (generation < 0) return
-        owner.causalProgress(stage, generation, atNs.coerceAtLeast(0), values)
+        owner.causalProgress(stage, generation, atNs.coerceAtLeast(0), values, sequence)
     }
 
     fun freezeReceiver(session: Long, generation: Int, atNs: Long = System.nanoTime()) {
@@ -175,13 +178,63 @@ internal object TelemetryRegistry {
             oldestAtNs, maximumCount, maximumBytes, ageAtNs, System.nanoTime(), System.nanoTime()))
     }
 
+    internal class ReceiverQueuePublisher internal constructor(
+        private val session: Long, private val owner: ReceiverTelemetrySession
+    ) {
+        fun publish(track: Int, generation: Int, count: Int, bytes: Int, spanUs: Long,
+                    oldestAtNs: Long?, maximumCount: Int, maximumBytes: Int, atNs: Long) {
+            val current = receiver.get()
+            if (current?.session != session || current.owner !== owner || track !in 1..2 || generation < 0) return
+            owner.receiverQueueState(ReceiverQueueSnapshot(track, generation, count, bytes, spanUs,
+                oldestAtNs, maximumCount, maximumBytes, atNs, atNs, atNs))
+        }
+    }
+
+    fun receiverQueuePublisher(session: Long): ReceiverQueuePublisher? {
+        val sink = find("receiver", session) ?: return null
+        val owner = sink.owner as? ReceiverTelemetrySession ?: return null
+        return ReceiverQueuePublisher(session, owner)
+    }
+
+    internal class ReceiverQueueCapture internal constructor(
+        private val session: Long, private val owner: ReceiverTelemetrySession
+    ) : AutoCloseable {
+        fun current(): Boolean {
+            val current = receiver.get()
+            return current?.session == session && current.owner === owner
+        }
+        fun reserve(generation: Int, pressure: org.screencopy.receiver.media.QueuePressure,
+                    inputAtNs: Long?, inputSequence: Long, input: LongArray?,
+                    workerAtNs: Long?, workerSequence: Long,
+                    workerValues: LongArray?): CausalEvidence.Cache.Frozen? {
+            if (!current()) return null
+            return owner.reserveQueueRejection(generation, pressure, inputAtNs, inputSequence, input,
+                workerAtNs, workerSequence, workerValues)
+        }
+        fun progress(stage: CausalEvidence.Stage, generation: Int, atNs: Long, values: LongArray, sequence: Long) =
+            owner.queueCausalProgress(stage, generation, atNs, values, sequence)
+        fun observation(stage: DiagnosticStage, generation: Int, atNs: Long, pts: Long,
+                        bytes: Int, reason: DiagnosticReason, sequence: Long) =
+            owner.queueObservation(ReceiverQueueObservation(stage, generation, atNs, pts, bytes, reason, sequence))
+        fun lost() = owner.queueObservationLost()
+        fun commit(captured: CausalEvidence.Cache.Frozen) = owner.commitQueueRejection(captured)
+        override fun close() = owner.endQueueCapture()
+    }
+
+    fun beginReceiverQueueCapture(session: Long): ReceiverQueueCapture? {
+        val sink = find("receiver", session) ?: return null
+        val owner = sink.owner as? ReceiverTelemetrySession ?: return null
+        return if (owner.beginQueueCapture()) ReceiverQueueCapture(session, owner) else null
+    }
+
     fun receiverQueueObservation(session: Long, stage: DiagnosticStage, generation: Int,
-                                 pts: Long, bytes: Int, reason: DiagnosticReason) {
+                                 pts: Long, bytes: Int, reason: DiagnosticReason, atNs: Long = System.nanoTime(),
+                                 sequence: Long = 0) {
         val sink = find("receiver", session) ?: return
         if (generation < 0 || !sink.sample(33)) return
         val owner = sink.owner as ReceiverTelemetrySession
         owner.receiverQueueObservation(ReceiverQueueObservation(stage, generation,
-            System.nanoTime(), pts, bytes, reason))
+            atNs, pts, bytes, reason, sequence))
     }
 
     @Synchronized fun end(role: String, owner: Any?) {

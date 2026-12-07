@@ -70,6 +70,7 @@ internal class DiagnosticAudioTiming(deadlineNs: Long = Long.MAX_VALUE, val work
     )
 
     data class Pressure(val monoNs: Long, val session: Long, val generation: Int, val reason: Int)
+    internal data class QueueEvent internal constructor(val event: Event, val slot: Int)
 
     private val next = AtomicLong()
     private val nextPacket = AtomicLong()
@@ -115,40 +116,53 @@ internal class DiagnosticAudioTiming(deadlineNs: Long = Long.MAX_VALUE, val work
         }
     }
 
-    fun record(monoNs: Long, generation: Int, packetId: Long, type: Int, value1: Long, value2: Long) {
-        if (type in WORK_BEGIN..WORK_FAILED && !workEnabled) return
-        if ((type >= QUEUE_DETAIL || type in WORK_BEGIN..WORK_FAILED && value1 > STARTUP_SUBMISSION) && !detailEnabled) return
-        if (type >= OWNER_BEGIN && !ownerEnabled) return
+    internal fun reserveQueueEvent(monoNs: Long, generation: Int, packetId: Long,
+                                   type: Int, value1: Long, value2: Long): QueueEvent? {
+        if (type in WORK_BEGIN..WORK_FAILED && !workEnabled) return null
+        if ((type >= QUEUE_DETAIL || type in WORK_BEGIN..WORK_FAILED && value1 > STARTUP_SUBMISSION) && !detailEnabled) return null
+        if (type >= OWNER_BEGIN && !ownerEnabled) return null
         if (monoNs >= deadline) {
             presequenceLost.incrementAndGet()
-            return
+            return null
         }
-        if (!enter()) return
-        try {
-            if (monoNs >= deadline) {
-                presequenceLost.incrementAndGet()
-                return
-            }
-            val sequence = next.incrementAndGet()
-            if (sequence <= 0) {
-                lost.incrementAndGet()
-                return
-            }
-            val slot = ((sequence - 1) % CAPACITY).toInt()
-            if (!state.compareAndSet(slot, 0, -1)) {
-                lost.incrementAndGet()
-                return
-            }
-            times.set(slot, monoNs)
-            generations.set(slot, generation.toLong())
-            packets.set(slot, packetId)
-            types.set(slot, type.toLong())
-            values1.set(slot, value1)
-            values2.set(slot, value2)
-            state.set(slot, sequence)
-        } finally {
+        if (!enter()) return null
+        if (monoNs >= deadline) {
+            presequenceLost.incrementAndGet()
             producers.decrementAndGet()
+            return null
         }
+        val sequence = next.incrementAndGet()
+        if (sequence <= 0) {
+            lost.incrementAndGet()
+            producers.decrementAndGet()
+            return null
+        }
+        val slot = ((sequence - 1) % CAPACITY).toInt()
+        if (!state.compareAndSet(slot, 0, -1)) {
+            lost.incrementAndGet()
+            producers.decrementAndGet()
+            return null
+        }
+        return QueueEvent(Event(sequence, monoNs, generation, packetId, type, value1, value2), slot)
+    }
+
+    internal fun publishQueueEvent(reservation: QueueEvent?) {
+        if (reservation == null) return
+        try {
+            val event = reservation.event
+            val slot = reservation.slot
+            times.set(slot, event.monoNs)
+            generations.set(slot, event.generation.toLong())
+            packets.set(slot, event.packetId)
+            types.set(slot, event.type.toLong())
+            values1.set(slot, event.value1)
+            values2.set(slot, event.value2)
+            state.set(slot, event.sequence)
+        } finally { producers.decrementAndGet() }
+    }
+
+    fun record(monoNs: Long, generation: Int, packetId: Long, type: Int, value1: Long, value2: Long) {
+        publishQueueEvent(reserveQueueEvent(monoNs, generation, packetId, type, value1, value2))
     }
 
     fun bindOwnerGate(owner: AtomicBoolean) { ownerGate = owner }

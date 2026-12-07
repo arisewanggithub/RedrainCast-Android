@@ -22,6 +22,7 @@ import org.mockito.Mockito
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.screencopy.receiver.media.VideoFormat
 import java.io.File
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
@@ -52,6 +53,48 @@ class GeometryTraceTest {
     }
 
     private fun report() = JSONObject(File(root, "sample-$token.json").readText())
+
+    @Test fun preparedCaptureTracePublishesOnlyForCurrentInstalledBindingOutsideStateLocks() {
+        assertEquals("OK", command("start"))
+        val owner = Any()
+        val playbackLock = Any()
+        val laneLock = Any()
+        val firstFormat = VideoFormat("video/avc", 640, 360, emptyList(), 30)
+        val currentFormat = firstFormat.copy(width = 1280, height = 720)
+        val old = PrivateVideoCapture.prepareConfiguration(owner, 5, 1, firstFormat) { true }
+        val current = PrivateVideoCapture.prepareConfiguration(owner, 5, 2, currentFormat) {
+            assertFalse(Thread.holdsLock(playbackLock))
+            assertFalse(Thread.holdsLock(laneLock))
+            true
+        }
+        try {
+            synchronized(playbackLock) {
+                synchronized(laneLock) {
+                    PrivateVideoCapture.bind(old)
+                    PrivateVideoCapture.bind(current)
+                }
+            }
+            PrivateVideoCapture.publishConfiguration(old)
+            PrivateVideoCapture.publishConfiguration(current)
+            val notCurrent = PrivateVideoCapture.prepareConfiguration(owner, 5, 3, currentFormat) { false }
+            PrivateVideoCapture.bind(notCurrent)
+            PrivateVideoCapture.publishConfiguration(notCurrent)
+            val retiring = PrivateVideoCapture.prepareConfiguration(owner, 5, 4, firstFormat) {
+                PrivateVideoCapture.bind(notCurrent)
+                true
+            }
+            PrivateVideoCapture.bind(retiring)
+            PrivateVideoCapture.publishConfiguration(retiring)
+            assertEquals("OK", command("finish"))
+            val events = report().getJSONArray("events")
+            assertEquals(1, events.length())
+            val event = events.getJSONObject(0)
+            assertEquals("receiver.configure", event.getString("event"))
+            assertEquals(1280, event.getInt("a"))
+            assertEquals(720, event.getInt("b"))
+            assertEquals(System.identityHashCode(currentFormat), event.getInt("relatedOwnerId"))
+        } finally { PrivateVideoCapture.invalidate(owner) }
+    }
 
     @Test fun privateTicketPermissionExpiryAndBoundsAreRequired() {
         val info = context.packageManager.getReceiverInfo(ComponentName(context, GeometryControlReceiver::class.java), 0)

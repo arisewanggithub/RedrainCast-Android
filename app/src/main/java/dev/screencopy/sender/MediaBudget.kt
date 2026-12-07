@@ -418,10 +418,12 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
     }
 
     internal fun holdRecoveryAudio(message: Wire.Message, timing: AudioPacketTiming,
-                                   recoveryCutoffUs: Long? = null): SenderQueueFailure? = withLane(2) {
+                                   recoveryCutoffUs: Long? = null,
+                                   preserveFirst: Boolean = false): SenderQueueFailure? = withLane(2) {
         checkActive()
         require(message.type == Wire.AUDIO_PACKET && message.track == 2)
         timing.endPts(message.pts, message.payload)
+        if (preserveFirst) return@withLane tryOfferMedia(message)
         var pressure = tryOfferMedia(message)
         while (pressure != null) {
             val oldest = audio.firstOrNull { it.message.type == Wire.AUDIO_PACKET } ?: break
@@ -442,6 +444,28 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
     internal fun firstQueuedAudioPts(): Long? = withLane(2) {
         checkActive()
         audio.firstOrNull { it.message.type == Wire.AUDIO_PACKET }?.message?.pts
+    }
+
+    internal fun selectRecoveryAudio(startPtsUs: Long, timing: AudioPacketTiming): Wire.Message? = withLane(2) {
+        checkActive()
+        check(v4Mode && recoveryAudioHeld)
+        while (true) {
+            val first = audio.firstOrNull { it.message.type == Wire.AUDIO_PACKET } ?: break
+            if (timing.endPts(first.message.pts, first.message.payload) > startPtsUs) break
+            audio.remove(first)
+            removeMedia(first)
+        }
+        updateIncidentQueue(2)
+        audio.firstOrNull { it.message.type == Wire.AUDIO_PACKET }?.message
+    }
+
+    internal fun releaseCommittedAudio(first: Wire.Message): Boolean = withLane(2) {
+        checkActive()
+        if (!v4Mode || !recoveryAudioHeld ||
+            audio.firstOrNull { it.message.type == Wire.AUDIO_PACKET }?.message !== first) return@withLane false
+        recoveryAudioHeld = false
+        signal(2)
+        true
     }
 
     internal fun initialAudioPrefixRetired(): Boolean = withLane(2) {
@@ -657,7 +681,7 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
             if (writing[lane]) ((clock() - writeAdmitted[lane]) / 1_000_000).coerceAtLeast(0) else 0,
             lastWriteMs[lane])
     }
-    private fun kind(message: Wire.Message) = when (message.track) {
+    private fun kind(message: Wire.Message) = when (laneFor(message)) {
         1 -> SenderQueue.VIDEO; 2 -> SenderQueue.AUDIO; else -> SenderQueue.CONTROL
     }
     private fun laneFor(message: Wire.Message): Int =
@@ -674,7 +698,7 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
             pendingWrites.get(lane)?.message === message
     }
     fun beginWrite(message: Wire.Message) {
-        check(!v4Mode || message.track == 0)
+        check(!v4Mode || laneFor(message) == 0)
         beginWriteInternal(message)
     }
     private fun beginWriteInternal(message: Wire.Message) = withLane(kind(message).ordinal) {
@@ -689,7 +713,7 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
         if (lane in 1..2) updateIncidentQueue(lane, writeBegin[lane])
     }
     fun endWrite(message: Wire.Message? = null) {
-        check(!v4Mode || message?.track == 0)
+        check(!v4Mode || message != null && laneFor(message) == 0)
         endWriteInternal(message)
     }
     private fun endWriteInternal(message: Wire.Message? = null) {
@@ -881,7 +905,7 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
     }
     fun allReady(): Boolean = !ending.get() && (!withVideo || trackReady(1)) && (!withAudio || trackReady(2))
     internal fun markForwarded(message: Wire.Message) {
-        check(!v4Mode || message.track == 0)
+        check(!v4Mode || laneFor(message) == 0)
         markForwardedInternal(message)
     }
     internal fun markForwardedV4(track: Int, incarnation: Int, message: Wire.Message): Boolean =

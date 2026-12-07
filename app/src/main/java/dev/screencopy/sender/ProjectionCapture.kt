@@ -23,6 +23,7 @@ import dev.redrain.cast.MediaThreadDiagnostic
 import dev.redrain.cast.MediaThreadRole
 import dev.redrain.cast.BuildConfig
 import dev.redrain.cast.capture.GeometryTrace
+import org.json.JSONObject
 import java.io.Closeable
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -98,7 +99,8 @@ internal class ProjectionCapture(
         val cancelled = AtomicBoolean()
         val reported = AtomicBoolean()
         val started = AtomicBoolean()
-        val progress = AtomicLong(capture.clockNanos())
+        val createdAt = capture.clockNanos()
+        val progress = AtomicLong(createdAt)
         val error = AtomicReference<Exception?>()
         val resize = AtomicReference<ProjectionResize?>()
         var pendingSource: CaptureDisplay? = null
@@ -121,6 +123,9 @@ internal class ProjectionCapture(
         val attempt = AtomicReference<Attempt?>()
         val wake = Semaphore(0)
         val finished = AtomicBoolean()
+        val terminal = AtomicBoolean()
+        val muteReleaseStarted = AtomicBoolean()
+        val settled = AtomicBoolean(true)
         val executor = AtomicReference<ThreadPoolExecutor?>()
         val timer = ScheduledThreadPoolExecutor(1) { action ->
             Thread(action, "capture-deadline-$track").apply { isDaemon = true }
@@ -133,6 +138,7 @@ internal class ProjectionCapture(
     private val closeStarted = AtomicBoolean()
     private val cleanupFailure = AtomicReference<Exception?>()
     private val workers = mutableListOf<Thread>()
+    private var muteReleaseWorker: Thread? = null
     private val workerGate = Any()
     private var video: MediaCodec? = null
     private var audio: MediaCodec? = null
@@ -212,7 +218,47 @@ internal class ProjectionCapture(
         if (closed.get()) throw SessionCancelledException()
         if (owner.retired) throw IOException("CAPTURE_FAILED: projection ownership has ended")
         currentAttempt.get()?.let {
+            if (tracks[it.track].terminal.get()) throw SessionCancelledException()
             if (it.cancelled.get()) throw it.error.get() ?: SessionCancelledException()
+        }
+    }
+
+    internal fun stopAudio() {
+        val state = tracks[2]
+        if (!state.terminal.compareAndSet(false, true)) return
+        state.attempt.get()?.let {
+            it.cancelled.set(true)
+            if (it.slot) NativeCaptureSlots.quarantine(2, it)
+        }
+        state.wake.release()
+        if (state.finished.get()) releaseTerminalMuteAsync(state)
+    }
+
+    private fun releaseTerminalMuteAsync(state: Track) {
+        if (!state.terminal.get() || !state.settled.get()) return
+        var failure: Exception? = null
+        try {
+            synchronized(workerGate) {
+                if (closed.get() || closeStarted.get() || !state.muteReleaseStarted.compareAndSet(false, true)) return
+                val thread = Thread({ releaseTerminalMute() }, "capture-audio-mute-release").apply { isDaemon = true }
+                muteReleaseWorker = thread
+                try { thread.start() } catch (error: Exception) {
+                    muteReleaseWorker = null
+                    recordCleanupFailure(error)
+                    failure = error
+                }
+            }
+        } catch (error: Exception) {
+            recordCleanupFailure(error)
+            failure = error
+        }
+        failure?.let { report(IOException("AUDIO_FAILED: local audio restoration could not be scheduled", it)) }
+    }
+
+    private fun releaseTerminalMute() {
+        try { owner.releasePlaybackMute(this) } catch (error: Exception) {
+            recordCleanupFailure(error)
+            report(IOException("AUDIO_FAILED: local audio restoration failed", error))
         }
     }
 
@@ -243,6 +289,7 @@ internal class ProjectionCapture(
     }
 
     private fun startAudioTrack(settings: Settings, session: Long, sink: ScrcpyAdapter.Sink, output: EncodedOutput) {
+        output.restart()
         val testStarter = audioStartForTests
         if (testStarter == null) startAudio(settings, session, output)
         else testStarter(settings, session, sink)
@@ -400,7 +447,7 @@ internal class ProjectionCapture(
         record.startRecording()
         checkOpen()
         if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) throw IOException("AUDIO_FAILED: audio recording did not start")
-        owner.mutePlayback(settings)
+        owner.mutePlayback(settings, this)
         markStarted(2)
         if (codec == null) output.configure(byteArrayOf())
         val start = System.nanoTime() / 1000
@@ -513,7 +560,11 @@ internal class ProjectionCapture(
         val retry = AtomicReference<Attempt?>()
         var backoff = retryMinMillis
         fun finish() {
+            if (track == 2 && state.settled.get() && state.terminal.get() &&
+                state.muteReleaseStarted.compareAndSet(false, true))
+                releaseTerminalMute()
             state.finished.set(true)
+            if (track == 2) releaseTerminalMuteAsync(state)
             state.timer.shutdownNow()
             executor.shutdown()
         }
@@ -521,14 +572,14 @@ internal class ProjectionCapture(
         task = Runnable {
             var deferred = false
             try {
-                if (closed.get() || owner.retired || state.finished.get()) return@Runnable
+                if (closed.get() || owner.retired || state.finished.get() || state.terminal.get()) return@Runnable
                 if (!testTrack) MediaThreadDiagnostic.report(role)
                 retry.getAndSet(null)?.let {
                     if (it.started.get()) backoff = retryMinMillis
                     waitRetry(state, backoff)
                     backoff = nextBackoff(backoff)
                 }
-                while (!closed.get() && !owner.retired && !state.finished.get()) {
+                while (!closed.get() && !owner.retired && !state.finished.get() && !state.terminal.get()) {
                     val attempt = Attempt(this, track, state.epoch.get() + 1)
                     val claim = !testTrack || trackFailed != null || captureLeaseForTests != null
                     if (claim && !NativeCaptureSlots.claim(track, attempt)) {
@@ -541,6 +592,7 @@ internal class ProjectionCapture(
                         continue
                     }
                     attempt.slot = claim
+                    if (track == 2) state.settled.set(false)
                     state.epoch.incrementAndGet()
                     state.attempt.set(attempt)
                     currentAttempt.set(attempt)
@@ -551,6 +603,7 @@ internal class ProjectionCapture(
                             ?: if (!testTrack) owner.acquireCaptureLease(track) else null
                         checkOpen()
                         trackStarting?.invoke(track, attempt.epoch)
+                        checkOpen()
                         action()
                         if (!closed.get() && trackFailed != null)
                             throw IOException("CAPTURE_FAILED: native track ended unexpectedly")
@@ -611,7 +664,7 @@ internal class ProjectionCapture(
                             if (interrupted) Thread.currentThread().interrupt()
                         }
                     }
-                    if (!released || failure == null || closed.get() || trackFailed == null || owner.retired) break
+                    if (!released || failure == null || closed.get() || state.terminal.get() || trackFailed == null || owner.retired) break
                     if (attempt.started.get()) backoff = retryMinMillis
                     waitRetry(state, backoff)
                     backoff = nextBackoff(backoff)
@@ -647,6 +700,7 @@ internal class ProjectionCapture(
             if (result.safe) {
                 attempt.lease?.close()
                 if (attempt.slot) NativeCaptureSlots.release(attempt.track, attempt)
+                if (attempt.track == 2) tracks[2].settled.set(true)
                 true
             } else {
                 if (attempt.slot) NativeCaptureSlots.quarantine(attempt.track, attempt)
@@ -686,8 +740,8 @@ internal class ProjectionCapture(
         if (closed.get()) return
         val attempt = state.attempt.get() ?: return
         val limit = if (attempt.started.get()) nativeProgressTimeoutMillis else nativeStartupTimeoutMillis
-        if (clockNanos() - attempt.progress.get() >= limit * 1_000_000 &&
-            attempt.cancelled.compareAndSet(false, true)) {
+        if (clockNanos() - attempt.progress.get() >= limit * 1_000_000) {
+            if (!attempt.cancelled.compareAndSet(false, true)) return
             val error = IOException("TIMEOUT: native track ${attempt.track} epoch ${attempt.epoch} did not progress")
             attempt.error.set(error)
             if (attempt.slot) NativeCaptureSlots.quarantine(attempt.track, attempt)
@@ -701,13 +755,14 @@ internal class ProjectionCapture(
         attempt.cancelled.set(true)
         attempt.resize.get()?.close()
         attempt.sourceChecks?.close()
-        if (!closed.get() && attempt.reported.compareAndSet(false, true)) {
+        if (!closed.get() && !tracks[attempt.track].terminal.get() && attempt.reported.compareAndSet(false, true)) {
             if (trackFailed != null && !owner.retired) trackFailed.invoke(attempt.track, attempt.epoch, error)
             else { cancel(); fail(error) }
         }
     }
     private fun isCurrent(attempt: Attempt) =
         !closed.get() && !attempt.cancelled.get() && tracks[attempt.track].attempt.get() === attempt
+
     private fun reportAttempt(attempt: Attempt, error: Exception) {
         if (isCurrent(attempt)) retireAttempt(attempt, error)
     }
@@ -716,13 +771,15 @@ internal class ProjectionCapture(
     override fun close() {
         cancel()
         for (track in 1..2) tracks[track].timer.shutdownNow()
-        val threads = synchronized(workerGate) {
-            workers.toList()
+        var interrupt = false
+        val (threads, muteRelease) = synchronized(workerGate) {
+            interrupt = closeStarted.compareAndSet(false, true)
+            workers.toList() to muteReleaseWorker
         }
-        if (closeStarted.compareAndSet(false, true)) threads.forEach(Thread::interrupt)
+        if (interrupt) threads.forEach(Thread::interrupt)
         val deadline = System.nanoTime() + closeTimeoutMillis * 1_000_000
         var failure: Exception? = null
-        for (thread in threads) if (thread !== Thread.currentThread()) {
+        for (thread in threads + listOfNotNull(muteRelease)) if (thread !== Thread.currentThread()) {
             try {
                 val remaining = deadline - System.nanoTime()
                 if (remaining > 0) thread.join(maxOf(1, remaining / 1_000_000))
@@ -730,7 +787,8 @@ internal class ProjectionCapture(
                     for (track in 1..2) tracks[track].attempt.get()?.let {
                         if (it.slot) NativeCaptureSlots.quarantine(track, it)
                     }
-                    throw IOException("Capture worker did not stop; resources remain with its owner")
+                    throw IOException(if (thread === muteRelease) "Audio mute restoration is still pending"
+                        else "Capture worker did not stop; resources remain with its owner")
                 }
             } catch (error: Exception) {
                 if (error is InterruptedException) Thread.currentThread().interrupt()
@@ -778,11 +836,13 @@ internal class EncodedOutput(
 ) {
     private var previous: ByteArray? = null
     private var videoFrameProduced = false
+    private var audioFirstPacket = true
     var generation = 0
         private set
     fun restart() {
         if (!preserveConfiguration) previous = null
         videoFrameProduced = false
+        audioFirstPacket = true
     }
     fun drain(encoder: MediaCodec, timeout: Long) {
         val info = MediaCodec.BufferInfo()
@@ -842,7 +902,8 @@ internal class EncodedOutput(
         if (track == 1) RemoteDiagnostics.recorder.video("sender", session, generation,
             DiagnosticVideoStage.ENCODED, pts, bytes.size.toLong(), keyFrame = key)
         sink.packet(Wire.Message(if (track == 1) Wire.VIDEO_FRAME else Wire.AUDIO_PACKET,
-            flags, session, track, generation, pts, bytes))
+            flags, session, track, generation, pts, bytes, encoderStart = track == 2 && audioFirstPacket))
+        if (track == 2) audioFirstPacket = false
         if (track == 1) videoFrameProduced = true
         progress()
     }

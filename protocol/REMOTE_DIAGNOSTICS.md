@@ -207,6 +207,16 @@ nonempty strings of at most 64 characters, supported for that role.
 integer in 1–32; its cursors are canonical nonnegative decimal int64 strings.
 The lease starts at START, including waiting for the cast.
 
+CLOCK client send/receive timestamps use Python's high-resolution monotonic
+`perf_counter_ns()` clock. On Windows, older Python versions can implement
+`monotonic_ns()` with coarse `GetTickCount64()` ticks, making a valid short
+round trip appear shorter than device processing and falsely invalidating
+the offset interval. Reversed device timestamps and inconsistent intervals
+remain errors.
+Both client timestamps and their offset bounds use this same counter domain;
+its unspecified epoch must not be mixed with `monotonic_ns()` or event-loop
+deadlines. Source record timestamps retain their advertised device clock IDs.
+
 ### FETCH pagination and drain
 
 The result has a shared `records` array and separate `sender` and `receiver`

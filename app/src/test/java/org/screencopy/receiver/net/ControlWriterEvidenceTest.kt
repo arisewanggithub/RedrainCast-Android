@@ -11,6 +11,209 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
 class ControlWriterEvidenceTest {
+    @Test(timeout = 10000) fun helloCompletionAndJoinIncludeUnprojectedWriterAndSuccessfulCallback() {
+        for (project in listOf(false, true)) {
+            Socket().use { socket ->
+                val scope = ReceiverControlObservation()
+                val connection = scope.connection(socket)
+                val writing = CountDownLatch(1)
+                val releaseWrite = CountDownLatch(1)
+                val callback = CountDownLatch(1)
+                val releaseCallback = CountDownLatch(1)
+                val writer = ControlWriter(socket, {
+                    callback.countDown()
+                    check(releaseCallback.await(3, TimeUnit.SECONDS))
+                }, { fail(it) }, writeFrame = { target, message ->
+                    writing.countDown()
+                    check(releaseWrite.await(3, TimeUnit.SECONDS))
+                    if (project) connection.written(target, message)
+                }, controlObservation = connection)
+                try {
+                    writer.offer(Message.json(Type.HELLO, JSONObject(), 0))
+                    assertTrue(writing.await(2, TimeUnit.SECONDS))
+                    val completed = java.util.concurrent.CompletableFuture.runAsync { writer.awaitHelloWritten(2500) }
+                    scope.seal()
+                    assertFalse(completed.isDone)
+                    assertFalse(scope.completion.isDone)
+                    releaseWrite.countDown()
+                    assertTrue(callback.await(2, TimeUnit.SECONDS))
+                    assertFalse(completed.isDone)
+                    assertFalse(scope.completion.isDone)
+                    releaseCallback.countDown()
+                    completed.get(2, TimeUnit.SECONDS)
+                    writer.close()
+                    scope.completion.get(2, TimeUnit.SECONDS)
+                    assertFalse(scope.failed)
+                    assertEquals(project, scope.poll() != null)
+                } finally { releaseWrite.countDown(); releaseCallback.countDown(); writer.close() }
+            }
+        }
+    }
+
+    @Test(timeout = 7000) fun helloCompletionFailureAndTimeoutStayFailedAfterLateSuccess() {
+        for (writeFails in listOf(false, true)) {
+            Socket().use { socket ->
+                val scope = ReceiverControlObservation()
+                val entered = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                val writer = ControlWriter(socket, {}, {}, writeFrame = { _, _ ->
+                    entered.countDown()
+                    if (writeFails) throw java.io.IOException("modeled HELLO failure")
+                    check(release.await(3, TimeUnit.SECONDS))
+                }, controlObservation = scope.connection(socket))
+                try {
+                    writer.offer(Message.json(Type.HELLO, JSONObject(), 0))
+                    assertTrue(entered.await(2, TimeUnit.SECONDS))
+                    if (writeFails) assertThrows(java.io.IOException::class.java) { writer.awaitHelloWritten(2000) }
+                    else {
+                        assertThrows(java.net.SocketTimeoutException::class.java) { writer.awaitHelloWritten(50) }
+                        scope.seal()
+                        assertFalse(scope.completion.isDone)
+                    }
+                    release.countDown()
+                    writer.close()
+                    scope.seal()
+                    scope.completion.get(2, TimeUnit.SECONDS)
+                    assertTrue(scope.failed)
+                } finally { release.countDown(); writer.close() }
+            }
+        }
+    }
+
+    @Test(timeout = 7000) fun replacedWriterWithRunningFatalCallbackRemainsInScopedJoin() {
+        Socket().use { oldSocket ->
+            Socket().use { newSocket ->
+                val scope = ReceiverControlObservation()
+                val oldConnection = scope.connection(oldSocket)
+                val newConnection = scope.connection(newSocket)
+                val entered = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                val replacementWritten = CountDownLatch(1)
+                val oldWriter = ControlWriter(oldSocket, {
+                    entered.countDown()
+                    check(release.await(3, TimeUnit.SECONDS))
+                }, { fail(it) }, writeFrame = { socket, message -> oldConnection.written(socket, message) },
+                    controlObservation = oldConnection)
+                val newWriter = ControlWriter(newSocket, { replacementWritten.countDown() }, { fail(it) },
+                    writeFrame = { socket, message -> newConnection.written(socket, message) },
+                    controlObservation = newConnection)
+                try {
+                    oldWriter.offer(Message.json(Type.ERROR, JSONObject().put("fatal", true), 41))
+                    assertTrue(entered.await(2, TimeUnit.SECONDS))
+                    newWriter.offer(Message.json(Type.SESSION_ACCEPT, JSONObject(), 42))
+                    assertTrue(replacementWritten.await(2, TimeUnit.SECONDS))
+                    newWriter.close()
+                    scope.seal()
+                    assertFalse(scope.completion.isDone)
+                    release.countDown()
+                    oldWriter.close()
+                    scope.completion.get(2, TimeUnit.SECONDS)
+                    assertFalse(scope.failed)
+                    val records = listOfNotNull(scope.poll(), scope.poll())
+                    assertEquals(setOf(oldConnection.ordinal, newConnection.ordinal), records.map { it.ordinal }.toSet())
+                } finally { release.countDown(); oldWriter.close(); newWriter.close() }
+            }
+        }
+    }
+
+    @Test(timeout = 7000) fun mutationThenCallbackFailureIsStickyDespiteSuccessfulProjection() {
+        Socket().use { socket ->
+            val scope = ReceiverControlObservation()
+            val connection = scope.connection(socket)
+            val committed = java.util.concurrent.atomic.AtomicBoolean()
+            val failed = CountDownLatch(1)
+            val writer = ControlWriter(socket, {
+                committed.set(true)
+                throw IllegalArgumentException("modeled after-commit failure")
+            }, { failed.countDown() }, writeFrame = { target, message -> connection.written(target, message) },
+                controlObservation = connection)
+            try {
+                writer.offer(Message.json(Type.SESSION_ACCEPT, JSONObject(), 41))
+                assertTrue(failed.await(2, TimeUnit.SECONDS))
+                scope.seal()
+                writer.close()
+                scope.completion.get(2, TimeUnit.SECONDS)
+                assertTrue(committed.get())
+                assertEquals("sessionAccept", scope.poll()?.stage)
+                assertTrue(scope.failed)
+            } finally { writer.close() }
+        }
+    }
+
+    @Test(timeout = 7000) fun scopedJoinIncludesSuccessfulWriteCallbackSettlement() {
+        Socket().use { socket ->
+            val scope = ReceiverControlObservation()
+            val connection = scope.connection(socket)
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val writer = ControlWriter(socket, {
+                entered.countDown()
+                check(release.await(3, TimeUnit.SECONDS))
+            }, { fail(it) }, writeFrame = { target, message -> connection.written(target, message) },
+                controlObservation = connection)
+            try {
+                writer.offer(Message.json(Type.SESSION_ACCEPT, JSONObject(), 41))
+                assertTrue(entered.await(2, TimeUnit.SECONDS))
+                scope.seal()
+                assertFalse(scope.completion.isDone)
+                assertEquals("sessionAccept", scope.poll()?.stage)
+                release.countDown()
+                writer.close()
+                scope.completion.get(2, TimeUnit.SECONDS)
+                assertFalse(scope.failed)
+            } finally { release.countDown(); writer.close() }
+        }
+    }
+
+    @Test(timeout = 7000) fun scopedWriteFailureIsStickyEvenWhenFailureCallbackReturnsNormally() {
+        Socket().use { socket ->
+            val scope = ReceiverControlObservation()
+            val failure = CountDownLatch(1)
+            val writer = ControlWriter(socket, {}, { failure.countDown() },
+                writeFrame = { _, _ -> throw java.io.IOException("modeled write failure") },
+                controlObservation = scope.connection(socket))
+            try {
+                writer.offer(Message.json(Type.SESSION_ACCEPT, JSONObject(), 41))
+                assertTrue(failure.await(2, TimeUnit.SECONDS))
+                scope.seal()
+                writer.close()
+                scope.completion.get(2, TimeUnit.SECONDS)
+                assertTrue(scope.failed)
+                assertNull(scope.poll())
+            } finally { writer.close() }
+        }
+    }
+
+    @Test(timeout = 7000) fun lateSuccessfulWriteAfterDeadlineCannotClearFailureOrCompleteEarly() {
+        Socket().use { socket ->
+            val scope = ReceiverControlObservation()
+            val connection = scope.connection(socket)
+            val entered = CountDownLatch(1)
+            val expired = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val writer = ControlWriter(socket, {}, {}, writeFrame = { target, message ->
+                entered.countDown()
+                check(release.await(3, TimeUnit.SECONDS))
+                connection.written(target, message)
+            }, closeTransport = { expired.countDown() }, controlObservation = connection)
+            try {
+                assertTrue(writer.offerTerminalTransaction(Type.SESSION_END, null,
+                    System.nanoTime() / 1_000_000 + 350,
+                    { Message.json(Type.SESSION_END, JSONObject().put("cleanupSucceeded", true), 41) }, bounded = true))
+                assertTrue(entered.await(2, TimeUnit.SECONDS))
+                assertTrue(expired.await(2, TimeUnit.SECONDS))
+                scope.seal()
+                assertTrue(scope.failed)
+                assertFalse(scope.completion.isDone)
+                release.countDown()
+                writer.close()
+                scope.completion.get(2, TimeUnit.SECONDS)
+                assertTrue(scope.failed)
+                assertEquals("sessionEnd", scope.poll()?.controlType)
+            } finally { release.countDown(); writer.close() }
+        }
+    }
+
     private fun assertObserverAccounting(
         writer: ControlWriter,
         lock: Any,

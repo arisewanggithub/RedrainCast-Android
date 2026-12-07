@@ -22,14 +22,19 @@ import java.net.Socket
 class ProductionVideoClockTest {
     @Test(timeout = 15_000) fun productionReceiverAcknowledgesImplementedVideoClock() {
         ReceiverServer("Receiver", Mockito.mock(Surface::class.java), { _, _ -> },
-            { _, _ -> }, {}, port = 0).use { server ->
+            { _, _ -> }, {}, port = 0).apply {
+            // Keep the production constructor under test without broadcasting on the host LAN.
+            ReceiverServer::class.java.getDeclaredField("discoveryEnabled").apply { isAccessible = true }
+                .setBoolean(this, false)
+        }.use { server ->
             server.start()
             Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { owner ->
                 owner.soTimeout = 3000
                 val hello = JSONObject().put("role", "sender")
-                    .put("versions", JSONArray().put(3)).put("name", "test")
+                    .put("versions", JSONArray().put(4)).put("name", "test")
                     .put("streamRecovery", true).put("streamRecoveryVersion", StreamRecoveryProtocol.VERSION)
                     .put("videoClockVersion", VideoClockProtocol.VERSION)
+                    .put("audioRecoveryCommitRevision", org.screencopy.receiver.protocol.AudioRecoveryCommit.REVISION)
                 Wire.write(owner.outputStream, Message.json(Type.HELLO, hello))
                 val reply = Wire.read(owner.inputStream)
                 assertEquals(Type.HELLO, reply.type)

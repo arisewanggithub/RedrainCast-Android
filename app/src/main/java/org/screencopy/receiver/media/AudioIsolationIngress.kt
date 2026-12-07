@@ -9,11 +9,14 @@ internal data class AudioIsolationSnapshot(
     val lastDecodedPtsUs: Long?, val lastDecodedNs: Long?, val maxDecodedGapNs: Long,
     val aacOutputs: Long, val aacConfiguration: Long, val aacEmpty: Long,
     val aacReleaseAttempts: Long, val aacReleaseSuccesses: Long, val aacReleaseFailures: Long,
-    val boundaryQueue: Int, val boundaryHeld: Boolean, val pendingQueue: Int
+    val boundaryQueue: Int, val boundaryHeld: Boolean, val pendingQueue: Int,
+    val rawPcmPreparedUnits: Long, val rawPcmOutputDiscardedFrames: Long,
+    val codecDecodedUnits: Long, val codecOutputDiscardedFrames: Long
 )
 
 /** One receive-lane writer; readers only see complete, rate-limited publications. */
-internal class AudioIsolationIngress(val epoch: Long, val mode: AudioPlayer.IsolationMode) {
+internal class AudioIsolationIngress(val epoch: Long, val mode: AudioPlayer.IsolationMode,
+                                     private val changed: (() -> Unit)? = null) {
     internal data class Snapshot(
         val atNs: Long, val units: Long, val bytes: Long, val admitted: Long,
         val rejected: Long, val disposed: Long, val stale: Long, val errors: Long,
@@ -37,7 +40,13 @@ internal class AudioIsolationIngress(val epoch: Long, val mode: AudioPlayer.Isol
     private var publishedAt = Long.MIN_VALUE
 
     fun snapshot(): Snapshot? { requested = true; return published }
-    fun overlap() { overlapping = true }
+    fun publishedSnapshot(): Snapshot? = published
+    fun overlap() {
+        if (!overlapping) {
+            overlapping = true
+            changed?.invoke()
+        }
+    }
     fun hasOverlap() = overlapping
     fun validated(packet: AccessUnit) {
         val at = System.nanoTime()
@@ -64,7 +73,8 @@ internal class AudioIsolationIngress(val epoch: Long, val mode: AudioPlayer.Isol
                 firstPts.takeIf { it >= 0 }, lastPts.takeIf { it >= 0 },
                 lastAt.takeIf { units > 0 }, maxAtGap)
             publishedAt = at
-            requested = false
+            requested = changed != null
+            changed?.invoke()
         }
     }
 }

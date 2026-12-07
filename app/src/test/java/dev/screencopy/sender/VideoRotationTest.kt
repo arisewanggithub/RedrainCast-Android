@@ -75,7 +75,7 @@ class VideoRotationTest {
                     server.accept().use { socket ->
                         val hello = Wire.read(socket.inputStream)
                         assertTrue(hello.json().getBoolean("videoRotation"))
-                        val response = Wire.obj("role" to "receiver", "versions" to org.json.JSONArray().put(3), "name" to "Fixture")
+                        val response = org.screencopy.receiver.protocol.V4Fixtures.hello("receiver", "Fixture")
                         if (capability != null) response.put("videoRotation", capability)
                         Wire.write(socket.outputStream, Wire.control(Wire.HELLO, 0, response))
                     }

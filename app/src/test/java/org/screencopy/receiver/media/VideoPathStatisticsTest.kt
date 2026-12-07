@@ -2,6 +2,8 @@ package org.screencopy.receiver.media
 
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class VideoPathStatisticsTest {
     private val hdr = VideoPathStatistics(
@@ -74,6 +76,62 @@ class VideoPathStatisticsTest {
         cache.scheduled(2, sdr)
         cache.rendered(2, 400)
         assertNull(cache.snapshot().presentation)
+    }
+
+    @Test fun reusedEvictedPtsAndOutOfOrderPtsRemainUnavailable() {
+        val cache = VideoPathStatisticsCache()
+        repeat(65) { cache.scheduled(it.toLong(), hdr) }
+        cache.scheduled(0, sdr)
+        cache.rendered(0, 100)
+        assertNull(cache.snapshot().presentation)
+        cache.rendered(0, 200)
+        assertNull(cache.snapshot().presentation)
+        cache.scheduled(63, sdr)
+        cache.rendered(63, 300)
+        assertNull(cache.snapshot().presentation)
+        cache.scheduled(65, sdr)
+        cache.rendered(65, 400)
+        assertEquals(sdr.presentation, cache.snapshot().presentation)
+    }
+
+    @Test fun concurrentDecodeAndRenderRetainBothObservations() {
+        repeat(200) {
+            val cache = VideoPathStatisticsCache()
+            cache.scheduled(100, hdr)
+            val start = CountDownLatch(1)
+            val decoded = Thread { start.await(); cache.decoded(sdr) }
+            val rendered = Thread { start.await(); cache.rendered(100, 1000) }
+            decoded.start()
+            rendered.start()
+            start.countDown()
+            decoded.join(3000)
+            rendered.join(3000)
+            assertFalse(decoded.isAlive)
+            assertFalse(rendered.isAlive)
+            assertEquals(VideoPathStatistics(sdr.video, hdr.presentation), cache.snapshot())
+        }
+    }
+
+    @Test fun oldEpochCallbacksCannotRestoreRetiredPresentation() {
+        val cache = VideoPathStatisticsCache()
+        cache.scheduled(1, hdr, 1)
+        cache.decoded(sdr, 3)
+        cache.scheduled(2, sdr, 3)
+        val start = CountDownLatch(1)
+        val old = Thread { start.await(); cache.rendered(1, 2000, 1) }
+        val current = Thread { start.await(); cache.rendered(2, 1000, 3) }
+        old.start()
+        current.start()
+        start.countDown()
+        old.join(TimeUnit.SECONDS.toMillis(3))
+        current.join(TimeUnit.SECONDS.toMillis(3))
+        assertFalse(old.isAlive)
+        assertFalse(current.isAlive)
+        assertEquals(VideoPathStatistics(sdr.video, sdr.presentation), cache.snapshot(3))
+        assertEquals(VideoPathStatistics(null, null), cache.snapshot(1))
+        cache.close()
+        cache.rendered(2, 3000, 3)
+        assertEquals(VideoPathStatistics(null, null), cache.snapshot(3))
     }
 
     @Test fun formatterSeparatesUnknownComponentsAndIncomingRangeFromOutput() {

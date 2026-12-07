@@ -52,7 +52,7 @@ std::shared_ptr<Session> lookup(JNIEnv* env, jlong id) {
 bool requireOpen(JNIEnv* env, const Session& session) {
     // A lookup can race retirement before the caller acquires the session mutex.
     if (session.context) return true;
-    fail(env, "java/lang/IllegalStateException", "PCM resampler is closed or invalid");
+    fail(env, "java/lang/IllegalStateException", "PCM resampler is closed");
     return false;
 }
 }
@@ -93,9 +93,8 @@ Java_org_screencopy_receiver_media_FfmpegPcmResampler_create(
     }
 }
 
-extern "C" JNIEXPORT jshortArray JNICALL
-Java_org_screencopy_receiver_media_FfmpegPcmResampler_convertNative(
-        JNIEnv* env, jobject, jlong handle, jshortArray samples, jint offset, jint frames) {
+static jshortArray convertPcm(
+        JNIEnv* env, jlong handle, jshortArray samples, jint offset, jint frames) {
     auto session = lookup(env, handle);
     if (!session) return nullptr;
     std::lock_guard<std::mutex> lock(session->mutex);
@@ -105,7 +104,9 @@ Java_org_screencopy_receiver_media_FfmpegPcmResampler_convertNative(
         fail(env, "java/lang/IllegalArgumentException", "Invalid PCM frame range or input exceeds 120 ms");
         return nullptr;
     }
-    if (frames == 0) return env->NewShortArray(0);
+    if (frames == 0) {
+        return env->NewShortArray(0);
+    }
     const int capacity = swr_get_out_samples(session->context, frames);
     if (capacity < 0) {
         ffmpegError(env, capacity);
@@ -118,8 +119,10 @@ Java_org_screencopy_receiver_media_FfmpegPcmResampler_convertNative(
     try {
         std::vector<jshort> input(static_cast<size_t>(frames * session->channels));
         std::vector<jshort> output(static_cast<size_t>(capacity * session->channels));
-        env->GetShortArrayRegion(samples, offset * session->channels,
-                                frames * session->channels, input.data());
+        if (frames > 0) {
+            env->GetShortArrayRegion(samples, offset * session->channels,
+                                    frames * session->channels, input.data());
+        }
         if (env->ExceptionCheck()) return nullptr;
         // Allocate Java output before consuming input so Java OOM does not advance history.
         auto scratch = env->NewShortArray(capacity * session->channels);
@@ -136,13 +139,23 @@ Java_org_screencopy_receiver_media_FfmpegPcmResampler_convertNative(
             return nullptr;
         }
         auto result = converted == capacity ? scratch : env->NewShortArray(converted * session->channels);
-        if (!result) return nullptr;
-        env->SetShortArrayRegion(result, 0, converted * session->channels, output.data());
+        if (!result) {
+            return nullptr;
+        }
+        if (converted > 0) {
+            env->SetShortArrayRegion(result, 0, converted * session->channels, output.data());
+        }
         return env->ExceptionCheck() ? nullptr : result;
     } catch (const std::bad_alloc&) {
         fail(env, "java/lang/OutOfMemoryError", "Allocating bounded PCM buffers");
         return nullptr;
     }
+}
+
+extern "C" JNIEXPORT jshortArray JNICALL
+Java_org_screencopy_receiver_media_FfmpegPcmResampler_convertNative(
+        JNIEnv* env, jobject, jlong handle, jshortArray samples, jint offset, jint frames) {
+    return convertPcm(env, handle, samples, offset, frames);
 }
 
 extern "C" JNIEXPORT void JNICALL

@@ -1,12 +1,12 @@
 #include <jni.h>
 #include <opus.h>
-#include <cstdint>
 #include <vector>
 
 namespace {
 void fail(JNIEnv* env, const char* message) {
     env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), message);
 }
+
 }
 
 extern "C" JNIEXPORT jlong JNICALL

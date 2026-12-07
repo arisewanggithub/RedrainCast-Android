@@ -835,12 +835,31 @@ class DiagnosticRecorder(private val clock: () -> Long = System::nanoTime) {
             endPts, count, bytes, cutoff, reason, point, metadata), isCritical(kind, stage))
     }
 
+    internal class ReceiverQueueToken internal constructor(internal val capture: Capture)
+    internal fun receiverQueueToken(session: Long): ReceiverQueueToken? {
+        val current = gate ?: return null
+        if (!current.collecting || current.role != "receiver" || current.session != session ||
+            DiagnosticKind.AUDIO_QUEUE.group !in current.flags || !ownerActive()) return null
+        return ReceiverQueueToken(current)
+    }
+    internal fun receiverQueueFenced(token: ReceiverQueueToken, atNs: Long) =
+        drop(token.capture, Drop.CLOSED_CAPTURE, atNs)
+
     internal fun receiverQueue(session: Long, generation: Int, stage: DiagnosticStage,
                                pts: Long, endPts: Long, count: Int, bytes: Int,
                                maxPackets: Int, maxBytes: Int, oldestAtNs: Long?,
-                               spanUs: Long, maxSpanUs: Long, ageAtNs: Long) {
+                               spanUs: Long, maxSpanUs: Long, ageAtNs: Long, sequence: Long = 0,
+                               token: ReceiverQueueToken? = null,
+                               telemetry: TelemetryRegistry.ReceiverQueueCapture? = null) {
         val reason = if (stage == DiagnosticStage.REJECTED) DiagnosticReason.CAPACITY else DiagnosticReason.NONE
-        TelemetryRegistry.receiverQueueObservation(session, stage, generation, pts, bytes, reason)
+        if (token != null && (gate !== token.capture || !ownerActive())) {
+            drop(token.capture, Drop.CLOSED_CAPTURE, ageAtNs)
+            telemetry?.lost()
+            return
+        }
+        if (telemetry != null) telemetry.observation(stage, generation, ageAtNs, pts, bytes, reason, sequence)
+        else if (token == null) TelemetryRegistry.receiverQueueObservation(
+            session, stage, generation, pts, bytes, reason, ageAtNs, sequence)
         val current = gate ?: return
         if (!ownerActive() || !current.collecting || current.role != "receiver" ||
             current.session != session || DiagnosticKind.AUDIO_QUEUE.group !in current.flags) return
@@ -851,7 +870,8 @@ class DiagnosticRecorder(private val clock: () -> Long = System::nanoTime) {
         }
         val metadata = ReceiverQueueMetadata(count, maxPackets, bytes, maxBytes,
             oldestAtNs, ageAtNs, spanUs, maxSpanUs)
-        submit(current, observation(ns, DiagnosticKind.AUDIO_QUEUE, stage, "receiver", session, 2,
+        submit(current, observation(if (token == null) ns else ageAtNs,
+            DiagnosticKind.AUDIO_QUEUE, stage, "receiver", session, 2,
             generation, 0, pts, endPts, count.toLong(), bytes.toLong(), -1, reason,
             DiagnosticPoint.QUEUE, metadata), isCritical(DiagnosticKind.AUDIO_QUEUE, stage),
             maxAttempts = 8)

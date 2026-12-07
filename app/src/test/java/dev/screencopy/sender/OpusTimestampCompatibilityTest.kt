@@ -36,7 +36,7 @@ class OpusTimestampCompatibilityTest {
 
     @Test fun sharedFixtureLimitsSourcePtsExceptionToNonnegativeOpus() {
         val fixture = fixture()
-        assertEquals(Wire.VERSION, fixture.getInt("wireVersion"))
+        assertEquals(3, fixture.getInt("wireVersion"))
         assertEquals(1L, fixture.getLong("session"))
         assertEquals(1, fixture.getInt("generation"))
         val cases = fixture.getJSONArray("cases")

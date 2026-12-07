@@ -5,16 +5,19 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import org.mockito.Mockito
 import org.screencopy.receiver.net.MediaSockets
 import org.screencopy.receiver.net.ReceiverServer
 import org.screencopy.receiver.protocol.*
 import java.net.InetAddress
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class PlaybackStatisticsPipelineTest {
@@ -24,18 +27,34 @@ class PlaybackStatisticsPipelineTest {
         stream(false, blocked = true)
     @Test(timeout = 15_000) fun advancedGenerationNeverPublishesRetiringVideoWorkerAsCurrent() =
         stream(false, mismatchedGeneration = true)
+    @Test(timeout = 15_000) fun successfulNativeRetirementDuringStopSnapshotDoesNotReportCleanupFailure() =
+        stream(false, settleOnSnapshot = true)
 
-    private fun stream(recovery: Boolean, blocked: Boolean = false, mismatchedGeneration: Boolean = false) {
+    private fun stream(hiddenReplacementStatistics: Boolean, blocked: Boolean = false,
+        mismatchedGeneration: Boolean = false, settleOnSnapshot: Boolean = false) {
         val failures = ConcurrentLinkedQueue<String>()
+        val statuses = ConcurrentLinkedQueue<String>()
         val clocks = ConcurrentLinkedQueue<PlaybackClock>()
         val workers = ConcurrentLinkedQueue<VideoPlayer>()
         val nativeEntered = CountDownLatch(1)
         val nativeRelease = CountDownLatch(if (blocked) 1 else 0)
+        val firstRetired = CountDownLatch(1)
+        val finalRetired = CountDownLatch(1)
+        val releaseRetirement = CountDownLatch(1)
+        val holdRetirement = AtomicBoolean()
         ReceiverServer.forProtocolTests("Receiver", supportsPlaybackStatistics = true,
             onFailure = { failures.add(it.logMessage()) },
+            onStatus = { phase, detail -> statuses.add("$phase: $detail") },
+            v4RetiredForTests = { track, incarnation ->
+                if (track == 1 && incarnation == 1) firstRetired.countDown()
+                if (track == 1 && incarnation == 2) finalRetired.countDown()
+            },
             videoFactory = { format, clock, failed, generation ->
                 clocks.add(clock)
-                VideoPlayer(format, clock, failed, Decoder(nativeEntered, nativeRelease), generation).also { workers.add(it) }
+                VideoPlayer(format, clock, failed, Decoder(nativeEntered, nativeRelease) {
+                    if (generation == 2L && holdRetirement.get())
+                        check(releaseRetirement.await(3, TimeUnit.SECONDS))
+                }, generation).also { workers.add(it) }
             }).use { server ->
             server.start()
             Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { peer ->
@@ -45,10 +64,11 @@ class PlaybackStatisticsPipelineTest {
                     Wire.write(peer.outputStream, Message.json(type, json, session))
                 fun expect(type: Type): Message {
                     while (true) {
-                        val packet = Wire.read(peer.inputStream)
-                        if (packet.type == Type.PING) { send(Type.PONG, packet.json()); continue }
-                        if (recovery && packet.type == Type.STATUS) {
+                        val packet = V4Fixtures.readControl(peer)
+                        if (packet.type == Type.STATUS) {
                             assertTrue(packet.json().getString("state") in listOf(StreamRecoveryProtocol.KEY, StreamRecoveryProtocol.COMPLETE))
+                            assertEquals(1, packet.json().getInt("track"))
+                            assertEquals(packet.json().getInt("generation"), packet.json().getInt("incarnation"))
                             if (packet.json().getString("state") == StreamRecoveryProtocol.COMPLETE)
                                 completed.add(packet.json().getLong("generation"))
                             continue
@@ -57,20 +77,18 @@ class PlaybackStatisticsPipelineTest {
                         return packet
                     }
                 }
-                val hello = JSONObject().put("role", "sender").put("name", "stats fixture")
-                    .put("versions", JSONArray().put(3))
-                    .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())
-                if (recovery) hello.put("streamRecovery", true).put("streamRecoveryVersion", 2)
-                send(Type.HELLO, hello, 0)
+                send(Type.HELLO, V4Fixtures.hello("sender", "stats fixture"), 0)
                 assertTrue(ReceiverOptionProtocol.capabilities(expect(Type.HELLO).json()).playbackStats)
                 send(Type.SESSION_REQUEST, ReceiverOptionProtocol.apply(
                     Settings().apply { audio = false }.request(),
                     ReceiverOptions(playbackStats = true, videoQueueLimitMs = 250)))
                 MediaSockets.attach(server, expect(Type.SESSION_ACCEPT)).use { media ->
                     fun configure(generation: Long): Long {
-                        Wire.write(media.video.outputStream, Message.json(Type.STREAM_CONFIG,
+                        media.configure(Message.json(Type.STREAM_CONFIG,
                             JSONObject().put("codec", "h264").put("width", 640).put("height", 360)
-                                .put("csd", JSONArray().put("AAAAAWdC")), 73, 1, generation))
+                                .put("csd", JSONArray().put("AAAAAWdC")), 73, 1, generation)) {
+                            if (generation > 1) assertTrue(firstRetired.await(2, TimeUnit.SECONDS))
+                        }
                         expect(Type.STREAM_READY)
                         val pts = maxOf(1_000_000 + generation * 20_000,
                             clocks.last().currentUs() ?: 0)
@@ -129,10 +147,10 @@ class PlaybackStatisticsPipelineTest {
                     await { server.playbackStatistics != null }
                     assertNull(checkNotNull(server.playbackStatistics).rxFps)
                     assertNull(checkNotNull(server.playbackStatistics).input.video?.renderedPtsUs)
-                    if (recovery) server.showPlaybackStatistics(false)
+                    if (hiddenReplacementStatistics) server.showPlaybackStatistics(false)
                     val nextPts = configure(2)
                     await { workers.last().videoStatistics().scheduled >= 1 }
-                    val expectedPts = if (recovery) {
+                    val expectedPts = if (hiddenReplacementStatistics) {
                         assertEquals(0L, workers.last().videoStatistics().rendered)
                         assertNull(workers.last().panelQueueStatistics())
                         server.showPlaybackStatistics(true)
@@ -149,14 +167,37 @@ class PlaybackStatisticsPipelineTest {
                     assertEquals(2L, next.input.generation)
                     assertEquals(1L, next.input.video?.rendered)
                     assertEquals(expectedPts, next.input.video?.renderedPtsUs)
-                    if (recovery) assertSame(clocks.first(), clocks.last())
-                    send(Type.STOP, JSONObject().put("reason", "statistics complete"))
-                    expect(Type.SESSION_END)
-                    if (recovery) assertEquals(setOf(1L, 2L), completed)
-                    assertNull(server.playbackStatistics)
+                    assertSame(clocks.first(), clocks.last())
+                    if (settleOnSnapshot) {
+                        val active = server.javaClass.getDeclaredField("active").apply { isAccessible = true }
+                        val connection = checkNotNull((active.get(server) as AtomicReference<*>).get())
+                        val field = connection.javaClass.getDeclaredField("v4OutstandingAttempts").apply { isAccessible = true }
+                        val attempts = Mockito.spy(field.get(connection) as ConcurrentHashMap.KeySetView<*, *>)
+                        val snapshotStarted = AtomicBoolean()
+                        Mockito.doAnswer { invocation ->
+                            if (snapshotStarted.compareAndSet(false, true)) {
+                                assertEquals(1, attempts.size)
+                                releaseRetirement.countDown()
+                                check(finalRetired.await(2, TimeUnit.SECONDS))
+                                assertTrue(attempts.isEmpty())
+                            }
+                            invocation.callRealMethod()
+                        }.`when`(attempts).iterator()
+                        field.set(connection, attempts)
+                        holdRetirement.set(true)
+                    }
+                    try {
+                        send(Type.STOP, JSONObject().put("reason", "statistics complete"))
+                        expect(Type.SESSION_END)
+                        assertEquals(setOf(1L, 2L), completed)
+                        assertNull(server.playbackStatistics)
+                        if (settleOnSnapshot) assertEquals(0L, finalRetired.count)
+                    } finally {
+                        releaseRetirement.countDown()
+                    }
                 }
             }
-            assertTrue(failures.toString(), failures.isEmpty())
+            assertTrue("failures=$failures statuses=${statuses.toList().takeLast(6)}", failures.isEmpty())
         }
     }
 
@@ -174,21 +215,18 @@ class PlaybackStatisticsPipelineTest {
                     Wire.write(peer.outputStream, Message.json(type, json, session))
                 fun expect(type: Type): Message {
                     while (true) {
-                        val packet = Wire.read(peer.inputStream)
-                        if (packet.type == Type.PING) { send(Type.PONG, packet.json()); continue }
+                        val packet = V4Fixtures.readControl(peer)
                         assertEquals(type, packet.type)
                         return packet
                     }
                 }
-                send(Type.HELLO, JSONObject().put("role", "sender").put("name", "no stats")
-                    .put("versions", JSONArray().put(3))
-                    .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue()), 0)
+                send(Type.HELLO, V4Fixtures.hello("sender", "no stats"), 0)
                 expect(Type.HELLO)
                 send(Type.SESSION_REQUEST, ReceiverOptionProtocol.apply(
                     Settings().apply { audio = false }.request(), ReceiverOptions(videoQueueLimitMs = 250)))
                 MediaSockets.attach(server, expect(Type.SESSION_ACCEPT)).use { media ->
                     server.showPlaybackStatistics(true)
-                    Wire.write(media.video.outputStream, Message.json(Type.STREAM_CONFIG,
+                    media.configure(Message.json(Type.STREAM_CONFIG,
                         JSONObject().put("codec", "h264").put("width", 640).put("height", 360)
                             .put("csd", JSONArray().put("AAAAAWdC")), 73, 1, 1))
                     expect(Type.STREAM_READY)
@@ -259,7 +297,8 @@ class PlaybackStatisticsPipelineTest {
 
     private class Decoder(
         private val nativeEntered: CountDownLatch,
-        private val nativeRelease: CountDownLatch
+        private val nativeRelease: CountDownLatch,
+        private val onClose: () -> Unit = {}
     ) : VideoDecoder {
         override val description = "fake rendered-callback fixture"
         override val supportsRenderedStatistics = true
@@ -281,6 +320,6 @@ class PlaybackStatisticsPipelineTest {
                 check(nativeRelease.await(5, TimeUnit.SECONDS))
             }
         }
-        override fun close() {}
+        override fun close() = onClose()
     }
 }

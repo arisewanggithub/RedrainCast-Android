@@ -31,7 +31,9 @@ internal class ControlWriter(
     private val beforeOrdinaryWrite: () -> Unit = {},
     private val beforeTrackOffer: () -> Unit = {},
     private val beforeIdleWaitForTests: () -> Unit = {},
-    private val afterCloseFenceForTests: () -> Unit = {}
+    private val afterCloseFenceForTests: () -> Unit = {},
+    private val controlObservation: ReceiverControlObservation.Connection? = null,
+    private val queuedForTests: ((Message) -> Unit)? = null
 ) : AutoCloseable {
     enum class Boundary { ENQUEUED, WRITING, WRITTEN, CANCELLED, FAILED }
     enum class TelemetryAdmission { ACCEPTED, REPLACED, REJECTED }
@@ -67,6 +69,8 @@ internal class ControlWriter(
         observed(message, boundary, packets, bytes, oldest)
     }
     private fun uncertainEvidence() { observerMetrics.uncertain() }
+    // Track callers notify only after releasing their publication lock.
+    fun queueAdmittedForTests(message: Message) { queuedForTests?.invoke(message) }
     private class OrdinaryPublication(val message: Message, val packets: Int, val bytes: Int,
                                       val oldest: Long, val current: () -> Boolean) {
         val journal = TrackControlPublication(message, current, {})
@@ -101,10 +105,50 @@ internal class ControlWriter(
     private var ordinaryInFlight: OrdinaryPublication? = null
     private var nextTrack = 0
     @Volatile private var writingSince = 0L
-    private val thread = Thread({ loop() }, "ScreenCopy-control-writer").also { it.start() }
+    private val observationProducer = controlObservation?.producer()
+    private val helloWritten = controlObservation?.let { java.util.concurrent.CompletableFuture<Void>() }
+    private val thread = Thread({
+        try { loop() }
+        catch (error: Throwable) { controlObservation?.fail(); throw error }
+        finally {
+            helloWritten?.takeUnless { it.isDone }?.completeExceptionally(
+                java.io.IOException("HELLO writer retired before successful completion"))
+            observationProducer?.close()
+        }
+    }, "ScreenCopy-control-writer").also { it.start() }
+
+    fun awaitHelloWritten(timeoutMillis: Long) {
+        require(timeoutMillis in 1L..10_000L)
+        try {
+            checkNotNull(helloWritten).get(timeoutMillis, TimeUnit.MILLISECONDS)
+        } catch (error: java.util.concurrent.TimeoutException) {
+            controlObservation?.fail()
+            throw java.net.SocketTimeoutException("HELLO write did not settle").apply { initCause(error) }
+        } catch (error: java.util.concurrent.ExecutionException) {
+            controlObservation?.fail()
+            throw java.io.IOException("HELLO write failed", error.cause)
+        } catch (error: InterruptedException) {
+            controlObservation?.fail()
+            Thread.currentThread().interrupt()
+            throw java.io.IOException("HELLO write wait interrupted", error)
+        }
+    }
+
+    private fun deadline(action: () -> Unit, delay: Long, unit: TimeUnit) =
+        controlObservation?.schedule(deadlines, delay, unit, action) ?: deadlines.schedule(action, delay, unit)
+
+    private fun expireTransport() {
+        controlObservation?.fail()
+        closeTransport()
+    }
 
     /** The caller serializes only its own track. No callbacks or shared control locks run here. */
-    fun offerTrack(track: Int, message: Message, current: () -> Boolean, admitted: () -> Unit = {}): Boolean {
+    fun offerTrack(track: Int, message: Message, current: () -> Boolean, admitted: () -> Unit = {}): Boolean =
+        offerTrackWithWritten(track, message, current, admitted, {})
+
+    fun offerTrackWithWritten(track: Int, message: Message, current: () -> Boolean,
+                              admitted: () -> Unit, onWritten: () -> Unit,
+                              onWriteCompleted: ((Long) -> Unit)? = null): Boolean {
         require(track in 1..2 && message.type in setOf(Type.STREAM_READY, Type.STATUS))
         require(message.payload.size <= TrackControlQueue.MAX_PAYLOAD)
         val active = trackAdmissions[track - 1]
@@ -113,7 +157,7 @@ internal class ControlWriter(
             if (!accepting.get() || !trackPublishing || terminal != null) return false
             beforeTrackOffer()
             val queue = trackQueues[track - 1]
-            val publication = TrackControlPublication(message, current, admitted)
+            val publication = TrackControlPublication(message, current, admitted, onWritten, onWriteCompleted)
             if (!queue.offer(publication)) {
                 val packets = queue.packets()
                 val bytes = queue.bytes()
@@ -169,6 +213,7 @@ internal class ControlWriter(
             enqueue(message, current, admitted)
         }
         LockSupport.unpark(thread)
+        queueAdmittedForTests(message)
     }
 
     private fun enqueue(message: Message, current: () -> Boolean, admitted: Long) {
@@ -265,15 +310,15 @@ internal class ControlWriter(
             if (!accepting.get() || terminalReservation !== reservation) return false
             terminalReservation = null
             val finished = AtomicBoolean()
-            val watchdog = if (bounded) deadlines.schedule({
-                if (finished.compareAndSet(false, true)) closeTransport()
+            val watchdog = if (bounded) deadline({
+                if (finished.compareAndSet(false, true)) expireTransport()
             }, waitMs, TimeUnit.MILLISECONDS) else null
             transaction = TerminalTransaction(type, prepared?.copy(payload = prepared.payload.copyOf()), deadlineMs,
                 terminalMessage, finalResult, bounded, finished, watchdog)
             LockSupport.unpark(thread)
             telemetryInFlight.get()?.let { current ->
-                deadlines.schedule({
-                    if (telemetryInFlight.compareAndSet(current, null)) closeTransport()
+                deadline({
+                    if (telemetryInFlight.compareAndSet(current, null)) expireTransport()
                 }, waitMs, TimeUnit.MILLISECONDS)
             }
             true
@@ -298,8 +343,8 @@ internal class ControlWriter(
         if (final != null && clock() < writeDeadline && synchronized(this) { terminal == item.type }) {
             val state = AtomicInteger()
             val waitMs = minOf(TelemetryTerminalBudget.FINAL_WRITE_MS, (writeDeadline - clock()).coerceAtLeast(0))
-            val timeout = deadlines.schedule({
-                if (state.compareAndSet(0, 2)) closeTransport()
+            val timeout = deadline({
+                if (state.compareAndSet(0, 2)) expireTransport()
             }, waitMs, TimeUnit.MILLISECONDS)
             try {
                 writingSince = clock()
@@ -331,8 +376,8 @@ internal class ControlWriter(
             throw java.net.SocketTimeoutException("Terminal write deadline expired")
         }
         val state = AtomicInteger()
-        val timeout = if (item.bounded) deadlines.schedule({
-            if (state.compareAndSet(0, 2)) closeTransport()
+        val timeout = if (item.bounded) deadline({
+            if (state.compareAndSet(0, 2)) expireTransport()
         }, remaining, TimeUnit.MILLISECONDS) else null
         writingSince = clock()
         observed(message, Boundary.WRITING, -1, -1, -1)
@@ -459,10 +504,12 @@ internal class ControlWriter(
                 observeReadyBoundary(selected, Boundary.WRITTEN)
                 observed(selected, Boundary.WRITTEN, -1, -1, -1)
                 written(selected)
+                if (selected.type == Type.HELLO) helloWritten?.complete(null)
                 synchronized(this) { if (ordinaryInFlight === publication) ordinaryInFlight = null }
                 inFlight = null
             }
         } catch (e: java.io.IOException) {
+            controlObservation?.fail()
             inFlight?.let {
                 observeReadyBoundary(it, Boundary.FAILED)
                 observed(it, Boundary.FAILED, -1, -1, -1)
@@ -475,8 +522,12 @@ internal class ControlWriter(
             }
             failed("Control write failed (${e.javaClass.simpleName})")
         } catch (_: InterruptedException) {
-            if (accepting.get()) failed("Control writer interrupted unexpectedly")
+            if (accepting.get()) {
+                controlObservation?.fail()
+                failed("Control writer interrupted unexpectedly")
+            }
         } catch (_: IllegalArgumentException) {
+            controlObservation?.fail()
             inFlight?.let {
                 observeReadyBoundary(it, Boundary.FAILED)
                 observed(it, Boundary.FAILED, -1, -1, -1)
@@ -529,11 +580,13 @@ internal class ControlWriter(
                 observed(publication.message, Boundary.FAILED, -1, -1, -1)
                 throw error
             }
+            publication.writeCompleted?.invoke(clock())
             writingSince = 0
             observeReadyBoundary(publication.message, Boundary.WRITTEN)
             publication.finishedWrite()
             observed(publication.message, Boundary.WRITTEN, -1, -1, -1)
             written(publication.message)
+            publication.written()
         } finally {
             trackInFlight = null
         }

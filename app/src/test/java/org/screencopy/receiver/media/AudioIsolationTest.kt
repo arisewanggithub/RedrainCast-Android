@@ -31,9 +31,9 @@ class AudioIsolationTest {
         try {
             AudioPlayer::class.java.getDeclaredField("firstPtsUs").apply { isAccessible = true }.set(player, 1L)
             assertNull(player.tryOffer(AccessUnit(10, ByteArray(4))))
-            assertTrue(player.requestIsolationMode(AudioPlayer.IsolationMode.QUEUE_DROP, { true }, 1) {
+            assertTrue(player.requestIsolationMode(AudioPlayer.IsolationMode.QUEUE_DROP, { true }, 1, {
                 assertTrue(it); applied.countDown()
-            })
+            }))
             AudioPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }.invoke(player)
             assertTrue(applied.await(1, TimeUnit.SECONDS))
             val snapshot = checkNotNull(player.isolationSnapshot())
@@ -43,7 +43,7 @@ class AudioIsolationTest {
             assertFalse(player.supportsCompressedIsolation())
             repeat(256) { index -> assertNull(player.tryOffer(AccessUnit(20L + index, ByteArray(4)))) }
             assertEquals(QueueLimit.PACKETS, checkNotNull(player.tryOffer(AccessUnit(300, ByteArray(4)))).limit)
-            assertTrue(player.requestIsolationMode(AudioPlayer.IsolationMode.NORMAL, { true }, 2) { assertTrue(it) })
+            assertTrue(player.requestIsolationMode(AudioPlayer.IsolationMode.NORMAL, { true }, 2, { assertTrue(it) }))
             player.start()
             assertTrue(output.closed.await(3, TimeUnit.SECONDS))
         } finally {
@@ -66,7 +66,7 @@ class AudioIsolationTest {
             } })
         try {
             AudioPlayer::class.java.getDeclaredField("firstPtsUs").apply { isAccessible = true }.set(player, 1L)
-            assertTrue(player.requestIsolationMode(AudioPlayer.IsolationMode.DECODE_DROP, { true }, 1) { assertTrue(it) })
+            assertTrue(player.requestIsolationMode(AudioPlayer.IsolationMode.DECODE_DROP, { true }, 1, { assertTrue(it) }))
             assertNull(player.tryOffer(AccessUnit(1_000_000, byteArrayOf(1))))
             AudioPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }.invoke(player)
             val snapshot = checkNotNull(player.isolationSnapshot())

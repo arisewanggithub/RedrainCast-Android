@@ -1,15 +1,15 @@
 package org.screencopy.receiver.media
 
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
-import java.util.concurrent.locks.ReentrantLock
 
 internal fun interface AudioDiagnosticSnapshot {
     fun lines(): List<String>
 }
 
 /**
- * One process-wide daemon and a fixed queue. Admission never waits for the queue lock.
+ * One process-wide daemon and a bounded atomic queue. Admission never waits for the consumer.
  * Accepted snapshots retain their callback and order across player retirement; callbacks
  * must therefore use only process-lifetime resources. Reports and typed diagnostic callbacks
  * are routine and may be dropped. Failure telemetry is independent of this dispatcher.
@@ -25,8 +25,7 @@ internal class AudioDiagnosticDispatcher(
         data class Snapshot(val snapshot: AudioDiagnosticSnapshot, val callback: (String) -> Unit) : Item
         data class Action(val callback: () -> Unit) : Item
     }
-    private val lock = ReentrantLock()
-    private val queue = ArrayDeque<Item>()
+    private val queue = AtomicReference<List<Item>>(emptyList())
     private val dropped = AtomicLong()
     private val failed = AtomicLong()
     @Volatile private var stopForTest = false
@@ -42,13 +41,19 @@ internal class AudioDiagnosticDispatcher(
     fun publishAction(callback: () -> Unit): Boolean = admit(Item.Action(callback))
 
     private fun admit(item: Item): Boolean {
-        if (!lock.tryLock()) { dropped.incrementAndGet(); return false }
-        try {
-            if (queue.size == capacity) { dropped.incrementAndGet(); return false }
-            queue.addLast(item)
-        } finally { lock.unlock() }
-        LockSupport.unpark(worker)
-        return true
+        repeat(4) {
+            val previous = queue.get()
+            if (previous.size >= capacity) {
+                dropped.incrementAndGet()
+                return false
+            }
+            if (queue.compareAndSet(previous, previous + item)) {
+                LockSupport.unpark(worker)
+                return true
+            }
+        }
+        dropped.incrementAndGet()
+        return false
     }
 
     fun dropped(): Long = dropped.get()
@@ -64,10 +69,7 @@ internal class AudioDiagnosticDispatcher(
     private fun consume() {
         var firstPark = true
         while (true) {
-            val item = lock.run {
-                lock()
-                try { queue.removeFirstOrNull() } finally { unlock() }
-            }
+            val item = take()
             if (item == null) {
                 if (stopForTest) return
                 if (firstPark) {
@@ -95,6 +97,14 @@ internal class AudioDiagnosticDispatcher(
                 failed.incrementAndGet()
                 error(failure)
             }
+        }
+    }
+
+    private fun take(): Item? {
+        while (true) {
+            val previous = queue.get()
+            if (previous.isEmpty()) return null
+            if (queue.compareAndSet(previous, previous.drop(1))) return previous[0]
         }
     }
 }

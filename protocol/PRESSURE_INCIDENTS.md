@@ -143,6 +143,14 @@ is retiring a player: negotiated terminal control reports `cleanupSucceeded:fals
 and control cleanup does not release the session or role lease. A failed installed
 player retirement is treated the same way. Legacy Stop retains its existing wire
 behavior, while failed resource retirement still fences ownership.
+V4 native-attempt ownership is stricter than the legacy destruction policy:
+failed native cleanup remains quarantined even after receiver destruction.
+Pending native cleanup may settle successfully later, but no final telemetry
+batch is sealed while it is still pending.
+V4 configuration and native construction publish their current track and
+generation; native retirement belongs to the retired generation, not its
+replacement. Queue pressure preserves its first-pressure evidence without
+turning the mandatory V4 recovery request into a legacy fatal congestion error.
 Final preparation uses at most 250 ms and the reserved terminal write uses at
 most 750 ms. A blocked or partially written frame fails closed, so delivery of
 ERROR itself is not guaranteed. No diagnostic retry or linger is introduced.

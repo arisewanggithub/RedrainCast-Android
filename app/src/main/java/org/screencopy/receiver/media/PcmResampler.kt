@@ -15,31 +15,39 @@ interface PcmResampler : AutoCloseable {
  * Calls and close serialize per instance; independent resamplers do not share a conversion lock.
  */
 @Keep
-internal class FfmpegPcmResampler(rate: Int, channels: Int) : PcmResampler {
+internal class FfmpegPcmResampler(
+    rate: Int, channels: Int
+) : PcmResampler {
     private var handle = run {
         loadNative()
+        var created = 0L
+        var initialized = false
         try {
-            create(rate, channels)
+            created = create(rate, channels)
+            initialized = true
+            created
         } catch (error: UnsatisfiedLinkError) {
             throw IllegalStateException("FFmpeg PCM resampler JNI initialization failed", error)
+        } finally {
+            if (!initialized && created != 0L) destroy(created)
         }
     }
 
     @Synchronized
     override fun convert(samples: ShortArray, offsetFrames: Int, frames: Int): ShortArray {
-        check(handle != 0L) { "PCM resampler is closed" }
+        checkUsable()
         return convertNative(handle, samples, offsetFrames, frames)
     }
 
     @Synchronized
     override fun compensate(deltaFrames: Int, distanceFrames: Int) {
-        check(handle != 0L) { "PCM resampler is closed" }
+        checkUsable()
         compensateNative(handle, deltaFrames, distanceFrames)
     }
 
     override val delayFrames: Int
         @Synchronized get() {
-            check(handle != 0L) { "PCM resampler is closed" }
+            checkUsable()
             return delayNative(handle)
         }
 
@@ -49,6 +57,10 @@ internal class FfmpegPcmResampler(rate: Int, channels: Int) : PcmResampler {
             destroy(handle)
             handle = 0L
         }
+    }
+
+    private fun checkUsable() {
+        check(handle != 0L) { "PCM resampler is closed" }
     }
 
     private external fun create(rate: Int, channels: Int): Long

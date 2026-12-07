@@ -201,21 +201,24 @@ class CausalTelemetryTest {
             collector.causal.record(if (it == CausalEvidence.Stage.BUILD)
                 checkpoint(it, values = listOf(Long.MAX_VALUE, -1, 1)) else checkpoint(it))
         }
-        val progress = AudioCausalProgress { stage, values, at ->
+        val progress = AudioCausalProgress { stage, values, at, _ ->
             collector.causal.record(checkpoint(stage, at = at, values = values.toList()))
         }
         progress.begin(100_000_000)
-        progress.dequeue(110_000_000, 2_000_000)
+        val dequeue = progress.captureDequeue(110_000_000, 2_000_000)
+        collector.causal.record(checkpoint(CausalEvidence.Stage.WORKER, at = 110_000_000,
+            values = dequeue.values.toList()))
         progress.interval(120_000_000, 130_000_000, 1_000_000)
         progress.interval(150_000_000, 190_000_000, 2_000_000)
         progress.end(200_000_000)
-        val input = AudioInputProgress { values, at ->
+        val input = AudioInputProgress()
+        fun inputAt(at: Long, values: LongArray) {
             collector.causal.record(checkpoint(CausalEvidence.Stage.INPUT, at = at, values = values.toList()))
         }
-        input.arrival(100_000_000, 1_000_000, 20_000)
-        input.admitted(100_000_000, 1_000_000)
-        input.arrival(120_000_000, 1_020_000, 20_000)
-        input.arrival(121_000_000, 1_200_000, 20_000)
+        inputAt(100_000_000, input.arrival(100_000_000, 1_000_000, 20_000))
+        inputAt(100_000_000, input.admitted(100_000_000, 1_000_000))
+        inputAt(120_000_000, input.arrival(120_000_000, 1_020_000, 20_000))
+        inputAt(121_000_000, input.arrival(121_000_000, 1_200_000, 20_000))
         collector.event(pressure(), pressure = true)
         val discarded = collector.publish()
         assertTrue(discarded.size <= 8192)

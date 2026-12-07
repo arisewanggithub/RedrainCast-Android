@@ -41,12 +41,28 @@ internal object GeometryTrace {
         val startedWallMs = System.currentTimeMillis()
     }
     private data class Slot(val window: Window, val index: Int, val nowNs: Long) {
-        fun publish(owner: Any, name: String, data: JSONObject) {
-            if (window.next.get() < 0) return
-            val bytes = data.put("sequence", index).put("monotonicNs", nowNs)
+        fun serialize(owner: Any, name: String, data: JSONObject): ByteArray =
+            data.put("sequence", index).put("monotonicNs", nowNs)
                 .put("threadId", Thread.currentThread().id).put("ownerId", System.identityHashCode(owner))
                 .put("event", name).toString().toByteArray(Charsets.UTF_8)
-            window.buffer.publish(index, nowNs, bytes)
+
+        fun publish(owner: Any, name: String, data: JSONObject) {
+            if (window.next.get() < 0) return
+            window.buffer.publish(index, nowNs, serialize(owner, name, data))
+        }
+    }
+    internal class PreparedEvent internal constructor(
+        private val window: Window, private val index: Int, private val nowNs: Long,
+        private val bytes: ByteArray
+    ) {
+        fun publish(current: () -> Boolean) {
+            try {
+                if (active.get() !== window || window.next.get() < 0 || !current() ||
+                    active.get() !== window || window.next.get() < 0) return
+                window.buffer.publish(index, nowNs, bytes)
+            } catch (_: RuntimeException) {
+                window.measurementFailures.incrementAndGet()
+            }
         }
     }
     private val active = AtomicReference<Window?>()
@@ -156,6 +172,20 @@ internal object GeometryTrace {
         record(owner, name) { JSONObject().put("a", a).put("b", b).put("c", c).put("d", d)
             .put("ptsUs", ptsUs).put("relatedOwnerId", related?.let(System::identityHashCode) ?: 0)
             .put("relatedTimeNs", timeNs) }
+    }
+
+    fun prepareEvent(owner: Any, name: String, a: Int = 0, b: Int = 0, c: Int = 0,
+                     related: Any? = null): PreparedEvent? {
+        val slot = reserve() ?: return null
+        return try {
+            val data = JSONObject().put("a", a).put("b", b).put("c", c).put("d", 0)
+                .put("ptsUs", -1).put("relatedOwnerId", related?.let(System::identityHashCode) ?: 0)
+                .put("relatedTimeNs", 0)
+            PreparedEvent(slot.window, slot.index, slot.nowNs, slot.serialize(owner, name, data))
+        } catch (_: RuntimeException) {
+            slot.window.measurementFailures.incrementAndGet()
+            null
+        }
     }
 
     fun receiverFrame(surface: SurfaceTexture, texture: TextureView, box: View, aspect: Double, rotation: Int) {

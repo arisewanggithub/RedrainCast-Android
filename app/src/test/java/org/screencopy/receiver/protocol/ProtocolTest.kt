@@ -42,7 +42,10 @@ class ProtocolTest {
         val cases = StrictJson.decode(fixture("v3.json")).array("cases")
         for (index in 0 until cases.length()) {
             val case = cases.getJSONObject(index)
-            val bytes = hex(case.string("hex"))
+            val historical = hex(case.string("hex"))
+            val bytes = if (historical.size >= 6 && java.nio.ByteBuffer.wrap(historical).int == Wire.MAGIC &&
+                historical[4] == 0.toByte() && historical[5] == 3.toByte())
+                HistoricalV3Fixtures.replayV4(historical) else historical
             if (case.boolean("valid")) {
                 val packet = Wire.read(ByteArrayInputStream(bytes))
                 val encoded = ByteArrayOutputStream().also { Wire.write(it, packet) }.toByteArray()

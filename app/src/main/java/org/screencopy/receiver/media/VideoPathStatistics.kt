@@ -1,5 +1,7 @@
 package org.screencopy.receiver.media
 
+import java.util.concurrent.atomic.AtomicReference
+
 enum class VideoStreamFormat { Sdr, Hdr10 }
 enum class VideoTransfer { Bt709, Pq }
 enum class VideoPresentationOutput { Sdr, Hdr, SdrToneMapped }
@@ -20,68 +22,70 @@ internal data class VideoPathStatistics(
 
 /** Attribute callbacks to the format of the submitted picture, not the newest decoder format. */
 internal class VideoPathStatisticsCache(initial: DecodedVideoStatistics? = null) {
-    private val pending = LinkedHashMap<Long, VideoPathStatistics>()
-    private val rendered = LinkedHashSet<Long>()
-    private var lastScheduledPtsUs: Long? = null
-    private var closed = false
-    private var presentedAtNs = Long.MIN_VALUE
-    private var video = initial
-    private var presentation: VideoPresentationStatistics? = null
-    @Volatile private var latest = VideoPathStatistics(initial, null)
-    @Volatile private var epoch = 1L
+    private data class Pending(val ptsUs: Long, val path: VideoPathStatistics)
+    private data class State(
+        val epoch: Long,
+        val closed: Boolean = false,
+        val pending: List<Pending> = emptyList(),
+        val rendered: List<Long> = emptyList(),
+        val highestScheduledPtsUs: Long? = null,
+        val presentedAtNs: Long = Long.MIN_VALUE,
+        val latest: VideoPathStatistics = VideoPathStatistics(null, null)
+    )
+    private val state = AtomicReference(State(1, latest = VideoPathStatistics(initial, null)))
 
-    private fun advanceEpoch(value: Long): Boolean {
-        if (value < epoch || closed) return false
-        if (value != epoch) {
-            pending.clear()
-            rendered.clear()
-            lastScheduledPtsUs = null
-            presentedAtNs = Long.MIN_VALUE
-            video = null
-            presentation = null
-            latest = VideoPathStatistics(null, null)
-            epoch = value
-        }
-        return true
-    }
-
-    @Synchronized fun decoded(path: VideoPathStatistics, epoch: Long = 1L) {
-        if (advanceEpoch(epoch)) {
-            video = path.video
-            latest = VideoPathStatistics(video, presentation)
+    private inline fun update(epoch: Long, change: (State) -> State) {
+        while (true) {
+            val old = state.get()
+            if (old.closed || epoch < old.epoch) return
+            val current = if (epoch == old.epoch) old else State(epoch)
+            if (state.compareAndSet(old, change(current))) return
         }
     }
 
-    @Synchronized fun scheduled(ptsUs: Long, path: VideoPathStatistics, epoch: Long = 1L) {
-        if (!advanceEpoch(epoch)) return
-        val ambiguous = ptsUs == lastScheduledPtsUs || pending.containsKey(ptsUs)
-        pending[ptsUs] = if (ambiguous) VideoPathStatistics(null, null) else path
-        if (ambiguous) rendered.remove(ptsUs)
-        lastScheduledPtsUs = ptsUs
-        if (pending.size > 64) pending.remove(pending.keys.first())
+    fun decoded(path: VideoPathStatistics, epoch: Long = 1L) = update(epoch) {
+        it.copy(latest = VideoPathStatistics(path.video, it.latest.presentation))
     }
 
-    @Synchronized fun rendered(ptsUs: Long, atNs: Long, epoch: Long = 1L) {
-        if (!advanceEpoch(epoch)) return
-        val path = pending.remove(ptsUs)
-        if (atNs < presentedAtNs) return
-        if (!rendered.add(ptsUs)) return
-        if (rendered.size > 64) rendered.remove(rendered.first())
-        presentedAtNs = atNs
-        presentation = path?.presentation
-        latest = VideoPathStatistics(video, presentation)
+    fun scheduled(ptsUs: Long, path: VideoPathStatistics, epoch: Long = 1L) = update(epoch) {
+        val pending = it.pending.toMutableList()
+        // Once a PTS falls behind the high-water mark, an evicted occurrence may
+        // still callback. Conservatively report unavailable rather than guess.
+        val ambiguous = it.highestScheduledPtsUs?.let { highest -> ptsUs <= highest } == true
+        val entry = Pending(ptsUs, if (ambiguous) VideoPathStatistics(null, null) else path)
+        val index = pending.indexOfFirst { item -> item.ptsUs == ptsUs }
+        if (index >= 0) pending[index] = entry else pending.add(entry)
+        if (pending.size > 64) pending.removeAt(0)
+        it.copy(pending = pending, rendered = if (ambiguous) it.rendered - ptsUs else it.rendered,
+            highestScheduledPtsUs = maxOf(it.highestScheduledPtsUs ?: ptsUs, ptsUs))
     }
 
-    fun snapshot() = latest
-    fun snapshot(epoch: Long): VideoPathStatistics =
-        if (epoch != 0L && this.epoch == epoch) latest else VideoPathStatistics(null, null)
+    fun rendered(ptsUs: Long, atNs: Long, epoch: Long = 1L) = update(epoch) {
+        val pending = it.pending.toMutableList()
+        val index = pending.indexOfFirst { item -> item.ptsUs == ptsUs }
+        val path = if (index >= 0) pending.removeAt(index).path else null
+        if (atNs < it.presentedAtNs || ptsUs in it.rendered) {
+            it.copy(pending = pending)
+        } else {
+            val rendered = it.rendered.toMutableList()
+            rendered.add(ptsUs)
+            if (rendered.size > 64) rendered.removeAt(0)
+            it.copy(pending = pending, rendered = rendered, presentedAtNs = atNs,
+                latest = VideoPathStatistics(it.latest.video, path?.presentation))
+        }
+    }
 
-    @Synchronized fun close() {
-        closed = true
-        pending.clear()
-        rendered.clear()
-        video = null
-        presentation = null
-        latest = VideoPathStatistics(null, null)
+    fun snapshot() = state.get().latest
+    fun snapshot(epoch: Long): VideoPathStatistics {
+        val observed = state.get()
+        return if (epoch != 0L && observed.epoch == epoch) observed.latest
+            else VideoPathStatistics(null, null)
+    }
+
+    fun close() {
+        while (true) {
+            val old = state.get()
+            if (old.closed || state.compareAndSet(old, State(old.epoch, closed = true))) return
+        }
     }
 }

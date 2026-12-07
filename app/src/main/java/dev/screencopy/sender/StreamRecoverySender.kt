@@ -153,18 +153,24 @@ internal class StreamRecoverySender(
             var config: JSONObject? = null
             var incarnation = 0
             var highestIncarnation = 0
-            var phase = Phase.DETACHED
+            @Volatile var phase = Phase.DETACHED
             var deadline: Long? = null
+            var unresolvedAt: Long? = null
+            var unavailable = false
+            var deferred = false
             var cutoff = 0L
             var initialReady = false
-            var initialCompressedProof = false
             var sentKey: Long? = null
             var lastKeyRequest: Long? = null
             var provedKey = false
             var completedPts: Long? = null
             var pendingAudioCompletion: Long? = null
             var timing: AudioPacketTiming? = null
-            val writtenAudio = ArrayList<Pair<Long, Long>>()
+            var readyNonce: String? = null
+            var audioCommit: Wire.Message? = null
+            var firstAudioPacket: Wire.Message? = null
+            var audioWritten = false
+            val writtenRawAudio = ArrayList<Pair<Long, Long>>()
         }
 
         private val tracks = Array(3) { Track() }
@@ -201,7 +207,10 @@ internal class StreamRecoverySender(
             val lane = track(track)
             lane.lock.withLock {
                 budget.checkActive()
+                if (lane.unavailable) return@withLock
                 require(generation > 0 && generation == lane.sourceGeneration + 1)
+                if (expireLocked(track, lane) && lane.unavailable) return@withLock
+                if (track == 2 && lane.unresolvedAt == null) lane.unresolvedAt = now()
                 if (track == 2 && lane.sourceGeneration != 0) {
                     val previous = checkNotNull(lane.config)
                     if (listOf("codec", "sampleRate", "channels").any { previous.opt(it) != config.opt(it) })
@@ -217,11 +226,14 @@ internal class StreamRecoverySender(
                 lane.timing = timing
                 if (track == 2) {
                     lane.initialReady = false
-                    lane.initialCompressedProof = false
                     lane.cutoff = 0
                     lane.pendingAudioCompletion = null
                     lane.completedPts = null
-                    lane.writtenAudio.clear()
+                    lane.readyNonce = null
+                    lane.audioCommit = null
+                    lane.firstAudioPacket = null
+                    lane.audioWritten = false
+                    lane.writtenRawAudio.clear()
                 }
                 if (lane.incarnation != 0) enqueueConfig(track, lane)
             }
@@ -231,6 +243,9 @@ internal class StreamRecoverySender(
             val lane = track(track)
             lane.lock.withLock {
                 budget.checkActive()
+                if (lane.unavailable) return@withLock
+                if (track == 2 && lane.unresolvedAt == null) lane.unresolvedAt = now()
+                if (expireLocked(track, lane) && lane.unavailable) return@withLock
                 require(incarnation > lane.highestIncarnation)
                 if (lane.incarnation != 0) retireLocked(track, lane, lane.incarnation, "replaced", false)
                 lane.incarnation = incarnation
@@ -244,12 +259,20 @@ internal class StreamRecoverySender(
         private fun enqueueConfig(track: Int, lane: Track) {
             val config = JSONObject(checkNotNull(lane.config).toString())
             config.put("incarnation", lane.incarnation)
-            if (track == 2 && lane.initialReady) {
-                lane.cutoff = Math.addExact(now() / 1000, checkNotNull(lane.timing).prerollUs)
-                config.put("recoveryPtsUs", lane.cutoff.toString())
+            if (track == 2) {
+                lane.deferred = checkNotNull(lane.timing).codec in setOf("aac", "opus")
+                config.remove("recoveryPtsUs")
+                config.remove("audioRecovery")
+                if (lane.deferred)
+                    config.put("audioRecovery", org.screencopy.receiver.protocol.AudioRecoveryCommit.MODE)
+                else if (lane.initialReady) {
+                    lane.cutoff = Math.addExact(now() / 1000, checkNotNull(lane.timing).prerollUs)
+                    config.put("recoveryPtsUs", lane.cutoff.toString())
+                }
             }
             budget.attachV4(track, lane.incarnation, Wire.config(session, track, lane.sourceGeneration, config))
             lane.phase = Phase.WAIT_READY
+            lane.deadline = now()
         }
 
         fun retired(track: Int, incarnation: Int): Boolean = withRetirements {
@@ -259,40 +282,74 @@ internal class StreamRecoverySender(
 
         private fun retireLocked(track: Int, lane: Track, incarnation: Int, reason: String, notify: Boolean): Boolean {
             if (!budget.isActive() || incarnation <= 0 || lane.incarnation != incarnation) return false
+            if (track == 2 && lane.unresolvedAt == null) lane.unresolvedAt = now()
             budget.retireV4(track, incarnation)
             lane.incarnation = 0
             lane.phase = Phase.DETACHED
+            lane.readyNonce = null
+            lane.audioCommit = null
+            lane.firstAudioPacket = null
+            lane.audioWritten = false
+            lane.writtenRawAudio.clear()
             lane.deadline = null
             lane.sentKey = null
             lane.lastKeyRequest = null
             lane.provedKey = false
             lane.completedPts = null
             lane.pendingAudioCompletion = null
-            lane.initialCompressedProof = false
-            lane.writtenAudio.clear()
             if (notify) checkNotNull(retirements.get()).add(Triple(track, incarnation, reason))
             return true
         }
 
         /** Returns true only for the matching current lane and source configuration. */
-        fun ready(track: Int, incarnation: Int, generation: Int): Boolean = withRetirements {
+        fun ready(track: Int, incarnation: Int, generation: Int, readyNonce: String? = null): Boolean = withRetirements {
             val lane = track(track)
             lane.lock.withLock {
                 budget.checkActive()
                 if (!current(lane, incarnation, generation) || lane.phase != Phase.WAIT_READY) return@withLock false
                 if (expireLocked(track, lane)) return@withLock false
+                if (track == 2 && lane.deferred) {
+                    if (readyNonce == null || !readyNonce.matches(Regex("[0-9a-f]{32}")))
+                        throw IOException("PROTOCOL: compressed audio READY requires its ordered nonce")
+                }
                 if (!budget.readyV4(track, incarnation, generation)) return@withLock false
+                if (track == 2 && lane.deferred) lane.readyNonce = readyNonce
                 lane.phase = Phase.WAIT_SOURCE
+                lane.deadline = now()
                 if (track == 1) {
                     lane.cutoff = now() / 1000
                 } else {
-                    if (!lane.initialReady) {
+                    if (!lane.deferred && !lane.initialReady) {
                         val timing = checkNotNull(lane.timing)
                         val first = budget.firstQueuedAudioPts()
                         lane.cutoff = maxOf(now() / 1000, first?.let { Math.addExact(it, timing.prerollUs) } ?: 0)
                     }
                     releaseAudio(lane)
                 }
+                true
+            }
+        }
+
+        fun audioCommitCurrent(message: Wire.Message): Boolean = track(2).lock.withLock {
+            val lane = tracks[2]
+            budget.isActive() && lane.phase == Phase.WAIT_SOURCE && lane.audioCommit === message &&
+                current(lane, lane.incarnation, message.generation)
+        }
+
+        fun audioCommitWritten(message: Wire.Message): Boolean = withRetirements {
+            val lane = track(2)
+            lane.lock.withLock {
+                budget.checkActive()
+                if (lane.phase != Phase.WAIT_SOURCE || lane.audioCommit !== message ||
+                    !current(lane, lane.incarnation, message.generation)) return@withLock false
+                if (!budget.isCurrentWrite(message))
+                    throw IOException("PROTOCOL: audio COMMIT release requires its completed current control write")
+                if (expireLocked(2, lane)) return@withLock false
+                if (!budget.releaseCommittedAudio(checkNotNull(lane.firstAudioPacket)))
+                    throw IOException("PROTOCOL: selected audio AU was lost before COMMIT completed")
+                lane.phase = Phase.WAIT_PROOF
+                lane.firstAudioPacket = null
+                lane.initialReady = true
                 true
             }
         }
@@ -304,15 +361,19 @@ internal class StreamRecoverySender(
             val lane = track(track)
             lane.lock.withLock {
                 budget.checkActive()
+                if (lane.unavailable) return@withLock
                 if (message.session != session || message.generation != lane.sourceGeneration ||
                     message.type != (if (track == 1) Wire.VIDEO_FRAME else Wire.AUDIO_PACKET) ||
                     message.pts < 0 || (track == 1 || lane.timing?.codec != "opus") && message.pts < lane.sourcePts)
                     throw IOException("PROTOCOL: invalid capture media during v4 recovery")
-                expireLocked(track, lane)
+                if (expireLocked(track, lane) && lane.unavailable) return@withLock
+                if (track == 2 && (lane.timing?.codec == "aac" || lane.timing?.codec == "opus"))
+                    requireEncoderStart(lane, message)
                 lane.sourcePts = message.pts
                 if (track == 2 && lane.phase != Phase.ACTIVE && lane.phase != Phase.WAIT_PROOF) {
                     val pressure = budget.holdRecoveryAudio(message, checkNotNull(lane.timing),
-                        lane.cutoff.takeIf { lane.phase == Phase.WAIT_SOURCE })
+                        lane.cutoff.takeIf { lane.phase == Phase.WAIT_SOURCE },
+                        preserveFirst = lane.firstAudioPacket != null)
                     if (pressure != null && lane.incarnation != 0)
                         retireLocked(track, lane, lane.incarnation, "audio-preroll-capacity", true)
                     if (lane.phase == Phase.WAIT_SOURCE) releaseAudio(lane)
@@ -337,13 +398,38 @@ internal class StreamRecoverySender(
                 if (track == 1 && lane.phase == Phase.WAIT_SOURCE) {
                     lane.sentKey = message.pts
                     lane.phase = Phase.WAIT_PROOF
+                    lane.deadline = now()
                 }
             }
         }
 
+        private fun requireEncoderStart(lane: Track, message: Wire.Message): Boolean =
+            message.encoderStart ?: run {
+                val detail = "Compressed audio encoder-start identity is unknown"
+                unavailableLocked(2, lane, "AUDIO_FAILED", detail)
+                throw IOException("AUDIO_FAILED: $detail")
+            }
+
         private fun releaseAudio(lane: Track) {
             if (lane.phase != Phase.WAIT_SOURCE) return
             val timing = checkNotNull(lane.timing)
+            if (lane.deferred) {
+                if (lane.audioCommit != null) return
+                val first = budget.selectRecoveryAudio((now() / 1000 - timing.prerollUs).coerceAtLeast(0), timing)
+                    ?: return
+                val encoderStart = requireEncoderStart(lane, first)
+                lane.cutoff = first.pts
+                lane.firstAudioPacket = first
+                val json = JSONObject().put("incarnation", lane.incarnation)
+                    .put("readyNonce", checkNotNull(lane.readyNonce))
+                    .put("recoveryPtsUs", first.pts.toString())
+                    .put("bootstrap", if (encoderStart) "initial" else "midstream")
+                val commit = Wire.Message(Wire.AUDIO_RECOVERY_COMMIT, 0, session, 2,
+                    lane.sourceGeneration, -1, json.toString().toByteArray(Charsets.UTF_8))
+                lane.audioCommit = commit
+                budget.offer(commit)
+                return
+            }
             if (!lane.initialReady) budget.firstQueuedAudioPts()?.let { first ->
                 val primed = Math.addExact(first, timing.prerollUs)
                 if (timing.prerollUs > 0 && primed > lane.cutoff && budget.initialAudioPrefixRetired()) {
@@ -356,7 +442,7 @@ internal class StreamRecoverySender(
                 requireRawPacketAtCutoff = true)) {
                 RecoveryAudioCoverage.READY -> {
                     lane.phase = Phase.WAIT_PROOF
-                    lane.initialCompressedProof = !lane.initialReady && timing.prerollUs > 0
+                    lane.deadline = now()
                     lane.initialReady = true
                 }
                 RecoveryAudioCoverage.LOST -> retireLocked(2, lane, lane.incarnation, "audio-source-window-lost", true)
@@ -387,12 +473,18 @@ internal class StreamRecoverySender(
             }
         }
 
-        fun completed(track: Int, incarnation: Int, generation: Int, pts: Long): Boolean = withRetirements {
+        fun completed(track: Int, incarnation: Int, generation: Int, pts: Long,
+                      readyNonce: String? = null): Boolean = withRetirements {
             val lane = track(track)
             lane.lock.withLock {
                 budget.checkActive()
                 if (!current(lane, incarnation, generation)) return@withLock false
                 if (expireLocked(track, lane)) return@withLock false
+                if (track == 2 && lane.deferred &&
+                    (readyNonce != lane.readyNonce || pts != lane.cutoff))
+                    throw IOException("PROTOCOL: audio completion does not match the current COMMIT")
+                if ((track != 2 || !lane.deferred) && readyNonce != null)
+                    throw IOException("PROTOCOL: unsolicited audio completion nonce")
                 completeLocked(track, lane, pts)
             }
         }
@@ -404,13 +496,15 @@ internal class StreamRecoverySender(
             }
             if (lane.phase != Phase.WAIT_PROOF || pts < 0 ||
                 track == 1 && (!lane.provedKey || pts != lane.sentKey) ||
-                track == 2 && !lane.initialCompressedProof && pts < lane.cutoff)
+                track == 2 && !lane.deferred && pts < lane.cutoff)
                 throw IOException("PROTOCOL: unexpected v4 recovery completion")
-            if (track == 2 && lane.writtenAudio.none { pts >= it.first && pts < it.second }) {
+            if (track == 2 && (if (lane.deferred) !lane.audioWritten
+                    else lane.writtenRawAudio.none { pts >= it.first && pts < it.second })) {
                 val writing = budget.writingAudio()
-                if (writing == null || writing.generation != lane.sourceGeneration || pts < writing.pts ||
-                    pts >= checkNotNull(lane.timing).endPts(writing.pts, writing.payload))
-                    throw IOException("PROTOCOL: v4 audio completion does not match submitted audio")
+                if (writing == null || writing.generation != lane.sourceGeneration ||
+                    !budget.isCurrentWrite(writing) || !lane.deferred &&
+                    (pts < writing.pts || pts >= checkNotNull(lane.timing).endPts(writing.pts, writing.payload)))
+                    throw IOException("PROTOCOL: audio completion preceded a current audio write")
                 if (lane.pendingAudioCompletion?.let { it != pts } == true)
                     throw IOException("PROTOCOL: conflicting v4 audio completion proof")
                 lane.pendingAudioCompletion = pts
@@ -418,9 +512,10 @@ internal class StreamRecoverySender(
             }
             lane.completedPts = pts
             lane.pendingAudioCompletion = null
-            lane.writtenAudio.clear()
+            lane.writtenRawAudio.clear()
             lane.phase = Phase.ACTIVE
             lane.deadline = null
+            lane.unresolvedAt = null
             return true
         }
 
@@ -433,18 +528,17 @@ internal class StreamRecoverySender(
                 if (expireLocked(track, lane)) return@withLock false
                 if (track != 2 || message.type != Wire.AUDIO_PACKET || lane.phase != Phase.WAIT_PROOF)
                     return@withLock true
-                // Initial codec playback has no wire cutoff; its real first presented sample
-                // may precede the sender's local preroll boundary.
-                val start = if (lane.initialCompressedProof) message.pts else maxOf(message.pts, lane.cutoff)
-                val end = checkNotNull(lane.timing).endPts(message.pts, message.payload)
-                if (start < end) {
-                    if (lane.writtenAudio.size >= 4096) {
+                lane.audioWritten = true
+                if (!lane.deferred) {
+                    if (lane.writtenRawAudio.size >= 4096) {
                         retireLocked(track, lane, incarnation, "audio-proof-capacity", true)
                         return@withLock false
                     }
-                    lane.writtenAudio.add(start to end)
-                    lane.pendingAudioCompletion?.let { completeLocked(track, lane, it) }
+                    val start = maxOf(message.pts, lane.cutoff)
+                    val end = checkNotNull(lane.timing).endPts(message.pts, message.payload)
+                    if (start < end) lane.writtenRawAudio.add(start to end)
                 }
+                lane.pendingAudioCompletion?.let { completeLocked(track, lane, it) }
                 true
             }
         }
@@ -459,9 +553,22 @@ internal class StreamRecoverySender(
         }
 
         private fun expireLocked(track: Int, lane: Track): Boolean {
-            val started = lane.deadline ?: return false
+            if (lane.unavailable) return true
+            val started = (if (track == 2) lane.unresolvedAt else lane.deadline) ?: return false
             if ((now() - started).coerceAtLeast(0) < 10_000_000_000L) return false
+            if (track == 2) {
+                unavailableLocked(track, lane, "TIMEOUT", "Audio recovery exceeded its original ten-second deadline")
+                return true
+            }
             return retireLocked(track, lane, lane.incarnation, "deadline", true)
+        }
+
+        private fun unavailableLocked(track: Int, lane: Track, code: String, detail: String) {
+            if (lane.unavailable) return
+            lane.unavailable = true
+            val incarnation = lane.incarnation
+            if (incarnation > 0) retireLocked(track, lane, incarnation, code, false)
+            checkNotNull(retirements.get()).add(Triple(track, incarnation, "$code: $detail"))
         }
 
         fun needsKeyFrame(incarnation: Int): Boolean = withRetirements {
@@ -479,8 +586,38 @@ internal class StreamRecoverySender(
             } finally { lane.lock.unlock() }
         }
 
-        fun isActive(track: Int): Boolean = track(track).lock.withLock {
-            budget.isActive() && tracks[track].phase == Phase.ACTIVE
+        fun isActive(track: Int): Boolean {
+            val lane = track(track)
+            return budget.isActive() && lane.phase == Phase.ACTIVE
+        }
+
+        fun unavailable(track: Int, incarnation: Int, generation: Int): Boolean = withRetirements {
+            val lane = track(track)
+            lane.lock.withLock {
+                if (!current(lane, incarnation, generation) || lane.unavailable) return@withLock false
+                lane.unavailable = true
+                retireLocked(track, lane, incarnation, "peer-unavailable", false)
+                true
+            }
+        }
+
+        fun stopAudio() = withRetirements {
+            val lane = track(2)
+            lane.lock.withLock {
+                lane.unavailable = true
+                retireLocked(2, lane, lane.incarnation, "audio-unavailable", false)
+                if (budget.isActive()) budget.discardMediaForRecovery(2)
+            }
+        }
+
+        fun audioFailureTriggered() = withRetirements {
+            val lane = track(2)
+            lane.lock.withLock {
+                if (!lane.unavailable) {
+                    if (lane.unresolvedAt == null) lane.unresolvedAt = now()
+                    expireLocked(2, lane)
+                }
+            }
         }
 
         private fun current(lane: Track, incarnation: Int, generation: Int) =

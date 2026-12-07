@@ -7,6 +7,25 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 class DiagnosticAudioTimingTest {
+    @Test fun delayedQueuePublicationKeepsReservedOrderAndFirstPressureAcrossRetirement() {
+        val timing = DiagnosticAudioTiming()
+        val first = checkNotNull(timing.reserveQueueEvent(10, 1, 7,
+            DiagnosticAudioTiming.ADMITTED, 1, 0))
+        timing.pressure(11, 42, 1, DiagnosticAudioTiming.RESERVATION_BYTES)
+        val second = checkNotNull(timing.reserveQueueEvent(12, 1, 7,
+            DiagnosticAudioTiming.DEQUEUED, 7, 1))
+        timing.publishQueueEvent(second)
+        timing.pressure(13, 42, 1, DiagnosticAudioTiming.RESERVATION_PACKETS)
+        assertEquals(1L, timing.close())
+        timing.publishQueueEvent(first)
+        assertEquals(0L, timing.pendingProducers())
+        assertEquals(DiagnosticAudioTiming.RESERVATION_BYTES, timing.firstPressure()?.reason)
+        val events = timing.drain(8).sortedBy { it.sequence }
+        assertEquals(listOf(DiagnosticAudioTiming.ADMITTED, DiagnosticAudioTiming.DEQUEUED),
+            events.map { it.type })
+        assertEquals(listOf(10L, 12L), events.map { it.monoNs })
+    }
+
     @Test fun ownerIntervalsPreserveReentrantIdentityAndCaptureBoundaries() {
         val lock = Any()
         val first = DiagnosticAudioTiming(workEnabled = true, detailEnabled = true, ownerEnabled = true)

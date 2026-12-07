@@ -13,7 +13,7 @@ import java.nio.file.Path
 class BackendTest {
     @Test fun defaultsPersistExactlyAndInvalidCodecOptionsFail() {
         val settings = Settings()
-        assertTrue(settings.audio); assertEquals("opus", settings.audioCodec)
+        assertTrue(settings.audio); assertEquals("raw", settings.audioCodec)
         assertEquals(192000, settings.audioBitrate); assertEquals("h264", settings.videoCodec)
         assertEquals(0, settings.maxFps)
         assertEquals(1920, settings.maxSize)
@@ -21,7 +21,7 @@ class BackendTest {
         settings.orientation = "@90"; settings.displayId = 2
         settings.videoEncoder = "c2.android.avc.encoder"; settings.videoOptions = "profile=1,level:int=4"
         val restored = Settings.from(settings.request())
-        assertEquals("opus", settings.request().getJSONObject("audio").getString("codec"))
+        assertEquals("raw", settings.request().getJSONObject("audio").getString("codec"))
         assertEquals(settings.request().toString(), restored.request().toString())
         for (invalid in listOf("profile=1;id", "max-bframes=1", "profile:float=1.5,profile:int=2")) {
             settings.videoOptions = invalid
@@ -37,6 +37,25 @@ class BackendTest {
         assertEquals("s16le", CodecConfig.audio("raw", byteArrayOf()).getString("sampleFormat"))
         assertEquals("aac", CodecConfig.audio("aac", byteArrayOf(0x11, 0x90.toByte())).getString("codec"))
         assertThrows(IOException::class.java) { CodecConfig.audio("aac", byteArrayOf(0x12, 0x10)) }
+    }
+    @Test fun actualEncoderRestartWithIdenticalCsdAdvancesGenerationAndResetsFirstAuIdentity() {
+        val configurations = mutableListOf<Int>()
+        val packets = mutableListOf<Wire.Message>()
+        val output = EncodedOutput(2, "opus", 19, object : ScrcpyAdapter.Sink {
+            override fun config(track: Int, generation: Int, config: JSONObject) { configurations.add(generation) }
+            override fun packet(packet: Wire.Message) { packets.add(packet) }
+        })
+        val head = WireTest.unhex("4f707573486561640102380180bb0000000000")
+        output.configure(head)
+        output.packet(byteArrayOf(0xf8.toByte(), 1, 2), 1_000_000, false)
+        output.configure(head)
+        output.packet(byteArrayOf(0xf8.toByte(), 1, 2), 1_020_000, false)
+        output.restart()
+        output.configure(head)
+        output.packet(byteArrayOf(0xf8.toByte(), 1, 2), 1_040_000, false)
+        assertEquals(listOf(1, 2), configurations)
+        assertEquals(listOf(true, false, true), packets.map { it.encoderStart })
+        assertEquals(listOf(1, 1, 2), packets.map { it.generation })
     }
     @Test fun scrcpyOpusHeaderConfigPacketAndAbsolutePts() {
         val head = WireTest.unhex("4f707573486561640102380180bb0000000000")

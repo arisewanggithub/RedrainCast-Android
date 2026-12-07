@@ -16,6 +16,9 @@ import java.net.ServerSocket
 import java.io.IOException
 
 class SenderAudioSelectionTest {
+    private fun legacyLink(target: ReceiverTarget, senderVideoEnabled: Boolean = true) =
+        ReceiverLink(target, senderVideoEnabled, null, checkCastBeforeHelloWrite = {})
+
     @Test(timeout = 10_000) fun olderReceiverWithoutAudioOnlyAckGetsExplicitUpdateOrEnableVideoError() {
         ServerSocket(0).use { legacy ->
             val peer = CompletableFuture.runAsync {
@@ -24,11 +27,10 @@ class SenderAudioSelectionTest {
                     assertEquals(Wire.HELLO, offer.type)
                     assertEquals(1, offer.json().getInt("audioOnlyVersion"))
                     Wire.write(socket.outputStream, Wire.control(Wire.HELLO, 0,
-                        JSONObject().put("role", "receiver").put("versions", JSONArray().put(3))
-                            .put("name", "Legacy receiver")))
+                        org.screencopy.receiver.protocol.V4Fixtures.hello("receiver", "Legacy receiver")))
                 }
             }
-            val link = ReceiverLink(ReceiverTarget("127.0.0.1", legacy.localPort), senderVideoEnabled = false)
+            val link = legacyLink(ReceiverTarget("127.0.0.1", legacy.localPort), senderVideoEnabled = false)
             try {
                 val error = assertThrows(IOException::class.java) { link.connect() }
                 peer.get(3, TimeUnit.SECONDS)
@@ -38,12 +40,12 @@ class SenderAudioSelectionTest {
         }
     }
 
-    @Test(timeout = 15_000) fun receiverRejectsAudioConfigurationOnVideoOnlySessionBeforeCreatingPlayer() {
+    @Test(timeout = 15_000) fun receiverRejectsAudioLaneOnVideoOnlySessionBeforeCreatingPlayer() {
         var audioPlayers = 0
         ReceiverServer.forProtocolTests("Receiver",
             audioFactory = { _, _, _ -> audioPlayers++; error("Disabled audio must not create a player") }).use { receiver ->
             receiver.start()
-            ReceiverLink(ReceiverTarget("127.0.0.1", receiver.listeningPort)).use { link ->
+            legacyLink(ReceiverTarget("127.0.0.1", receiver.listeningPort)).use { link ->
                 link.connect()
                 val settings = Settings().apply { audio = false }
                 val request = settings.request()
@@ -52,13 +54,16 @@ class SenderAudioSelectionTest {
                 val accepted = link.receive()
                 assertEquals(listOf(1), Request.parse(request,
                     negotiated = org.screencopy.receiver.protocol.ReceiverOptionProtocol.IMPLEMENTED).tracks)
-                link.attach(17, accepted, false)
-                link.send(Wire.config(17, 2, 1, CodecConfig.audio("raw", byteArrayOf())))
-                var response = link.receive()
-                while (response.type == Wire.STATUS) response = link.receive()
-                assertEquals(Wire.ERROR, response.type)
-                assertEquals("PROTOCOL", response.json().getString("code"))
-                assertEquals(0, audioPlayers)
+                java.net.Socket("127.0.0.1", receiver.listeningPort).use { audio ->
+                    audio.soTimeout = 3000
+                    Wire.write(audio.outputStream, Wire.control(Wire.HELLO, 17,
+                        Wire.obj("role" to "media", "channel" to "audio",
+                            "token" to accepted.json().getString("mediaToken"), "incarnation" to 1)))
+                    val response = Wire.read(audio.inputStream)
+                    assertEquals(Wire.ERROR, response.type)
+                    assertEquals("PROTOCOL", response.json().getString("code"))
+                    assertEquals(0, audioPlayers)
+                }
             }
         }
     }
@@ -71,7 +76,7 @@ class SenderAudioSelectionTest {
         for (enabled in listOf(true, false)) {
             ReceiverServer.forProtocolTests("Receiver", validateRequest = requests::add,
                 audioFactory = { _, _, _ -> audioPlayers++; error("Audio must not be configured during this test") },
-                controlWrite = { socket, message ->
+                v4ControlWriteForTests = { socket, message ->
                     if (message.type == Type.SESSION_ACCEPT) {
                         val tracks = message.json().getJSONArray("tracks")
                         acceptedTracks.add((0 until tracks.length()).map(tracks::getInt))
@@ -94,14 +99,17 @@ class SenderAudioSelectionTest {
                     Mockito.mockStatic(android.util.Log::class.java).use {
                         original.audio = enabled
                         val statuses = mutableListOf<String>()
-                        val sender = SenderSession(Mockito.mock(Context::class.java), original,
+                        val context = Mockito.mock(Context::class.java)
+                        Mockito.`when`(context.getString(dev.redrain.cast.R.string.rc_raw_hint))
+                            .thenReturn("Raw PCM audio")
+                        val sender = SenderSession(context, original,
                             ReceiverTarget("127.0.0.1", receiver.listeningPort), statuses::add, {}, {})
                         sender.projectionOwner = Mockito.mock(ProjectionOwner::class.java)
                         original.audio = !enabled
                         sender.run()
                         assertNotNull(statuses.toString(), started)
                         assertEquals(enabled, checkNotNull(started).audio)
-                        assertEquals("opus", checkNotNull(started).audioCodec)
+                        assertEquals("raw", checkNotNull(started).audioCodec)
                         assertEquals(47, checkNotNull(started).maxFps)
                         assertEquals(if (enabled) listOf(1, 2) else listOf(1), requests.last().tracks)
                         assertEquals(requests.last().tracks, acceptedTracks.last())
@@ -111,7 +119,7 @@ class SenderAudioSelectionTest {
                 }
             }
         }
-        assertEquals(listOf("opus", null), requests.map { it.audioCodec })
+        assertEquals(listOf("raw", null), requests.map { it.audioCodec })
         assertEquals(listOf(listOf(1, 2), listOf(1)), acceptedTracks)
         assertEquals(0, audioPlayers)
     }

@@ -6,7 +6,10 @@ import android.media.MediaFormat
 import android.os.Handler
 import android.os.Looper
 import android.view.Surface
+import dev.redrain.cast.BuildConfig
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 internal data class VideoOutput(val index: Int, val ptsUs: Long, val size: Int, val flags: Int,
     val path: VideoPathStatistics = VideoPathStatistics(null, null))
@@ -21,6 +24,44 @@ internal interface VideoDecoder : AutoCloseable {
     fun queueInput(index: Int, size: Int, ptsUs: Long, keyFrame: Boolean)
     fun dequeueOutput(): VideoOutput?
     fun releaseOutput(index: Int, renderAtNs: Long?)
+    fun fenceRenderedCallbacks(drained: () -> Unit) {
+        throw UnsupportedOperationException("Decoder does not support a rendered-callback fence")
+    }
+    fun flushForIsolation() {
+        throw UnsupportedOperationException("Decoder does not support an isolation flush")
+    }
+}
+
+internal class RenderCallbackFence {
+    private val callbacks = AtomicInteger()
+    private val drained = AtomicReference<(() -> Unit)?>()
+
+    fun enter(): Boolean {
+        while (true) {
+            val before = callbacks.get()
+            if (before < 0) return false
+            check(before < Int.MAX_VALUE)
+            if (callbacks.compareAndSet(before, before + 1)) return true
+        }
+    }
+
+    fun leave() {
+        val after = callbacks.decrementAndGet()
+        if (after == Int.MIN_VALUE) drained.getAndSet(null)?.invoke()
+    }
+
+    fun close(callback: () -> Unit) {
+        check(drained.compareAndSet(null, callback))
+        while (true) {
+            val before = callbacks.get()
+            check(before >= 0)
+            val after = before or Int.MIN_VALUE
+            if (callbacks.compareAndSet(before, after)) {
+                if (before == 0) drained.getAndSet(null)?.invoke()
+                return
+            }
+        }
+    }
 }
 
 internal class VideoCodecFailure(
@@ -29,6 +70,7 @@ internal class VideoCodecFailure(
 
 internal class AndroidVideoDecoder(format: VideoFormat, surface: Surface, onPresented: () -> Unit) : VideoDecoder {
     override val supportsRenderedStatistics = true
+    private val renderCallbackFence = RenderCallbackFence()
     @Volatile private var statisticsListener: ((Long, Long) -> Unit)? = null
     override fun renderedStatistics(listener: (Long, Long) -> Unit) { statisticsListener = listener }
     private val decoder: MediaCodec
@@ -59,8 +101,14 @@ internal class AndroidVideoDecoder(format: VideoFormat, surface: Surface, onPres
             codecCall { created.configure(mediaFormat, surface, null, 0) }
             if (toneMapToSdr) validateToneMapInput(created.inputFormat)
             codecCall { created.setOnFrameRenderedListener({ _, pts, renderedAtNs ->
-                statisticsListener?.invoke(pts, renderedAtNs)
-                onPresented()
+                if (!BuildConfig.DEBUG || renderCallbackFence.enter()) {
+                    try {
+                        statisticsListener?.invoke(pts, renderedAtNs)
+                        onPresented()
+                    } finally {
+                        if (BuildConfig.DEBUG) renderCallbackFence.leave()
+                    }
+                }
             }, Handler(Looper.getMainLooper())) }
             stage = VideoStage.START
             codecCall { created.start() }
@@ -95,6 +143,14 @@ internal class AndroidVideoDecoder(format: VideoFormat, surface: Surface, onPres
     override fun releaseOutput(index: Int, renderAtNs: Long?): Unit = codecCall {
         if (renderAtNs == null) decoder.releaseOutputBuffer(index, false)
         else decoder.releaseOutputBuffer(index, renderAtNs)
+    }
+    override fun fenceRenderedCallbacks(drained: () -> Unit) {
+        check(BuildConfig.DEBUG)
+        renderCallbackFence.close(drained)
+    }
+    override fun flushForIsolation() {
+        check(BuildConfig.DEBUG)
+        codecCall { decoder.flush() }
     }
     override fun close() {
         try {

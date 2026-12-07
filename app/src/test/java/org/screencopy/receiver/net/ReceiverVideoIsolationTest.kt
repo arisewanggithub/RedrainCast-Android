@@ -11,9 +11,11 @@ import org.screencopy.receiver.media.VideoPlayer
 import org.screencopy.receiver.media.AccessUnit
 import org.screencopy.receiver.media.VideoFault
 import org.screencopy.receiver.media.VideoPlaybackException
+import org.screencopy.receiver.media.RenderCallbackFence
 import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.Executors
@@ -25,6 +27,278 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 class ReceiverVideoIsolationTest {
+    @Test fun callbackFenceDrainsEnteredCallbackAndRejectsLateCallbacks() {
+        val fence = RenderCallbackFence()
+        val drained = AtomicInteger()
+        assertTrue(fence.enter())
+        fence.close { drained.incrementAndGet() }
+        assertFalse(fence.enter())
+        assertEquals(0, drained.get())
+        fence.leave()
+        assertEquals(1, drained.get())
+        assertFalse(fence.enter())
+    }
+
+    @Test(timeout = 10000) fun v4FenceWaitsForCallbacksAndReleasesHeldIndexBeforeFlush() {
+        val decoder = TestDecoder()
+        val entered = CountDownLatch(1)
+        val completion = AtomicReference<() -> Unit>()
+        decoder.fenceAction = { done -> completion.set(done); entered.countDown() }
+        val player = VideoPlayer(VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), 30),
+            PlaybackClock(), { code, detail -> fail("$code: $detail") }, decoder)
+        val applied = CountDownLatch(1)
+        try {
+            VideoPlayer::class.java.getDeclaredField("heldOutput").apply { isAccessible = true }.setInt(player, 7)
+            VideoPlayer::class.java.getDeclaredField("decodedOutputIndex").apply { isAccessible = true }.setInt(player, 7)
+            VideoPlayer::class.java.getDeclaredField("decodedOutputPtsUs").apply { isAccessible = true }.setLong(player, 123)
+            assertTrue(player.requestIsolationMode(VideoPlayer.IsolationMode.QUEUE_DROP, { true },
+                fenceBeforeCut = true, applied = { assertTrue(it); applied.countDown() }))
+            player.start()
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            assertNull(decoder.operations.poll())
+            assertEquals(1L, applied.count)
+            checkNotNull(completion.get()).invoke()
+            assertTrue(applied.await(3, TimeUnit.SECONDS))
+            assertEquals("release:7", decoder.operations.poll(3, TimeUnit.SECONDS))
+            assertEquals("flush", decoder.operations.poll(3, TimeUnit.SECONDS))
+            assertFalse(player.protectRecoveryPicture(123))
+        } finally {
+            completion.get()?.invoke()
+            player.close()
+        }
+    }
+
+    @Test(timeout = 10000) fun v4FlushFailureDoesNotApplyCut() {
+        val decoder = TestDecoder()
+        decoder.failFlush = true
+        val failure = CountDownLatch(1)
+        val player = VideoPlayer(VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), 30),
+            PlaybackClock(), { _, _ -> failure.countDown() }, decoder)
+        val applied = AtomicBoolean()
+        try {
+            assertTrue(player.requestIsolationMode(VideoPlayer.IsolationMode.QUEUE_DROP, { true },
+                fenceBeforeCut = true, applied = { applied.set(it) }))
+            player.start()
+            assertTrue(failure.await(3, TimeUnit.SECONDS))
+            assertFalse(applied.get())
+            assertTrue(player.isolationWorkerFaulted)
+        } finally {
+            player.close()
+        }
+    }
+
+    @Test(timeout = 10000) fun stoppingDuringCallbackFenceCannotClaimCleanupSucceeded() {
+        val decoder = TestDecoder()
+        val entered = CountDownLatch(1)
+        val completion = AtomicReference<() -> Unit>()
+        decoder.fenceAction = { done -> completion.set(done); entered.countDown() }
+        val player = VideoPlayer(VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), 30),
+            PlaybackClock(), { _, _ -> }, decoder)
+        try {
+            assertTrue(player.requestIsolationMode(VideoPlayer.IsolationMode.QUEUE_DROP, { true },
+                fenceBeforeCut = true, applied = {}))
+            player.start()
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            player.halt()
+            try {
+                player.close()
+                fail("Unsettled rendered callback fence must not report successful cleanup")
+            } catch (error: IllegalStateException) {
+                assertTrue(checkNotNull(error.message).contains("callback fence"))
+            }
+        } finally {
+            completion.get()?.invoke()
+            player.close()
+        }
+    }
+
+    @Test(timeout = 10000) fun v4DecodeCutWaitsForKeyAndLeaseExpiryRetiresOwner() {
+        val decoder = TestDecoder()
+        val player = VideoPlayer(VideoFormat("video/avc", 640, 360,
+            listOf(byteArrayOf(0, 0, 0, 1, 0x67)), 30),
+            PlaybackClock(), { code, detail -> fail("$code: $detail") }, decoder)
+        val timer = ScheduledThreadPoolExecutor(1)
+        val recovery = CountDownLatch(1)
+        val controller = ReceiverVideoIsolation(83, { true }, { player }, { it === player }, timer,
+            recover = {
+                assertTrue(it.workerRetirementComplete)
+                recovery.countDown()
+                true
+            }, v4Handoff = true)
+        val step = VideoPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
+        try {
+            player.offer(AccessUnit(100, byteArrayOf(0, 0, 0, 1, 0x65), true))
+            step.invoke(player)
+            controller.setMode(command(83, 1, "DECODE_DROP"))
+            step.invoke(player)
+            player.offer(AccessUnit(200, byteArrayOf(0, 0, 0, 1, 0x41)))
+            step.invoke(player)
+            assertEquals(1, decoder.inputCount.get())
+            assertTrue(controller.status().getBoolean("pending"))
+            assertEquals("unknown", controller.status().getString("coverage"))
+            val deadline = controller.status().getString("leaseDeadlineNs").toLong()
+            ReceiverVideoIsolation::class.java.getDeclaredMethod("leaseExpired",
+                Long::class.javaPrimitiveType, Long::class.javaPrimitiveType)
+                .apply { isAccessible = true }.invoke(controller, 1L, deadline)
+            player.start()
+            assertTrue(recovery.await(3, TimeUnit.SECONDS))
+            assertFalse(controller.status().getBoolean("normalRecoveryConfirmed"))
+        } finally {
+            timer.shutdownNow()
+            player.close()
+        }
+    }
+
+    @Test(timeout = 10000) fun expiredEntryFenceCannotArmAfterDelayedCallbackDrains() {
+        val decoder = TestDecoder()
+        val entered = CountDownLatch(1)
+        val completion = AtomicReference<() -> Unit>()
+        decoder.fenceAction = { done -> completion.set(done); entered.countDown() }
+        val player = VideoPlayer(VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), 30),
+            PlaybackClock(), { code, detail -> fail("$code: $detail") }, decoder)
+        val timer = ScheduledThreadPoolExecutor(1)
+        val recovery = CountDownLatch(1)
+        val controller = ReceiverVideoIsolation(84, { true }, { player }, { it === player }, timer,
+            recover = { recovery.countDown(); true }, v4Handoff = true)
+        try {
+            player.start()
+            controller.setMode(command(84, 1, "QUEUE_DROP"))
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            ReceiverVideoIsolation::class.java.getDeclaredMethod("transitionTimedOut", Long::class.javaPrimitiveType)
+                .apply { isAccessible = true }.invoke(controller, 1L)
+            checkNotNull(completion.get()).invoke()
+            assertTrue(recovery.await(3, TimeUnit.SECONDS))
+            assertNull("expired fence must not flush or arm", decoder.operations.poll())
+            assertFalse(controller.status().getBoolean("normalRecoveryConfirmed"))
+        } finally {
+            completion.get()?.invoke()
+            timer.shutdownNow()
+            player.close()
+        }
+    }
+
+    @Test(timeout = 10000) fun expiredEntryFenceCannotArmAfterDelayedFlushReturns() {
+        val decoder = TestDecoder()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        decoder.flushAction = {
+            entered.countDown()
+            check(release.await(3, TimeUnit.SECONDS))
+        }
+        val player = VideoPlayer(VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), 30),
+            PlaybackClock(), { code, detail -> fail("$code: $detail") }, decoder)
+        val timer = ScheduledThreadPoolExecutor(1)
+        val recovery = CountDownLatch(1)
+        val controller = ReceiverVideoIsolation(85, { true }, { player }, { it === player }, timer,
+            recover = { recovery.countDown(); true }, v4Handoff = true)
+        try {
+            player.start()
+            controller.setMode(command(85, 1, "QUEUE_DROP"))
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            ReceiverVideoIsolation::class.java.getDeclaredMethod("transitionTimedOut", Long::class.javaPrimitiveType)
+                .apply { isAccessible = true }.invoke(controller, 1L)
+            release.countDown()
+            assertTrue(recovery.await(3, TimeUnit.SECONDS))
+            assertFalse(controller.status().getBoolean("normalRecoveryConfirmed"))
+            assertNotEquals("QUEUE_DROP", controller.status().getString("effectiveMode"))
+        } finally {
+            release.countDown()
+            timer.shutdownNow()
+            player.close()
+        }
+    }
+
+    @Test(timeout = 10000) fun v4LeaseAndDisconnectRequireFreshEpochBoundProof() {
+        for (leaseExpiry in listOf(false, true)) {
+            val timer = ScheduledThreadPoolExecutor(1)
+            val decoder = TestDecoder()
+            val now = AtomicLong(100)
+            val player = VideoPlayer(VideoFormat("video/avc", 640, 360,
+                listOf(byteArrayOf(0, 0, 0, 1, 0x67)), 30),
+                PlaybackClock(now::get), { code, detail -> fail("$code: $detail") }, decoder)
+            val controller = ReceiverVideoIsolation(79, { true }, { player }, { it === player }, timer,
+                v4Handoff = true)
+            val step = VideoPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
+            try {
+                player.offer(AccessUnit(100, byteArrayOf(1), true))
+                step.invoke(player)
+                controller.setMode(command(79, 1, "DECODE_DROP"))
+                step.invoke(player)
+                assertEquals("unknown", controller.status().getString("coverage"))
+                now.addAndGet(1_000_000_000L)
+                player.offer(AccessUnit(200, byteArrayOf(0, 0, 0, 1, 0x65), true))
+                step.invoke(player)
+                assertEquals("video_decode_input_output", controller.status().getString("coverage"))
+                controller.restore(99)
+                assertFalse(controller.status().getBoolean("pending"))
+                if (leaseExpiry) {
+                    val deadline = controller.status().getString("leaseDeadlineNs").toLong()
+                    ReceiverVideoIsolation::class.java.getDeclaredMethod("leaseExpired",
+                        Long::class.javaPrimitiveType, Long::class.javaPrimitiveType)
+                        .apply { isAccessible = true }.invoke(controller, 1L, deadline)
+                } else controller.restore(1)
+                assertFalse(controller.status().getBoolean("normalRecoveryConfirmed"))
+                assertNotNull(controller.v4ProofEpoch())
+            } finally {
+                timer.shutdownNow()
+                player.close()
+            }
+        }
+    }
+
+    @Test fun v4HandoffRejectsDelayedWritesFromRetiredOwnersAndStoppedSessions() {
+        val timer = ScheduledThreadPoolExecutor(1)
+        val format = VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(0, 0, 0, 1, 0x67)), 30)
+        val first = VideoPlayer(format,
+            PlaybackClock(), { _, _ -> }, TestDecoder(), generation = 1)
+        val second = VideoPlayer(format,
+            PlaybackClock(), { _, _ -> }, TestDecoder(), generation = 1)
+        val third = VideoPlayer(format,
+            PlaybackClock(), { _, _ -> }, TestDecoder(), generation = 2)
+        val owner = AtomicReference(first)
+        val active = AtomicBoolean(true)
+        val controller = ReceiverVideoIsolation(80, active::get, owner::get, { it === owner.get() }, timer,
+            v4Handoff = true)
+        val step = VideoPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
+        try {
+            controller.setMode(command(80, 1, "DECODE_DROP"))
+            step.invoke(first)
+            first.offer(AccessUnit(100, byteArrayOf(0, 0, 0, 1, 0x65), true))
+            step.invoke(first)
+            controller.setMode(command(80, 2, "NORMAL"))
+            val firstEpoch = checkNotNull(controller.v4ProofEpoch())
+            controller.v4ProofWritten(first, firstEpoch)
+            assertTrue(controller.status().getBoolean("pending"))
+            owner.set(second)
+            controller.v4OwnerRetired(first)
+            controller.v4ProofWritten(first, firstEpoch)
+            assertFalse(controller.status().getBoolean("normalRecoveryConfirmed"))
+            controller.v4ProofWritten(second, firstEpoch - 1)
+            assertFalse(controller.status().getBoolean("normalRecoveryConfirmed"))
+            controller.v4ProofWritten(second, firstEpoch)
+            assertTrue(controller.status().getBoolean("normalRecoveryConfirmed"))
+            controller.setMode(command(80, 3, "DECODE_DROP"))
+            step.invoke(second)
+            second.offer(AccessUnit(200, byteArrayOf(0, 0, 0, 1, 0x65), true))
+            step.invoke(second)
+            controller.setMode(command(80, 4, "NORMAL"))
+            val secondEpoch = checkNotNull(controller.v4ProofEpoch())
+            owner.set(third)
+            controller.v4OwnerRetired(second)
+            controller.v4ProofWritten(second, secondEpoch)
+            controller.v4ProofWritten(third, firstEpoch)
+            assertFalse(controller.status().getBoolean("normalRecoveryConfirmed"))
+            active.set(false)
+            controller.v4ProofWritten(third, secondEpoch)
+            assertFalse(controller.status().getBoolean("normalRecoveryConfirmed"))
+        } finally {
+            timer.shutdownNow()
+            first.close()
+            second.close()
+            third.close()
+        }
+    }
+
     @Test fun predecodeCutsRequireNegotiatedRecoveryAndRetriesDoNotReexecute() {
         val controller = ReceiverVideoIsolation(71, { true }, { null }, { true },
             predecodeSupported = { false })
@@ -192,6 +466,7 @@ class ReceiverVideoIsolationTest {
             assertEquals("NORMAL", controller.status().getString("effectiveMode"))
             assertEquals("BLOCKED", controller.status().getString("state"))
             assertTrue(controller.status().getBoolean("normalRecoveryConfirmed"))
+            assertEquals(IsolationExperimentOutcome.RESTORED, controller.experimentOutcome(1))
             controller.setMode(command(86, 2, "DECODE_DROP"))
             player.offer(AccessUnit(1_066_666, byteArrayOf(1)))
             step.invoke(player)
@@ -335,6 +610,29 @@ class ReceiverVideoIsolationTest {
                 assertTrue(controller.status().isNull("pendingQueueOffers"))
             } finally { player.close() }
         }
+    }
+
+    @Test fun queueCoverageBecomesUnknownOnTransitionOverlap() {
+        val now = AtomicLong(100)
+        val player = VideoPlayer(VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), 30),
+            PlaybackClock(now::get), { _, _ -> }, TestDecoder(noOutput = true))
+        val controller = ReceiverVideoIsolation(87, { true }, { player }, { it === player })
+        val step = VideoPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
+        try {
+            player.offer(AccessUnit(100, byteArrayOf(1), true))
+            step.invoke(player)
+            controller.setMode(command(87, 1, "QUEUE_DROP"))
+            step.invoke(player)
+            controller.status()
+            now.addAndGet(1_000_000_000L)
+            player.offer(AccessUnit(101, byteArrayOf(1)))
+            step.invoke(player)
+            assertEquals("video_validated_receive_queue", controller.status().getString("coverage"))
+            controller.ingressOverlap(checkNotNull(player.isolationIngress))
+            val overlapped = controller.status()
+            assertTrue(overlapped.getBoolean("receiveTransitionOverlap"))
+            assertEquals("unknown", overlapped.getString("coverage"))
+        } finally { player.close() }
     }
 
     @Test(timeout = 10_000) fun recoveryExceptionIsVisibleAndLaterTimerProofCannotOverwriteBlockedState() {
@@ -809,6 +1107,23 @@ class ReceiverVideoIsolationTest {
         val resumeRelease = CountDownLatch(1)
         var inputAvailable = true
         var onClose: () -> Unit = {}
+        var fenceAction: ((() -> Unit) -> Unit)? = null
+        var flushAction: () -> Unit = {}
+        var failFlush = false
+        val operations = LinkedBlockingQueue<String>()
+        private var renderedListener: (Long, Long) -> Unit = { _, _ -> }
+        override fun renderedStatistics(listener: (Long, Long) -> Unit) { renderedListener = listener }
+        fun renderedCallback(ptsUs: Long) = renderedListener(ptsUs, System.nanoTime())
+        override fun fenceRenderedCallbacks(drained: () -> Unit) {
+            val action = fenceAction
+            if (action == null) drained() else action(drained)
+        }
+        override fun flushForIsolation() {
+            operations.add("flush")
+            flushAction()
+            if (failFlush) error("synthetic flush failure")
+            outputs.clear()
+        }
         override val description = "test decoder"
         override fun dequeueInput(): Int = if (inputAvailable) 0 else -1
         override fun input(index: Int): ByteBuffer = ByteBuffer.allocate(16)
@@ -818,6 +1133,7 @@ class ReceiverVideoIsolationTest {
         }
         override fun dequeueOutput(): VideoOutput? = outputs.poll()
         override fun releaseOutput(index: Int, renderAtNs: Long?) {
+            operations.add("release:$index")
             val attempt = releaseAttempts.incrementAndGet()
             if (attempt == blockReleaseAt) {
                 releaseBlocked.countDown()

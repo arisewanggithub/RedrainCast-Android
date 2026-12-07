@@ -103,32 +103,32 @@ class SenderDiscoveryTests(unittest.TestCase):
         return json.dumps(value).encode()
 
     def test_only_exact_nonce_version_and_bounded_integer_lan_hint_are_accepted(self):
-        self.assertEqual("192.168.1.135:41234", collector.sender_discovery_endpoint(
-            self.response(), self.nonce, "192.168.1.135"))
+        self.assertEqual("192.0.2.135:41234", collector.sender_discovery_endpoint(
+            self.response(), self.nonce, "192.0.2.135"))
         for invalid in (
                 self.response(nonce="0" * 32), self.response(version=True), self.response(version=2),
                 self.response(protocol="screencopy"), self.response(diagnostic=None),
                 b" " * 257, self.response().replace(b'"version": 1', b'"version": 1, "version": 1', 1)):
             with self.subTest(invalid=invalid), self.assertRaises(collector.DiagnosticError):
-                collector.sender_discovery_endpoint(invalid, self.nonce, "192.168.1.135")
+                collector.sender_discovery_endpoint(invalid, self.nonce, "192.0.2.135")
 
     def test_hint_never_overrides_queried_host_or_accepts_invalid_port(self):
         for port in (0, 65536, True, 1.5, "41234", None):
             with self.subTest(port=port), self.assertRaises(collector.DiagnosticError):
                 collector.sender_discovery_endpoint(self.response(diagnostic=dict(
-                    version=2, port=port, access="lan")), self.nonce, "192.168.1.135")
+                    version=2, port=port, access="lan")), self.nonce, "192.0.2.135")
         for changes in (dict(version=True), dict(version=1), dict(access="tls")):
             hint = dict(version=2, port=41234, access="lan")
             hint.update(changes)
             with self.assertRaises(collector.DiagnosticError):
                 collector.sender_discovery_endpoint(self.response(diagnostic=hint),
-                                                   self.nonce, "192.168.1.135")
-        self.assertEqual("192.168.1.135:41234", collector.sender_discovery_endpoint(
+                                                   self.nonce, "192.0.2.135")
+        self.assertEqual("192.0.2.135:41234", collector.sender_discovery_endpoint(
             self.response(diagnostic=dict(version=2, port=41234, access="lan", host="evil")),
-            self.nonce, "192.168.1.135"))
+            self.nonce, "192.0.2.135"))
 
     def test_only_explicit_unicast_ipv4_hosts_can_be_queried(self):
-        for host in ("192.168.1.135", "10.0.0.1", "172.16.0.1", "100.64.1.2", "8.8.8.8"):
+        for host in ("192.0.2.135", "10.0.0.1", "172.16.0.1", "100.64.1.2", "8.8.8.8"):
             self.assertEqual(host, collector.discovery_ipv4(host))
         for host in ("example.com", "127.0.0.1", "::1", "0.1.2.3", "169.254.1.1",
                      "224.0.0.1", "255.255.255.255"):
@@ -136,10 +136,10 @@ class SenderDiscoveryTests(unittest.TestCase):
                 collector.discovery_ipv4(host)
 
     def test_discovery_cannot_be_mixed_with_capture_or_broadcast_discovery(self):
-        for extra in (["--discover"], ["--sender", "192.168.1.135:41234"],
+        for extra in (["--discover"], ["--sender", "192.0.2.135:41234"],
                       ["--output", "unused"], ["--follow-receiver", "--lan"]):
             with patch("sys.stderr", new=io.StringIO()), self.assertRaises(SystemExit) as result:
-                collector.main(["--discover-sender", "192.168.1.135"] + extra)
+                collector.main(["--discover-sender", "192.0.2.135"] + extra)
             self.assertEqual(2, result.exception.code)
 
 
@@ -169,7 +169,7 @@ class SenderDiscoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
                                  transport.get_extra_info("sockname")[1]), \
                     patch("sys.stdout", new=io.StringIO()), \
                     patch.object(collector, "Client") as tcp:
-                result = await collector.discover_sender("192.168.1.135", 1)
+                result = await collector.discover_sender("192.0.2.135", 1)
                 self.assertEqual("127.0.0.1:41234", result)
                 tcp.assert_not_called()
             self.assertEqual(1, len(requests))
@@ -187,7 +187,7 @@ class SenderDiscoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(collector, "ENDPOINT_QUERY_PORT", transport.getsockname()[1]), \
                     patch.object(loop, "sock_recv", new=AsyncMock(side_effect=TimeoutError)), \
                     self.assertRaisesRegex(collector.DiagnosticError, "No enabled diagnostic endpoint"):
-                await collector.discover_sender("192.168.1.135", 1)
+                await collector.discover_sender("192.0.2.135", 1)
         finally:
             transport.close()
 
@@ -539,6 +539,36 @@ class ParsingTests(unittest.TestCase):
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_clock_uses_high_resolution_bracket_when_monotonic_tick_is_unchanged(self):
+        async def sample(operation, args):
+            return dict(clientSendNs=args["clientSendNs"], receiveNs="3000000",
+                        sendNs="5000000", clockId="clock")
+
+        for role in ("sender", "receiver"):
+            with self.subTest(role=role):
+                client = AsyncMock()
+                client.request.side_effect = sample
+                output = io.StringIO()
+                with patch.object(collector.time, "monotonic_ns", return_value=9000000000000), \
+                        patch.object(collector.time, "perf_counter_ns", side_effect=[1000000, 6000000]):
+                    await collector.record_clock(client, output, role, "pair")
+                result = json.loads(output.getvalue())["value"]
+                self.assertEqual("1000000", result["clientSendNs"])
+                self.assertEqual("6000000", result["clientReceiveNs"])
+                self.assertEqual("-1000000", result["offsetLowerNs"])
+                self.assertEqual("2000000", result["offsetUpperNs"])
+                self.assertEqual("3000000", result["uncertaintyNs"])
+
+    async def test_clock_still_rejects_reversed_or_oversized_device_intervals(self):
+        for received, sent in ((1100, 1099), (1000, 1200)):
+            with self.subTest(received=received, sent=sent):
+                client = AsyncMock()
+                client.request.return_value = dict(clientSendNs="100", receiveNs=str(received),
+                                                   sendNs=str(sent), clockId="clock")
+                with patch.object(collector.time, "perf_counter_ns", side_effect=[100, 200]), \
+                        self.assertRaisesRegex(collector.DiagnosticError, "CLOCK interval is inconsistent"):
+                    await collector.record_clock(client, io.StringIO(), "sender")
+
     def assert_independent_fixture_clocks(self, metrics):
         for pair in ("minimumDeadlineCadenceExample", "maximumDeadlineCadenceExample"):
             for side in ("previous", "current"):
@@ -793,20 +823,43 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_paired_capability_fails_without_capture(self):
         writer = Writer()
         with patch.object(collector.asyncio, "open_connection",
-                          AsyncMock(return_value=(stream(reply("HELLO", {"clockId": "c"})), writer))):
-            with self.assertRaises(collector.DiagnosticError):
+                          AsyncMock(return_value=(stream(reply("HELLO", {
+                              "clockId": "c", "liveTelemetry": 1, "liveRecordProxy": 1})), writer))):
+            with self.assertRaisesRegex(collector.DiagnosticError, "Sender lacks paired diagnostics"):
                 await collector.Client.connect_lan(("host", 1234))
         self.assertEqual(["HELLO"], [json.loads(data)["op"] for data in writer.data])
         self.assertTrue(writer.closed)
 
+    async def test_selected_hello_capability_rejects_missing_unsupported_and_malformed_values(self):
+        for capability, feature in (
+                ("pairedNextCast", "paired diagnostics"),
+                ("liveTelemetry", "live telemetry"),
+                ("liveRecordProxy", "live record proxy")):
+            cases = [({}, "Sender lacks " + feature),
+                     ({capability: 2}, "Sender lacks " + feature)]
+            cases.extend(({capability: value}, "Malformed " + capability + " capability")
+                         for value in (None, True, False, "1", 1.0, 0, -1, {}, []))
+            for fields, error in cases:
+                with self.subTest(capability=capability, fields=fields):
+                    writer = Writer()
+                    reader = stream(reply("HELLO", {"clockId": "c", **fields}))
+                    with patch.object(collector.asyncio, "open_connection",
+                                      AsyncMock(return_value=(reader, writer))):
+                        with self.assertRaisesRegex(collector.DiagnosticError, error):
+                            await collector.Client.connect_lan(("host", 1234), required_capability=capability)
+                    self.assertEqual(["HELLO"], [json.loads(data)["op"] for data in writer.data])
+                    self.assertTrue(writer.closed)
+
     async def test_missing_clock_identity_fails_closed(self):
-        writer = Writer()
-        with patch.object(collector.asyncio, "open_connection",
-                          AsyncMock(return_value=(stream(reply("HELLO", {"pairedNextCast": 1})), writer))):
-            with self.assertRaises(collector.DiagnosticError):
-                await collector.Client.connect_lan(("host", 1234))
-        self.assertEqual(["HELLO"], [json.loads(data)["op"] for data in writer.data])
-        self.assertTrue(writer.closed)
+        for capability in ("pairedNextCast", "liveTelemetry", "liveRecordProxy"):
+            with self.subTest(capability=capability):
+                writer = Writer()
+                with patch.object(collector.asyncio, "open_connection",
+                                  AsyncMock(return_value=(stream(reply("HELLO", {capability: 1})), writer))):
+                    with self.assertRaisesRegex(collector.DiagnosticError, "Invalid diagnostic clock identity"):
+                        await collector.Client.connect_lan(("host", 1234), required_capability=capability)
+                self.assertEqual(["HELLO"], [json.loads(data)["op"] for data in writer.data])
+                self.assertTrue(writer.closed)
 
     async def test_unsolicited_events_are_rejected_in_fetch_only_protocol(self):
         reader = stream({"v": 2, "event": event()}, reply(result={"state": "idle"}))

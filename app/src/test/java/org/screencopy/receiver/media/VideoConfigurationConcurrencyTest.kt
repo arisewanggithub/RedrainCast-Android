@@ -31,6 +31,7 @@ class VideoConfigurationConcurrencyTest {
         val release = CountDownLatch(1)
         val submitted = CountDownLatch(1)
         val rendered = CountDownLatch(1)
+        val finalRetired = CountDownLatch(2)
         val block = AtomicBoolean()
         val errors = ConcurrentLinkedQueue<String>()
         val decoders = ConcurrentLinkedQueue<Decoder>()
@@ -46,6 +47,9 @@ class VideoConfigurationConcurrencyTest {
         val now = AtomicLong(1_000_000_000)
         val stopper = Executors.newSingleThreadExecutor()
         ReceiverServer.forProtocolTests("Receiver", onFailure = { errors.add(it.logMessage()) },
+            v4RetiredForTests = { track, incarnation ->
+                if (track == 1 && incarnation == 2 || track == 2 && incarnation == 1) finalRetired.countDown()
+            },
             clockFactory = { PlaybackClock(now::get) { now.addAndGet(it * 1_000_000) } },
             videoFactory = { format, clock, failed, generation ->
                 VideoPlayer(format, clock, failed, Decoder().apply {
@@ -66,7 +70,7 @@ class VideoConfigurationConcurrencyTest {
                     assertTrue(submitted.await(2, TimeUnit.SECONDS))
                     block.set(true)
                     assertTrue(entered.await(2, TimeUnit.SECONDS))
-                    Wire.write(media.video.outputStream, config(1, 2))
+                    media.write(config(1, 2))
                     assertEquals(2L, expect(peer, Type.STREAM_READY).generation)
                     Wire.write(media.video.outputStream,
                         Message(Type.VIDEO_FRAME, 41, 1, 2, 1_020_000, 1, byteArrayOf(0, 0, 0, 1, 0x26, 1)))
@@ -96,6 +100,7 @@ class VideoConfigurationConcurrencyTest {
                 assertTrue(stopper.awaitTermination(3, TimeUnit.SECONDS))
             }
         }
+        assertTrue("Both native incarnations must finish actual retirement", finalRetired.await(3, TimeUnit.SECONDS))
         assertTrue(errors.toString(), errors.isEmpty())
         assertTrue(output.closed)
         assertTrue(decoders.all { it.closes.get() == 1 })
@@ -134,12 +139,19 @@ class VideoConfigurationConcurrencyTest {
                     assertTrue("A diagnostic callback cannot gate the other media lane",
                         audioSubmitted.await(2, TimeUnit.SECONDS))
                     Wire.write(peer.outputStream, Message.json(Type.PING, JSONObject().put("nonce", 1), 41))
-                    val messages = List(3) { Wire.read(peer.inputStream) }
+                    val messages = List(4) { V4Fixtures.readControl(peer) }
                     assertEquals(1, messages.count { it.type == Type.PONG })
+                    assertEquals(1, messages.single { it.type == Type.PONG }.json().getInt("nonce"))
                     val proof = messages.filter { it.type == Type.STATUS }.map { it.json() }
+                    assertEquals(3, proof.size)
                     assertEquals(listOf(StreamRecoveryProtocol.KEY, StreamRecoveryProtocol.COMPLETE),
-                        proof.map { it.getString("state") })
-                    assertTrue(proof.all { it.getInt("track") == 1 && it.getLong("generation") == 1L })
+                        proof.filter { it.getInt("track") == 1 }.map { it.getString("state") })
+                    assertEquals(listOf(StreamRecoveryProtocol.COMPLETE),
+                        proof.filter { it.getInt("track") == 2 }.map { it.getString("state") })
+                    assertTrue(proof.all {
+                        it.getInt("track") in 1..2 && it.getLong("generation") == 1L &&
+                            it.getLong("incarnation") == 1L
+                    })
                     release.countDown()
                     stop(peer)
                 }
@@ -166,7 +178,7 @@ class VideoConfigurationConcurrencyTest {
                 }).use { server ->
                 session(server, audio = false, recovery = mode == 2) { peer, media ->
                     if (mode != 0) configure(peer, media, 1)
-                    Wire.write(media.video.outputStream, config(1, generation))
+                    media.write(config(1, generation))
                     assertTrue("Closed Surface must reject construction: mode=$mode",
                         constructionRejected.await(3, TimeUnit.SECONDS))
                     ping(peer)
@@ -196,7 +208,7 @@ class VideoConfigurationConcurrencyTest {
                 onDiscoveryDiagnostic = {
                     if (it.startsWith("event=RETIRED_TRACK_CONFIGURATION")) retired.countDown()
                 },
-                controlWrite = { socket, message ->
+                v4ControlWriteForTests = { socket, message ->
                     if (message.type == Type.STREAM_READY) ready.incrementAndGet()
                     Wire.write(socket.outputStream, message)
                 },
@@ -214,7 +226,7 @@ class VideoConfigurationConcurrencyTest {
                         configure(peer, media, 2)
                     }
                     slot.close()
-                    Wire.write(media.video.outputStream, config(1, if (legacy) 2 else 1))
+                    media.write(config(1, if (legacy) 2 else 1))
                     assertTrue("Closed Surface configuration must retire: legacy=$legacy",
                         retired.await(2, TimeUnit.SECONDS))
                     ping(peer)
@@ -237,7 +249,7 @@ class VideoConfigurationConcurrencyTest {
         val output = Output()
         ReceiverServer.forProtocolTests("Receiver", videoOutput = slot,
             onFailure = { errors.add(it.logMessage()) },
-            controlWrite = { socket, message ->
+            v4ControlWriteForTests = { socket, message ->
                 if (message.type == Type.STREAM_READY) ready.incrementAndGet()
                 Wire.write(socket.outputStream, message)
             },
@@ -247,7 +259,7 @@ class VideoConfigurationConcurrencyTest {
             }).use { server ->
             session(server, audio = true) { peer, media ->
                 slot.close()
-                Wire.write(media.audio.outputStream, config(2))
+                media.write(config(2))
                 assertEquals(2, expect(peer, Type.STREAM_READY).track)
                 assertEquals(1, creations.get())
                 assertEquals(1, ready.get())
@@ -286,7 +298,7 @@ class VideoConfigurationConcurrencyTest {
                 val recovery = JSONObject().put("codec", "raw").put("sampleRate", 48000)
                     .put("channels", 2).put("sampleFormat", "s16le").put("csd", JSONArray())
                     .put("recoveryPtsUs", "1000000")
-                Wire.write(media.audio.outputStream, Message.json(Type.STREAM_CONFIG, recovery, 41, 2, 2))
+                media.write(Message.json(Type.STREAM_CONFIG, recovery, 41, 2, 2))
                 val ready = expect(peer, Type.STREAM_READY)
                 assertEquals(2, ready.track)
                 assertEquals(2L, ready.generation)
@@ -316,7 +328,7 @@ class VideoConfigurationConcurrencyTest {
             videoFactory = { _, _, _, _ -> throw IllegalStateException("Fixture codec setup failed") }
         ).use { server ->
             session(server, audio = false) { peer, media ->
-                Wire.write(media.video.outputStream, config(1))
+                media.write(config(1))
                 val error = expect(peer, Type.ERROR).json()
                 assertEquals("INTERNAL", error.getString("code"))
                 assertTrue(error.getBoolean("fatal"))
@@ -357,11 +369,11 @@ class VideoConfigurationConcurrencyTest {
                     configure(peer, media, 1)
                     configure(peer, media, 2)
                     Wire.write(media.video.outputStream, frame(1_000_000))
+                    expectVideoRecoveryProof(peer, 1L)
                     sendAudio(media, 1_000_000)
                     assertTrue(firstSubmitted.await(2, TimeUnit.SECONDS))
-                    expectVideoRecoveryProof(peer, 1L)
                     val submitted = output.sourceFrames.get()
-                    Wire.write(media.video.outputStream, config(1, 2))
+                    media.write(config(1, 2))
                     assertTrue(constructing.await(2, TimeUnit.SECONDS))
                     sendAudio(media, 1_020_000, 2)
                     assertTrue("Healthy audio must reach native output while video construction is gated",
@@ -403,7 +415,7 @@ class VideoConfigurationConcurrencyTest {
                 session(server, audio = true) { peer, media ->
                     configure(peer, media, 1)
                     configure(peer, media, 2)
-                    Wire.write(media.audio.outputStream, config(2, 2))
+                    media.write(config(2, 2))
                     assertTrue(constructing.await(2, TimeUnit.SECONDS))
                     decoder.onRender = { rendered.countDown() }
                     Wire.write(media.video.outputStream, frame(1_000_000))
@@ -434,7 +446,7 @@ class VideoConfigurationConcurrencyTest {
                 check(finishPresentation.await(5, TimeUnit.SECONDS))
                 AutoCloseable {}
             },
-            controlWrite = { socket, message ->
+            v4ControlWriteForTests = { socket, message ->
                 if (message.type == Type.STREAM_READY) readyTracks.add(message.track)
                 Wire.write(socket.outputStream, message)
             },
@@ -445,9 +457,9 @@ class VideoConfigurationConcurrencyTest {
         ).use { server ->
             try {
                 session(server, audio = true) { peer, media ->
-                    Wire.write(media.video.outputStream, config(1))
+                    media.write(config(1))
                     assertTrue(starting.await(2, TimeUnit.SECONDS))
-                    Wire.write(media.audio.outputStream, config(2))
+                    media.write(config(2))
                     assertEquals(2, expect(peer, Type.STREAM_READY).track)
                     assertEquals(listOf(2), readyTracks.toList())
                     ping(peer)
@@ -465,14 +477,16 @@ class VideoConfigurationConcurrencyTest {
     @Test(timeout = 15_000) fun stopDuringConstructionRejectsTheUninstalledDecoderAndReady() {
         val constructing = CountDownLatch(1)
         val finishConstruction = CountDownLatch(1)
+        val retired = CountDownLatch(1)
         val ready = AtomicInteger()
         val presentations = AtomicInteger()
         val decoder = Decoder()
         val errors = ConcurrentLinkedQueue<String>()
         val stopper = Executors.newSingleThreadExecutor()
         ReceiverServer.forProtocolTests("Receiver", onFailure = { errors.add(it.logMessage()) },
+            v4RetiredForTests = { track, incarnation -> if (track == 1 && incarnation == 1) retired.countDown() },
             onPresentationStart = { presentations.incrementAndGet(); AutoCloseable {} },
-            controlWrite = { socket, message ->
+            v4ControlWriteForTests = { socket, message ->
                 if (message.type == Type.STREAM_READY) ready.incrementAndGet()
                 Wire.write(socket.outputStream, message)
             },
@@ -483,15 +497,18 @@ class VideoConfigurationConcurrencyTest {
             }).use { server ->
             try {
                 session(server, audio = false) { peer, media ->
-                    Wire.write(media.video.outputStream, config(1))
+                    media.write(config(1))
                     assertTrue(constructing.await(2, TimeUnit.SECONDS))
                     val stopping = stopper.submit { server.disconnect("construction race") }
                     expect(peer, Type.STOP)
                     finishConstruction.countDown()
                     stopping.get(3, TimeUnit.SECONDS)
+                    assertTrue(retired.await(2, TimeUnit.SECONDS))
                     assertEquals(1, decoder.closes.get())
                     assertEquals(0, ready.get())
                     assertEquals(0, presentations.get())
+                    Wire.write(peer.outputStream,
+                        Message.json(Type.SESSION_END, JSONObject().put("reason", "construction retired"), 41))
                 }
             } finally {
                 finishConstruction.countDown()
@@ -521,7 +538,7 @@ class VideoConfigurationConcurrencyTest {
             }).use { server ->
             try {
                 session(server, audio = false) { peer, media ->
-                    Wire.write(media.video.outputStream, config(1))
+                    media.write(config(1))
                     assertTrue(starting.await(2, TimeUnit.SECONDS))
                     slot.close()
                     assertEquals(1, decoder.closes.get())
@@ -557,9 +574,9 @@ class VideoConfigurationConcurrencyTest {
         ).use { server ->
             try {
                 session(server, audio = true) { peer, media ->
-                    Wire.write(media.video.outputStream, config(1))
+                    media.write(config(1))
                     assertTrue(starting.await(2, TimeUnit.SECONDS))
-                    Wire.write(media.audio.outputStream, config(2))
+                    media.write(config(2))
                     assertEquals(2, expect(peer, Type.STREAM_READY).track)
                     sendAudio(media, 1_000_000)
                     assertTrue("READY audio must submit source frames before video presentation startup completes",
@@ -578,12 +595,13 @@ class VideoConfigurationConcurrencyTest {
     }
 
     private fun session(server: ReceiverServer, audio: Boolean, recovery: Boolean = false, block: (Socket, MediaSockets) -> Unit) {
-        val videoClockNegotiated = audio
-        val streamRecoveryNegotiated = recovery || videoClockNegotiated
+        val videoClockNegotiated = true
+        val streamRecoveryNegotiated = true
         server.start()
         Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { peer ->
             peer.soTimeout = 3000
-            val hello = JSONObject().put("role", "sender").put("versions", JSONArray().put(3)).put("name", "Phone")
+            val hello = JSONObject().put("role", "sender").put("versions", JSONArray().put(4)).put("name", "Phone")
+                .put("audioRecoveryCommitRevision", AudioRecoveryCommit.REVISION)
                 .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())
                 .apply {
                     if (streamRecoveryNegotiated)
@@ -604,7 +622,7 @@ class VideoConfigurationConcurrencyTest {
     }
 
     private fun configure(peer: Socket, media: MediaSockets, track: Int) {
-        Wire.write(media.output(track), config(track))
+        media.write(config(track))
         assertEquals(track, expect(peer, Type.STREAM_READY).track)
     }
 
@@ -645,10 +663,14 @@ class VideoConfigurationConcurrencyTest {
         expect(peer, Type.SESSION_END)
     }
 
-    private fun expect(peer: Socket, type: Type) = Wire.read(peer.inputStream).also { assertEquals(type, it.type) }
+    private fun expect(peer: Socket, type: Type) = V4Fixtures.expect(peer, type)
 
     private class Decoder : VideoDecoder {
         override val description = "Configuration concurrency fixture"
+        override val supportsRenderedStatistics = true
+        private var rendered: (Long, Long) -> Unit = { _, _ -> }
+        private var outputPts = 0L
+        override fun renderedStatistics(listener: (Long, Long) -> Unit) { rendered = listener }
         private val outputs = ConcurrentLinkedQueue<VideoOutput>()
         val inputs = AtomicInteger()
         val closes = AtomicInteger()
@@ -658,8 +680,13 @@ class VideoConfigurationConcurrencyTest {
         override fun queueInput(index: Int, size: Int, ptsUs: Long, keyFrame: Boolean) {
             outputs.add(VideoOutput(inputs.incrementAndGet(), ptsUs, size, 0))
         }
-        override fun dequeueOutput(): VideoOutput? = outputs.poll()
-        override fun releaseOutput(index: Int, renderAtNs: Long?) { if (renderAtNs != null) onRender() }
+        override fun dequeueOutput(): VideoOutput? = outputs.poll()?.also { outputPts = it.ptsUs }
+        override fun releaseOutput(index: Int, renderAtNs: Long?) {
+            if (renderAtNs != null) {
+                rendered(outputPts, renderAtNs)
+                onRender()
+            }
+        }
         override fun close() { closes.incrementAndGet() }
     }
 
@@ -670,6 +697,7 @@ class VideoConfigurationConcurrencyTest {
         @Volatile var onTiming: () -> Unit = {}
         @Volatile var closed = false
         override val underrunCount = 0
+        override val playbackActive = true
         override fun play() {}
         override fun pause() {}
         override fun setSpeed(speed: Float) {}
@@ -683,7 +711,9 @@ class VideoConfigurationConcurrencyTest {
         }
         override fun timing(): AudioOutputTiming {
             onTiming()
-            return AudioOutputTiming(48000, 6240, submitted.get(), 0, 0, 0, AudioClockSource.TIMESTAMP)
+            val frames = submitted.get()
+            return AudioOutputTiming(48000, 6240, frames, frames, frames, 0, AudioClockSource.TIMESTAMP,
+                qualifiedTimestampFrames = frames.takeIf { it > 0 })
         }
         override fun close() { closed = true }
     }

@@ -18,7 +18,6 @@ import org.screencopy.receiver.media.VideoFormat
 import org.screencopy.receiver.media.VideoDecoder
 import org.screencopy.receiver.media.VideoOutput
 import org.screencopy.receiver.media.VideoPlayer
-import org.screencopy.receiver.net.MediaSockets
 import org.screencopy.receiver.net.ReceiverServer
 import org.screencopy.receiver.protocol.Message
 import org.screencopy.receiver.protocol.ReceiverOptionProtocol
@@ -163,6 +162,7 @@ class PrivateVideoCaptureTest {
         val received = CountDownLatch(1)
         val decoder = object : VideoDecoder {
             override val description = "Idle test decoder"
+            override val supportsRenderedStatistics = true
             override fun dequeueInput() = -1
             override fun input(index: Int): ByteBuffer? = null
             override fun queueInput(index: Int, size: Int, ptsUs: Long, keyFrame: Boolean) {}
@@ -179,7 +179,10 @@ class PrivateVideoCaptureTest {
             Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { control ->
                 control.soTimeout = 3000
                 Wire.write(control.outputStream, Message.json(Type.HELLO, JSONObject()
-                    .put("role", "sender").put("versions", JSONArray().put(3)).put("name", "test")
+                    .put("role", "sender").put("versions", JSONArray().put(4)).put("name", "test")
+                    .put("streamRecovery", true).put("streamRecoveryVersion", 2)
+                    .put("videoClockVersion", 1)
+                    .put("audioRecoveryCommitRevision", org.screencopy.receiver.protocol.AudioRecoveryCommit.REVISION)
                     .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())))
                 assertEquals(Type.HELLO, Wire.read(control.inputStream).type)
                 val request = JSONObject("""{"video":{"codec":"h265","encoder":"","bitrate":8000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":false,"codec":"opus","encoder":"","bitrate":192000,"source":"output","codecOptions":""}}""")
@@ -187,15 +190,22 @@ class PrivateVideoCaptureTest {
                 Wire.write(control.outputStream, Message.json(Type.SESSION_REQUEST, request, 77))
                 val accepted = Wire.read(control.inputStream)
                 assertEquals(accepted.json().toString(), Type.SESSION_ACCEPT, accepted.type)
-                MediaSockets.attach(server, accepted).use { media ->
+                Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { media ->
+                    media.soTimeout = 3000
+                    Wire.write(media.outputStream, Message.json(Type.HELLO, JSONObject()
+                        .put("role", "media").put("channel", "video")
+                        .put("token", accepted.json().getString("mediaToken")).put("incarnation", 1), 77))
+                    assertEquals(Type.HELLO, Wire.read(media.inputStream).type)
                     val configuration = JSONObject().put("codec", "h265").put("width", 640).put("height", 360)
+                        .put("incarnation", 1)
                         .put("csd", JSONArray().put(Base64.getEncoder().encodeToString(nal(32) + nal(33) + nal(34))))
-                    Wire.write(media.video.outputStream, Message.json(Type.STREAM_CONFIG, configuration, 77, 1, 1))
-                    assertEquals(Type.STREAM_READY, Wire.read(control.inputStream).type)
+                    Wire.write(media.outputStream, Message.json(Type.STREAM_CONFIG, configuration, 77, 1, 1))
+                    val ready = Wire.read(control.inputStream)
+                    assertEquals(ready.json().toString(), Type.STREAM_READY, ready.type)
                     assertEquals("OK", command("start"))
                     // CRA is valid incoming HEVC but unsupported as this feature's initial IDR.
                     // Its explicit capture failure proves the real socket tap fed the core, without native muxing.
-                    Wire.write(media.video.outputStream, Message(Type.VIDEO_FRAME, session = 77,
+                    Wire.write(media.outputStream, Message(Type.VIDEO_FRAME, session = 77,
                         track = 1, generation = 1, ptsUs = 1_000_000, flags = 1, payload = nal(21)))
                     assertTrue(received.await(3, TimeUnit.SECONDS))
                     PrivateVideoCapture.flushForTests().get(3, TimeUnit.SECONDS)

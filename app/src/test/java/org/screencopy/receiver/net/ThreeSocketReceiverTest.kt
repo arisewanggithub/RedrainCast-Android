@@ -4,6 +4,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.Rule
+import org.junit.rules.TestRule
+import org.junit.runners.model.Statement
 import org.mockito.Mockito
 import org.screencopy.receiver.media.AudioPlayer
 import org.screencopy.receiver.media.AccessUnit
@@ -11,6 +14,7 @@ import org.screencopy.receiver.media.PlaybackClock
 import org.screencopy.receiver.media.QueueLimit
 import org.screencopy.receiver.media.QueuePressure
 import org.screencopy.receiver.media.AudioOutput
+import org.screencopy.receiver.media.AudioIsolationOutputFence
 import org.screencopy.receiver.media.AudioOutputTiming
 import org.screencopy.receiver.media.AudioClockSource
 import org.screencopy.receiver.media.IdentityPcmResampler
@@ -18,6 +22,7 @@ import org.screencopy.receiver.media.testAudioPlayer
 import org.screencopy.receiver.media.VideoDecoder
 import org.screencopy.receiver.media.VideoOutput
 import org.screencopy.receiver.media.VideoPlayer
+import org.screencopy.receiver.media.TrackWorker
 import org.screencopy.receiver.protocol.*
 import org.screencopy.receiver.ui.ReceiverScreenEvent
 import java.net.InetAddress
@@ -45,6 +50,45 @@ import dev.redrain.cast.diagnostics.TelemetryHistory
 import dev.redrain.cast.diagnostics.TelemetryReport
 
 class ThreeSocketReceiverTest {
+    private val ownedDiagnosticSessions = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+
+    @get:Rule
+    val nativeAttemptIsolation = TestRule { test, _ ->
+        object : Statement() {
+            override fun evaluate() {
+                try {
+                    withIsolatedNativeAttempts { test.evaluate() }
+                } finally {
+                    if (nativeAttemptSlots().all { it.get()?.settled() != false }) {
+                        val recorder = dev.redrain.cast.diagnostics.RemoteDiagnostics.recorder
+                        val before = recorder.status()
+                        val target = before.optJSONObject("target")
+                        val targetSession = target?.optString("session")?.toLongOrNull()
+                        assertFalse("Test returned with an active diagnostic owner",
+                            before.getString("state") == "collecting" &&
+                                target?.optString("role") == "receiver" &&
+                                targetSession != null && targetSession in ownedDiagnosticSessions)
+                        fun registrations(status: JSONObject): Set<Pair<String, Long>> {
+                            val entries = status.getJSONArray("sessions")
+                            return (0 until entries.length()).map {
+                                val entry = entries.getJSONObject(it)
+                                entry.getString("role") to entry.getString("session").toLong()
+                            }.toSet()
+                        }
+                        val unrelated = registrations(before).filterNot {
+                            it.first == "receiver" && it.second in ownedDiagnosticSessions
+                        }.toSet()
+                        ownedDiagnosticSessions.forEach {
+                            recorder.sessionEnded("receiver", it)
+                        }
+                        assertTrue("Diagnostic cleanup removed an unrelated registration",
+                            registrations(recorder.status()).containsAll(unrelated))
+                    }
+                }
+            }
+        }
+    }
+
     @Test(timeout = 40000) fun audioPredecodeCutsUseRealIngressAndRecoverWithoutBlockingVideo() {
         for (cut in listOf("RECEIVE_DROP", "QUEUE_DROP")) {
             val initialAudio = CountDownLatch(1)
@@ -56,6 +100,7 @@ class ThreeSocketReceiverTest {
             val videoInputs = AtomicInteger()
             val audioPackets = AtomicInteger()
             val audioInstances = AtomicInteger()
+            val outputFences = AtomicInteger()
             val audioOwner = AtomicReference<AudioPlayer>()
             ReceiverServer.forProtocolTests("Receiver", videoClockImplementedForTests = true,
                 videoFactory = { format, clock, failed, generation ->
@@ -70,12 +115,16 @@ class ThreeSocketReceiverTest {
                 }, audioFactory = { format, clock, failed ->
                     val instance = audioInstances.incrementAndGet()
                     val frames = AtomicLong()
-                    val output = object : AudioOutput {
+                    val output = object : AudioOutput, AudioIsolationOutputFence {
                         @Volatile var playing = false
                         override val underrunCount = 0
                         override val playbackActive: Boolean get() = playing
                         override fun play() { playing = true }
                         override fun pause() { playing = false }
+                        override fun fenceForIsolation() {
+                            pause()
+                            outputFences.incrementAndGet()
+                        }
                         override fun write(samples: ShortArray, offset: Int, count: Int): Int {
                             frames.addAndGet(count / 2L)
                             if ((offset until offset + count).any { samples[it] != 0.toShort() }) {
@@ -85,7 +134,8 @@ class ThreeSocketReceiverTest {
                         }
                         override fun timing(): AudioOutputTiming {
                             val n = frames.get()
-                            return AudioOutputTiming(48000, 5760, n, n, n, null, AudioClockSource.HEAD_UNAVAILABLE)
+                            return AudioOutputTiming(48000, 5760, n, n, n, 0, AudioClockSource.TIMESTAMP,
+                                qualifiedTimestampFrames = n, timestampAtNs = System.nanoTime())
                         }
                         override fun setSpeed(speed: Float) {}
                         override fun close() { if (instance == 1) retired.countDown() }
@@ -127,13 +177,20 @@ class ThreeSocketReceiverTest {
                             .put("csd", JSONArray()), 946, 2, 1)
                         configure(media.video, 946)
                         assertEquals(Type.STREAM_READY, readTrackControl(owner).type)
-                        Wire.write(media.audio.outputStream, config)
+                        media.write(config)
                         assertEquals(Type.STREAM_READY, readTrackControl(owner).type)
                         frame(1_000_000, true)
                         packet(1, 1_000_000)
                         assertTrue(initialAudio.await(3, TimeUnit.SECONDS))
-                        assertEquals("accepted", mode(1, cut).getString("status"))
+                        val initialConnection = checkNotNull((server.javaClass.getDeclaredField("active")
+                            .apply { isAccessible = true }.get(server) as AtomicReference<*>).get())
+                        val written = initialConnection.javaClass.getDeclaredField("v4AudioProof")
+                            .apply { isAccessible = true }.get(initialConnection) as AtomicReference<*>
+                        await { written.get() != null }
+                        val activation = mode(1, cut)
+                        assertEquals(activation.toString(), "accepted", activation.getString("status"))
                         assertTrue(active.await(3, TimeUnit.SECONDS))
+                        assertEquals(1, outputFences.get())
                         assertEquals(cut, mode(1, cut).getString("effectiveMode"))
                         val oldPlayer = audioOwner.get()
                         packet(1, 1_020_000)
@@ -157,7 +214,7 @@ class ThreeSocketReceiverTest {
                             }
                         }
                         assertTrue(recovery)
-                        Wire.write(media.audio.outputStream, config.copy(generation = 2,
+                        media.write(config.copy(generation = 2,
                             payload = config.json().put("recoveryPtsUs", "1100000").toString().toByteArray()))
                         assertEquals(Type.STREAM_READY, readTrackControl(owner).type)
                         packet(2, 1_100_000)
@@ -194,7 +251,7 @@ class ThreeSocketReceiverTest {
     }
 
     @Test(timeout = 10_000) fun offerCrossingReceiveActivationCannotCertifyPureCoverage() {
-        val player = Mockito.mock(VideoPlayer::class.java)
+        val player = mockVideoPlayer()
         val real = VideoPlayer(
             org.screencopy.receiver.media.VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), 30),
             PlaybackClock(), { _, _ -> }, object : VideoDecoder by IdleDecoder() {
@@ -259,7 +316,7 @@ class ThreeSocketReceiverTest {
     }
 
     @Test(timeout = 10_000) fun publishedReceiveIngressBeforeModeMarksFallbackAdmissionAsOverlap() {
-        val player = Mockito.mock(VideoPlayer::class.java)
+        val player = mockVideoPlayer()
         val ingress = org.screencopy.receiver.media.VideoIsolationIngress(1,
             VideoPlayer.IsolationMode.RECEIVE_DROP,
             org.screencopy.receiver.media.VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), 30),
@@ -310,7 +367,7 @@ class ThreeSocketReceiverTest {
         } finally { queueOwner.close() }
     }
 
-    @Test(timeout = 20_000) fun admittedPredecodeCutsObserveRealBoundariesAndRecoverWithFreshKey() {
+    @Test(timeout = 20_000) fun admittedPredecodeCutsCannotReviveTimedOutRestorationWithFreshKey() {
         for (cut in listOf("RECEIVE_DROP", "QUEUE_DROP")) {
             val player = AtomicReference<VideoPlayer>()
             val activated = CountDownLatch(1)
@@ -370,6 +427,7 @@ class ThreeSocketReceiverTest {
                         assertEquals(Type.STREAM_READY, readTrackControl(owner).type)
                         frame(1, 1_000_000, true)
                         assertTrue(initialRendered.await(3, TimeUnit.SECONDS))
+                        videoProof(owner, 1)
                         assertEquals("accepted", mode(1, cut).getString("status"))
                         assertTrue(activated.await(3, TimeUnit.SECONDS))
                         assertEquals(cut, mode(1, cut).getString("effectiveMode"))
@@ -408,20 +466,18 @@ class ThreeSocketReceiverTest {
                         frame(2, 1_066_666, false)
                         frame(2, 1_100_000, true)
                         assertTrue(restoredRendered.await(3, TimeUnit.SECONDS))
+                        videoProof(owner, 2)
                         assertEquals("dependent picture reached the new decoder", 2, nativeInputs.get())
                         assertFalse(player.get().receiveIsolationCurrent(cutIngress))
-                        val timer = ReceiverVideoIsolation::class.java.getDeclaredField("timer")
-                            .apply { isAccessible = true }.get(controller) as java.util.concurrent.ScheduledThreadPoolExecutor
-                        val normal = timer.schedule(java.util.concurrent.Callable { controller.status() },
-                            100, TimeUnit.MILLISECONDS).get(3, TimeUnit.SECONDS)
-                        assertEquals("NORMAL", normal.getString("effectiveMode"))
-                        assertEquals("BLOCKED", normal.getString("state"))
-                        assertTrue(normal.getBoolean("normalRecoveryConfirmed"))
-                        assertEquals(2, normal.getLong("normalVideoGeneration"))
+                        val normal = controller.status()
+                        assertEquals("UNKNOWN", normal.getString("effectiveMode"))
+                        assertEquals("BLOCKED:OWNER_CHANGED", normal.getString("state"))
+                        assertFalse(normal.getBoolean("normalRecoveryConfirmed"))
+                        assertTrue(normal.isNull("normalVideoGeneration"))
                         val confirmed = mode(2, "NORMAL")
-                        assertEquals("NORMAL", confirmed.getString("effectiveMode"))
+                        assertEquals("UNKNOWN", confirmed.getString("effectiveMode"))
                         assertFalse(confirmed.getBoolean("pending"))
-                        assertTrue(confirmed.getJSONObject("metrics").getBoolean("normalRecoveryConfirmed"))
+                        assertFalse(confirmed.getJSONObject("metrics").getBoolean("normalRecoveryConfirmed"))
                         send(owner, Type.STOP, JSONObject().put("reason", "done"), 941)
                         var ended = false
                         repeat(30) {
@@ -493,16 +549,16 @@ class ThreeSocketReceiverTest {
         val subscriberEntered = CountDownLatch(1)
         val releaseSubscriber = CountDownLatch(1)
         val creates = AtomicInteger()
-        val video = Mockito.mock(VideoPlayer::class.java)
+        val video = mockVideoPlayer()
         Mockito.doAnswer {
             QueuePressure(1, QueueLimit.PACKETS, 1, 4, 2, 8, 0, 1, 4, 1000)
         }.`when`(video).tryOffer(Mockito.any(AccessUnit::class.java) ?: AccessUnit(0, byteArrayOf()), Mockito.anyLong())
         try {
             ReceiverServer.forProtocolTests("Receiver", bindAddress = InetAddress.getLoopbackAddress(),
                 discoveryEnabled = false, videoFactory = { _, _, _, _ ->
-                    if (creates.incrementAndGet() == 1) video else Mockito.mock(VideoPlayer::class.java)
+                    if (creates.incrementAndGet() == 2) video else mockVideoPlayer()
                 }, onDiscoveryDiagnostic = { line ->
-                    if (line.startsWith("event=STREAM_RECOVERY_REQUEST track=1")) {
+                    if (line.startsWith("event=V4_LANE_RETIRED track=1")) {
                         subscriberEntered.countDown()
                         check(releaseSubscriber.await(8, TimeUnit.SECONDS))
                     }
@@ -510,20 +566,24 @@ class ThreeSocketReceiverTest {
                 server.start()
                 control(server).use { owner ->
                     MediaSockets.attach(server, negotiate(owner, 313, recovery = true)).use { media ->
-                        configure(media.video, 313)
+                        media.write(videoConfig(313))
+                        assertEquals(Type.STREAM_READY, readTrackControl(owner).type)
+                        media.video.shutdownOutput()
+                        assertTrue(subscriberEntered.await(2, TimeUnit.SECONDS))
+                        media.write(videoConfig(313).copy(generation = 2))
                         assertEquals(Type.STREAM_READY, readTrackControl(owner).type)
                         Wire.write(media.video.outputStream, Message(Type.VIDEO_FRAME, session = 313,
-                            track = 1, generation = 1, ptsUs = 0, flags = 1,
+                            track = 1, generation = 2, ptsUs = 0, flags = 1,
                             payload = byteArrayOf(0, 0, 0, 1, 0x65)))
-                        assertTrue(subscriberEntered.await(2, TimeUnit.SECONDS))
                         val pressure = readTrackControl(owner)
                         assertEquals(Type.STATUS, pressure.type)
                         assertEquals("stream-recovery-request", pressure.json().getString("state"))
-                        Wire.write(media.video.outputStream, videoConfig(313).copy(generation = 2))
+                        assertEquals(2, pressure.json().getInt("generation"))
+                        media.write(videoConfig(313).copy(generation = 3))
                         val ready = readTrackControl(owner)
                         assertEquals(Type.STREAM_READY, ready.type)
-                        assertEquals(2L, ready.generation)
-                        assertEquals(2, creates.get())
+                        assertEquals(3L, ready.generation)
+                        assertEquals(3, creates.get())
                         send(owner, Type.STOP, JSONObject().put("reason", "done"), 313)
                         assertEquals(Type.SESSION_END, readTrackControl(owner).type)
                     }
@@ -541,7 +601,7 @@ class ThreeSocketReceiverTest {
         val renders = AtomicInteger()
         val failures = java.util.concurrent.CopyOnWriteArrayList<String>()
         val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
-        val audio = Mockito.mock(AudioPlayer::class.java).also {
+        val audio = mockAudioPlayer().also {
             Mockito.`when`(it.decoderDescription).thenReturn("fixture")
             Mockito.doAnswer { audioAdmitted.countDown(); null }.`when`(it).tryOffer(
                 Mockito.any(AccessUnit::class.java) ?: AccessUnit(0, byteArrayOf()), Mockito.anyLong())
@@ -575,7 +635,7 @@ class ThreeSocketReceiverTest {
                         send(owner, Type.PING, JSONObject().put("nonce", 91), 312)
                         assertTrue(controlEntered.await(2, TimeUnit.SECONDS))
                         configure(media.video, 312)
-                        Wire.write(media.audio.outputStream, Message.json(Type.STREAM_CONFIG,
+                        media.write(Message.json(Type.STREAM_CONFIG,
                             JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
                                 .put("sampleFormat", "s16le").put("csd", JSONArray()), 312, 2, 1))
                         Wire.write(media.video.outputStream, Message(Type.VIDEO_FRAME, session = 312,
@@ -614,8 +674,8 @@ class ThreeSocketReceiverTest {
             val admitted = CountDownLatch(1)
             ReceiverServer.forProtocolTests("Receiver", videoClockImplementedForTests = true,
                 bindAddress = InetAddress.getLoopbackAddress(), discoveryEnabled = false,
-                videoFactory = { _, _, _, _ -> Mockito.mock(VideoPlayer::class.java) },
-                audioFactory = { _, _, _ -> Mockito.mock(AudioPlayer::class.java).also {
+                videoFactory = { _, _, _, _ -> mockVideoPlayer() },
+                audioFactory = { _, _, _ -> mockAudioPlayer().also {
                     Mockito.`when`(it.decoderDescription).thenReturn("fixture")
                 } },
                 afterMediaAdmission = { if (it == first) admitted.countDown() }).use { server ->
@@ -627,7 +687,7 @@ class ThreeSocketReceiverTest {
                         val config = if (first == 1) videoConfig(311)
                         else Message.json(Type.STREAM_CONFIG, JSONObject().put("codec", "raw")
                             .put("sampleRate", 48000).put("channels", 2)
-                            .put("sampleFormat", "s16le").put("csd", JSONArray()), 311, 2, 1)
+                            .put("sampleFormat", "s16le").put("csd", JSONArray()).put("incarnation", 1), 311, 2, 1)
                         Wire.write(lane.outputStream, config)
                         val ready = readTrackControl(owner)
                         assertEquals(Type.STREAM_READY, ready.type)
@@ -652,15 +712,22 @@ class ThreeSocketReceiverTest {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val admitted = CountDownLatch(1)
+        val firstAdmitted = CountDownLatch(1)
+        val admissions = AtomicInteger()
         val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
         try {
             ReceiverServer.forProtocolTests("Receiver", videoClockImplementedForTests = true,
                 bindAddress = InetAddress.getLoopbackAddress(), discoveryEnabled = false,
                 clockFactory = { clock },
-                audioFactory = { _, _, _ -> Mockito.mock(AudioPlayer::class.java).also {
+                audioFactory = { _, _, _ -> mockAudioPlayer().also {
                     Mockito.`when`(it.decoderDescription).thenReturn("fixture")
                 } },
-                afterMediaAdmission = { if (it == 2) admitted.countDown() }).use { server ->
+                afterMediaAdmission = {
+                    if (it == 2) {
+                        if (admissions.incrementAndGet() == 1) firstAdmitted.countDown()
+                        else admitted.countDown()
+                    }
+                }).use { server ->
                 server.start()
                 control(server).use { owner ->
                     MediaSockets.attach(server, negotiate(owner, 310, recovery = true, audio = true,
@@ -668,15 +735,18 @@ class ThreeSocketReceiverTest {
                         val config = Message.json(Type.STREAM_CONFIG, JSONObject().put("codec", "raw")
                             .put("sampleRate", 48000).put("channels", 2)
                             .put("sampleFormat", "s16le").put("csd", JSONArray()), 310, 2, 1)
-                        Wire.write(media.audio.outputStream, config)
+                        media.write(config)
                         assertEquals(Type.STREAM_READY, readTrackControl(owner).type)
-                        Wire.write(media.audio.outputStream, config.copy(generation = 2,
+                        media.write(config.copy(generation = 2,
                             payload = config.json().put("recoveryPtsUs", "1000000").toString().toByteArray()))
                         assertEquals(Type.STREAM_READY, readTrackControl(owner).type)
                         val connection = checkNotNull((server.javaClass.getDeclaredField("active")
                             .apply { isAccessible = true }.get(server) as AtomicReference<*>).get())
-                        val epoch = connection.javaClass.getDeclaredField("audioEpoch")
-                            .apply { isAccessible = true }.getLong(connection)
+                        val player = connection.javaClass.getDeclaredField("audio")
+                            .apply { isAccessible = true }.get(connection) as AudioPlayer
+                        media.write(Message(Type.AUDIO_PACKET, session = 310,
+                            track = 2, generation = 2, ptsUs = 1_000_000, payload = ByteArray(4)))
+                        assertTrue(firstAdmitted.await(2, TimeUnit.SECONDS))
                         clock.mappingObserved = { values, _, _ ->
                             if (values[0] == CausalEvidence.Mapping.RECOVERY_END.ordinal.toLong()) {
                                 entered.countDown()
@@ -684,14 +754,12 @@ class ThreeSocketReceiverTest {
                             }
                         }
                         val completion = executor.submit {
-                            connection.javaClass.getDeclaredMethod("completeAudio", java.lang.Long.TYPE,
-                                java.lang.Long.TYPE, java.lang.Long.TYPE).apply { isAccessible = true }
-                                .invoke(connection, epoch, 2L, 1_000_000L)
+                            player.onAudibleSource(1_000_000L)
                         }
                         try {
                             assertTrue(entered.await(2, TimeUnit.SECONDS))
                             Wire.write(media.audio.outputStream, Message(Type.AUDIO_PACKET, session = 310,
-                                track = 2, generation = 2, ptsUs = 1_000_000, payload = ByteArray(4)))
+                                track = 2, generation = 2, ptsUs = 1_000_020, payload = ByteArray(4)))
                             assertTrue("Audio clock callback held playback state", admitted.await(2, TimeUnit.SECONDS))
                             assertEquals(StreamRecoveryProtocol.COMPLETE,
                                 readTrackControl(owner).json().getString("state"))
@@ -718,8 +786,8 @@ class ThreeSocketReceiverTest {
             try {
                 ReceiverServer.forProtocolTests("Receiver", videoClockImplementedForTests = true,
                     bindAddress = InetAddress.getLoopbackAddress(), discoveryEnabled = false,
-                    videoFactory = { _, _, _, _ -> Mockito.mock(VideoPlayer::class.java) },
-                    audioFactory = { _, _, _ -> Mockito.mock(AudioPlayer::class.java).also {
+                    videoFactory = { _, _, _, _ -> mockVideoPlayer() },
+                    audioFactory = { _, _, _ -> mockAudioPlayer().also {
                         Mockito.`when`(it.decoderDescription).thenReturn("fixture")
                     } },
                     afterMediaAdmission = { track ->
@@ -757,7 +825,7 @@ class ThreeSocketReceiverTest {
                                     payload = byteArrayOf(0, 0, 0, 1, 0x65))
                                 else Message(Type.AUDIO_PACKET, session = 309, track = 2, generation = 1,
                                     ptsUs = 1_000_000, payload = ByteArray(4))
-                                Wire.write(channel.outputStream, config)
+                                media.write(config)
                                 val initialReady = readTrackControl(owner)
                                 assertEquals(Type.STREAM_READY, initialReady.type)
                                 assertEquals(first, initialReady.track)
@@ -767,12 +835,12 @@ class ThreeSocketReceiverTest {
                                 val recoveryConfig = if (first == 1) config.copy(generation = 2)
                                 else config.copy(generation = 2, payload = config.json()
                                     .put("recoveryPtsUs", "1000000").toString().toByteArray())
-                                Wire.write(channel.outputStream, recoveryConfig)
+                                media.write(recoveryConfig)
                                 val recoveredReady = readTrackControl(owner)
                                 assertEquals(Type.STREAM_READY, recoveredReady.type)
                                 assertEquals(first, recoveredReady.track)
                                 assertEquals(2L, recoveredReady.generation)
-                                Wire.write(channel.outputStream, packet.copy(generation = 2))
+                                media.write(packet.copy(generation = 2))
                                 assertTrue("Recovery admission waited for another lane",
                                     recoveryAdmitted.await(2, TimeUnit.SECONDS))
                             } finally {
@@ -796,11 +864,11 @@ class ThreeSocketReceiverTest {
         ReceiverServer.forProtocolTests("Receiver", videoClockImplementedForTests = true,
             videoFactoryWithQueueLimit = { _, _, _, _, span ->
                 videoSpans.add(span)
-                Mockito.mock(VideoPlayer::class.java)
+                mockVideoPlayer()
             },
             audioFactoryWithQueueLimit = { _, _, _, span ->
                 audioSpans.add(span)
-                Mockito.mock(AudioPlayer::class.java).also {
+                mockAudioPlayer().also {
                     Mockito.`when`(it.decoderDescription).thenReturn("fixture")
                 }
             }).use { server ->
@@ -811,7 +879,7 @@ class ThreeSocketReceiverTest {
                     val audioConfig = Message.json(Type.STREAM_CONFIG,
                         JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
                             .put("sampleFormat", "s16le").put("csd", JSONArray()), 308, 2, 1)
-                    Wire.write(media.audio.outputStream, audioConfig)
+                    media.write(audioConfig)
                     assertEquals(Type.STREAM_READY, Wire.read(owner.inputStream).type)
                     configure(media.video, 308)
                     assertEquals(Type.STREAM_READY, Wire.read(owner.inputStream).type)
@@ -819,7 +887,7 @@ class ThreeSocketReceiverTest {
                     val videoReady = Wire.read(owner.inputStream)
                     assertEquals(Type.STREAM_READY, videoReady.type)
                     assertEquals(2L, videoReady.generation)
-                    Wire.write(media.audio.outputStream, audioConfig.copy(generation = 2,
+                    media.write(audioConfig.copy(generation = 2,
                         payload = audioConfig.json().put("recoveryPtsUs", "1000000").toString().toByteArray()))
                     val audioReady = Wire.read(owner.inputStream)
                     assertEquals(Type.STREAM_READY, audioReady.type)
@@ -844,7 +912,7 @@ class ThreeSocketReceiverTest {
                 videoFactory = { format, shared, failed, generation ->
                     VideoPlayer(format, shared, failed, RenderingDecoder(renders), generation)
                 },
-                audioFactory = { _, _, _ -> Mockito.mock(AudioPlayer::class.java).also {
+                audioFactory = { _, _, _ -> mockAudioPlayer().also {
                     Mockito.`when`(it.decoderDescription).thenReturn("fixture")
                 } }).use { server ->
                 server.start()
@@ -854,7 +922,7 @@ class ThreeSocketReceiverTest {
                         val audioConfig = Message.json(Type.STREAM_CONFIG,
                             JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
                                 .put("sampleFormat", "s16le").put("csd", JSONArray()), 307, 2, 1)
-                        Wire.write(media.audio.outputStream, audioConfig)
+                        media.write(audioConfig)
                         assertEquals(Type.STREAM_READY, Wire.read(owner.inputStream).type)
                         configure(media.video, 307)
                         assertEquals(Type.STREAM_READY, Wire.read(owner.inputStream).type)
@@ -874,7 +942,7 @@ class ThreeSocketReceiverTest {
                             }
                         }
                         assertTrue(entered.await(2, TimeUnit.SECONDS))
-                        Wire.write(media.audio.outputStream, audioConfig.copy(generation = 2,
+                        media.write(audioConfig.copy(generation = 2,
                             payload = audioConfig.json().put("recoveryPtsUs", "1000000").toString().toByteArray()))
                         await { generation.getLong(connection) == 2L }
                         Wire.write(media.video.outputStream, frame.copy(flags = 0))
@@ -902,14 +970,14 @@ class ThreeSocketReceiverTest {
                 players.incrementAndGet()
                 VideoPlayer(format, shared, failed, RenderingDecoder(renders), generation)
             },
-            audioFactory = { _, _, _ -> Mockito.mock(AudioPlayer::class.java).also {
+            audioFactory = { _, _, _ -> mockAudioPlayer().also {
                 Mockito.`when`(it.decoderDescription).thenReturn("fixture")
             } }).use { server ->
             server.start()
             control(server).use { owner ->
                 MediaSockets.attach(server, negotiate(owner, 306, recovery = true, audio = true,
                     videoClock = true)).use { media ->
-                    Wire.write(media.audio.outputStream, Message.json(Type.STREAM_CONFIG,
+                    media.write(Message.json(Type.STREAM_CONFIG,
                         JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
                             .put("sampleFormat", "s16le").put("csd", JSONArray()), 306, 2, 1))
                     assertEquals(Type.STREAM_READY, Wire.read(owner.inputStream).type)
@@ -931,7 +999,7 @@ class ThreeSocketReceiverTest {
                         JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
                             .put("sampleFormat", "s16le").put("csd", JSONArray())
                             .put("recoveryPtsUs", "1000000"), 306, 2, 2)
-                    Wire.write(media.audio.outputStream, recoveringAudio)
+                    media.write(recoveringAudio)
                     val ready = Wire.read(owner.inputStream)
                     assertEquals(Type.STREAM_READY, ready.type)
                     assertEquals(2L, ready.generation)
@@ -953,7 +1021,7 @@ class ThreeSocketReceiverTest {
         for (first in listOf(1, 2)) {
             val admitted = arrayOf(CountDownLatch(0), CountDownLatch(1), CountDownLatch(1))
             val renders = AtomicInteger()
-            val audio = Mockito.mock(AudioPlayer::class.java).also {
+            val audio = mockAudioPlayer().also {
                 Mockito.`when`(it.decoderDescription).thenReturn("fixture")
             }
             ReceiverServer.forProtocolTests("Receiver", videoClockImplementedForTests = true,
@@ -968,7 +1036,7 @@ class ThreeSocketReceiverTest {
                         videoClock = true)).use { media ->
                         fun configureTrack(track: Int) {
                             if (track == 1) configure(media.video, 302)
-                            else Wire.write(media.audio.outputStream, Message.json(Type.STREAM_CONFIG,
+                            else media.write(Message.json(Type.STREAM_CONFIG,
                                 JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
                                     .put("sampleFormat", "s16le").put("csd", JSONArray()), 302, 2, 1))
                             val ready = Wire.read(owner.inputStream)
@@ -1005,44 +1073,41 @@ class ThreeSocketReceiverTest {
         }
     }
 
-    @Test(timeout = 15_000) fun unimplementedVideoClockIsNotAcknowledgedAndCannotBeSelected() {
+    @Test(timeout = 15_000) fun unimplementedMandatoryVideoClockRejectsV4BeforeAdmission() {
         ReceiverServer.forProtocolTests("Receiver", videoClockImplementedForTests = false).use { server ->
             server.start()
             control(server).use { owner ->
-                send(owner, Type.HELLO, JSONObject().put("role", "sender")
-                    .put("versions", JSONArray().put(3)).put("name", "test")
-                    .put("streamRecovery", true).put("streamRecoveryVersion", StreamRecoveryProtocol.VERSION)
-                    .put("videoClockVersion", 1)
-                    .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue()))
-                val hello = Wire.read(owner.inputStream)
-                assertEquals(Type.HELLO, hello.type)
-                assertFalse(hello.json().has("videoClockVersion"))
-                val request = dev.screencopy.sender.Settings().request()
-                ReceiverOptionProtocol.apply(request,
-                    ReceiverOptions(videoQueueLimitMs = 250, audioQueueLimitMs = 250))
-                request.put("videoClock", JSONObject().put("version", 1).put("mode", "independent"))
-                send(owner, Type.SESSION_REQUEST, request, 301)
+                send(owner, Type.HELLO, V4Fixtures.hello("sender", "test"))
                 val rejection = Wire.read(owner.inputStream)
-                assertEquals(Type.REJECT, rejection.type)
+                assertEquals(Type.ERROR, rejection.type)
                 assertEquals("UNSUPPORTED_CONFIG", rejection.json().getString("code"))
+                assertClosed(owner)
+                assertFalse(server.busyForUpdate)
             }
         }
     }
 
-    @Test(timeout = 15_000) fun missingInitialTrackKeepsSessionDeadlineWhileReadyTrackReceivesMedia() {
+    @Test(timeout = 15_000) fun missingInitialTrackExpiresIndependentlyWhileReadyTrackContinues() {
         val now = AtomicLong(1000)
         val admitted = CountDownLatch(1)
+        val continued = CountDownLatch(1)
+        val admissions = AtomicInteger()
         ReceiverServer.forProtocolTests("Receiver", videoClockImplementedForTests = true,
             timeMilliseconds = now::get,
-            audioFactory = { _, _, _ -> Mockito.mock(AudioPlayer::class.java).also {
+            audioFactory = { _, _, _ -> mockAudioPlayer().also {
                 Mockito.`when`(it.decoderDescription).thenReturn("fixture")
             } },
-            afterMediaAdmission = { if (it == 2) admitted.countDown() }).use { server ->
+            afterMediaAdmission = {
+                if (it == 2) {
+                    if (admissions.incrementAndGet() == 1) admitted.countDown()
+                    else continued.countDown()
+                }
+            }).use { server ->
             server.start()
             control(server).use { owner ->
                 MediaSockets.attach(server, negotiate(owner, 303, recovery = true, audio = true,
                     videoClock = true)).use { media ->
-                    Wire.write(media.audio.outputStream, Message.json(Type.STREAM_CONFIG,
+                    media.write(Message.json(Type.STREAM_CONFIG,
                         JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
                             .put("sampleFormat", "s16le").put("csd", JSONArray()), 303, 2, 1))
                     assertEquals(Type.STREAM_READY, Wire.read(owner.inputStream).type)
@@ -1051,6 +1116,11 @@ class ThreeSocketReceiverTest {
                     assertTrue(admitted.await(3, TimeUnit.SECONDS))
                     val connection = checkNotNull((server.javaClass.getDeclaredField("active")
                         .apply { isAccessible = true }.get(server) as AtomicReference<*>).get())
+                    val player = connection.javaClass.getDeclaredField("audio")
+                        .apply { isAccessible = true }.get(connection) as AudioPlayer
+                    player.onAudibleSource(1_000_000)
+                    assertEquals(StreamRecoveryProtocol.COMPLETE,
+                        V4Fixtures.expect(owner, Type.STATUS).json().getString("state"))
                     val tick = connection.javaClass.getDeclaredMethod("tick").apply { isAccessible = true }
                     now.set(10_999)
                     tick.invoke(connection)
@@ -1059,7 +1129,14 @@ class ThreeSocketReceiverTest {
                     assertNull(error.get())
                     now.set(11_001)
                     tick.invoke(connection)
-                    assertEquals("TIMEOUT", (error.get() as Pair<*, *>).first)
+                    assertClosed(media.video)
+                    assertNull(error.get())
+                    ping(owner, 303)
+                    media.write(Message(Type.AUDIO_PACKET, session = 303, track = 2,
+                        generation = 1, ptsUs = 1_000_020, payload = ByteArray(4)))
+                    assertTrue(continued.await(3, TimeUnit.SECONDS))
+                    stop(owner, 303)
+                    assertClosed(media.audio)
                 }
             }
         }
@@ -1072,8 +1149,8 @@ class ThreeSocketReceiverTest {
         val clock = PlaybackClock({ 0L }) {}
         ReceiverServer.forProtocolTests("Receiver", videoClockImplementedForTests = true,
             clockFactory = { clock },
-            videoFactory = { _, _, _, _ -> Mockito.mock(VideoPlayer::class.java) },
-            audioFactory = { _, _, _ -> Mockito.mock(AudioPlayer::class.java).also {
+            videoFactory = { _, _, _, _ -> mockVideoPlayer() },
+            audioFactory = { _, _, _ -> mockAudioPlayer().also {
                 Mockito.`when`(it.decoderDescription).thenReturn("fixture")
             } },
             afterMediaAdmission = {
@@ -1089,7 +1166,7 @@ class ThreeSocketReceiverTest {
                             .put("sampleFormat", "s16le").put("csd", JSONArray()), 304, 2, 1)
                     configure(media.video, 304)
                     assertEquals(Type.STREAM_READY, Wire.read(owner.inputStream).type)
-                    Wire.write(media.audio.outputStream, audioConfig)
+                    media.write(audioConfig)
                     assertEquals(Type.STREAM_READY, Wire.read(owner.inputStream).type)
                     val source = clock.anchorObservedAudio(0, 48000)
                     clock.audioWritten(100_000)
@@ -1100,32 +1177,42 @@ class ThreeSocketReceiverTest {
                     await { videoPackets.get() == 1 }
                     val connection = checkNotNull((server.javaClass.getDeclaredField("active")
                         .apply { isAccessible = true }.get(server) as AtomicReference<*>).get())
-                    val proof = connection.javaClass.getDeclaredMethod("proveVideoKey",
-                        Long::class.javaPrimitiveType, Long::class.javaPrimitiveType,
-                        VideoPlayer::class.java).apply { isAccessible = true }
                     val videoField = connection.javaClass.getDeclaredField("video").apply { isAccessible = true }
-                    proof.invoke(connection, 1L, 1_000_000L, videoField.get(connection))
+                    val original = videoField.get(connection) as VideoPlayer
+                    original.onDecoded(1_000_000L)
                     assertEquals(StreamRecoveryProtocol.KEY, Wire.read(owner.inputStream).json().getString("state"))
+                    owner.soTimeout = 150
+                    assertThrows(SocketTimeoutException::class.java) { Wire.read(owner.inputStream) }
+                    owner.soTimeout = 3000
+                    original.onRendered(1_000_000L)
                     assertEquals(StreamRecoveryProtocol.COMPLETE, Wire.read(owner.inputStream).json().getString("state"))
                     Wire.write(media.video.outputStream, videoConfig(304).copy(generation = 2))
-                    Wire.write(media.audio.outputStream, audioConfig.copy(generation = 2,
+                    media.write(audioConfig.copy(generation = 2,
                         payload = audioConfig.json().put("recoveryPtsUs", "1000000").toString().toByteArray()))
                     val ready = listOf(Wire.read(owner.inputStream), Wire.read(owner.inputStream))
                     assertEquals(setOf(1, 2), ready.map { it.track }.toSet())
                     assertTrue(ready.all { it.type == Type.STREAM_READY && it.generation == 2L })
+                    original.onDecoded(1_000_000L)
+                    original.onRendered(1_000_000L)
+                    owner.soTimeout = 150
+                    assertThrows(SocketTimeoutException::class.java) { Wire.read(owner.inputStream) }
+                    owner.soTimeout = 3000
                     Wire.write(media.video.outputStream, key.copy(generation = 2))
                     Wire.write(media.audio.outputStream, Message(Type.AUDIO_PACKET, session = 304, track = 2,
                         generation = 2, ptsUs = 1_000_000, payload = ByteArray(4)))
                     assertTrue(admittedVideo.await(3, TimeUnit.SECONDS))
                     assertTrue(admittedAudio.await(3, TimeUnit.SECONDS))
-                    proof.invoke(connection, 2L, 1_000_000L, videoField.get(connection))
+                    val replacement = videoField.get(connection) as VideoPlayer
+                    replacement.onDecoded(1_000_000L)
                     assertEquals(StreamRecoveryProtocol.KEY, Wire.read(owner.inputStream).json().getString("state"))
+                    owner.soTimeout = 150
+                    assertThrows(SocketTimeoutException::class.java) { Wire.read(owner.inputStream) }
+                    owner.soTimeout = 3000
+                    replacement.onRendered(1_000_000L)
                     assertEquals(StreamRecoveryProtocol.COMPLETE, Wire.read(owner.inputStream).json().getString("state"))
-                    val epoch = connection.javaClass.getDeclaredField("audioEpoch").apply { isAccessible = true }
-                        .getLong(connection)
-                    connection.javaClass.getDeclaredMethod("completeAudio", Long::class.javaPrimitiveType,
-                        Long::class.javaPrimitiveType, Long::class.javaPrimitiveType).apply { isAccessible = true }
-                        .invoke(connection, epoch, 2L, 1_000_000L)
+                    val audio = connection.javaClass.getDeclaredField("audio").apply { isAccessible = true }
+                        .get(connection) as AudioPlayer
+                    audio.onAudibleSource(1_000_000L)
                     val audioProof = Wire.read(owner.inputStream).json()
                     assertEquals(StreamRecoveryProtocol.COMPLETE, audioProof.getString("state"))
                     assertEquals(2, audioProof.getInt("track"))
@@ -1135,7 +1222,7 @@ class ThreeSocketReceiverTest {
         }
     }
 
-    @Test(timeout = 15_000) fun audioOnlyNegotiationAttachesBothLanesAndReadiesOnlyAudioWithoutVideoDecoder() {
+    @Test(timeout = 15_000) fun audioOnlyNegotiationRejectsVideoLaneAndReadiesOnlyAudioWithoutVideoDecoder() {
         val videoCreated = AtomicInteger()
         val audioCreated = AtomicInteger()
         ReceiverServer.forProtocolTests("Receiver",
@@ -1145,15 +1232,13 @@ class ThreeSocketReceiverTest {
             },
             audioFactory = { _, _, _ ->
                 audioCreated.incrementAndGet()
-                Mockito.mock(AudioPlayer::class.java).also {
+                mockAudioPlayer().also {
                     Mockito.`when`(it.decoderDescription).thenReturn("test audio decoder")
                 }
             }).use { server ->
             server.start()
                 fun beginAudioOnly(owner: Socket, session: Long): MediaSockets {
-                    send(owner, Type.HELLO, JSONObject().put("role", "sender")
-                        .put("versions", JSONArray().put(3)).put("name", "test").put("audioOnlyVersion", 1)
-                        .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue()))
+                    send(owner, Type.HELLO, V4Fixtures.hello("sender", "test").put("audioOnlyVersion", 1))
                     val hello = Wire.read(owner.inputStream)
                     assertEquals(Type.HELLO, hello.type)
                     assertEquals(1, hello.json().getInt("audioOnlyVersion"))
@@ -1173,10 +1258,11 @@ class ThreeSocketReceiverTest {
                     val tracks = accepted.json().getJSONArray("tracks")
                     assertEquals(1, tracks.length())
                     assertEquals(2, tracks.getInt(0))
+                    rejectMedia(server, session, accepted.json().getString("mediaToken"), "video")
                     return MediaSockets.attach(server, accepted)
                 }
                 fun configureAudio(owner: Socket, media: MediaSockets, session: Long) {
-                    Wire.write(media.audio.outputStream, Message.json(Type.STREAM_CONFIG,
+                    media.write(Message.json(Type.STREAM_CONFIG,
                         JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
                             .put("sampleFormat", "s16le").put("csd", JSONArray()), session, 2, 1))
                     var ready: Message
@@ -1196,7 +1282,6 @@ class ThreeSocketReceiverTest {
             control(server).use { owner ->
                     val media = beginAudioOnly(owner, 301)
                     media.use {
-                    assertTrue(media.video.isConnected)
                     assertTrue(media.audio.isConnected)
                     owner.soTimeout = 150
                         try {
@@ -1245,12 +1330,13 @@ class ThreeSocketReceiverTest {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val initialAdmitted = CountDownLatch(1)
-        val finished = CountDownLatch(2)
-        val player = Mockito.mock(VideoPlayer::class.java)
+        val finished = CountDownLatch(3)
+        val player = mockVideoPlayer()
         Mockito.doAnswer { initialAdmitted.countDown(); null }.`when`(player).tryOffer(
             Mockito.any(AccessUnit::class.java) ?: AccessUnit(0, byteArrayOf()), Mockito.anyLong())
         try {
-            ReceiverServer.forProtocolTests("Receiver", videoFactory = { _, _, _, _ -> player },
+            ReceiverServer.forProtocolTests("Receiver",
+                videoFactory = { _, _, _, generation -> if (generation == 1L) player else mockVideoPlayer() },
                 beforeMediaValidation = {
                     if (it == 1 && blockNext.compareAndSet(true, false)) {
                         entered.countDown()
@@ -1260,7 +1346,7 @@ class ThreeSocketReceiverTest {
                 server.start()
                 control(server).use { owner ->
                     MediaSockets.attach(server, negotiate(owner, 220, recovery = true)).use { media ->
-                        configure(media.video, 220)
+                        media.write(videoConfig(220))
                         assertEquals(Type.STREAM_READY, Wire.read(owner.inputStream).type)
                         Wire.write(media.video.outputStream, Message(Type.VIDEO_FRAME, 220, 1, 1, 0,
                             flags = 1, payload = byteArrayOf(0, 0, 0, 1, 0x65)))
@@ -1269,12 +1355,11 @@ class ThreeSocketReceiverTest {
                         Wire.write(media.video.outputStream, Message(Type.VIDEO_FRAME, 220, 1, 1, 1,
                             payload = byteArrayOf(1)))
                         assertTrue(entered.await(2, TimeUnit.SECONDS))
-                        val connection = checkNotNull((server.javaClass.getDeclaredField("active")
-                            .apply { isAccessible = true }.get(server) as AtomicReference<*>).get())
-                        connection.javaClass.getDeclaredMethod("requestRecovery",
-                            QueuePressure::class.java, java.lang.Long::class.java).apply { isAccessible = true }
-                            .invoke(connection, QueuePressure(1, QueueLimit.PACKETS, 1, 4, 2, 8, 0, 1, 4, 1000), null)
-                        assertEquals(Type.STATUS, Wire.read(owner.inputStream).type)
+                        media.write(videoConfig(220).copy(generation = 2))
+                        val ready = V4Fixtures.expect(owner, Type.STREAM_READY)
+                        assertEquals(2L, ready.generation)
+                        media.write(Message(Type.VIDEO_FRAME, 220, 1, 2, 0,
+                            flags = 1, payload = byteArrayOf(0, 0, 0, 1, 0x65)))
                         release.countDown()
                         assertTrue(finished.await(2, TimeUnit.SECONDS))
                         ping(owner, 220)
@@ -1290,8 +1375,8 @@ class ThreeSocketReceiverTest {
         val release = CountDownLatch(1)
         val finished = CountDownLatch(2)
         val events = java.util.concurrent.ConcurrentLinkedQueue<String>()
-        val old = Mockito.mock(VideoPlayer::class.java)
-        val replacement = Mockito.mock(VideoPlayer::class.java)
+        val old = mockVideoPlayer()
+        val replacement = mockVideoPlayer()
         Mockito.doAnswer {
             entered.countDown()
             release.await()
@@ -1307,19 +1392,15 @@ class ThreeSocketReceiverTest {
                 control(server).use { owner ->
                     MediaSockets.attach(server, negotiate(owner, 219, recovery = true)).use { media ->
                         try {
-                        configure(media.video, 219)
+                        media.write(videoConfig(219))
                         assertEquals(Type.STREAM_READY, Wire.read(owner.inputStream).type)
                         val frame = Message(Type.VIDEO_FRAME, session = 219, track = 1, generation = 1,
                             ptsUs = 0, flags = 1, payload = byteArrayOf(0, 0, 0, 1, 0x65))
                         Wire.write(media.video.outputStream, frame)
                         assertTrue(entered.await(2, TimeUnit.SECONDS))
-                        val connection = checkNotNull((server.javaClass.getDeclaredField("active")
-                            .apply { isAccessible = true }.get(server) as AtomicReference<*>).get())
-                        connection.javaClass.getDeclaredMethod("configure", Message::class.java)
-                            .apply { isAccessible = true }.invoke(connection, videoConfig(219).copy(generation = 2))
+                        media.write(videoConfig(219).copy(generation = 2))
                         assertEquals(Type.STREAM_READY, Wire.read(owner.inputStream).type)
-                        connection.javaClass.getDeclaredMethod("receiveMedia", Message::class.java, connection.javaClass)
-                            .apply { isAccessible = true }.invoke(connection, frame.copy(generation = 2), null)
+                        media.write(frame.copy(generation = 2))
                         release.countDown()
                         assertTrue(finished.await(2, TimeUnit.SECONDS))
                         ping(owner, 219)
@@ -1341,8 +1422,8 @@ class ThreeSocketReceiverTest {
         val release = CountDownLatch(1)
         val audioOffered = CountDownLatch(1)
         val videoFinished = CountDownLatch(1)
-        val videoPlayer = Mockito.mock(VideoPlayer::class.java)
-        val audioPlayer = Mockito.mock(AudioPlayer::class.java)
+        val videoPlayer = mockVideoPlayer()
+        val audioPlayer = mockAudioPlayer()
         Mockito.`when`(audioPlayer.decoderDescription).thenReturn("fixture")
         Mockito.doAnswer { audioOffered.countDown(); null }.`when`(audioPlayer).offer(
             Mockito.any(AccessUnit::class.java) ?: AccessUnit(0, byteArrayOf()), Mockito.anyLong())
@@ -1360,7 +1441,7 @@ class ThreeSocketReceiverTest {
                     MediaSockets.attach(server, negotiate(owner, 215, recovery = recovery, audio = true)).use { media ->
                         configure(media.video, 215)
                         assertEquals(Type.STREAM_READY, Wire.read(owner.inputStream).type)
-                        Wire.write(media.audio.outputStream, Message.json(Type.STREAM_CONFIG,
+                        media.write(Message.json(Type.STREAM_CONFIG,
                             JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
                                 .put("sampleFormat", "s16le").put("csd", JSONArray()), 215, 2, 1))
                         assertEquals(Type.STREAM_READY, Wire.read(owner.inputStream).type)
@@ -1389,14 +1470,14 @@ class ThreeSocketReceiverTest {
         val videoOffered = CountDownLatch(1)
         val audioOffered = CountDownLatch(1)
         val clock = PlaybackClock(nanoTime = { 0L })
-        val video = Mockito.mock(VideoPlayer::class.java)
+        val video = mockVideoPlayer()
         Mockito.doAnswer { videoOffered.countDown(); null }.`when`(video).tryOffer(
             Mockito.any(AccessUnit::class.java) ?: AccessUnit(0, byteArrayOf()), Mockito.anyLong())
         try {
             ReceiverServer.forProtocolTests("Receiver", clockFactory = { clock },
                 videoFactory = { _, _, _, _ -> video },
                 audioFactory = { _, _, _ ->
-                    Mockito.mock(AudioPlayer::class.java).also {
+                    mockAudioPlayer().also {
                         Mockito.`when`(it.decoderDescription).thenReturn("fixture")
                         Mockito.doAnswer { audioOffered.countDown(); null }.`when`(it).tryOffer(
                             Mockito.any(AccessUnit::class.java) ?: AccessUnit(0, byteArrayOf()), Mockito.anyLong())
@@ -1410,7 +1491,7 @@ class ThreeSocketReceiverTest {
                         val config = Message.json(Type.STREAM_CONFIG,
                             JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
                                 .put("sampleFormat", "s16le").put("csd", JSONArray()), 217, 2, 1)
-                        Wire.write(media.audio.outputStream, config)
+                        media.write(config)
                         assertEquals(Type.STREAM_READY, Wire.read(owner.inputStream).type)
                         clock.anchorAudio(0) { entered.countDown(); release.await(); 0 }
                         val observation = CompletableFuture.runAsync { clock.currentUs() }
@@ -1436,18 +1517,24 @@ class ThreeSocketReceiverTest {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val configured = CountDownLatch(1)
+        val requested = CountDownLatch(1)
         val blockNextTrackPoll = AtomicBoolean(false)
         try {
             ReceiverServer.forProtocolTests("Receiver", bindAddress = InetAddress.getLoopbackAddress(),
                 discoveryEnabled = false,
-                videoFactory = { _, _, _, _ -> Mockito.mock(VideoPlayer::class.java) },
+                videoFactory = { _, _, _, _ -> mockVideoPlayer() },
                 audioFactory = { _, _, _ ->
-                    Mockito.mock(AudioPlayer::class.java).also {
+                    mockAudioPlayer().also {
                         Mockito.`when`(it.decoderDescription).thenReturn("fixture")
+                        Mockito.doReturn(QueuePressure(2, QueueLimit.PACKETS, 1, 4,
+                            2, 8, 0, 1, 4, 1000)).`when`(it).tryOffer(
+                            Mockito.any(AccessUnit::class.java) ?: AccessUnit(0, byteArrayOf()), Mockito.anyLong())
                     }
-                }, onDiscoveryDiagnostic = {
-                    if (it.startsWith("event=STREAM_RECOVERY_READY track=2 generation=2"))
+                }, controlQueuedForTests = {
+                    if (it.type == Type.STREAM_READY && it.track == 2 && it.generation == 2L)
                         configured.countDown()
+                    if (it.type == Type.STATUS && it.json().optString("state") == StreamRecoveryProtocol.REQUEST &&
+                        it.json().optInt("track") == 2) requested.countDown()
                 }, beforeTrackPollForTests = {
                     if (blockNextTrackPoll.compareAndSet(true, false)) {
                         entered.countDown()
@@ -1463,26 +1550,20 @@ class ThreeSocketReceiverTest {
                         val config = Message.json(Type.STREAM_CONFIG,
                             JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
                                 .put("sampleFormat", "s16le").put("csd", JSONArray()), 218, 2, 1)
-                        Wire.write(media.audio.outputStream, config)
+                        media.write(config)
                         assertEquals(Type.STREAM_READY, readTrackControl(owner).type)
                         blockNextTrackPoll.set(true)
-                        val connection = checkNotNull((server.javaClass.getDeclaredField("active")
-                            .apply { isAccessible = true }.get(server) as AtomicReference<*>).get())
-                        val recovery = connection.javaClass.getDeclaredMethod("requestRecovery",
-                            QueuePressure::class.java, java.lang.Long::class.java).apply { isAccessible = true }
-                        val delayed = CompletableFuture.runAsync {
-                            recovery.invoke(connection, QueuePressure(2, QueueLimit.PACKETS, 1, 4,
-                                2, 8, 0, 1, 4, 1000), null)
-                        }
+                        Wire.write(media.audio.outputStream, Message(Type.AUDIO_PACKET, session = 218,
+                            track = 2, generation = 1, ptsUs = 0, payload = ByteArray(4)))
                         assertTrue(entered.await(2, TimeUnit.SECONDS))
-                        Wire.write(media.audio.outputStream, config.copy(generation = 2,
+                        assertTrue(requested.await(2, TimeUnit.SECONDS))
+                        media.write(config.copy(generation = 2,
                             payload = config.json().put("recoveryPtsUs", "0").toString().toByteArray()))
                         assertTrue(configured.await(2, TimeUnit.SECONDS))
                         release.countDown()
                         val ready = readTrackControl(owner)
                         assertEquals(Type.STREAM_READY, ready.type)
                         assertEquals(2L, ready.generation)
-                        delayed.get(2, TimeUnit.SECONDS)
                         ping(owner, 218)
                         stop(owner, 218)
                         } finally { release.countDown() }
@@ -1495,13 +1576,17 @@ class ThreeSocketReceiverTest {
     @Test(timeout = 30_000) fun mediaMessageFailureCapturesMessageTrackAndGenerationAfterAudioConfiguration() {
         for (case in 0..3) {
             val failures = java.util.concurrent.ConcurrentLinkedQueue<org.screencopy.receiver.ui.FailureDiagnostic>()
+            val statuses = java.util.concurrent.ConcurrentLinkedQueue<String>()
             val session = 280L + case
             ReceiverServer.forProtocolTests("Receiver", onFailure = { failures.add(it) },
+                onStatus = { phase, detail -> statuses.add("$phase: $detail") },
                 videoFactory = { _, _, _, generation ->
                     if (case == 1 && generation == 2L) throw IllegalStateException("fixture")
-                    Mockito.mock(VideoPlayer::class.java)
+                    if (case == 3 && generation == 3L)
+                        throw org.screencopy.receiver.ui.ReceiverOrientationException()
+                    mockVideoPlayer()
                 }, audioFactory = { _, _, _ ->
-                    Mockito.mock(AudioPlayer::class.java).also {
+                    mockAudioPlayer().also {
                         Mockito.`when`(it.decoderDescription).thenReturn("fixture")
                     }
                 }).use { server ->
@@ -1512,6 +1597,11 @@ class ThreeSocketReceiverTest {
                             var message: Message
                             do { message = Wire.read(owner.inputStream) } while (message.type == Type.STATUS)
                             assertEquals(Type.STREAM_READY, message.type)
+                            Wire.write(owner.outputStream, Message.json(Type.PING,
+                                JSONObject().put("nonce", 17), session))
+                            do { message = Wire.read(owner.inputStream) } while (message.type == Type.STATUS)
+                            assertEquals(Type.PONG, message.type)
+                            assertEquals(17, message.json().getInt("nonce"))
                         }
                         configure(media.video, session)
                         ready()
@@ -1519,7 +1609,7 @@ class ThreeSocketReceiverTest {
                             Wire.write(media.video.outputStream, videoConfig(session).copy(generation = 2))
                             ready()
                         }
-                        Wire.write(media.audio.outputStream, Message.json(Type.STREAM_CONFIG,
+                        media.write(Message.json(Type.STREAM_CONFIG,
                             JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
                                 .put("sampleFormat", "s16le").put("csd", JSONArray()), session, 2, 1))
                         ready()
@@ -1528,28 +1618,26 @@ class ThreeSocketReceiverTest {
                                 .apply { isAccessible = true }.get(server) as AtomicReference<*>).get())
                             val terminate = connection.javaClass.getDeclaredMethod("terminateMediaFailure",
                                 Exception::class.java, String::class.java, Int::class.javaPrimitiveType,
-                                java.lang.Long::class.java, java.lang.Long::class.java).apply { isAccessible = true }
+                                java.lang.Long::class.java, java.lang.Long::class.java,
+                                Boolean::class.javaPrimitiveType).apply { isAccessible = true }
                             assertEquals(false, terminate.invoke(connection, IllegalStateException("retired"),
-                                null, 1, 1L, 1L))
+                                null, 1, 1L, 1L, true))
                             assertTrue(failures.isEmpty())
                         }
-                        val generation = if (case == 2) 3L else 2L
-                        if (case == 3) {
-                            val connection = checkNotNull((server.javaClass.getDeclaredField("active")
-                                .apply { isAccessible = true }.get(server) as AtomicReference<*>).get())
-                            val terminate = connection.javaClass.getDeclaredMethod("terminateMediaFailure",
-                                Exception::class.java, String::class.java, Int::class.javaPrimitiveType,
-                                java.lang.Long::class.java, java.lang.Long::class.java).apply { isAccessible = true }
-                            assertEquals(true, terminate.invoke(connection,
-                                org.screencopy.receiver.ui.ReceiverOrientationException(), null, 1, generation, generation))
-                        } else if (case == 1) Wire.write(media.video.outputStream, videoConfig(session).copy(generation = generation))
+                        val generation = if (case in 2..3) 3L else 2L
+                        if (case == 1 || case == 3)
+                            Wire.write(media.video.outputStream, videoConfig(session).copy(generation = generation))
                         else Wire.write(media.video.outputStream, Message(Type.VIDEO_FRAME, session = session,
                             track = 1, generation = generation, flags = if (case == 2) 0 else 2,
                             ptsUs = 0, payload = byteArrayOf(1)))
                         var final: SessionTelemetryProtocol.Batch? = null
                         var message: Message
                         do {
-                            message = Wire.read(owner.inputStream)
+                            message = try {
+                                Wire.read(owner.inputStream)
+                            } catch (error: java.net.SocketTimeoutException) {
+                                throw AssertionError("case=$case failures=$failures statuses=$statuses", error)
+                            }
                             if (message.type == Type.STATUS && message.json().optString("state") == "session-telemetry") {
                                 val batch = SessionTelemetryProtocol.parse(message.payload, "receiver")
                                 if (batch.final) final = batch
@@ -1579,7 +1667,7 @@ class ThreeSocketReceiverTest {
             ReceiverServer.forProtocolTests("Receiver",
                 videoFactory = { _, _, _, _ ->
                     if (track == 1) throw IllegalStateException("fixture")
-                    Mockito.mock(VideoPlayer::class.java)
+                    mockVideoPlayer()
                 }, audioFactory = { _, _, _ -> throw IllegalStateException("fixture") }).use { server ->
                 server.start()
                 control(server).use { owner ->
@@ -1589,7 +1677,7 @@ class ThreeSocketReceiverTest {
                             var ready: Message
                             do { ready = Wire.read(owner.inputStream) } while (ready.type == Type.STATUS)
                             assertEquals(Type.STREAM_READY, ready.type)
-                            Wire.write(media.audio.outputStream, Message.json(Type.STREAM_CONFIG,
+                            media.write(Message.json(Type.STREAM_CONFIG,
                                 JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
                                     .put("sampleFormat", "s16le").put("csd", JSONArray()), session, 2, 1))
                         }
@@ -1604,7 +1692,12 @@ class ThreeSocketReceiverTest {
                         } while (message.type == Type.STATUS)
                         assertEquals(Type.ERROR, message.type)
                         val batch = checkNotNull(final)
-                        assertEquals(0, checkNotNull(batch.firstFailure).generation)
+                        val first = checkNotNull(batch.firstFailure)
+                        assertEquals(DiagnosticKind.RECOVERY.ordinal + 1, first.kind)
+                        assertEquals(DiagnosticStage.FAILED.ordinal, first.stage)
+                        assertEquals(track, first.track)
+                        assertEquals(1, first.generation)
+                        assertEquals(DiagnosticPoint.RECOVERY_CONSTRUCT.ordinal.toLong(), first.detail[3])
                         val capture = batch.events.single {
                             it.kind == CausalEvidence.KIND && it.stage == CausalEvidence.Stage.CAPTURE.ordinal
                         }
@@ -1616,7 +1709,7 @@ class ThreeSocketReceiverTest {
         }
     }
 
-    @Test(timeout = 30_000) fun receiverFailureCapturePreservesFirstFaultGenerationAndRejectsRetiredCallbacks() {
+    @Test(timeout = 30_000) fun v4PlayerFailureRetiresCurrentLaneAndFatalCaptureUsesCurrentMessageGeneration() {
         for (track in 1..2) for (generation in 1..2) {
             val callbacks = java.util.concurrent.ConcurrentHashMap<Int, (String, String) -> Unit>()
             val audioCreations = AtomicInteger()
@@ -1625,10 +1718,10 @@ class ThreeSocketReceiverTest {
             ReceiverServer.forProtocolTests("Receiver", onFailure = { failures.add(it.code) },
                 videoFactory = { _, _, failed, videoGeneration ->
                     if (track == 1) callbacks[videoGeneration.toInt()] = failed
-                    Mockito.mock(VideoPlayer::class.java)
+                    mockVideoPlayer()
                 }, audioFactory = { _, _, failed ->
                     if (track == 2) callbacks[audioCreations.incrementAndGet()] = failed
-                    Mockito.mock(AudioPlayer::class.java).also {
+                    mockAudioPlayer().also {
                         Mockito.`when`(it.decoderDescription).thenReturn("fixture")
                     }
                 }).use { server ->
@@ -1642,20 +1735,21 @@ class ThreeSocketReceiverTest {
                             assertEquals(Type.STREAM_READY, message.type)
                             assertEquals(expectedGeneration, message.generation)
                         }
-                        configure(media.video, session)
+                        media.write(videoConfig(session))
                         ready(1)
                         val audioConfig = Message.json(Type.STREAM_CONFIG,
                             JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
                                 .put("sampleFormat", "s16le").put("csd", JSONArray()), session, 2, 1)
                         if (track == 2) {
-                            Wire.write(media.audio.outputStream, audioConfig)
+                            media.write(audioConfig)
                             ready(1)
                         }
                         if (generation == 2) {
                             val replacement = if (track == 1) videoConfig(session).copy(generation = 2)
                                 else audioConfig.copy(generation = 2,
                                     payload = audioConfig.json().put("recoveryPtsUs", "0").toString().toByteArray())
-                            Wire.write(if (track == 1) media.video.outputStream else media.audio.outputStream, replacement)
+                            if (track == 1) Wire.write(media.video.outputStream, replacement)
+                            else media.write(replacement)
                             ready(2)
                             checkNotNull(callbacks[1])("DECODER_FAILED", "retired callback")
                             val connection = checkNotNull((server.javaClass.getDeclaredField("active")
@@ -1671,6 +1765,19 @@ class ThreeSocketReceiverTest {
                         }
                         val code = if (track == 1) "DECODER_FAILED" else "AUDIO_FAILED"
                         checkNotNull(callbacks[generation])(code, "current callback")
+                        assertClosed(if (track == 1) media.video else media.audio)
+                        assertTrue(failures.toString(), failures.isEmpty())
+                        ping(owner, session)
+                        val nextGeneration = generation + 1L
+                        media.write(if (track == 1) videoConfig(session).copy(generation = nextGeneration)
+                            else audioConfig.copy(generation = nextGeneration))
+                        ready(nextGeneration)
+                        checkNotNull(callbacks[generation])(code, "retired after replacement")
+                        assertTrue(failures.toString(), failures.isEmpty())
+                        Wire.write(media.output(track), Message(if (track == 1) Type.VIDEO_FRAME else Type.AUDIO_PACKET,
+                            session = session, track = track, generation = nextGeneration,
+                            flags = if (track == 1) 4 else 0, ptsUs = 0,
+                            payload = ByteArray(if (track == 1) 4 else 3)))
                         var final: SessionTelemetryProtocol.Batch? = null
                         var message: Message
                         do {
@@ -1681,14 +1788,15 @@ class ThreeSocketReceiverTest {
                             }
                         } while (message.type == Type.STATUS)
                         assertEquals(Type.ERROR, message.type)
-                        assertEquals(listOf(code), failures.toList())
+                        assertEquals("PROTOCOL", message.json().getString("code"))
+                        assertEquals(listOf("PROTOCOL"), failures.toList())
                         val batch = checkNotNull(final)
                         assertEquals(0, checkNotNull(batch.firstFailure).generation)
                         assertEquals(track, checkNotNull(batch.firstFailure).track)
                         val capture = batch.events.single {
                             it.kind == CausalEvidence.KIND && it.stage == CausalEvidence.Stage.CAPTURE.ordinal
                         }
-                        assertEquals(if (track == 2) 1 else generation, capture.generation)
+                        assertEquals(nextGeneration.toInt(), capture.generation)
                         assertEquals(track.toLong(), capture.detail[4])
                     }
                 }
@@ -1696,7 +1804,7 @@ class ThreeSocketReceiverTest {
         }
     }
 
-    @Test(timeout = 15_000) fun nonRecoveryAudioRetainsDurationGapAndBurstWithoutRejectingLegacyLongPcm() {
+    @Test(timeout = 15_000) fun v4RawAdmissionRetainsDurationGapAndBurstAndRejectsLegacyOversizePacket() {
         val now = AtomicLong(1_000_000_000)
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -1706,13 +1814,13 @@ class ThreeSocketReceiverTest {
         try {
             ReceiverServer.forProtocolTests("Receiver",
                 onFailure = { failures.add(it.logMessage()) },
-                videoFactory = { _, _, _, _ -> Mockito.mock(VideoPlayer::class.java) },
+                videoFactory = { _, _, _, _ -> mockVideoPlayer() },
                 clockFactory = { PlaybackClock(now::get) },
-                audioFactory = { format, clock, failed ->
+                audioFactoryWithQueueLimit = { format, clock, failed, spanUs ->
                     val actual = AudioPlayer(format, clock, failed,
                         { Mockito.mock(AudioOutput::class.java) },
                         resamplerFactory = { _, channels -> IdentityPcmResampler(channels) }, threadCpuNs = { 0 },
-                        prepareThread = { entered.countDown(); release.await() })
+                        prepareThread = { entered.countDown(); release.await() }, audioQueueSpanUs = spanUs)
                     val player = Mockito.mock(AudioPlayer::class.java, org.mockito.AdditionalAnswers.delegatesTo<Any>(actual))
                     Mockito.doAnswer { invocation ->
                         now.addAndGet(when (arrivals.incrementAndGet()) {
@@ -1721,19 +1829,21 @@ class ThreeSocketReceiverTest {
                             3 -> 1_000_000L
                             else -> 300_000_000L
                         })
-                        actual.offer(invocation.getArgument(0), invocation.getArgument(1))
+                        val pressure = actual.tryOffer(invocation.getArgument(0), invocation.getArgument(1))
+                        assertNull("Raw admission fixture exceeded its negotiated queue budget", pressure)
                         offered.countDown()
-                        null
-                    }.`when`(player).offer(
+                        pressure
+                    }.`when`(player).tryOffer(
                         Mockito.any(AccessUnit::class.java) ?: AccessUnit(0, byteArrayOf()), Mockito.anyLong())
                     player
                 }
             ).use { server ->
                 server.start()
                 control(server).use { owner ->
-                    val acceptance = negotiate(owner, 216, telemetry = true, audio = true, audioOnly = true)
+                    val acceptance = negotiate(owner, 216, telemetry = true, audio = true, audioOnly = true,
+                        audioQueueLimitMs = 1000)
                     MediaSockets.attach(server, acceptance).use { media ->
-                        Wire.write(media.audio.outputStream, Message.json(Type.STREAM_CONFIG,
+                        media.write(Message.json(Type.STREAM_CONFIG,
                             JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
                                 .put("sampleFormat", "s16le").put("csd", JSONArray()), 216, 2, 1))
                         var response: Message
@@ -1741,15 +1851,15 @@ class ThreeSocketReceiverTest {
                         assertEquals("failures=$failures response=${response.json()}", Type.STREAM_READY, response.type)
                         assertTrue(entered.await(2, TimeUnit.SECONDS))
                         for ((pts, bytes) in listOf(1_000_000L to 3840, 1_020_000L to 3840,
-                            1_200_000L to 3840, 1_220_000L to 48000)) {
+                            1_200_000L to 3840, 1_220_000L to 23040)) {
                             Wire.write(media.audio.outputStream,
                                 Message(Type.AUDIO_PACKET, session = 216, track = 2, generation = 1,
                                     ptsUs = pts, payload = ByteArray(bytes)))
                         }
                         assertTrue(offered.await(2, TimeUnit.SECONDS))
                         assertTrue(failures.toString(), failures.isEmpty())
-                        send(owner, Type.ERROR, JSONObject().put("code", "AUDIO_FAILED")
-                            .put("message", "test sender failure").put("fatal", true), 216)
+                        Wire.write(media.audio.outputStream, Message(Type.AUDIO_PACKET, session = 216,
+                            track = 2, generation = 1, ptsUs = 1_340_000, payload = ByteArray(48000)))
                         var final: ByteArray? = null
                         do {
                             response = Wire.read(owner.inputStream)
@@ -1757,6 +1867,9 @@ class ThreeSocketReceiverTest {
                                 final = response.payload
                         } while (response.type == Type.STATUS)
                         assertEquals(Type.ERROR, response.type)
+                        assertEquals("PROTOCOL", response.json().getString("code"))
+                        assertTrue(response.json().getString("message").contains("120 ms budget"))
+                        assertEquals("Oversize RAW packet must not enter the queue", 4, arrivals.get())
                         assertNotNull("terminal=${response.json()} failures=$failures", final)
                         val payload = checkNotNull(final)
                         val batch = SessionTelemetryProtocol.parse(payload, "receiver")
@@ -1771,7 +1884,7 @@ class ThreeSocketReceiverTest {
                             it.kind == CausalEvidence.KIND && it.stage == CausalEvidence.Stage.INPUT.ordinal &&
                                 it.value == 1L
                         }
-                        assertEquals(250_000L, input.detail[4])
+                        assertEquals(120_000L, input.detail[4])
                         assertTrue(input.detail[5] > 0)
                         assertEquals(180_000L, input.detail[6])
                         assertEquals(1L, input.detail[9])
@@ -1806,7 +1919,7 @@ class ThreeSocketReceiverTest {
         val cleanupLog = AtomicReference<String>()
         val cleanupLogDelivered = CountDownLatch(1)
         val connectionRef = AtomicReference<Any>()
-        val player = Mockito.mock(VideoPlayer::class.java)
+        val player = mockVideoPlayer()
         Mockito.doAnswer {
             playerClosing.countDown()
             check(releasePlayer.await(5, TimeUnit.SECONDS))
@@ -1963,7 +2076,7 @@ class ThreeSocketReceiverTest {
         val available = AtomicInteger()
         val availableSignal = CountDownLatch(1)
         val admitted = AtomicBoolean()
-        val player = Mockito.mock(VideoPlayer::class.java)
+        val player = mockVideoPlayer()
         Mockito.doAnswer {
             playerClosing.countDown()
             check(releasePlayer.await(5, TimeUnit.SECONDS))
@@ -2046,12 +2159,15 @@ class ThreeSocketReceiverTest {
     @Test(timeout = 15_000) fun localStopFinalIncludesQueuedReadyCancellationBeforeTerminal() {
         val writing = CountDownLatch(1)
         val release = CountDownLatch(1)
+        val readyQueued = CountDownLatch(1)
         val session = 209L
+        val player = mockVideoPlayer()
         try {
             ReceiverServer.forProtocolTests("Receiver",
                 bindAddress = InetAddress.getLoopbackAddress(), discoveryEnabled = false,
-                videoFactory = { _, _, _, _ -> Mockito.mock(VideoPlayer::class.java) },
-                controlWrite = { socket, message ->
+                videoFactory = { _, _, _, _ -> player },
+                controlQueuedForTests = { if (it.type == Type.STREAM_READY) readyQueued.countDown() },
+                v4ControlWriteForTests = { socket, message ->
                     if (message.type == Type.PONG) {
                         writing.countDown()
                         check(release.await(5, TimeUnit.SECONDS))
@@ -2060,21 +2176,24 @@ class ThreeSocketReceiverTest {
                 }).use { server ->
                 server.start()
                 control(server).use { owner ->
-                    MediaSockets.attach(server, negotiate(owner, session, telemetry = true)).use {
+                    MediaSockets.attach(server, negotiate(owner, session, telemetry = true)).use { media ->
                         send(owner, Type.PING, JSONObject().put("nonce", 1), session)
                         assertTrue(writing.await(3, TimeUnit.SECONDS))
-                        val connection = checkNotNull((server.javaClass.getDeclaredField("active")
-                            .apply { isAccessible = true }.get(server) as AtomicReference<*>).get())
-                        connection.javaClass.getDeclaredMethod("configure", Message::class.java)
-                            .apply { isAccessible = true }.invoke(connection, videoConfig(session))
+                        media.write(videoConfig(session))
+                        assertTrue(readyQueued.await(3, TimeUnit.SECONDS))
                         server.disconnect("receiver stop")
                         release.countDown()
                         assertEquals(Type.PONG, Wire.read(owner.inputStream).type)
-                        val status = Wire.read(owner.inputStream)
-                        assertEquals(Type.STATUS, status.type)
-                        val batch = dev.redrain.cast.diagnostics.SessionTelemetryProtocol.parse(status.payload, "receiver")
-                        assertTrue(batch.final)
-                        val ready = batch.events.filter {
+                        val rows = mutableListOf<dev.redrain.cast.diagnostics.TelemetryRow>()
+                        var batch: dev.redrain.cast.diagnostics.SessionTelemetryProtocol.Batch
+                        do {
+                            val status = V4Fixtures.readControl(owner)
+                            assertEquals(Type.STATUS, status.type)
+                            batch = dev.redrain.cast.diagnostics.SessionTelemetryProtocol.parse(status.payload, "receiver")
+                            rows.addAll(batch.events)
+                        } while (!batch.final)
+                        assertTrue(batch.events.any { it.stage == IncidentEvidence.Stage.READY_CANCELLED.ordinal })
+                        val ready = rows.filter {
                             it.kind == dev.redrain.cast.diagnostics.TelemetryRow.EVIDENCE_KIND &&
                                 it.stage in setOf(IncidentEvidence.Stage.READY_ENQUEUED.ordinal,
                                     IncidentEvidence.Stage.READY_CANCELLED.ordinal,
@@ -2095,7 +2214,7 @@ class ThreeSocketReceiverTest {
         } finally { release.countDown() }
     }
 
-    @Test(timeout = 15_000) fun admittedControlFatalFailedPauseRetainsOwnershipUntilDestruction() {
+    @Test(timeout = 15_000) fun admittedControlFatalFailedPauseKeepsNativeLeaseQuarantinedAfterDestruction() {
         val leaseClosed = CountDownLatch(1)
         val audioPlayer = AtomicReference<AudioPlayer>()
         val output = Mockito.mock(AudioOutput::class.java)
@@ -2104,7 +2223,7 @@ class ThreeSocketReceiverTest {
         Mockito.doThrow(IllegalStateException("pause failed")).`when`(output).pause()
         ReceiverServer.forProtocolTests("Receiver",
             acquireSession = { AutoCloseable { leaseClosed.countDown() } },
-            videoFactory = { _, _, _, _ -> Mockito.mock(VideoPlayer::class.java) },
+            videoFactory = { _, _, _, _ -> mockVideoPlayer() },
             audioFactory = { format, clock, failed ->
                 testAudioPlayer(format, clock, failed, { output }).also { audioPlayer.set(it) }
             }
@@ -2116,7 +2235,7 @@ class ThreeSocketReceiverTest {
                     var message: Message
                     do { message = Wire.read(owner.inputStream) } while (message.type == Type.STATUS)
                     assertEquals(Type.STREAM_READY, message.type)
-                    Wire.write(media.audio.outputStream, Message.json(Type.STREAM_CONFIG,
+                    media.write(Message.json(Type.STREAM_CONFIG,
                         JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
                             .put("sampleFormat", "s16le").put("csd", JSONArray()), 201, 2, 1))
                     do { message = Wire.read(owner.inputStream) } while (message.type == Type.STATUS)
@@ -2128,22 +2247,27 @@ class ThreeSocketReceiverTest {
                     assertFalse(message.json().getBoolean("cleanupSucceeded"))
                     assertTrue(server.busyForUpdate)
                     assertEquals(1L, leaseClosed.count)
-                    Mockito.verify(output, Mockito.never()).close()
+                    val thread = TrackWorker::class.java.getDeclaredField("thread")
+                        .apply { isAccessible = true }.get(audioPlayer.get()) as Thread
+                    assertFalse("Native output must close only after its worker has joined", thread.isAlive)
+                    Mockito.verify(output, Mockito.times(1)).close()
                     control(server).use { peer ->
                         assertEquals("BUSY", negotiate(peer, 202, expected = Type.REJECT).json().getString("code"))
                     }
                 }
             }
         }
-        assertTrue(leaseClosed.await(2, TimeUnit.SECONDS))
-        audioPlayer.get()?.close()
+        assertEquals(1L, leaseClosed.count)
+        val quarantined = checkNotNull(nativeAttemptSlots()[1].get())
+        assertTrue(quarantined.settled())
+        assertNotNull(quarantined.cleanupFailure())
     }
 
     @Test(timeout = 18_000) fun halfClosedControlWaitsForFatalDeadlineWhileRetirementIsBlocked() {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val leaseClosed = CountDownLatch(1)
-        val player = Mockito.mock(VideoPlayer::class.java)
+        val player = mockVideoPlayer()
         Mockito.doAnswer {
             entered.countDown()
             check(release.await(12, TimeUnit.SECONDS))
@@ -2189,15 +2313,17 @@ class ThreeSocketReceiverTest {
         } finally { release.countDown() }
     }
 
-    @Test(timeout = 20_000) fun recoveryRetirementFailureFencesOwnershipButConstructionFailureDoesNot() {
-        for (retirementFails in listOf(true, false)) {
+    @Test(timeout = 20_000) fun recoveryRetirementFailureQuarantinesNativeLeaseButConstructionFailureReleasesIt() {
+        for (retirementFails in listOf(true, false)) withIsolatedNativeAttempts {
             val leaseClosed = CountDownLatch(1)
-            val player = Mockito.mock(VideoPlayer::class.java)
+            val constructions = AtomicInteger()
+            val player = mockVideoPlayer()
             if (retirementFails) Mockito.doThrow(IllegalStateException("detached close failed"))
                 .`when`(player).close()
             ReceiverServer.forProtocolTests("Receiver",
                 acquireSession = { AutoCloseable { leaseClosed.countDown() } },
                 videoFactory = { _, _, _, generation ->
+                    constructions.incrementAndGet()
                     if (generation == 2L) throw IllegalStateException("construction failed")
                     player
                 }).use { server ->
@@ -2209,29 +2335,53 @@ class ThreeSocketReceiverTest {
                         var message: Message
                         do { message = Wire.read(owner.inputStream) } while (message.type == Type.STATUS)
                         assertEquals(Type.STREAM_READY, message.type)
+                        val slot = nativeAttemptSlots()[0]
+                        val attempt = checkNotNull(slot.get())
                         Wire.write(media.video.outputStream, videoConfig(204).copy(generation = 2))
-                        do { message = Wire.read(owner.inputStream) } while (message.type == Type.STATUS)
-                        assertEquals(Type.ERROR, message.type)
-                        assertEquals(!retirementFails, message.json().getBoolean("cleanupSucceeded"))
                         if (retirementFails) {
+                            assertClosed(media.video)
+                            attempt.await(TimeUnit.SECONDS.toNanos(2))
+                            assertTrue(attempt.settled())
+                            assertNotNull(attempt.cleanupFailure())
+                            assertSame(attempt, slot.get())
+                            assertEquals("Failed cleanup must not reconstruct native output", 1, constructions.get())
+                            ping(owner, 204)
                             assertTrue(server.busyForUpdate)
                             assertEquals(1L, leaseClosed.count)
                             control(server).use { peer ->
                                 assertEquals("BUSY", negotiate(peer, 205, expected = Type.REJECT).json().getString("code"))
                             }
+                            send(owner, Type.STOP, JSONObject().put("reason", "failed lane"), 204)
+                            do { message = V4Fixtures.readControl(owner) } while (message.type == Type.STATUS)
+                            assertEquals(Type.SESSION_END, message.type)
+                            assertFalse(message.json().getBoolean("cleanupSucceeded"))
+                            assertTrue(server.busyForUpdate)
+                            assertEquals(1L, leaseClosed.count)
                         } else {
+                            do { message = V4Fixtures.readControl(owner) } while (message.type == Type.STATUS)
+                            assertEquals(Type.ERROR, message.type)
+                            assertTrue(message.json().getBoolean("cleanupSucceeded"))
+                            assertEquals(2, constructions.get())
                             assertTrue(leaseClosed.await(3, TimeUnit.SECONDS))
                         }
                     }
                 }
             }
-            assertTrue(leaseClosed.await(2, TimeUnit.SECONDS))
+            if (retirementFails) {
+                assertEquals(1L, leaseClosed.count)
+                val quarantined = checkNotNull(nativeAttemptSlots()[0].get())
+                assertTrue(quarantined.settled())
+                assertNotNull(quarantined.cleanupFailure())
+            } else {
+                assertTrue(leaseClosed.await(2, TimeUnit.SECONDS))
+                assertNull(nativeAttemptSlots()[0].get())
+            }
             Mockito.verify(player, Mockito.times(1)).close()
         }
     }
 
-    @Test(timeout = 25_000) fun stopRacingRealRecoveryJoinFailureRetainsOwnershipUntilDestruction() {
-        for (receiverInitiated in listOf(false, true)) {
+    @Test(timeout = 25_000) fun stopRacingRealRecoveryJoinFailureKeepsNativeLeaseQuarantined() {
+        for (receiverInitiated in listOf(false, true)) withIsolatedNativeAttempts {
             val workerEntered = CountDownLatch(1)
             val workerRelease = CompletableFuture<Unit>()
             val recoveryCloseStarted = CountDownLatch(1)
@@ -2240,7 +2390,7 @@ class ThreeSocketReceiverTest {
             val player = AtomicReference<AudioPlayer>()
             val output = Mockito.mock(AudioOutput::class.java)
             Mockito.doAnswer { recoveryCloseStarted.countDown(); null }.`when`(output).pause()
-            val video = Mockito.mock(VideoPlayer::class.java)
+            val video = mockVideoPlayer()
             Mockito.doAnswer { stopHaltedVideo.countDown(); null }.`when`(video).halt()
             try {
                 ReceiverServer.forProtocolTests("Receiver",
@@ -2265,11 +2415,11 @@ class ThreeSocketReceiverTest {
                             val audioConfig = Message.json(Type.STREAM_CONFIG,
                                 JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
                                     .put("sampleFormat", "s16le").put("csd", JSONArray()), 206, 2, 1)
-                            Wire.write(media.audio.outputStream, audioConfig)
+                            media.write(audioConfig)
                             do { message = Wire.read(owner.inputStream) } while (message.type == Type.STATUS)
                             assertEquals(Type.STREAM_READY, message.type)
                             assertTrue(workerEntered.await(2, TimeUnit.SECONDS))
-                            Wire.write(media.audio.outputStream, audioConfig.copy(generation = 2,
+                            media.configure(audioConfig.copy(generation = 2,
                                 payload = audioConfig.json().put("recoveryPtsUs", "0").toString().toByteArray()))
                             assertTrue(recoveryCloseStarted.await(2, TimeUnit.SECONDS))
                             val stop = if (receiverInitiated)
@@ -2302,7 +2452,8 @@ class ThreeSocketReceiverTest {
                         }
                     }
                 }
-                assertTrue(leaseClosed.await(2, TimeUnit.SECONDS))
+                assertEquals(1L, leaseClosed.count)
+                assertNativeQuarantined(2)
             } finally {
                 workerRelease.complete(Unit)
                 player.get()?.close()
@@ -2310,9 +2461,9 @@ class ThreeSocketReceiverTest {
         }
     }
 
-    @Test(timeout = 15_000) fun ordinaryStopInstalledPlayerCloseFailureRetainsOwnership() {
+    @Test(timeout = 15_000) fun ordinaryStopInstalledPlayerCloseFailureKeepsNativeLeaseQuarantined() {
         val leaseClosed = CountDownLatch(1)
-        val player = Mockito.mock(VideoPlayer::class.java)
+        val player = mockVideoPlayer()
         Mockito.doThrow(IllegalStateException("close failed")).`when`(player).close()
         ReceiverServer.forProtocolTests("Receiver",
             acquireSession = { AutoCloseable { leaseClosed.countDown() } },
@@ -2337,13 +2488,14 @@ class ThreeSocketReceiverTest {
                 }
             }
         }
-        assertTrue(leaseClosed.await(2, TimeUnit.SECONDS))
+        assertEquals(1L, leaseClosed.count)
+        assertNativeQuarantined(1)
     }
 
-    @Test(timeout = 10_000) fun legacyReceiverStopKeepsWireBehaviorButFencesFailedClose() {
+    @Test(timeout = 10_000) fun nonTelemetryReceiverStopKeepsWireBehaviorButFencesFailedClose() {
         val leaseClosed = CountDownLatch(1)
         val stopWritten = CountDownLatch(1)
-        val player = Mockito.mock(VideoPlayer::class.java)
+        val player = mockVideoPlayer()
         Mockito.doAnswer {
             check(stopWritten.await(3, TimeUnit.SECONDS))
             throw IllegalStateException("close failed")
@@ -2351,7 +2503,7 @@ class ThreeSocketReceiverTest {
         ReceiverServer.forProtocolTests("Receiver",
             acquireSession = { AutoCloseable { leaseClosed.countDown() } },
             videoFactory = { _, _, _, _ -> player },
-            controlWrite = { socket, message ->
+            v4ControlWriteForTests = { socket, message ->
                 Wire.write(socket.outputStream, message)
                 if (message.type == Type.STOP) stopWritten.countDown()
             }).use { server ->
@@ -2366,6 +2518,7 @@ class ThreeSocketReceiverTest {
                     do { message = Wire.read(owner.inputStream) } while (message.type == Type.STATUS)
                     assertEquals(Type.STOP, message.type)
                     assertFalse(message.json().has("cleanupSucceeded"))
+                    send(owner, Type.SESSION_END, JSONObject().put("reason", "receiver stop"), 210)
                     assertEquals(-1, owner.inputStream.read())
                     assertTrue(server.busyForUpdate)
                     assertEquals(1L, leaseClosed.count)
@@ -2375,7 +2528,8 @@ class ThreeSocketReceiverTest {
                 }
             }
         }
-        assertTrue(leaseClosed.await(2, TimeUnit.SECONDS))
+        assertEquals(1L, leaseClosed.count)
+        assertNativeQuarantined(1)
     }
 
     @Test(timeout = 25_000) fun fatalBlockedAudioPauseRetainsOwnershipUntilUninterruptibleRetirementFinishes() {
@@ -2406,7 +2560,7 @@ class ThreeSocketReceiverTest {
             ReceiverServer.forProtocolTests("Receiver",
                 acquireSession = { AutoCloseable { leaseClosed.countDown() } },
                 onScreenEvent = { if (admitted.get() && it == ReceiverScreenEvent.CleanupFinished) available.countDown() },
-                videoFactory = { _, _, _, _ -> Mockito.mock(VideoPlayer::class.java) },
+                videoFactory = { _, _, _, _ -> mockVideoPlayer() },
                 audioFactory = { format, clock, failed -> testAudioPlayer(format, clock, failed, { output }) }
             ).use { server ->
                 server.start()
@@ -2421,7 +2575,7 @@ class ThreeSocketReceiverTest {
                         }
                         configure(media.video, 77)
                         ready()
-                        Wire.write(media.audio.outputStream, Message.json(Type.STREAM_CONFIG,
+                        media.write(Message.json(Type.STREAM_CONFIG,
                             JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
                                 .put("sampleFormat", "s16le").put("csd", JSONArray()), 77, 2, 1))
                         ready()
@@ -2451,7 +2605,9 @@ class ThreeSocketReceiverTest {
                             assertEquals("BUSY", rejected.json().getString("code"))
                         }
                         pauseRelease.countDown()
-                        assertTrue(leaseClosed.await(5, TimeUnit.SECONDS))
+                        assertTrue("native audio attempt=${nativeAttemptSlots()[1].get()?.let {
+                            "settled=${it.settled()} failure=${it.cleanupFailure()}"
+                        }}", leaseClosed.await(5, TimeUnit.SECONDS))
                         assertTrue(available.await(5, TimeUnit.SECONDS))
                         assertFalse(server.busyForUpdate)
                         Mockito.verify(output, Mockito.times(1)).pause()
@@ -2466,9 +2622,9 @@ class ThreeSocketReceiverTest {
         } finally { pauseRelease.countDown() }
     }
 
-    @Test(timeout = 15_000) fun failedFatalResourceRetirementStaysBusyUntilReceiverDestroyed() {
+    @Test(timeout = 15_000) fun failedFatalResourceRetirementStaysQuarantinedAfterReceiverDestroyed() {
         val leaseClosed = CountDownLatch(1)
-        val player = Mockito.mock(VideoPlayer::class.java)
+        val player = mockVideoPlayer()
         Mockito.doThrow(IllegalStateException("retirement failed")).`when`(player).close()
         ReceiverServer.forProtocolTests("Receiver",
             acquireSession = { AutoCloseable { leaseClosed.countDown() } },
@@ -2500,7 +2656,8 @@ class ThreeSocketReceiverTest {
                 }
             }
         }
-        assertTrue(leaseClosed.await(5, TimeUnit.SECONDS))
+        assertEquals(1L, leaseClosed.count)
+        assertNativeQuarantined(1)
         Mockito.verify(player, Mockito.times(1)).close()
     }
 
@@ -2508,7 +2665,7 @@ class ThreeSocketReceiverTest {
         val cleanupEntered = CountDownLatch(1)
         val cleanupRelease = CountDownLatch(1)
         val cleanupReturned = CountDownLatch(1)
-        val player = Mockito.mock(VideoPlayer::class.java)
+        val player = mockVideoPlayer()
         Mockito.doAnswer {
             cleanupEntered.countDown()
             check(cleanupRelease.await(5, TimeUnit.SECONDS))
@@ -2569,24 +2726,42 @@ class ThreeSocketReceiverTest {
 
     @Test(timeout = 15_000) fun receiverRecoveryDeadlineSendsFinalBeforeTimeoutError() {
         val time = java.util.concurrent.atomic.AtomicLong(1_000)
+        val stalled = AtomicBoolean()
         ReceiverServer.forProtocolTests("Receiver", timeMilliseconds = time::get,
-            videoFactory = { format, clock, failed, generation ->
-                VideoPlayer(format, clock, failed, IdleDecoder(), generation)
+            videoFactoryWithQueueLimit = { format, clock, failed, generation, span ->
+                val rendering = RenderingDecoder(AtomicInteger())
+                val decoder = object : VideoDecoder by rendering {
+                    override fun dequeueInput() = if (stalled.get()) -1 else rendering.dequeueInput()
+                }
+                VideoPlayer(format, clock, failed, decoder, generation, videoQueueSpanUs = span)
             }).use { server ->
             server.start()
             control(server).use { owner ->
-                MediaSockets.attach(server, negotiate(owner, 78, telemetry = true, recovery = true)).use { media ->
+                MediaSockets.attach(server, negotiate(owner, 78, telemetry = true, recovery = true,
+                    videoQueueLimitMs = 250)).use { media ->
+                    fun next(): Message {
+                        var message: Message
+                        do { message = V4Fixtures.readControl(owner) }
+                        while (message.type == Type.STATUS && message.json().optString("state") == "session-telemetry")
+                        return message
+                    }
                     configure(media.video, 78)
-                    assertEquals(Type.STREAM_READY, Wire.read(owner.inputStream).type)
+                    assertEquals(Type.STREAM_READY, next().type)
                     val connection = checkNotNull((server.javaClass.getDeclaredField("active")
                         .apply { isAccessible = true }.get(server) as AtomicReference<*>).get())
-                    val receive = connection.javaClass.getDeclaredMethod("receiveMedia", Message::class.java, connection.javaClass)
-                        .apply { isAccessible = true }
-                    val oversized = ByteArray(8 * 1024 * 1024 + 1).apply { this[3] = 1; this[4] = 0x65 }
-                    receive.invoke(connection, Message(Type.VIDEO_FRAME, 78, 1, 1, 0, 1, oversized), null)
-                    var request: Message
-                    do { request = Wire.read(owner.inputStream) }
-                    while (request.type == Type.STATUS && request.json().optString("state") == "session-telemetry")
+                    Wire.write(media.video.outputStream, Message(Type.VIDEO_FRAME, 78, 1, 1, 1_000_000, 1,
+                        byteArrayOf(0, 0, 0, 1, 0x65)))
+                    assertEquals(StreamRecoveryProtocol.KEY, next().json().getString("state"))
+                    assertEquals(StreamRecoveryProtocol.COMPLETE, next().json().getString("state"))
+                    val published = connection.javaClass.getDeclaredField("v4VideoProof")
+                        .apply { isAccessible = true }.get(connection) as AtomicReference<*>
+                    await { published.get() != null }
+                    stalled.set(true)
+                    repeat(12) { index ->
+                        Wire.write(media.video.outputStream, Message(Type.VIDEO_FRAME, 78, 1, 1,
+                            1_033_333L + index * 33_333L, 0, byteArrayOf(0, 0, 0, 1, 0x41)))
+                    }
+                    val request = next()
                     assertEquals("stream-recovery-request", request.json().getString("state"))
                     val tick = connection.javaClass.getDeclaredMethod("tick").apply { isAccessible = true }
                     time.set(10_999)
@@ -2605,7 +2780,8 @@ class ThreeSocketReceiverTest {
                         }
                     } while (message.type != Type.ERROR)
                     assertEquals("TIMEOUT", message.json().getString("code"))
-                    assertTrue(message.json().getString("message").contains("Track 1 recovery"))
+                    assertEquals("Video recovery exceeded its original ten-second deadline",
+                        message.json().getString("message"))
                     assertTrue(message.json().getBoolean("cleanupSucceeded"))
                     assertEquals(checkNotNull(final).sequence.toString(), message.json().getString("finalSeq"))
                     assertClosed(owner)
@@ -2628,7 +2804,7 @@ class ThreeSocketReceiverTest {
                         entered.countDown()
                         check(release.await(10, TimeUnit.SECONDS))
                     }
-                    Mockito.mock(VideoPlayer::class.java).also { player ->
+                    mockVideoPlayer().also { player ->
                         if (track == 1 && generation == 1L && blockedPoint == DiagnosticPoint.RECOVERY_RETIRE)
                             Mockito.doAnswer {
                                 enteredAt.set(System.nanoTime())
@@ -2644,7 +2820,7 @@ class ThreeSocketReceiverTest {
                         entered.countDown()
                         check(release.await(10, TimeUnit.SECONDS))
                     }
-                    Mockito.mock(AudioPlayer::class.java).also { player ->
+                    mockAudioPlayer().also { player ->
                         Mockito.`when`(player.decoderDescription).thenReturn("fixture")
                         if (track == 2 && generation == 1 && blockedPoint == DiagnosticPoint.RECOVERY_RETIRE)
                             Mockito.doAnswer {
@@ -2663,38 +2839,54 @@ class ThreeSocketReceiverTest {
                             fun ready(): Message {
                                 var message: Message
                                 do { message = Wire.read(owner.inputStream) } while (message.type == Type.STATUS)
-                                assertEquals(Type.STREAM_READY, message.type)
+                                assertEquals("track=$track point=$blockedPoint response=${message.json()}",
+                                    Type.STREAM_READY, message.type)
                                 return message
                             }
+                            fun observeBlockedOperation(): dev.redrain.cast.diagnostics.TelemetryRow {
+                                assertTrue(entered.await(3, TimeUnit.SECONDS))
+                                var batch: SessionTelemetryProtocol.Batch
+                                do {
+                                    val status = Wire.read(owner.inputStream)
+                                    assertEquals(Type.STATUS, status.type)
+                                    assertTrue(status.payload.size <= 8192)
+                                    batch = SessionTelemetryProtocol.parse(status.payload, "receiver")
+                                } while (batch.atNs < enteredAt.get())
+                                assertTrue(batch.state.size <= 64)
+                                assertTrue(batch.state.count { it.stage == DiagnosticStage.BEGIN.ordinal &&
+                                    it.kind in 1 until dev.redrain.cast.diagnostics.TelemetryRow.EVIDENCE_KIND } <= 16)
+                                return batch.state.single {
+                                    it.kind == DiagnosticKind.RECOVERY.ordinal + 1 &&
+                                        it.stage == DiagnosticStage.BEGIN.ordinal && it.track == track &&
+                                        it.detail.getOrNull(3) == blockedPoint.ordinal.toLong()
+                                }.also {
+                                    assertEquals(if (blockedPoint == DiagnosticPoint.RECOVERY_RETIRE) 1 else 2,
+                                        it.generation)
+                                    assertTrue(it.atNs > 0)
+                                    assertTrue(it.detail[4] > 0)
+                                }
+                            }
                             ready()
+                            var observed: dev.redrain.cast.diagnostics.TelemetryRow? = null
                             if (track == 2) {
                                 val audioConfig = Message.json(Type.STREAM_CONFIG,
                                     JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
                                         .put("sampleFormat", "s16le").put("csd", JSONArray()), session, 2, 1)
-                                Wire.write(media.audio.outputStream, audioConfig)
+                                media.write(audioConfig)
                                 ready()
-                                Wire.write(media.audio.outputStream, audioConfig.copy(generation = 2,
-                                    payload = audioConfig.json().put("recoveryPtsUs", "0").toString().toByteArray()))
+                                val replacement = audioConfig.copy(generation = 2,
+                                    payload = audioConfig.json().put("recoveryPtsUs", "0").toString().toByteArray())
+                                if (blockedPoint == DiagnosticPoint.RECOVERY_RETIRE) {
+                                    val attempt = checkNotNull(nativeAttemptSlots()[1].get())
+                                    media.configure(replacement) {
+                                        observed = observeBlockedOperation()
+                                        release.countDown()
+                                        assertTrue("Old audio native owner must retire before new CONFIG",
+                                            attempt.await(TimeUnit.SECONDS.toNanos(2)))
+                                    }
+                                } else media.write(replacement)
                             } else Wire.write(media.video.outputStream, videoConfig(session).copy(generation = 2))
-                            assertTrue(entered.await(3, TimeUnit.SECONDS))
-                            var batch: dev.redrain.cast.diagnostics.SessionTelemetryProtocol.Batch
-                            do {
-                                val status = Wire.read(owner.inputStream)
-                                assertEquals(Type.STATUS, status.type)
-                                assertTrue(status.payload.size <= 8192)
-                                batch = dev.redrain.cast.diagnostics.SessionTelemetryProtocol.parse(status.payload, "receiver")
-                            } while (batch.atNs < enteredAt.get())
-                            assertTrue(batch.state.size <= 64)
-                            assertTrue(batch.state.count { it.stage == DiagnosticStage.BEGIN.ordinal &&
-                                it.kind in 1 until dev.redrain.cast.diagnostics.TelemetryRow.EVIDENCE_KIND } <= 16)
-                            val begin = batch.state.single {
-                                it.kind == DiagnosticKind.RECOVERY.ordinal + 1 &&
-                                    it.stage == DiagnosticStage.BEGIN.ordinal && it.track == track &&
-                                    it.detail.getOrNull(3) == blockedPoint.ordinal.toLong()
-                            }
-                            assertEquals(2, begin.generation)
-                            assertTrue(begin.atNs > 0)
-                            assertTrue(begin.detail[4] > 0)
+                            val begin = observed ?: observeBlockedOperation()
                             release.countDown()
                             assertEquals(2L, ready().generation)
                             val completedAt = System.nanoTime()
@@ -2715,11 +2907,13 @@ class ThreeSocketReceiverTest {
         }
     }
 
-    @Test(timeout = 10_000) fun completedMediaReadDoesNotRemainInFlightWhileConfigureBlocks() {
+    @Test(timeout = 10_000) fun completedV4MediaReadClearsDeadlineBeforeConfigurationBlocks() {
         val configuring = CountDownLatch(1)
         val release = CountDownLatch(1)
+        val nowMs = AtomicLong(1000)
         try {
-            ReceiverServer.forProtocolTests("Receiver", videoFactory = { format, clock, failed, generation ->
+            ReceiverServer.forProtocolTests("Receiver", timeMilliseconds = nowMs::get,
+                videoFactory = { format, clock, failed, generation ->
                 configuring.countDown()
                 check(release.await(5, TimeUnit.SECONDS))
                 VideoPlayer(format, clock, failed, IdleDecoder(), generation)
@@ -2728,8 +2922,17 @@ class ThreeSocketReceiverTest {
                 control(server).use { owner ->
                     MediaSockets.attach(server, negotiate(owner, 78, telemetry = true)).use { media ->
                         try {
+                            val connection = checkNotNull((server.javaClass.getDeclaredField("active")
+                                .apply { isAccessible = true }.get(server) as AtomicReference<*>).get())
+                            val lane = checkNotNull((connection.javaClass.getDeclaredField("mediaChannels")
+                                .apply { isAccessible = true }.get(connection) as Array<*>)[0])
+                            nowMs.set(1001)
                             configure(media.video, 78)
                             assertTrue(configuring.await(3, TimeUnit.SECONDS))
+                            assertEquals(1001L, lane.javaClass.getDeclaredField("lastRead")
+                                .apply { isAccessible = true }.getLong(lane))
+                            assertNull(lane.javaClass.getDeclaredField("readStartedAt")
+                                .apply { isAccessible = true }.get(lane))
                             val status = Wire.read(owner.inputStream)
                             assertEquals(Type.STATUS, status.type)
                             val batch = dev.redrain.cast.diagnostics.SessionTelemetryProtocol.parse(status.payload, "receiver")
@@ -2737,8 +2940,12 @@ class ThreeSocketReceiverTest {
                                 it.kind == DiagnosticKind.TRANSPORT_HEALTH.ordinal + 1 && it.track == 1 &&
                                     it.detail.size == 5 && it.detail[3] == DiagnosticPoint.READ.ordinal.toLong()
                             }
-                            assertTrue(reads.any { it.stage == DiagnosticStage.COMPLETE.ordinal && it.generation == 1 })
                             assertFalse(reads.any { it.stage == DiagnosticStage.BEGIN.ordinal })
+                            assertTrue(batch.state.any {
+                                it.kind == DiagnosticKind.RECOVERY.ordinal + 1 &&
+                                    it.stage == DiagnosticStage.BEGIN.ordinal && it.track == 1 && it.generation == 1 &&
+                                    it.detail.getOrNull(3) == DiagnosticPoint.RECOVERY_CONSTRUCT.ordinal.toLong()
+                            })
                         } finally {
                             release.countDown()
                         }
@@ -2751,11 +2958,20 @@ class ThreeSocketReceiverTest {
     }
 
     @Test(timeout = 15_000) fun admissionEvidenceDistinguishesAcceptedPressureAndExceptions() {
-        for ((index, scenario) in listOf("accepted", "rotation", "congestion", "recovery", "retired").withIndex()) {
+        for ((index, scenario) in listOf("accepted", "rotation", "packet-pressure", "byte-pressure", "retired").withIndex()) {
             val session = 26L + index
-            ReceiverServer.forProtocolTests("Receiver", videoFactory = { format, clock, failed, generation ->
-                VideoPlayer(format, clock, failed, IdleDecoder(), generation)
-            }).use { server ->
+            val admitted = CountDownLatch(1)
+            val player = mockVideoPlayer()
+            val limit = when (scenario) {
+                "packet-pressure" -> QueueLimit.PACKETS
+                "byte-pressure" -> QueueLimit.BYTES
+                else -> null
+            }
+            if (limit != null) Mockito.doReturn(QueuePressure(1, limit, 1, 4,
+                2, 9, 0, 1, 4, 250_000)).`when`(player).tryOffer(
+                Mockito.any(AccessUnit::class.java) ?: AccessUnit(0, byteArrayOf()), Mockito.anyLong())
+            ReceiverServer.forProtocolTests("Receiver", videoFactory = { _, _, _, _ -> player },
+                afterMediaAdmission = { admitted.countDown() }).use { server ->
                 server.start()
                 control(server).use { owner ->
                     MediaSockets.attach(server, negotiate(owner, session, telemetry = true)).use { media ->
@@ -2777,36 +2993,35 @@ class ThreeSocketReceiverTest {
                         }
                         expect(Type.STREAM_READY)
                         assertTrue(dev.redrain.cast.diagnostics.TelemetryRegistry.has("receiver", session))
-                        val connection = checkNotNull((server.javaClass.getDeclaredField("active")
-                            .apply { isAccessible = true }.get(server) as AtomicReference<*>).get())
-                        val receive = connection.javaClass.getDeclaredMethod("receiveMedia", Message::class.java, connection.javaClass)
-                            .apply { isAccessible = true }
-                        val bytes = if (scenario in setOf("congestion", "recovery"))
-                            ByteArray(8 * 1024 * 1024 + 1).apply { this[3] = 1; this[4] = 0x65 }
-                        else byteArrayOf(0, 0, 0, 1, 0x65)
+                        val bytes = byteArrayOf(0, 0, 0, 1, 0x65)
                         val message = Message(Type.VIDEO_FRAME, session, 1, 1, 0,
                             if (scenario == "rotation") 4 else 1, bytes)
-                        if (scenario == "recovery") connection.javaClass.getDeclaredField("streamRecovery")
-                            .apply { isAccessible = true }.setBoolean(connection, true)
                         if (scenario == "retired") {
-                            val worker = connection.javaClass.getDeclaredField("video").apply { isAccessible = true }
-                                .get(connection) as VideoPlayer
-                            worker.halt()
-                            connection.javaClass.getDeclaredField("retiredVideoThrough").apply { isAccessible = true }
-                                .setLong(connection, 1)
+                            Mockito.`when`(player.workerRetirementStarted).thenReturn(true)
                         }
-                        when (scenario) {
-                            "rotation", "congestion" -> {
-                                val error = assertThrows(java.lang.reflect.InvocationTargetException::class.java) {
-                                    receive.invoke(connection, message, null)
-                                }.cause
-                                if (scenario == "rotation") assertTrue(error is ProtocolException)
-                                else assertTrue(error is org.screencopy.receiver.media.QueueCongestionException)
-                            }
-                            else -> receive.invoke(connection, message, null)
+                        Wire.write(media.video.outputStream, message)
+                        assertTrue(admitted.await(2, TimeUnit.SECONDS))
+                        if (limit != null) {
+                            var request: Message
+                            do { request = readTrackControl(owner) } while (request.type == Type.STATUS &&
+                                request.json().optString("state") == "session-telemetry")
+                            assertEquals(Type.STATUS, request.type)
+                            assertEquals(StreamRecoveryProtocol.REQUEST, request.json().getString("state"))
+                            assertEquals(1, request.json().getInt("track"))
+                            assertEquals(1, request.json().getInt("generation"))
+                            assertEquals(1, request.json().getInt("incarnation"))
                         }
-                        send(owner, Type.STOP, JSONObject().put("reason", "test"), session)
-                        val terminal = expect(Type.SESSION_END)
+                        if (scenario != "rotation")
+                            send(owner, Type.STOP, JSONObject().put("reason", "test"), session)
+                        val terminal = expect(if (scenario == "rotation") Type.ERROR else Type.SESSION_END)
+                        if (scenario == "rotation") {
+                            assertEquals("PROTOCOL", terminal.json().getString("code"))
+                        }
+                        if (scenario in setOf("rotation", "retired")) {
+                            Mockito.verify(player, Mockito.never()).tryOffer(
+                                Mockito.any(AccessUnit::class.java) ?: AccessUnit(0, byteArrayOf()), Mockito.anyLong())
+                        } else Mockito.verify(player).tryOffer(
+                            Mockito.any(AccessUnit::class.java) ?: AccessUnit(0, byteArrayOf()), Mockito.anyLong())
                         val batch = checkNotNull(final)
                         assertEquals(batch.sequence.toString(), terminal.json().getString("finalSeq"))
                         val evidence = batch.state.filter {
@@ -2816,7 +3031,12 @@ class ThreeSocketReceiverTest {
                         assertEquals(listOf(0L, bytes.size.toLong()), begin.detail)
                         val end = evidence.single { it.stage == IncidentEvidence.Stage.ADMISSION_END.ordinal }
                         assertEquals(if (scenario == "accepted") emptyList<Long>() else listOf(0L), end.detail)
-                        if (scenario == "recovery") assertNotNull(batch.firstPressure)
+                        if (limit != null) {
+                            val pressure = checkNotNull(batch.firstPressure)
+                            assertEquals(1, pressure.track)
+                            assertEquals(1, pressure.generation)
+                            assertEquals(limit.ordinal.toLong(), pressure.detail[0])
+                        } else assertNull(batch.firstPressure)
                     }
                 }
             }
@@ -2841,7 +3061,7 @@ class ThreeSocketReceiverTest {
         ReceiverServer.forProtocolTests("Receiver", onScreenEvent = {
             if (armed.get() && it == ReceiverScreenEvent.CleanupFinished)
                 cleaned.countDown()
-        }, controlWrite = { socket, message ->
+        }, v4ControlWriteForTests = { socket, message ->
             if (message.type == (if (queued) Type.PONG else Type.STREAM_READY)) {
                 writing.countDown()
                 check(release.await(5, TimeUnit.SECONDS))
@@ -2852,7 +3072,7 @@ class ThreeSocketReceiverTest {
             server.start()
             try {
                 control(server).use { owner ->
-                    MediaSockets.attach(server, negotiate(owner, session)).use { media ->
+                    MediaSockets.attach(server, negotiate(owner, session, audio = true)).use { media ->
                         armed.set(true)
                         val connection = checkNotNull((server.javaClass.getDeclaredField("active")
                             .apply { isAccessible = true }.get(server) as AtomicReference<*>).get())
@@ -2888,7 +3108,7 @@ class ThreeSocketReceiverTest {
         val captureAtAcceptance = AtomicBoolean()
         val receiver = ReceiverServer.forProtocolTests("Receiver", videoFactory = { format, clock, failed, generation ->
             VideoPlayer(format, clock, failed, IdleDecoder(), generation)
-        }, controlWrite = { socket, message ->
+        }, v4ControlWriteForTests = { socket, message ->
             if (message.type == Type.SESSION_ACCEPT)
                 captureAtAcceptance.set(dev.redrain.cast.diagnostics.TelemetryRegistry.has("receiver", message.session))
             Wire.write(socket.outputStream, message)
@@ -2929,10 +3149,15 @@ class ThreeSocketReceiverTest {
         }
     }
 
-    @Test(timeout = 15_000) fun videoQueueFailureDoesNotWriteLegacyReceiverReport() {
+    @Test(timeout = 15_000) fun videoQueuePressureRequestsV4RecoveryWithoutLegacyReceiverReport() {
         val saved = AtomicBoolean()
+        val admitted = java.util.concurrent.LinkedBlockingQueue<Int>()
+        val requested = CountDownLatch(1)
         ReceiverServer.forProtocolTests("Receiver", videoFactory = { format, clock, failed, generation ->
             VideoPlayer(format, clock, failed, IdleDecoder(), generation)
+        }, afterMediaAdmission = { admitted.add(it) }, controlQueuedForTests = {
+            if (it.type == Type.STATUS && it.json().optString("state") == StreamRecoveryProtocol.REQUEST)
+                requested.countDown()
         }, incidentSave = { { _, _ -> saved.set(true) } }).use { server ->
             server.start()
             control(server).use { owner ->
@@ -2940,15 +3165,26 @@ class ThreeSocketReceiverTest {
                 MediaSockets.attach(server, accepted).use { media ->
                     configure(media.video, 23)
                     assertEquals(Type.STREAM_READY, Wire.read(owner.inputStream).type)
-                    try {
-                        repeat(20) { index ->
-                            Wire.write(media.video.outputStream, Message(Type.VIDEO_FRAME, 23, 1, 1,
-                                index * 20_000L, if (index == 0) 1 else 0, byteArrayOf(0, 0, 0, 1, 0x65)))
-                        }
-                    } catch (_: java.io.IOException) { }
-                    val error = Wire.read(owner.inputStream)
-                    assertEquals(Type.ERROR, error.type)
-                    assertEquals("CONGESTION", error.json().getString("code"))
+                    for (index in 0 until 20) {
+                        Wire.write(media.video.outputStream, Message(Type.VIDEO_FRAME, 23, 1, 1,
+                            index * 20_000L, if (index == 0) 1 else 0, byteArrayOf(0, 0, 0, 1, 0x65)))
+                        assertEquals(1, admitted.poll(2, TimeUnit.SECONDS))
+                        if (requested.count == 0L) break
+                    }
+                    assertEquals(0L, requested.count)
+                    val request = readTrackControl(owner)
+                    assertEquals(Type.STATUS, request.type)
+                    assertEquals(StreamRecoveryProtocol.REQUEST, request.json().getString("state"))
+                    assertEquals(1, request.json().getInt("track"))
+                    assertEquals(1, request.json().getInt("generation"))
+                    assertEquals(1, request.json().getInt("incarnation"))
+                    assertFalse(saved.get())
+                    Wire.write(media.video.outputStream, videoConfig(23).copy(generation = 2))
+                    val ready = readTrackControl(owner)
+                    assertEquals(Type.STREAM_READY, ready.type)
+                    assertEquals(2L, ready.generation)
+                    ping(owner, 23)
+                    stop(owner, 23)
                     assertFalse(saved.get())
                 }
             }
@@ -2978,7 +3214,6 @@ class ThreeSocketReceiverTest {
                     ping(owner, 81)
                     stop(owner, 81)
                     assertClosed(media.video)
-                    assertClosed(media.audio)
                 }
                 await { !server.busyForUpdate }
                 control(server).use { next ->
@@ -2992,7 +3227,7 @@ class ThreeSocketReceiverTest {
         }
     }
 
-    @Test fun evenDisabledAudioMustAttachBeforeVideoConfigurationAndReadyReturnsOnlyOnControl() {
+    @Test fun disabledAudioIsRejectedAndVideoReadinessReturnsOnlyOnControlWithoutSiblingAttachment() {
         val decoders = AtomicInteger()
         ReceiverServer.forProtocolTests("Receiver", videoFactory = { format, clock, failed, generation ->
             decoders.incrementAndGet()
@@ -3002,28 +3237,19 @@ class ThreeSocketReceiverTest {
             control(server).use { owner ->
                 val accepted = negotiate(owner, 22)
                 val token = accepted.json().getString("mediaToken")
+                rejectMedia(server, 22, token, "audio")
                 MediaSockets.connect(server, 22, token, "video").use { video ->
                     configure(video, 22)
-                    owner.soTimeout = 150
-                    assertThrows(SocketTimeoutException::class.java) { Wire.read(owner.inputStream) }
-                    assertEquals(0, decoders.get())
-                    owner.soTimeout = 3000
+                    val ready = V4Fixtures.expect(owner, Type.STREAM_READY)
+                    assertEquals(22L, ready.session)
+                    assertEquals(1, ready.track)
+                    assertEquals(1L, ready.generation)
+                    assertEquals(1, decoders.get())
                     ping(owner, 22)
-                    MediaSockets.connect(server, 22, token, "audio").use { audio ->
-                        val ready = Wire.read(owner.inputStream)
-                        assertEquals(Type.STREAM_READY, ready.type)
-                        assertEquals(22L, ready.session)
-                        assertEquals(1, ready.track)
-                        assertEquals(1L, ready.generation)
-                        assertEquals(1, decoders.get())
-                        video.soTimeout = 150
-                        audio.soTimeout = 150
-                        assertThrows(SocketTimeoutException::class.java) { Wire.read(video.inputStream) }
-                        assertThrows(SocketTimeoutException::class.java) { Wire.read(audio.inputStream) }
-                        stop(owner, 22)
-                        assertClosed(video)
-                        assertClosed(audio)
-                    }
+                    video.soTimeout = 150
+                    assertThrows(SocketTimeoutException::class.java) { Wire.read(video.inputStream) }
+                    stop(owner, 22)
+                    assertClosed(video)
                 }
             }
         }
@@ -3034,7 +3260,7 @@ class ThreeSocketReceiverTest {
             ReceiverServer.forProtocolTests("Receiver").use { server ->
                 server.start()
                 control(server).use { owner ->
-                    MediaSockets.attach(server, negotiate(owner, 52)).use { media ->
+                    MediaSockets.attach(server, negotiate(owner, 52, audio = true)).use { media ->
                         val packet = when (type) {
                             Type.STREAM_CONFIG -> videoConfig(52)
                             Type.VIDEO_FRAME -> Message(type, 52, 1, 1, 0, payload = byteArrayOf(0, 0, 0, 1, 1))
@@ -3051,22 +3277,28 @@ class ThreeSocketReceiverTest {
         }
     }
 
-    @Test fun wrongTrackOrControlPacketOnMediaAndDisabledAudioPayloadFailEntireSessionOnControl() {
+    @Test fun wrongLanePayloadFailsSessionAndDisabledAudioIsRejectedBeforePayload() {
         for (kind in listOf("wrong-track", "control", "disabled-audio", "wrong-session")) {
             ReceiverServer.forProtocolTests("Receiver").use { server ->
                 server.start()
                 control(server).use { owner ->
-                    MediaSockets.attach(server, negotiate(owner, 62)).use { media ->
-                        when (kind) {
+                    val accepted = negotiate(owner, 62, audio = kind != "disabled-audio")
+                    MediaSockets.attach(server, accepted).use { media ->
+                        if (kind == "disabled-audio") {
+                            rejectMedia(server, 62, accepted.json().getString("mediaToken"), "audio")
+                            ping(owner, 62)
+                            stop(owner, 62)
+                            assertClosed(media.video)
+                        } else {
+                            when (kind) {
                             "wrong-track" -> Wire.write(media.audio.outputStream, videoConfig(62))
                             "control" -> send(media.video, Type.PING, JSONObject().put("nonce", 9), 62)
-                            "disabled-audio" -> Wire.write(media.audio.outputStream,
-                                Message(Type.AUDIO_PACKET, 62, 2, 1, 0, payload = byteArrayOf(1)))
                             else -> Wire.write(media.video.outputStream, videoConfig(63))
+                            }
+                            assertProtocolError(owner)
+                            assertClosed(media.video)
+                            assertClosed(media.audio)
                         }
-                        assertProtocolError(owner)
-                        assertClosed(media.video)
-                        assertClosed(media.audio)
                         await { !server.busyForUpdate }
                     }
                 }
@@ -3074,16 +3306,26 @@ class ThreeSocketReceiverTest {
         }
     }
 
-    @Test fun anyAttachedSocketDisconnectReleasesAllSessionSocketsAndAllowsFreshNegotiation() {
+    @Test fun mediaDisconnectIsLaneLocalAndControlStopReleasesSiblingsBeforeFreshNegotiation() {
         for (channel in 0..2) {
             ReceiverServer.forProtocolTests("Receiver").use { server ->
                 server.start()
                 control(server).use { owner ->
-                    MediaSockets.attach(server, negotiate(owner, 72)).use { media ->
+                    val accepted = negotiate(owner, 72, audio = true)
+                    MediaSockets.attach(server, accepted).use { media ->
                         listOf(owner, media.video, media.audio)[channel].close()
                         if (channel != 0) {
-                            assertProtocolError(owner)
-                            assertClosed(owner)
+                            ping(owner, 72)
+                            val sibling = if (channel == 1) media.audio else media.video
+                            sibling.soTimeout = 150
+                            assertThrows(SocketTimeoutException::class.java) { Wire.read(sibling.inputStream) }
+                            assertTrue(server.busyForUpdate)
+                            MediaSockets.connect(server, 72, accepted.json().getString("mediaToken"),
+                                if (channel == 1) "video" else "audio", incarnation = 2).use { replacement ->
+                                ping(owner, 72)
+                                stop(owner, 72)
+                                assertClosed(replacement)
+                            }
                         }
                         if (channel != 1) assertClosed(media.video)
                         if (channel != 2) assertClosed(media.audio)
@@ -3103,7 +3345,7 @@ class ThreeSocketReceiverTest {
             ReceiverServer.forProtocolTests("Receiver").use { server ->
                 server.start()
                 control(server).use { owner ->
-                    MediaSockets.attach(server, negotiate(owner, 92)).use { media ->
+                    MediaSockets.attach(server, negotiate(owner, 92, audio = true)).use { media ->
                         if (shutdown) server.close()
                         else {
                             server.disconnect("receiver user")
@@ -3126,6 +3368,29 @@ class ThreeSocketReceiverTest {
             if (message.type != Type.PING) return message
             send(owner, Type.PONG, JSONObject().put("nonce", message.json().getInt("nonce")), message.session)
         }
+    }
+
+    private fun videoProof(owner: Socket, generation: Long) {
+        var proved = false
+        repeat(30) {
+            val message = readTrackControl(owner)
+            val json = message.json()
+            if (!proved) {
+                assertEquals(Type.STATUS, message.type)
+                if (json.optString("state") == StreamRecoveryProtocol.COMPLETE &&
+                    json.optInt("track") == 1 && json.optLong("generation") == generation) {
+                    proved = true
+                    send(owner, Type.PING, JSONObject().put("nonce", 123), message.session)
+                }
+            } else if (message.type == Type.STATUS) {
+                assertEquals("session-telemetry", json.getString("state"))
+            } else {
+                assertEquals(Type.PONG, message.type)
+                assertEquals(123, json.getInt("nonce"))
+                return
+            }
+        }
+        fail("Missing settled video output proof for generation $generation")
     }
 
     private fun control(server: ReceiverServer) =
@@ -3304,24 +3569,22 @@ class ThreeSocketReceiverTest {
                           liveDiagnostics: Boolean = false, livePrearm: String? = null, liveTail: Boolean = false,
                           afterHello: () -> Unit = {}): Message {
         val capability = dev.redrain.cast.diagnostics.SessionTelemetryProtocol.capability()
-        send(owner, Type.HELLO, JSONObject().put("role", "sender").put("versions", JSONArray().put(3)).put("name", "Windows")
+        send(owner, Type.HELLO, V4Fixtures.hello("sender", "Windows")
             .apply {
                 if (telemetry) put("sessionTelemetry", capability)
                 if (liveDiagnostics) put("liveDiagnostics", 1)
+                if (liveDiagnostics) OptionalFeatureProtocol.apply(this, OptionalFeatureProtocol.DIAGNOSTIC_FEATURES)
                 if (liveTail) put("liveDiagnosticTail", 1)
                 if (livePrearm != null) put("liveDiagnosticArm", JSONObject().put("id", livePrearm))
                 if (audioOnly) put("audioOnlyVersion", 1)
-                if (recovery || videoClock) put("streamRecovery", true).put("streamRecoveryVersion", StreamRecoveryProtocol.VERSION)
-                if (videoClock) put("videoClockVersion", VideoClockProtocol.VERSION)
-                put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())
             })
         val hello = Wire.read(owner.inputStream)
         assertEquals(Type.HELLO, hello.type)
         assertFalse(hello.json().has("videoRotation"))
         if (audioOnly) {
             assertEquals(1, hello.json().getInt("audioOnlyVersion"))
-            assertFalse(hello.json().has("streamRecovery"))
-            assertFalse(hello.json().has("videoClockVersion"))
+            assertTrue(hello.json().getBoolean("streamRecovery"))
+            assertEquals(VideoClockProtocol.VERSION, hello.json().getInt("videoClockVersion"))
         }
         if (videoClock) assertEquals(VideoClockProtocol.VERSION, hello.json().getInt("videoClockVersion"))
         if (telemetry) assertTrue(dev.redrain.cast.diagnostics.SessionTelemetryProtocol.supported(hello.json()))
@@ -3344,6 +3607,7 @@ class ThreeSocketReceiverTest {
             videoEnabled = !audioOnly, audioEnabled = audio)
         send(owner, Type.SESSION_REQUEST, request, session)
         return Wire.read(owner.inputStream).also {
+            if (it.type == Type.SESSION_ACCEPT) ownedDiagnosticSessions.add(session)
             assertEquals(expected, it.type)
             if (telemetry && expected == Type.SESSION_ACCEPT)
                 assertTrue(dev.redrain.cast.diagnostics.SessionTelemetryProtocol.supported(it.json()))
@@ -3352,7 +3616,8 @@ class ThreeSocketReceiverTest {
 
     private fun rejectMedia(server: ReceiverServer, session: Long, token: String, channel: String) {
         control(server).use { peer ->
-            send(peer, Type.HELLO, JSONObject().put("role", "media").put("channel", channel).put("token", token), session)
+            send(peer, Type.HELLO, JSONObject().put("role", "media").put("channel", channel).put("token", token)
+                .put("incarnation", 1), session)
             assertProtocolError(peer)
             assertClosed(peer)
         }
@@ -3360,12 +3625,12 @@ class ThreeSocketReceiverTest {
 
     private fun ping(owner: Socket, session: Long) {
         send(owner, Type.PING, JSONObject().put("nonce", 123), session)
-        assertEquals(Type.PONG, Wire.read(owner.inputStream).type)
+        V4Fixtures.expect(owner, Type.PONG)
     }
 
     private fun stop(owner: Socket, session: Long) {
         send(owner, Type.STOP, JSONObject().put("reason", "test"), session)
-        assertEquals(Type.SESSION_END, Wire.read(owner.inputStream).type)
+        V4Fixtures.expect(owner, Type.SESSION_END)
     }
 
     private fun send(peer: Socket, type: Type, json: JSONObject, session: Long = 0) =
@@ -3373,12 +3638,12 @@ class ThreeSocketReceiverTest {
 
     private fun videoConfig(session: Long) = Message.json(Type.STREAM_CONFIG,
         JSONObject().put("codec", "h264").put("width", 640).put("height", 360)
-            .put("csd", JSONArray().put("AAAAAWdkACg=")), session, 1, 1)
+            .put("csd", JSONArray().put("AAAAAWdkACg=")).put("incarnation", 1), session, 1, 1)
 
     private fun configure(video: Socket, session: Long) = Wire.write(video.outputStream, videoConfig(session))
 
     private fun assertProtocolError(peer: Socket) {
-        val error = Wire.read(peer.inputStream)
+        val error = V4Fixtures.readControl(peer)
         assertEquals(Type.ERROR, error.type)
         assertEquals("PROTOCOL", error.json().getString("code"))
     }
@@ -3394,28 +3659,102 @@ class ThreeSocketReceiverTest {
         assertTrue("Receiver did not finish cleanup", condition())
     }
 
+    @Suppress("UNCHECKED_CAST")
+    private fun nativeAttemptSlots(): Array<AtomicReference<ReceiverV4NativeAttempts.Attempt?>> =
+        ReceiverV4NativeAttempts::class.java.getDeclaredField("slots")
+            .apply { isAccessible = true }.get(ReceiverV4NativeAttempts.process) as
+            Array<AtomicReference<ReceiverV4NativeAttempts.Attempt?>>
+
+    private fun assertNativeQuarantined(track: Int) {
+        val slot = nativeAttemptSlots()[track - 1]
+        val attempt = checkNotNull(slot.get())
+        attempt.await(TimeUnit.SECONDS.toNanos(2))
+        assertTrue(attempt.settled())
+        assertNotNull(attempt.cleanupFailure())
+        assertSame(attempt, slot.get())
+    }
+
+    private fun withIsolatedNativeAttempts(block: () -> Unit) {
+        val slots = nativeAttemptSlots()
+        val previous = slots.copyOf()
+        previous.forEach { slot ->
+            slot.get()?.let { attempt ->
+                attempt.await(TimeUnit.SECONDS.toNanos(2))
+                assertTrue("Previous native attempt did not settle", attempt.settled())
+                assertNull(slot.get())
+            }
+        }
+        slots.indices.forEach { slots[it] = AtomicReference() }
+        try {
+            block()
+        } finally {
+            slots.forEach { slot ->
+                slot.get()?.let { attempt ->
+                    attempt.await(TimeUnit.SECONDS.toNanos(2))
+                    assertTrue("Native test attempt did not settle: track=${attempt.track} " +
+                        "failure=${attempt.cleanupFailure()}", attempt.settled())
+                }
+            }
+            if (slots.all { it.get()?.settled() != false })
+                slots.indices.forEach { slots[it] = previous[it] }
+        }
+    }
+
+    private fun mockVideoPlayer() = Mockito.mock(VideoPlayer::class.java).also { player ->
+        Mockito.`when`(player.supportsRenderedProof()).thenReturn(true)
+        Mockito.`when`(player.protectRecoveryPicture(Mockito.anyLong())).thenReturn(true)
+        val decoded = AtomicReference<(Long) -> Unit>({})
+        val rendered = AtomicReference<(Long) -> Unit>({})
+        Mockito.doAnswer { decoded.set(it.getArgument(0)); null }.`when`(player).onDecoded =
+            Mockito.any<(Long) -> Unit>() ?: {}
+        Mockito.doAnswer { rendered.set(it.getArgument(0)); null }.`when`(player).onRendered =
+            Mockito.any<(Long) -> Unit>() ?: {}
+        Mockito.`when`(player.onDecoded).thenAnswer { decoded.get() }
+        Mockito.`when`(player.onRendered).thenAnswer { rendered.get() }
+    }
+
+    private fun mockAudioPlayer() = Mockito.mock(AudioPlayer::class.java).also { player ->
+        Mockito.`when`(player.supportsAudibleProof()).thenReturn(true)
+        val submitted = AtomicReference<(Long) -> Unit>({})
+        Mockito.doAnswer { submitted.set(it.getArgument(0)); null }.`when`(player).onAudibleSource =
+            Mockito.any<(Long) -> Unit>() ?: {}
+        Mockito.`when`(player.onAudibleSource).thenAnswer { submitted.get() }
+    }
+
     private class IdleDecoder : VideoDecoder {
         override val description = "Deterministic idle decoder"
+        override val supportsRenderedStatistics = true
         override fun dequeueInput() = -1
         override fun input(index: Int): ByteBuffer? = null
         override fun queueInput(index: Int, size: Int, ptsUs: Long, keyFrame: Boolean) {}
         override fun dequeueOutput(): VideoOutput? = null
         override fun releaseOutput(index: Int, renderAtNs: Long?) {}
+        override fun fenceRenderedCallbacks(drained: () -> Unit) = drained()
+        override fun flushForIsolation() {}
         override fun close() {}
     }
 
     private class RenderingDecoder(private val renders: AtomicInteger) : VideoDecoder {
         override val description = "Deterministic rendering decoder"
+        override val supportsRenderedStatistics = true
+        private var presented: (Long, Long) -> Unit = { _, _ -> }
+        override fun renderedStatistics(listener: (Long, Long) -> Unit) { presented = listener }
         private val outputs = java.util.concurrent.ConcurrentLinkedQueue<VideoOutput>()
+        private var outputPts = 0L
         override fun dequeueInput() = 0
         override fun input(index: Int): ByteBuffer = ByteBuffer.allocate(1024)
         override fun queueInput(index: Int, size: Int, ptsUs: Long, keyFrame: Boolean) {
             outputs.add(VideoOutput(0, ptsUs, 1, 0))
         }
-        override fun dequeueOutput(): VideoOutput? = outputs.poll()
+        override fun dequeueOutput(): VideoOutput? = outputs.poll()?.also { outputPts = it.ptsUs }
         override fun releaseOutput(index: Int, renderAtNs: Long?) {
-            if (renderAtNs != null) renders.incrementAndGet()
+            if (renderAtNs != null) {
+                renders.incrementAndGet()
+                presented(outputPts, renderAtNs)
+            }
         }
+        override fun fenceRenderedCallbacks(drained: () -> Unit) = drained()
+        override fun flushForIsolation() { outputs.clear() }
         override fun close() {}
     }
 }

@@ -34,21 +34,21 @@ class TrackWorkerSchedulingTest {
             assertSame(sample, source.latest())
         } finally { worker.close() }
     }
-    @Test fun delayedAdmissionHistoryCannotBeOvertakenByDequeueHistory() {
+    @Test fun delayedAdmissionCallbackDoesNotBlockDequeueAndCarriesQueueOrder() {
         val admissionEntered = CountDownLatch(1)
         val releaseAdmission = CountDownLatch(1)
         val dequeueAttempted = CountDownLatch(1)
         val dequeueDone = CountDownLatch(1)
-        val events = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val events = java.util.Collections.synchronizedList(mutableListOf<Pair<String, Long>>())
         val failure = AtomicReference<Throwable>()
         val worker = object : TrackWorker("ordered-history", 10, { _, _ -> fail("not started") }, 2) {
             fun dequeue() = next()
-            override fun packetEvent(kind: String, packet: AccessUnit, queued: Int) {
+            override fun packetEvent(kind: String, packet: AccessUnit, queued: Int, sequence: Long, atNs: Long) {
                 if (kind == "admit") {
                     admissionEntered.countDown()
                     check(releaseAdmission.await(3, TimeUnit.SECONDS))
                 }
-                events.add("$kind:${packet.ptsUs}:$queued")
+                events.add("$kind:${packet.ptsUs}:$queued" to sequence)
             }
             override fun step() {}
             override fun release() {}
@@ -70,7 +70,7 @@ class TrackWorkerSchedulingTest {
             assertTrue(admissionEntered.await(3, TimeUnit.SECONDS))
             dequeue.start()
             assertTrue(dequeueAttempted.await(3, TimeUnit.SECONDS))
-            assertFalse(dequeueDone.await(100, TimeUnit.MILLISECONDS))
+            assertTrue(dequeueDone.await(3, TimeUnit.SECONDS))
         } finally {
             releaseAdmission.countDown()
             admission.join(3000)
@@ -80,10 +80,11 @@ class TrackWorkerSchedulingTest {
         assertNull(failure.get())
         assertFalse(admission.isAlive)
         assertFalse(dequeue.isAlive)
-        assertEquals(listOf("admit:12:1", "dequeue:12:0"), events)
+        assertEquals(listOf("dequeue:12:0", "admit:12:1"), events.map { it.first })
+        assertTrue(events[1].second < events[0].second)
     }
 
-    @Test fun rejectionFreezePrecedesConcurrentDequeueCheckpoint() {
+    @Test fun delayedRejectionCommitKeepsPreDequeueCheckpointWithoutBlockingDequeue() {
         val telemetry = ReceiverTelemetrySession({ true })
         TelemetryRegistry.beginReceiver(139, telemetry)
         val detecting = CountDownLatch(1)
@@ -92,15 +93,6 @@ class TrackWorkerSchedulingTest {
         val dequeueDone = CountDownLatch(1)
         val failure = AtomicReference<Throwable>()
         val worker = object : TrackWorker("ordered-freeze", 1, { _, _ -> fail("not started") }, 2) {
-            @Volatile var armed = false
-            private val calls = AtomicInteger()
-            override fun causalNowNs(): Long {
-                if (armed && calls.incrementAndGet() == 2) {
-                    detecting.countDown()
-                    check(releaseDetection.await(3, TimeUnit.SECONDS))
-                }
-                return System.nanoTime()
-            }
             fun dequeue() = next()
             override fun step() {}
             override fun release() {}
@@ -119,12 +111,15 @@ class TrackWorkerSchedulingTest {
         }
         try {
             assertNull(worker.tryOffer(AccessUnit(10, ByteArray(1))))
-            worker.armed = true
+            worker.afterRejectionReservationForTest = {
+                detecting.countDown()
+                check(releaseDetection.await(3, TimeUnit.SECONDS))
+            }
             admission.start()
             assertTrue(detecting.await(3, TimeUnit.SECONDS))
             dequeue.start()
             assertTrue(dequeueAttempted.await(3, TimeUnit.SECONDS))
-            assertFalse(dequeueDone.await(100, TimeUnit.MILLISECONDS))
+            assertTrue(dequeueDone.await(3, TimeUnit.SECONDS))
             releaseDetection.countDown()
             admission.join(3000)
             dequeue.join(3000)
@@ -184,11 +179,6 @@ class TrackWorkerSchedulingTest {
         val checking = CountDownLatch(1)
         val drained = CountDownLatch(1)
         val worker = object : TrackWorker("timing-transient", 1, { _, _ -> fail("not started") }, 2) {
-            @Volatile var signal = false
-            override fun causalNowNs(): Long {
-                if (signal) checking.countDown()
-                return System.nanoTime()
-            }
             fun dequeue() = next()
             override fun step() {}
             override fun release() {}
@@ -199,7 +189,7 @@ class TrackWorkerSchedulingTest {
         }
         try {
             assertNull(worker.tryOffer(packet(1)))
-            worker.signal = true
+            worker.afterAdmissionPressureForTest = { checking.countDown() }
             Thread {
                 try {
                     check(checking.await(3, TimeUnit.SECONDS))

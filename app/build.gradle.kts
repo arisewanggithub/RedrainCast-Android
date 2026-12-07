@@ -1,3 +1,6 @@
+import javax.inject.Inject
+import org.gradle.process.ExecOperations
+import java.io.File
 import java.security.MessageDigest
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -29,8 +32,8 @@ android {
         applicationId = "dev.redrain.cast"
         minSdk = 30
         targetSdk = 37
-        versionCode = 43
-        versionName = "0.5.9"
+        versionCode = 44
+        versionName = "0.5.10"
         buildConfigField("boolean", "VIRTUAL_AUDIO_EXPERIMENT", "false")
         buildConfigField("boolean", "HYBRID_AUDIO_EXPERIMENT", "false")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -75,7 +78,7 @@ android {
     }
 }
 
-val ffmpegPackage = "dev.redraincast.native:ffmpeg-pcm-android:7.1.3-r2@aar"
+val ffmpegPackage = "dev.redraincast.native:ffmpeg-pcm-android:7.1.3-r3@aar"
 val ffmpegVerification by configurations.creating {
     isCanBeConsumed = false
     isTransitive = false
@@ -89,6 +92,17 @@ abstract class VerifyFfmpegPackage : DefaultTask() {
     @get:InputFile
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val expectedChecksum: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val packageVerifier: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val ndkProperties: RegularFileProperty
+
+    @get:Inject
+    abstract val execOperations: ExecOperations
 
     @TaskAction
     fun verify() {
@@ -107,12 +121,22 @@ abstract class VerifyFfmpegPackage : DefaultTask() {
         val actual = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
         if (actual != expected)
             throw GradleException("Pinned FFmpeg prebuilt SHA-256 mismatch: expected $expected, got $actual. Refusing unverified native libraries.")
+        execOperations.exec {
+            commandLine(
+                "python", packageVerifier.get().asFile.absolutePath,
+                "--contract", "historical-standard", "--verify-only",
+                "--aar", archive.get().asFile.absolutePath, "--sha256", expected,
+                "--ndk", ndkProperties.get().asFile.parentFile.absolutePath
+            )
+        }.assertNormalExitValue()
     }
 }
 
 val verifyFfmpegPackage = tasks.register<VerifyFfmpegPackage>("verifyFfmpegPackage") {
     archive.set(layout.file(providers.provider { ffmpegVerification.singleFile }))
-    expectedChecksum.set(rootProject.layout.projectDirectory.file("third_party/ffmpeg-pcm-android-7.1.3-r2.sha256"))
+    expectedChecksum.set(rootProject.layout.projectDirectory.file("third_party/ffmpeg-pcm-android-7.1.3-r3.sha256"))
+    packageVerifier.set(rootProject.layout.projectDirectory.file("tools/verify-native-candidate.py"))
+    ndkProperties.set(androidComponents.sdkComponents.ndkDirectory.map { it.file("source.properties") })
 }
 tasks.named("preBuild") { dependsOn(verifyFfmpegPackage) }
 tasks.configureEach {
@@ -120,6 +144,13 @@ tasks.configureEach {
 }
 tasks.withType<Test>().configureEach {
     systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+    providers.environmentVariable("REDRAIN_HOST_JNI_DIRECTORY").orNull?.let {
+        val directory = file(it)
+        if (it.isBlank() || !directory.isDirectory || !directory.resolve("libscreencopy_resampler.so").isFile)
+            throw GradleException("REDRAIN_HOST_JNI_DIRECTORY must contain the Linux host resampler JNI library")
+        val inherited = checkNotNull(System.getProperty("java.library.path"))
+        systemProperty("java.library.path", directory.absolutePath + File.pathSeparator + inherited)
+    }
     testLogging.exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
 }
 

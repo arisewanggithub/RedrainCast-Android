@@ -39,8 +39,10 @@ internal class DiagnosticProxyClient(
     private val afterReadyCommit: () -> Unit = {},
     private val afterTerminalReserved: () -> Unit = {},
     private val startupStopped: () -> Boolean = { false },
-    private val retirementTimer: ScheduledExecutorService = retirementScheduler
+    private val retirementTimer: ScheduledExecutorService = retirementScheduler,
+    private val v4Control: Boolean = true
 ) {
+    init { require(v4Control) { "Only protocol V4 is supported" } }
     companion object {
         // Receiver flushes for at most 100 ms; allow additional delivery and reader scheduling time.
         private const val RETIREMENT_GRACE_MS = 250L
@@ -87,14 +89,25 @@ internal class DiagnosticProxyClient(
             val hello = JSONObject().put("role", "diagnostic").put("version", 2)
                 .put("pairId", claim.pairId).put("armGeneration", claim.generation.toString())
                 .put("token", accepted.token).put("remainingMs", remaining)
-            Wire.write(socket.outputStream, Wire.control(Wire.HELLO, claim.session, hello))
-            val ready = Wire.read(socket.inputStream)
-            if (ready.type != Wire.HELLO || ready.session != claim.session)
-                throw IOException("PROTOCOL: invalid diagnostic READY")
+            val readyPayload = if (v4Control) {
+                org.screencopy.receiver.protocol.WireV4.write(socket.outputStream,
+                    org.screencopy.receiver.protocol.Message.json(
+                        org.screencopy.receiver.protocol.Type.HELLO, hello, claim.session))
+                val ready = org.screencopy.receiver.protocol.WireV4.read(socket.inputStream)
+                if (ready.type != org.screencopy.receiver.protocol.Type.HELLO || ready.session != claim.session)
+                    throw IOException("PROTOCOL: invalid diagnostic READY")
+                ready.payload
+            } else {
+                Wire.write(socket.outputStream, Wire.control(Wire.HELLO, claim.session, hello))
+                val ready = Wire.read(socket.inputStream)
+                if (ready.type != Wire.HELLO || ready.session != claim.session)
+                    throw IOException("PROTOCOL: invalid diagnostic READY")
+                ready.payload
+            }
             stage = "bootstrap"
             val offer = DiagnosticProxyNegotiation.Offer(claim.session, claim.pairId, claim.generation,
                 claim.receiverFlags, claim.expiresNs, claim.samplePeriodMs)
-            val bootstrap = DiagnosticProxyNegotiation.ready(StrictJson.decode(ready.payload), offer, accepted)
+            val bootstrap = DiagnosticProxyNegotiation.ready(StrictJson.decode(readyPayload), offer, accepted)
             val receiver = DiagnosticProxyIntake(claim.session.toString(), claim.pairId, accepted.captureId,
                 accepted.clockId, "video.timing" in claim.receiverFlags, bootstrap,
                 audioTiming = "audio.timing" in claim.receiverFlags,

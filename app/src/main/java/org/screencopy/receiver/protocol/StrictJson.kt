@@ -12,27 +12,26 @@ fun protocolRequire(condition: Boolean, message: String, code: String = "PROTOCO
 }
 
 object StrictJson {
-    private val sizes = java.util.WeakHashMap<JSONObject, Int>()
-    private val arraySizes = java.util.WeakHashMap<JSONArray, Int>()
-    fun encodedSize(value: JSONObject): Int = synchronized(sizes) {
-        sizes[value] ?: value.toString().toByteArray(Charsets.UTF_8).size
-    }
-    fun encodedSize(value: JSONArray): Int = synchronized(arraySizes) {
-        arraySizes[value] ?: value.toString().toByteArray(Charsets.UTF_8).size
-    }
+    private class SizedObject : JSONObject() { var sourceSize = 0 }
+    private class SizedArray : JSONArray() { var sourceSize = 0 }
+
+    fun encodedSize(value: JSONObject): Int =
+        (value as? SizedObject)?.sourceSize ?: value.toString().toByteArray(Charsets.UTF_8).size
+    fun encodedSize(value: JSONArray): Int =
+        (value as? SizedArray)?.sourceSize ?: value.toString().toByteArray(Charsets.UTF_8).size
     fun decode(bytes: ByteArray, maxDepth: Int = 16, trackSizes: Boolean = true,
-               trackArraySizes: Boolean = false): JSONObject {
+               trackArraySizes: Boolean = false, canonicalPositiveIntegers: Set<String> = emptySet()): JSONObject {
         val text = try {
             Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()
         } catch (_: java.nio.charset.CharacterCodingException) {
             throw ProtocolException("PROTOCOL", "Malformed UTF-8")
         }
-        return Parser(text, maxDepth, trackSizes, trackArraySizes).parse()
+        return Parser(text, maxDepth, trackSizes, trackArraySizes, canonicalPositiveIntegers).parse()
     }
 
     private class Parser(private val text: String, private val maxDepth: Int, private val trackSizes: Boolean,
-                         private val trackArraySizes: Boolean) {
+                         private val trackArraySizes: Boolean, private val canonicalPositiveIntegers: Set<String>) {
         private var position = 0
         fun parse(): JSONObject {
             val result = value(0)
@@ -49,7 +48,7 @@ object StrictJson {
                 '{' -> {
                     val start = position
                     position++
-                    val obj = JSONObject()
+                    val obj = if (trackSizes) SizedObject() else JSONObject()
                     val keys = HashSet<String>()
                     whitespace()
                     if (!consume('}')) {
@@ -60,18 +59,26 @@ object StrictJson {
                             protocolRequire(keys.add(key), "Duplicate JSON key")
                             whitespace()
                             protocolRequire(consume(':'), "Expected colon")
-                            obj.put(key, value(depth + 1))
+                            whitespace()
+                            val valueStart = position
+                            val item = value(depth + 1)
+                            if (key in canonicalPositiveIntegers)
+                                protocolRequire(item is Int && item > 0 &&
+                                    text.substring(valueStart, position).matches(Regex("[1-9][0-9]*")),
+                                    "Invalid canonical positive integer $key")
+                            obj.put(key, item)
                             whitespace()
                         } while (consume(','))
                         protocolRequire(consume('}'), "Unterminated JSON object")
                     }
-                    if (trackSizes) synchronized(sizes) { sizes[obj] = text.substring(start, position).toByteArray(Charsets.UTF_8).size }
+                    if (obj is SizedObject)
+                        obj.sourceSize = text.substring(start, position).toByteArray(Charsets.UTF_8).size
                     obj
                 }
                 '[' -> {
                     val start = position
                     position++
-                    val array = JSONArray()
+                    val array = if (trackArraySizes) SizedArray() else JSONArray()
                     whitespace()
                     if (!consume(']')) {
                         do {
@@ -80,9 +87,8 @@ object StrictJson {
                         } while (consume(','))
                         protocolRequire(consume(']'), "Unterminated JSON array")
                     }
-                    if (trackArraySizes) synchronized(arraySizes) {
-                        arraySizes[array] = text.substring(start, position).toByteArray(Charsets.UTF_8).size
-                    }
+                    if (array is SizedArray)
+                        array.sourceSize = text.substring(start, position).toByteArray(Charsets.UTF_8).size
                     array
                 }
                 '"' -> string()

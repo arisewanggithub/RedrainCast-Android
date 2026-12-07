@@ -65,8 +65,8 @@ class VideoRemoteDiagnosticsTest {
                     assertTrue(completed.await(3, TimeUnit.SECONDS))
                     player.halt()
                     assertEquals(20_000_000L, deadlines.last())
-                    assertEquals("The 7 ms rotation callback must not inflate the first deadline",
-                        0L, deadlines[deadlines.size - 2])
+                    assertEquals("The first native deadline must use the release-time floor after the 7 ms rotation callback",
+                        7_000_000L, deadlines[deadlines.size - 2])
                     assertEquals(7_000_000L, releaseTimes[releaseTimes.size - 2])
                     assertEquals(1_005_000L, clock.currentUs())
                     if (capture != null) {

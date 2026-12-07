@@ -101,8 +101,9 @@ class Discovery(context: Context, private val update: (List<Receiver>) -> Unit, 
         fun decode(bytes: ByteArray, source: String, now: Long): Receiver {
             if (bytes.size > 1024) throw IOException("Oversized discovery packet")
             val json = Wire.parseJson(bytes)
-            if (Json.string(json, "protocol") != "screencopy" || Json.integer(json, "version") != Wire.VERSION)
-                throw IOException("VERSION: discovery requires wire protocol version 3")
+            if (Json.string(json, "protocol") != "screencopy" ||
+                Json.integer(json, "version") != org.screencopy.receiver.protocol.WireV4.VERSION)
+                throw IOException("VERSION: discovery requires wire protocol version 4")
             val name = Json.string(json, "name")
             val port = Json.integer(json, "port")
             val state = Json.string(json, "state")

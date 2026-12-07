@@ -1,28 +1,185 @@
-# Unified SCPY v3 contract
+# SCPY Android v4 contract
 
-Authority: current RedrainCast Windows `ScrcpySend.Core/SenderSession.cs`,
-`ScrcpyReceive.Core/ReceiverServer.cs`, `Protocol.cs`, and `Discovery.cs`.
+Authority: the joint Android/Windows V4 revision-2 normal-recovery contract.
+This is the approved wire decision, not verified implementation or runtime
+interoperability. Earlier Android-only source reviews described a proposal;
+they do not establish bilateral, native, build or device behavior. Windows
+routing/bootstrap prerequisites and its stopped validation remain external.
+Windows must also change its existing same-lane audio-generation advance and
+transport-pressure generation increment behavior to the new-audio-lane rules
+below; agreement on the wire decision does not establish existing compatibility.
 The sibling checkout is not modified by the Android build or protocol probe.
 
-## Mandatory v4 foundation (not yet active)
+## Mandatory v4
 
-The target replacement is mandatory SCPY v4, with no v3 negotiation or fallback.
-Android production still runs the v3 endpoints described below. An internal,
-test-only v4 sender and receiver exercise independent lanes and lifecycle
-fencing, but cross-platform interoperability is not yet established. Switching
-the advertised version requires both peers to adopt and validate this contract.
-The Android test-only sender waits for a raw PCM packet starting at or after
-its initial proof cutoff. For initial AAC/Opus it accepts qualified presentation
-within a submitted startup packet, including codec preroll before the sender's
-local boundary; retries still require proof at or after their communicated
-cutoff. Deterministic simulated-codec tests preserve initial Opus pre-skip;
-physical codecs and cross-platform behavior remain unvalidated.
-Receiver audio proof requires a fresh qualified native presentation timestamp
-covering submitted source samples; injected silence and submission alone do not
-qualify. This proof is independent of the continuous source coverage needed for
-discard cutoffs, which can become unavailable after a FIFO discard or source gap.
+Android normal casts use mandatory SCPY v4 without v3 negotiation or fallback.
+Discovery advertises and accepts version 4. Control HELLO offers only `[4]`;
+media connections carry the same v4 framing and a lane incarnation.
+Both control HELLO offer and acknowledgement require the JSON integer
+`audioRecoveryCommitRevision:2`, including video-only sessions. Missing,
+Boolean, string, floating-point, exponent or other revisions are VERSION
+errors, never a fallback.
+Cross-platform and device interoperability have not been established.
+The Android sender retains ordinary generic AAC/Opus selection. A higher CONFIG
+count, incarnation or generation is not a source-mapping requirement or a reason
+to permanently silence compressed audio. RAW retains its existing packet cutoff
+and timestamp-based completion. Saved codec choices are never silently changed
+to RAW, and there is no automatic codec fallback.
 
-V4 retains the 40-byte header, existing message types, limits, and header
+### Ordinary compressed-audio recovery revision 2
+
+Every AAC/Opus CONFIG, including initial startup and an unsuccessful first attach
+followed by retry, uses `audioRecovery:"deferred-v1"` and omits `recoveryPtsUs`.
+The mode is an ordinary admission/bootstrap barrier, not qualified origin proof.
+Codec equality within a source generation excludes exactly `incarnation`,
+`recoveryPtsUs`, and `audioRecovery`; codec configuration fields remain immutable.
+Raw audio and video retain their existing media behavior.
+
+Deferred READY has exactly `ok:true`, positive integer `incarnation`, and a
+newly generated CSPRNG 128-bit `readyNonce`,
+encoded as exactly 32 lowercase hexadecimal characters. The receiver registers
+it before queuing READY. The mandatory `AUDIO_RECOVERY_COMMIT` wire type is 16:
+CONTROL socket, negotiated session, track 2, current generation,
+flags zero and PTS -1. Its JSON has exactly `incarnation` (positive signed-int32
+integer), `readyNonce`, and `recoveryPtsUs` (canonical nonnegative int64 decimal
+string), plus `bootstrap` (`"initial"` or `"midstream"`). Duplicate/unknown fields
+and coercions are errors. COMMIT follows successful READY; the sender completes
+its actual control write before initiating the first audio AU write. Independent
+sockets have no receive-order guarantee: the receiver retains early media in its
+bounded attempt-owned queue and does not decode until matching COMMIT applies.
+A matching COMMIT
+which races local READY-write completion reserves one attempt-owned transaction
+and returns immediately to the control reader. Its continuation is registered
+outside state locks; actual successful READY settlement releases only the exact
+current owner after nonce/marker and original deadline revalidation. Neither the
+control reader nor writer waits on the future. Failure, deadline, retirement and
+replacement invalidate it. Sender READY received during CONFIG writing is
+retained but cannot release media until that actual write succeeds.
+After strict COMMIT parsing, a control frame for a retired audio incarnation is
+ignored rather than ending surviving tracks. As with track-local ERROR, identities
+strictly below the incarnation high-water mark are stale, including skipped
+historical numbers; future incarnation or generation identities are errors.
+For the latest issued deferred READY, generation and nonce must still match, even
+after retirement. An equal-incarnation COMMIT without an issued READY is an error.
+
+`recoveryPtsUs` is the first SELECTED encoded AU's PTS, including codec warmup.
+The first admitted packet must match it. It is a correlation/echo marker, never a
+captured PCM origin, exact decoded-source position or PCM trimming floor.
+`bootstrap:"initial"` means the selected AU is the actual first emitted AU of
+that encoder epoch; otherwise it is `"midstream"`. The sender carries that actual
+first-AU flag through selection rather than inferring it from PTS, generation,
+incarnation or CONFIG count. Unknown encoder-start identity fails explicitly with
+track-local AUDIO_FAILED; absent metadata is not known midstream. Capture may
+progress before READY, including on the first incarnation. A transport retry may
+still retain the encoder's first AU.
+
+A fresh decoder uses valid codec configuration. Apply initial OpusHead pre-skip
+once only when the actual encoder-start AU is selected; midstream reconstruction
+does not repeat initial pre-skip. The bundled Opus decoder does not implicitly
+apply it. Retain bounded genuine codec warmup (Opus seek preroll; AAC-LC's
+codec-specific frame/configuration), not fabricated Opus delay for AAC.
+Normal recovery tolerates a brief discontinuity. Frequent restarts remain bugs.
+
+After a positive actual current-owner decoded-PCM output write, the receiver
+publishes ordinary control STATUS with exactly `state:"stream-recovery-complete"`,
+`message:"Independent track recovery"`, `track:2`, current integer `generation`
+and `incarnation`, `audioPtsUs` echoing the committed marker, and the same
+`readyNonce`. Outer STATUS uses session identity, track/generation zero, PTS -1
+and flags zero. Decoded digital silence counts; generated padding/underrun alone
+does not. COMPLETE is lifecycle progress, not exact source/native/acoustic proof.
+The sender also requires a successfully written fresh current-attempt AU.
+A racing COMPLETE remains pending until the actual write succeeds; failed or
+retired writes cannot activate the attempt. No decoded PCM/encoder interval
+association or waveform amplitude detector is required.
+
+Audio CONFIG is allowed once per incarnation, even before READY. Transport-only
+resume retires/joins the old owner and socket, fences/discards stale work, and
+uses a new greater incarnation with the SAME generation and identical canonical
+configuration. A supported same-format new encoder epoch uses both a higher
+generation and a new audio incarnation after cleanup. Actual encoder restart
+resets EncodedOutput before CSD, so identical CSD does not suppress the new
+generation. Codec/rate/channel changes still require a new session. Only video
+may advance generation on the same ready/active lane.
+
+Revision 1 or missing revisions fail HELLO: peers cannot silently disagree about
+initial COMMIT, control routing, bootstrap or audio lane replacement. The retired
+prepared-origin capability/profile/envelope and distinct PLAYED claim are absent.
+
+Audio maintains its own first-unresolved monotonic ten-second aggregate across
+phase changes, generations, detached lanes and retries. A successful native
+output write alone cannot clear receiver recovery: its current STATUS must also
+be successfully written. Sender completion must match actually successful
+current-attempt media writes; an in-flight write's completion remains pending.
+Expiration permanently disables audio for the session with TIMEOUT, without
+blocking healthy video/control or extending the aggregate using peer clocks.
+This also applies when compressed-audio construction finishes at the deadline
+before periodic maintenance runs: discard the uninstalled native owner and send
+the same track-scoped error, not a session-fatal protocol error. A late constructor
+for a retired lane may clean up only its own attempt, never disable its replacement.
+
+Permanent audio failure uses **C-010940 / AERR-P1** control ERROR header:
+type 11, negotiated session, track/generation zero, PTS -1 and flags zero.
+Its exact six JSON fields are `code` (`AUDIO_FAILED` or `TIMEOUT`), `message`
+(1..2048 valid Unicode scalar values), `fatal:false`, `track:2`,
+`generation` (canonical integer 1..2147483647), and `incarnation` (canonical
+integer 1..2147483647). Negative zero, exponent/decimal tokens, strings,
+Booleans, duplicates and unknown fields are rejected. Sender emits only after
+validating READY for the exact incarnation and generation; receiver emits only
+after accepting valid CONFIG. Before that positive identity exists, audio
+is latched unavailable and closed without inventing an ERROR identity.
+Receiving a positive generation requires the current or concretely issued
+pending CONFIG pair. Strictly older identities are
+ignored; impossible future identities are protocol errors. A matching repeated
+terminal is idempotent.
+
+The terminal latch fences the latest audio attempt and all delayed
+HELLO/CONFIG/READY/native/write/proof results. Future audio HELLO is rejected
+with the latched AUDIO_FAILED/TIMEOUT; sender treats either as permanent.
+Only one local terminal ERROR may be published, off playback locks, and no
+peer ERROR is echoed. Before acknowledged media identity there is no guessed
+incarnation-zero ERROR. Already-started frames retain their original write
+deadline: terminalization cannot retract bytes, deliberately truncate them or
+hold a state gate during I/O. Post-write state/proof is revalidated. Cross-socket
+retry can make an ERROR stale; permanent lane rejection plus each peer's
+original aggregate deadline gives bounded convergence, not simultaneous notice.
+
+Audio and video playback remain independent while recovery is possible. If
+recovery requested on an active V4 video lane remains unresolved for its
+original monotonic ten-second aggregate, the receiver ends the whole session
+with fatal TIMEOUT, including healthy audio. Retries, source changes and vacant
+or replacement lanes do not reset this budget. Only a timely matching,
+successfully written video COMPLETE clears it; an initial video construction
+retry does not start this terminal budget. Fatal retirement uses the existing
+terminal protocol and native-cleanup quarantine.
+AudioTrack stays at nominal rate
+(speed/pitch 1); FFmpeg libswresample performs bounded drift compensation using
+standard `swr_set_compensation`, `swr_convert`, and `swr_get_delay`.
+Android consumes the checksum-pinned historical standard FFmpeg 7.1.3-r3
+package, using its actual ABI/file maps, Prefab interface and source/license
+materials. It does not require newer keyed compiler/helper receipts absent
+from that immutable release. Producer NDK 27.2 and consumer NDK 30 remain
+distinct; package acceptance does not prove native loading or playback.
+`SWR_FLAG_RESAMPLE` remains enabled, including nominal 48 kHz conversion.
+The retained timeline accounts for released admitted INPUT frames as
+`acceptedInput - delayAtInputRate - alreadyMappedInput`, then proportionally
+distributes those input sourceUnits over actual converted OUTPUT frames.
+Output-frame counts do not substitute for unchanged input-frame counts under
+compensation. Partial native writes consume proportional sourceUnits; generated
+silence does not advance source progress. This is ordinary delay/clock accounting,
+not exact filter-support or captured-source provenance.
+
+The resampler retains its synchronized Kotlin lifetime and JNI handle registry/
+per-session mutexes. Cleanup settles the old owner before reconstruction; failed
+cleanup remains quarantined. These locks protect native lifetime, not diagnostic
+qualification. Diagnostics must not add playback-path blocking locks.
+
+The standard three-ABI native candidate contract keeps truthful source/config/
+tool/helper receipts, complete hashes, ELF identity and whole-archive/no-undefined
+16 KiB link checks. It removes custom SWR support headers/symbols, not ordinary
+package integrity or LGPL corresponding-source/relink obligations. Candidate
+verification is not publication, device playback or interoperability evidence.
+
+V4 retains the 40-byte header, existing message types plus type 16, limits, and header
 generation field. Generation identifies encoder/source configuration, not the
 socket lifetime. A lane has a positive signed-int32 `incarnation`, scoped by
 accepted session, track and `mediaToken`; a replacement must use an incarnation
@@ -36,10 +193,88 @@ configuration's session, track, generation and lane incarnation. Socket
 replacement must not itself be treated as an encoder-generation change.
 Malformed, missing, non-integer, zero, negative and out-of-range incarnation
 values are errors. Implementations must reject mismatched or retired identities
-before admitting a lane or accepting configuration/readiness. The isolated
-codec rejects non-v4 headers; it is not wired to production endpoints.
+before admitting a lane or accepting configuration/readiness. The v4 codec
+rejects non-v4 headers.
 `fixtures/v4-lane.json` and `fixtures/v4-ready.hex` illustrate a lane with
 incarnation 2 and generation 7.
+
+A ready/active video lane may accept a strictly higher source generation without
+another HELLO or incarnation change. Duplicate/current, regressing, and
+construction-in-flight CONFIGs remain errors. Replacement sockets may replay an
+unchanged source configuration at the same generation; a changed configuration
+requires a higher generation. Audio CONFIG replacement still requires a new lane.
+Video generation advancement fences the old worker, callbacks, READY and proofs
+before bounded native retirement outside lane bookkeeping locks. New construction
+requires successful old-owner cleanup; timeout/failure must not release a
+quarantined slot or claim readiness. Each generation has fresh readiness/proof
+state, but advancing an unresolved video recovery retains its existing deadline.
+Decoded and presented video proof remains pending in READY until the matching
+COMPLETE is actually written before its deadline; pending proof can still expire.
+For this deadline, Android samples its monotonic clock immediately after the
+successful ordered writer operation returns and atomically publishes the exact
+attempt's completion before taking the lane lock. Expiry and publication race
+at that atomic boundary; a stale or failed write cannot clear recovery. This is
+an application-observed completion time, not a kernel or peer-receipt timestamp:
+writer scheduling can delay observation after bytes have been sent.
+Initial video READY expiry uses the same publication boundary, without turning
+unsuccessful initial attempts into fatal ACTIVE-recovery timeouts.
+When recovery requested on an ACTIVE video lane reaches its original deadline,
+the session ends with fatal TIMEOUT even if the peer keeps its socket open.
+Until that terminal outcome, the sibling audio lane, worker, generation and
+clock remain independent.
+Initial RAW audio likewise remains pending until its legacy COMPLETE is written
+before the READY deadline; a write at or after that deadline cannot activate it.
+Audio COMPLETE uses the same lock-free application-writer publication and
+expiry arbitration, bound to the exact lease, generation, worker and (when
+deferred) READY nonce. Delayed lane-lock settlement cannot expire a timely
+published write. The original READY and aggregate deadlines still apply;
+expiry-first, failed/blocked writes and retired owners cannot activate a lane.
+An initial RAW COMPLETE belongs to its configured attempt's recovery epoch.
+If the same live worker requests recovery before that write settles,
+settlement may confirm initial playback but must not clear the newer REQUEST's
+ten-second deadline, including when expiry performs the settlement.
+Sender streaming-status checks observe the track's published active phase
+without taking its recovery lock, so a full control queue can drain while a
+buffered compressed-audio COMMIT is admitted. FIFO ordering, current-owner
+validation and release only after the successful COMMIT write are unchanged.
+A state failure specifically from AAC decoder creation, configuration or start
+retires only that audio lane after successful codec and player-resource cleanup,
+and permits another incarnation; it does not imply READY or PCM output.
+Unrelated player/output/resampler factory state failures and protocol errors are
+not reclassified. Constructor cleanup failures remain fatal, including failures
+suppressed on an existing PlaybackException.
+
+For V4 terminal telemetry, `cleanupSucceeded:true` requires every admitted
+native attempt in that session to finish cleanup and close its retained owner.
+A bounded wait that expires, or cleanup that fails, is not success. Pending
+ownership remains fenced until real cleanup settles; failed cleanup stays
+quarantined. No new terminal fields are introduced.
+
+Orderly V4 Stop preserves the selected configuration/media write until it finishes
+under its original transport deadline, before sending the sender terminal frame.
+Cancellation of recovery checks during this drain does not retire the media lane.
+Android commits a shared V4 attach/HELLO admission fence with Stop intent, before
+capture cleanup or terminal draining. No retry or unstarted HELLO can cross that
+fence. A HELLO already selected for writing may still finish and arrive after
+Stop; its pending attachment is retired without truncating that frame. Only
+socket cancellation owned by this stop is nonfatal: malformed acknowledgements
+and genuine deadline/cleanup failures remain failures. Attach ownership joins
+use the bounded media cleanup budget, outside playback/publication locks.
+On receiver-initiated Stop, native output and lane admission are fenced first,
+but authenticated media readers drain and discard until the control terminal
+settles. A started frame retains its original ten-second read deadline;
+truncated-frame EOF is fatal, while idle media EOF is clean. Draining never
+re-admits media, replacement configuration, or native workers.
+
+Android JVM fixtures use `V4Fixtures.hello` for the mandatory recovery/clock
+capabilities and an absolute control-reply deadline that heartbeats cannot
+extend. `MediaSockets` attaches only accepted tracks and uses a fresh
+incarnation/socket for each replacement configuration. Injected control-writer
+tests use `v4ControlWriteForTests`, not the historical v3 writer hook.
+Frozen `v3.json`, `v3-current-session.json`, and `windows-v3-*.hex` remain
+historical inputs: tests assert rejection of their v3 headers, then explicitly
+replay their payload/framing-validation cases with v4 headers. This test-only
+replay is not protocol fallback or Windows v4 interoperability evidence.
 
 Optional Android [remote diagnostics v2](REMOTE_DIAGNOSTICS.md) uses one locally
 enabled, unauthenticated plain LAN collector listener on the sender. Explicit
@@ -137,7 +372,7 @@ Existing positive-cap wire fixtures and behavior are unchanged.
 
 ## Optional native HDR10 video
 
-This additive wire-v3 extension uses root `receiveCapabilities` in discovery
+This additive extension uses root `receiveCapabilities` in discovery
 and in receiver HELLO only when sender HELLO offers integer `hdrVideoVersion:1`.
 Capabilities have `version:1`, `videoModes`, `nativeHdrAvailable` (Boolean or null)
 and Boolean `hdrToSdr`. The supported HDR tuple is exactly
@@ -203,6 +438,170 @@ track setup, liveness and recovery retain their existing deadlines. Preparation
 PING/PONG does not extend the absolute 45-second window. The absolute deadline
 is checked on each preparation message, including SESSION_REQUEST, as well as
 by periodic maintenance, so a late request cannot win a timer race.
+
+## General optional features
+
+Control HELLO may offer
+`"optionalFeatures":{"version":1,"supported":["diagnostic.video.receiveDrop.v1","diagnostic.video.queueDrop.v1","diagnostic.video.decodeDrop.v1"]}`.
+These are independent stable feature IDs, not protocol-version requirements.
+IDs match by exact case-sensitive string equality. Change an ID's version suffix
+only for an incompatible contract change; compatible fixes retain the same ID.
+`feature.v1` and `feature.v2` do not match and never trigger automatic downgrade.
+A receiver advertises both only when both contracts are genuinely implemented.
+The sender offer describes consumer understanding, not sender-local receiver
+implementation. A release sender may offer a diagnostic contract it genuinely
+understands and discover a Debug receiver's implemented points without having
+local drop hooks. Generic parsing alone does not imply understanding of arbitrary
+future feature contracts. Receiver lists describe implemented availability;
+release or audio-only receivers do not list these video diagnostic points.
+The receiver acknowledges only the intersection of sender-understood and
+actually implemented IDs. An empty intersection omits the envelope; writing an
+empty set also withdraws any previous envelope on the same JSON root.
+SESSION_ACCEPT may carry the same envelope with the actual session subset;
+the sender intersects it with the HELLO-negotiated IDs. Missing envelopes,
+unfamiliar well-formed IDs and unsupported positive envelope revisions mean
+no corresponding features and never prevent casting. No SESSION_REQUEST
+selection is required. Existing mandatory media negotiations remain unchanged.
+
+The generic parser preserves arbitrary valid IDs for revision 1; consumers
+perform their own intersection. The envelope is at most 2048 original UTF-8
+bytes, with at most 16 distinct members and 16 distinct supported strings.
+Member names and IDs are 1..64 non-control characters. `version` must be an
+exact positive signed-int32 JSON integer token; `supported` is required and
+must be an array of strings. Duplicate keys, duplicate IDs and malformed or
+oversized recognized envelopes are PROTOCOL errors, including for unsupported
+positive revisions. Unknown bounded members are ignored. Global strict JSON
+rules still apply within ignored entries.
+
+Negotiation is informational and grants no activation or remote-control
+authority. It does not arm diagnostics, change consent, or activate a drop.
+Android Debug V4 receivers offer the three video cuts and select only the
+negotiated subset for a video session with live diagnostics. Entry fences the
+existing decoder and rendered callbacks; decode
+drop stays pending until a validated key produces a non-rendered output.
+Returning to NORMAL requires video-owner retirement and fresh V4 recovery,
+including decoded and presented key proof and the ordered COMPLETE write.
+Unsettled or failed retirement cannot confirm NORMAL. Transition overlap keeps
+coverage unknown. This extension does not change legacy isolation behavior.
+Sender session feature visibility is limited to the current accepted session
+and is cleared when it stops.
+
+Android Debug V4 also offers `diagnostic.audio.receiveDrop.v1`,
+`diagnostic.audio.queueDrop.v1`, `diagnostic.audio.outputDrop.v1`, and
+`diagnostic.isolation.inspect.v1` independently. Audio cuts require a current
+eligible PCM owner and negotiated audio recovery; compressed recovery remains
+ineligible without validated source-to-presentation mapping. `RECEIVE_DROP`
+disposes validated input before queue admission, and `QUEUE_DROP` disposes
+after dequeue and before decoding. `OUTPUT_DROP` uses the normal PCM
+preparation and SWR conversion path, then discards its converted PCM before
+the audio regulator and native output. `rawPcmOutputDiscardedFrames` counts
+those converted, discarded frames, not native device frames; RAW has no codec
+decoder, so `codecDecodedUnits` remains zero. The regulator and its next
+compensation decision do not run for discarded output. V3 `DECODE_DROP` keeps
+its compressed-decoder semantics and is not an alias for this V4 cut.
+
+The V4 audio cut lease begins before fencing and is not renewed by retries.
+Before a cut becomes effective the worker pauses and flushes native output,
+clears held and queued work, and destroys and replaces the old SWR instance
+and its retained timeline. Coverage is unknown on overlap or
+without observed work at the selected boundary. Returning to NORMAL requires
+actual old native-owner retirement, a new Android audio lane and current
+replacement output, followed by the matching written recovery proof. A RAW
+COMPLETE is legacy lifecycle progress, not qualified captured-source or
+acoustic proof. An initial NORMAL state is not a confirmed post-cut recovery.
+Failed or unsettled cleanup cannot confirm restoration, and audio-only
+recovery does not require video recovery. Generic AAC/Opus mapping is not
+established by these diagnostics.
+
+An accepted cut that definitively fails before its worker claims it releases
+the experiment without asserting restoration. Pending or ambiguous transitions
+retain their experiment; a different cut on the same effective track remains
+unsupported, and an outstanding restoration cannot be displaced by a command.
+
+After mutual `diagnostic.isolation.inspect.v1` negotiation, the sender may
+send a STATUS with `state:"live-diagnostic-request"`, `message:"metadata"`,
+the existing `run`, `requestId`, `after:"0"`, `sequence:null`, `offset:0`,
+and `inspect:{"session":"<session>"}`. The existing
+`session-live-diagnostic`/`metadata` reply contains `result`. This branch does
+not create or renew a capture, isolation controller, experiment or lease.
+The request is at most 2048 UTF-8 bytes and the complete STATUS reply is at
+most 8192 UTF-8 bytes.
+Its version-1 available result contains `session`, `acceptedFeatures`,
+`sequence`, positive monotonic decimal `revision`, `experiment` (null or sequence, track, cut,
+transition and lease fields), and two `tracks`. Each track reports the same
+publication revision, owner
+generation/incarnation/epoch, effective and target mode, transition,
+experiment sequence and cut, deadline and receiver-local remaining lease, coverage,
+per-cut eligibility and proof provenance. `currentProof` and
+`currentProofIdentity` describe the current written readiness evidence;
+`normalProof` and `normalProofIdentity` are present only for confirmed
+post-cut restoration. The identity records the successfully validated and written control message: session,
+generation and incarnation, plus `keyPtsUs` for video; audio includes local
+epoch and `audioPtsUs`. Ordinary compressed `complete-written` includes its
+current READY/COMMIT `readyNonce`; RAW carries null nonce. Retired `audioOrigin`
+and `audioOriginEpoch` diagnostic fields remain null, never qualified proof.
+These written proofs do not establish physical display or acoustic output.
+Audio additionally reports codec, post-cut restoration confirmation and available RAW/codec
+coverage counters. Counters, epochs and sequences are bounded decimal strings;
+generation and incarnation are positive int32 JSON integers. Snapshot and
+reply are fenced to the current session, owner, proof and controller state;
+unavailable state returns an explicit error. Read-only inspection does not
+make a pending or unknown transition NORMAL.
+The session-owned revision identifies an immutable publication, not an
+authorization token; identity is rechecked independently before reply.
+Remaining lease time is computed locally from the published deadline without
+renewing the lease. INITIAL NORMAL readiness is distinct from confirmed
+post-cut restoration.
+
+The active mode result's `metrics.normalOutputReady` indicates current NORMAL
+baseline readiness for either track; it is not restoration proof. A2 requires
+an observed effective cut and `normalRecoveryConfirmed:true`, which refers to
+the current restored owner.
+
+The available result has exactly `status`, `version`, `revision`, `session`,
+`acceptedFeatures`, `sequence`, `experiment`, and `tracks`. The accepted
+feature array has at most 16 distinct names of 1..64 non-control characters;
+tracks are exactly one video track followed by one audio track. Every track
+has exactly `revision`, `track`, `mode`, `targetMode`, `transition`,
+`experimentSequence`, `experimentCut`, `leaseDeadlineNs`, `leaseRemainingMs`,
+`coverage`, `coverageEpoch`, `coverageRevision`, `owner`, `eligibility`, `currentProof`, `currentProofIdentity`,
+`normalRecoveryConfirmed`, `normalProof`, and `normalProofIdentity`.
+Audio also has `codec` and, when available, the four decimal counters
+`rawPcmPreparedUnits`, `rawPcmOutputDiscardedFrames`, `codecDecodedUnits`,
+and `codecOutputDiscardedFrames`. A non-null experiment has exactly
+`sequence`, `track`, `cut`, `transition`, `leaseDeadlineNs`, and
+`leaseRemainingMs`, matching the selected track. Eligibility has exactly
+`receiveDrop`, `queueDrop`, and `decodeDrop` for video or `outputDrop` for
+audio; values are `eligible`, `unsupported`, or `unavailable`.
+Owner is null or `{generation,incarnation,epoch}`; epoch is null for video.
+All nonnegative decimal strings are canonical int64 values, session and
+non-null epochs are positive, and lease deadlines are canonical signed int64
+strings. Remaining lease is null or a decimal integer in 0..30000 milliseconds.
+The response echoes the 32-character lowercase hexadecimal `run` and ASCII
+`requestId` of 1..64 letters, digits, underscores, or hyphens. Error results
+contain only `status:"error"` and `code`. With mutual
+`diagnostic.isolation.inspect.pending.v1`, asynchronous publication or a
+stale observation returns exactly `{"status":"pending"}` and carries no
+owner or proof. Without that feature it returns `STATE_UNAVAILABLE` as before.
+`STATE_UNAVAILABLE` remains a terminal error, including for oversized results.
+The collector also caps the actual diagnostic
+response envelope at 8192 UTF-8 bytes.
+
+The Android collector exposes this separately as `LIVE_ISOLATION_INSPECT`
+after a diagnostic HELLO advertising `liveIsolationInspection:1`, and
+`collect-diagnostics.py --sender HOST:PORT --lan --inspect-isolation`.
+Pending replies require a bounded retry; unsupported peers receive no
+unnegotiated inspection RPC. The collector does not arm a capture for this
+operation. These Android-only IDs do not assert Windows interoperability.
+
+For mutually negotiated `diagnostic.video.decodeDrop.v1` and
+`diagnostic.video.decodeKeyRequest.v1`, after flushing the decoder
+the receiver sends a track-fenced `diagnostic-video-key-request` STATUS with
+message `Isolation decoder flush` and video track, generation and incarnation.
+The Android sender requests a fresh encoder keyframe only for its current lane;
+the request does not replace either track. Without the latter capability the
+receiver reports DECODE_DROP unsupported instead of waiting for an unsolicited
+keyframe. Older receivers and senders retain their previous behavior.
 
 ## Optional receiver playback statistics
 
@@ -394,7 +793,11 @@ Common video codec labels are H.264, H.265 (HEVC), AV1; audio labels are PCM,
 Opus, AAC, Off. Android does not display unmeasured network loss; renderer
 skips are not network loss. Recent silence/discard
 values are sample-frame-derived milliseconds; renderer Skipped is not loss.
-## Connections and lifecycle
+## Legacy v3 reference: connections and lifecycle
+
+The following legacy v3 description is retained for historical fixture and
+diagnostic reference. V4 lane ownership and framing above supersede it for
+normal casts; it does not describe a supported fallback.
 
 UDP 27183 advertisements are JSON objects with `protocol:"screencopy"`,
 `version:3`, `name`, TCP `port`, `state:"available"|"busy"`, and optional
@@ -893,7 +1296,9 @@ source/output timing; audio availability or recovery never gates video
 presentation. A single-track cast has no other enabled track to wait for.
 
 After video is READY, request a hardware sync frame, retrying no
-faster than every 500 ms. Suppress stale/dependent video until a verified fresh
+faster than every 500 ms. READY and periodic retries share one per-incarnation
+atomic request claim, including the initial request in that interval; a fresh
+incarnation starts a fresh request history. Suppress stale/dependent video until a verified fresh
 random-access picture: original PTS at/after video READY,
 and at most 250 ms old at admission. H.264 requires IDR, H.265 IRAP 16..21, AV1 a
 shown key frame (not show-existing/intra-only). Flags alone are insufficient.

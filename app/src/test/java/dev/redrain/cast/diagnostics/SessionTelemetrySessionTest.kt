@@ -14,6 +14,26 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class SessionTelemetrySessionTest {
+    @Test fun delayedQueuePublisherCannotWriteIntoReplacementOwner() {
+        val old = ReceiverTelemetrySession({ true })
+        val replacement = ReceiverTelemetrySession({ true })
+        try {
+            TelemetryRegistry.beginReceiver(13991, old)
+            val publisher = checkNotNull(TelemetryRegistry.receiverQueuePublisher(13991))
+            TelemetryRegistry.beginReceiver(13991, replacement)
+            publisher.publish(2, 1, 1, 10, 0, null, 48, 1000, 100)
+            TelemetryRegistry.end("receiver", replacement)
+            val deadline = System.nanoTime() + 1_000_000_000L
+            val batch = SessionTelemetryProtocol.parse(checkNotNull(replacement.requestFinal(true, deadline)).payload)
+            assertTrue(batch.state.none { it.kind == TelemetryRow.EVIDENCE_KIND &&
+                it.stage == IncidentEvidence.Stage.QUEUE_STATE.ordinal })
+        } finally {
+            TelemetryRegistry.end("receiver", replacement)
+            old.requestFinal(false, System.nanoTime() + 1_000_000_000L)
+            replacement.requestFinal(false, System.nanoTime() + 1_000_000_000L)
+        }
+    }
+
     @Test fun retiredSenderDoesNotMutatePreviouslyPublishedQueueState() {
         val finished = CountDownLatch(1)
         val sender = SenderTelemetrySession(false, {}, storageExecutor = Executor { it.run() },
@@ -401,6 +421,187 @@ class SessionTelemetrySessionTest {
         }
     }
 
+    @Test fun peerAndTerminalAdmissionDoNotWaitForLifecycleGate() {
+        val worker = ManualWorker()
+        val finished = CountDownLatch(1)
+        val sender = SenderTelemetrySession(true, {}, worker = worker, storageExecutor = direct,
+            onFinished = finished::countDown)
+        val reader = Executors.newSingleThreadExecutor()
+        val gate = SenderTelemetrySession::class.java.getDeclaredField("gate").apply {
+            isAccessible = true
+        }.get(sender)
+        try {
+            val payload = SessionTelemetryCollector { 1 }.publish(final = true)
+            synchronized(gate) {
+                assertTrue(reader.submit<Boolean> { sender.acceptPeer(payload) }.get(2, TimeUnit.SECONDS))
+                assertTrue(reader.submit<Boolean> { sender.terminal(1, true) }.get(2, TimeUnit.SECONDS))
+            }
+            assertFalse(sender.acceptPeer(payload))
+            assertTrue(sender.finish())
+            await(finished)
+            assertNull(sender.livePeer(0))
+        } finally {
+            reader.shutdownNow()
+            sender.finish()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test fun peerTickDrainsWithoutAdmissionSchedulingAndRejectsOlderSequences() {
+        val worker = ManualWorker()
+        val finished = CountDownLatch(1)
+        val writes = ArrayList<ByteArray>()
+        val sender = SenderTelemetrySession(true, { writes.add(it) }, clock = { 1 }, worker = worker,
+            storageExecutor = direct, onFinished = finished::countDown)
+        try {
+            val peer = SessionTelemetryCollector { 1 }
+            peer.event(row(42), pressure = true)
+            val first = peer.publish()
+            val second = peer.publish()
+            assertTrue(sender.acceptPeer(second))
+            assertFalse(sender.acceptPeer(first))
+            worker.tick()
+            assertEquals(1, writes.size)
+            assertEquals("1", StrictJson.decode(writes.single()).getJSONObject("receiver")
+                .getString("missingPublications"))
+            assertTrue(sender.acceptPeer(peer.publish(final = true)))
+            assertTrue(sender.terminal(3, true))
+            assertFalse(sender.terminal(3, true))
+            assertTrue(sender.finish())
+            await(finished)
+            assertTrue(StrictJson.decode(writes.last()).getBoolean("receiverComplete"))
+        } finally {
+            sender.finish()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test fun retirementDrainsPreviouslyAdmittedPeerAndRejectsLateInput() {
+        val worker = ManualWorker()
+        val finished = CountDownLatch(1)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val reader = Executors.newSingleThreadExecutor { action -> Thread(action, "telemetry-test-reader") }
+        val sender = SenderTelemetrySession(true, {}, clock = {
+            if (Thread.currentThread().name == "telemetry-test-reader") {
+                entered.countDown()
+                release.await()
+            }
+            1
+        }, worker = worker, storageExecutor = direct, onFinished = finished::countDown)
+        try {
+            val payload = SessionTelemetryCollector { 1 }.publish()
+            val result = reader.submit<Boolean> { sender.acceptPeer(payload) }
+            await(entered)
+            assertTrue(sender.finish())
+            assertFalse(sender.acceptPeer(payload))
+            release.countDown()
+            assertTrue(result.get(2, TimeUnit.SECONDS))
+            await(finished)
+            assertNull(sender.livePeer(0))
+        } finally {
+            release.countDown()
+            reader.shutdownNow()
+            sender.finish()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test fun terminalFencesNewPeersWhileWaitingForInFlightPeerPublication() {
+        val worker = ManualWorker()
+        val finished = CountDownLatch(1)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val writes = ArrayList<ByteArray>()
+        val reader = Executors.newSingleThreadExecutor { action -> Thread(action, "telemetry-test-reader") }
+        val sender = SenderTelemetrySession(true, { writes.add(it) }, clock = {
+            if (Thread.currentThread().name == "telemetry-test-reader") {
+                entered.countDown()
+                release.await()
+            }
+            1
+        }, worker = worker, storageExecutor = direct, onFinished = finished::countDown)
+        try {
+            val peer = SessionTelemetryCollector { 1 }
+            val final = peer.publish(final = true)
+            val result = reader.submit<Boolean> { sender.acceptPeer(final) }
+            await(entered)
+            assertTrue(sender.terminal(1, true, outcome = failure(77), failure = true))
+            assertFalse(sender.terminal(1, true))
+            assertFalse(sender.acceptPeer(final))
+            worker.tick()
+            assertTrue(writes.isEmpty())
+            release.countDown()
+            assertTrue(result.get(2, TimeUnit.SECONDS))
+            assertTrue(sender.finish())
+            await(finished)
+            val report = StrictJson.decode(writes.last())
+            assertTrue(report.getBoolean("receiverComplete"))
+            val blocks = report.getJSONObject("sender").getJSONArray("blocks")
+            val batch = blocks.getJSONArray(blocks.length() - 1).getJSONObject(1)
+            assertEquals("77", batch.getJSONArray("firstFailure").getString(5))
+        } finally {
+            release.countDown()
+            reader.shutdownNow()
+            sender.finish()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test fun peerResumingAfterFinalQuiescenceFailureIsNotAccepted() {
+        val worker = ManualWorker()
+        val finished = CountDownLatch(1)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val failures = AtomicLong()
+        val reader = Executors.newSingleThreadExecutor { action -> Thread(action, "telemetry-test-reader") }
+        val sender = SenderTelemetrySession(true, {}, failed = { failures.incrementAndGet() }, clock = {
+            if (Thread.currentThread().name == "telemetry-test-reader") {
+                entered.countDown()
+                release.await()
+            }
+            1
+        }, worker = worker, storageExecutor = direct, onFinished = finished::countDown)
+        try {
+            val payload = SessionTelemetryCollector { 1 }.publish()
+            val result = reader.submit<Boolean> { sender.acceptPeer(payload) }
+            await(entered)
+            assertTrue(sender.finish())
+            await(finished)
+            assertEquals(1L, failures.get())
+            assertNull(sender.peerStagingDropped())
+            release.countDown()
+            assertFalse(result.get(2, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            reader.shutdownNow()
+            sender.finish()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test fun peerWorkerFailureFencesAdmissionAndReportsUnknownLoss() {
+        val worker = ManualWorker()
+        val finished = CountDownLatch(1)
+        val failures = AtomicLong()
+        val sender = SenderTelemetrySession(true, {}, failed = { failures.incrementAndGet() },
+            clock = { -1 }, worker = worker, storageExecutor = direct, onFinished = finished::countDown)
+        try {
+            val peer = SessionTelemetryCollector { 1 }
+            assertTrue(sender.acceptPeer(peer.publish()))
+            worker.tick()
+            assertEquals(1L, failures.get())
+            assertNull(sender.peerStagingDropped())
+            assertFalse(sender.acceptPeer(peer.publish()))
+            assertFalse(sender.terminal(null, true))
+            assertTrue(sender.finish())
+            await(finished)
+        } finally {
+            sender.finish()
+            worker.shutdownNow()
+        }
+    }
+
     @Test fun receiverRetainsCutoffOnlyInFinalAndTreatsMissingAsUnknown() {
         val worker = ManualWorker()
         val offered = ArrayList<ByteArray>()
@@ -609,7 +810,7 @@ class SessionTelemetrySessionTest {
             assertTrue(sender.acceptPeer(peer.publish()))
             assertTrue(sender.acceptPeer(peer.publish()))
             assertTrue(sender.acceptPeer(peer.publish(final = true)))
-            assertEquals(1, sender.peerStagingDropped())
+            assertEquals(1L, sender.peerStagingDropped())
             assertFalse(sender.acceptPeer(peer.publish()))
             assertTrue(sender.terminal(3, true))
             assertTrue(sender.finish())
