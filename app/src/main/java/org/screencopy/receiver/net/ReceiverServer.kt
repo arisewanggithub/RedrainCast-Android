@@ -4561,7 +4561,10 @@ class ReceiverServer private constructor(
 
         private fun awaitV4NativeRetirement(): Boolean {
             if (protocolVersion != WireV4.VERSION) return true
-            val attempts = withMediaLock { v4OutstandingAttempts.toList() }
+            val attempts = withMediaLock {
+                // Successful retirement shrinks the set without mediaLock; avoid Collection.toList's size-one fast path.
+                v4OutstandingAttempts.iterator().asSequence().toList()
+            }
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
             for (attempt in attempts) {
                 val remaining = deadline - System.nanoTime()

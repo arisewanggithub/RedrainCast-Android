@@ -2511,6 +2511,7 @@ class SenderSessionTeardownTest {
         val mux = field("mux").get(sender) as MediaBudget
         val receiverReleased = field("receiverReleased").get(sender) as CountDownLatch
         val laneAttached = CountDownLatch(1)
+        val videoReady = CountDownLatch(1)
         private val workers = mutableListOf<Thread>()
 
         fun prepare(link: ReceiverLink, playing: Boolean = true) {
@@ -2558,7 +2559,8 @@ class SenderSessionTeardownTest {
                 "csd" to JSONArray().put("AAAAAWdkACg=")))
             val ready = link.receive()
             assertEquals(Wire.STREAM_READY, ready.type)
-            assertTrue(tracks.ready(ready))
+            tracks.ready(ready)
+            assertTrue("Current READY must settle after its CONFIG write", videoReady.await(3, TimeUnit.SECONDS))
         }
 
         fun sendVideo(): Wire.Message {
@@ -2699,7 +2701,7 @@ class SenderSessionTeardownTest {
         val settings = Settings().apply { audio = false }
         val tracks = link.prepareV4Media(ID, acceptance, settings, session.mux,
             onFailure = onFailure,
-            requestKeyFrame = {})
+            requestKeyFrame = session.videoReady::countDown)
         session.installV4Tracks(tracks)
         if (start) tracks.start()
         return tracks
@@ -2711,7 +2713,8 @@ class SenderSessionTeardownTest {
             "csd" to JSONArray().put("AAAAAWdkACg=")))
         val ready = link.receive()
         assertEquals(Wire.STREAM_READY, ready.type)
-        assertTrue(tracks.ready(ready))
+        tracks.ready(ready)
+        assertTrue("Current READY must settle after its CONFIG write", session.videoReady.await(3, TimeUnit.SECONDS))
         return tracks
     }
 

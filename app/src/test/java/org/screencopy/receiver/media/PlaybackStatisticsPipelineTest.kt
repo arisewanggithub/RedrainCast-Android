@@ -5,16 +5,19 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import org.mockito.Mockito
 import org.screencopy.receiver.net.MediaSockets
 import org.screencopy.receiver.net.ReceiverServer
 import org.screencopy.receiver.protocol.*
 import java.net.InetAddress
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class PlaybackStatisticsPipelineTest {
@@ -24,22 +27,34 @@ class PlaybackStatisticsPipelineTest {
         stream(false, blocked = true)
     @Test(timeout = 15_000) fun advancedGenerationNeverPublishesRetiringVideoWorkerAsCurrent() =
         stream(false, mismatchedGeneration = true)
+    @Test(timeout = 15_000) fun successfulNativeRetirementDuringStopSnapshotDoesNotReportCleanupFailure() =
+        stream(false, settleOnSnapshot = true)
 
-    private fun stream(hiddenReplacementStatistics: Boolean, blocked: Boolean = false, mismatchedGeneration: Boolean = false) {
+    private fun stream(hiddenReplacementStatistics: Boolean, blocked: Boolean = false,
+        mismatchedGeneration: Boolean = false, settleOnSnapshot: Boolean = false) {
         val failures = ConcurrentLinkedQueue<String>()
+        val statuses = ConcurrentLinkedQueue<String>()
         val clocks = ConcurrentLinkedQueue<PlaybackClock>()
         val workers = ConcurrentLinkedQueue<VideoPlayer>()
         val nativeEntered = CountDownLatch(1)
         val nativeRelease = CountDownLatch(if (blocked) 1 else 0)
         val firstRetired = CountDownLatch(1)
+        val finalRetired = CountDownLatch(1)
+        val releaseRetirement = CountDownLatch(1)
+        val holdRetirement = AtomicBoolean()
         ReceiverServer.forProtocolTests("Receiver", supportsPlaybackStatistics = true,
             onFailure = { failures.add(it.logMessage()) },
+            onStatus = { phase, detail -> statuses.add("$phase: $detail") },
             v4RetiredForTests = { track, incarnation ->
                 if (track == 1 && incarnation == 1) firstRetired.countDown()
+                if (track == 1 && incarnation == 2) finalRetired.countDown()
             },
             videoFactory = { format, clock, failed, generation ->
                 clocks.add(clock)
-                VideoPlayer(format, clock, failed, Decoder(nativeEntered, nativeRelease), generation).also { workers.add(it) }
+                VideoPlayer(format, clock, failed, Decoder(nativeEntered, nativeRelease) {
+                    if (generation == 2L && holdRetirement.get())
+                        check(releaseRetirement.await(3, TimeUnit.SECONDS))
+                }, generation).also { workers.add(it) }
             }).use { server ->
             server.start()
             Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { peer ->
@@ -153,13 +168,36 @@ class PlaybackStatisticsPipelineTest {
                     assertEquals(1L, next.input.video?.rendered)
                     assertEquals(expectedPts, next.input.video?.renderedPtsUs)
                     assertSame(clocks.first(), clocks.last())
-                    send(Type.STOP, JSONObject().put("reason", "statistics complete"))
-                    expect(Type.SESSION_END)
-                    assertEquals(setOf(1L, 2L), completed)
-                    assertNull(server.playbackStatistics)
+                    if (settleOnSnapshot) {
+                        val active = server.javaClass.getDeclaredField("active").apply { isAccessible = true }
+                        val connection = checkNotNull((active.get(server) as AtomicReference<*>).get())
+                        val field = connection.javaClass.getDeclaredField("v4OutstandingAttempts").apply { isAccessible = true }
+                        val attempts = Mockito.spy(field.get(connection) as ConcurrentHashMap.KeySetView<*, *>)
+                        val snapshotStarted = AtomicBoolean()
+                        Mockito.doAnswer { invocation ->
+                            if (snapshotStarted.compareAndSet(false, true)) {
+                                assertEquals(1, attempts.size)
+                                releaseRetirement.countDown()
+                                check(finalRetired.await(2, TimeUnit.SECONDS))
+                                assertTrue(attempts.isEmpty())
+                            }
+                            invocation.callRealMethod()
+                        }.`when`(attempts).iterator()
+                        field.set(connection, attempts)
+                        holdRetirement.set(true)
+                    }
+                    try {
+                        send(Type.STOP, JSONObject().put("reason", "statistics complete"))
+                        expect(Type.SESSION_END)
+                        assertEquals(setOf(1L, 2L), completed)
+                        assertNull(server.playbackStatistics)
+                        if (settleOnSnapshot) assertEquals(0L, finalRetired.count)
+                    } finally {
+                        releaseRetirement.countDown()
+                    }
                 }
             }
-            assertTrue(failures.toString(), failures.isEmpty())
+            assertTrue("failures=$failures statuses=${statuses.toList().takeLast(6)}", failures.isEmpty())
         }
     }
 
@@ -259,7 +297,8 @@ class PlaybackStatisticsPipelineTest {
 
     private class Decoder(
         private val nativeEntered: CountDownLatch,
-        private val nativeRelease: CountDownLatch
+        private val nativeRelease: CountDownLatch,
+        private val onClose: () -> Unit = {}
     ) : VideoDecoder {
         override val description = "fake rendered-callback fixture"
         override val supportsRenderedStatistics = true
@@ -281,6 +320,6 @@ class PlaybackStatisticsPipelineTest {
                 check(nativeRelease.await(5, TimeUnit.SECONDS))
             }
         }
-        override fun close() {}
+        override fun close() = onClose()
     }
 }
