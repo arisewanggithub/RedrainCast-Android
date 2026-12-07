@@ -86,7 +86,7 @@ class SenderV4RuntimeTest {
                         Wire.obj("role" to "receiver", "name" to "Fixture", "versions" to JSONArray().put(4),
                             "videoRotation" to true, "uncappedFps" to true,
                             "streamRecovery" to true, "streamRecoveryVersion" to 2,
-                            "audioRecoveryCommitRevision" to 1,
+                            "audioRecoveryCommitRevision" to org.screencopy.receiver.protocol.AudioRecoveryCommit.REVISION,
                             "videoClockVersion" to 1,
                             "receiverOptions" to ReceiverOptionProtocol.IMPLEMENTED.wireValue())))
                     val request = WireV4.read(control.inputStream)

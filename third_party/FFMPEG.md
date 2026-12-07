@@ -25,6 +25,26 @@ historical r3 receipt does not provide every producer tool identity. Do not
 invent missing provenance or treat the verifier as evidence of a consumer
 application relink.
 
+## Linux JVM tests
+
+The Linux validation and release-validation jobs run
+`bash tools/build-host-resampler.sh` before JVM tests. This verifies the bundled
+FFmpeg source checksum, builds only host `libswresample`/`libavutil`, and links the
+current JNI wrapper into `build/host-resampler/libscreencopy_resampler.so`.
+The jobs set `REDRAIN_HOST_JNI_DIRECTORY`; Gradle passes that directory explicitly
+at the front of `java.library.path` in each forked `Test` JVM, preserving existing
+search entries. An explicitly configured missing library fails the build; unset
+local environments remain unchanged. The real
+native filter-tail isolation test runs without substituting a fake or skipping it.
+The host build requires Bash, GCC/G++, GNU make, tar/xz, coreutils, and the Linux
+JNI headers in the configured `JAVA_HOME`; these are present on the hosted Linux
+runner. Configure runs without ambient credentials.
+
+This is Linux host-test preparation only, not a Windows native-load workaround,
+Android ABI build, package publication, device validation, or provenance claim
+for the pinned r3 Android package. Application dependency and package-verification
+rules remain unchanged.
+
 ## Explicit native-package maintenance
 
 FFmpeg source builds and package production are maintenance operations, not

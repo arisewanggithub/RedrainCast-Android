@@ -9,17 +9,18 @@ class PlaybackStatisticsTest {
         val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), PlaybackClock(),
             { _, _ -> fail("not started") }, { Output() }).apply { useStatisticsDemand(demand) }
         val field = TrackWorker::class.java.getDeclaredField("queueObservation").apply { isAccessible = true }
+        fun observation() = (field.get(player) as java.util.concurrent.atomic.AtomicReference<*>).get()
         try {
             player.offer(AccessUnit(0, ByteArray(4)))
-            val initial = checkNotNull(field.get(player))
+            val initial = checkNotNull(observation())
             assertEquals(1, checkNotNull(player.panelQueueStatistics()).entries)
             demand.set(2)
             player.offer(AccessUnit(1000, ByteArray(4)))
-            assertSame(initial, field.get(player))
+            assertSame(initial, observation())
             demand.set(3)
             assertNull(player.panelQueueStatistics())
             player.offer(AccessUnit(2000, ByteArray(4)))
-            assertNotSame(initial, field.get(player))
+            assertNotSame(initial, observation())
             assertEquals(3, checkNotNull(player.panelQueueStatistics()).entries)
         } finally { player.close() }
     }

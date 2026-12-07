@@ -1305,10 +1305,10 @@ class SharingSettingsTest {
             assertEquals(activity.getString(R.string.rc_fps_uncapped), fps.text.toString())
             assertEquals(0, current.maxFps)
             assertEquals(1920, current.maxSize)
-            assertEquals("opus", current.audioCodec)
+            assertEquals("raw", current.audioCodec)
             assertEquals(192_000, current.audioBitrate)
-            assertEquals(activity.getString(R.string.rc_audio_opus), field<Button>(dialog, "audioCodec").text)
-            assertTrue(SharingSettings.summary(current).contains("OPUS"))
+            assertEquals(activity.getString(R.string.rc_audio_raw), field<Button>(dialog, "audioCodec").text)
+            assertTrue(SharingSettings.summary(current).contains(activity.getString(R.string.rc_audio_raw_summary)))
             assertTrue(SharingSettings.summary(current).contains("Uncapped FPS"))
             assertFalse(SharingSettings.summary(current).contains("0 fps"))
             assertTrue(SharingSettings.summary(current.apply { maxFps = 30 }).contains("30 fps max"))
@@ -1443,7 +1443,7 @@ class SharingSettingsTest {
             choose(dialog, "maxSize", 0)
             choose(dialog, "videoCodec", 1)
             choose(dialog, "receiverOrientation", 2)
-            choose(dialog, "audioCodec", 0)
+            choose(dialog, "audioCodec", 1)
             choose(dialog, "audioSource", 1)
             field<Button>(dialog, "notices").performClick()
             assertEquals(1, notices)
@@ -1452,7 +1452,7 @@ class SharingSettingsTest {
             assertFalse(dialog.isShowing)
             assertEquals(1920, current.maxSize)
             assertEquals("h264", current.videoCodec)
-            assertEquals("opus", current.audioCodec)
+            assertEquals("raw", current.audioCodec)
             assertEquals("auto", current.receiverOrientation)
             assertEquals("playback", current.audioSource)
             assertFalse(activity.getSharedPreferences(SharingSettings.PREFERENCES, Context.MODE_PRIVATE).contains(SharingSettings.REQUEST))
@@ -1461,7 +1461,7 @@ class SharingSettingsTest {
             try {
                 for (key in listOf("videoCodec", "receiverOrientation", "audioCodec", "audioSource")) {
                     val picker = openChoice(reopened, key)
-                    assertEquals(if (key == "audioCodec") 1 else 0, picker.listView.checkedItemPosition)
+                    assertEquals(0, picker.listView.checkedItemPosition)
                     click(picker, AlertDialog.BUTTON_NEGATIVE)
                 }
             } finally {
@@ -1760,14 +1760,14 @@ class SharingSettingsTest {
             assertNotNull(errors.single().cause)
             assertEquals(context.getString(R.string.rc_settings_read_error), errors.single().message)
             assertEquals(0, result.maxFps)
-            assertEquals("opus", result.audioCodec)
+            assertEquals("raw", result.audioCodec)
             assertThrows(IllegalArgumentException::class.java) { result.validate() }
             assertEquals(invalid, preferences.getString(SharingSettings.REQUEST, null))
         }
         preferences.edit().clear().commit()
         val result = SharingSettings.load(context) { fail("New installation must not warn") }
         assertEquals(0, result.maxFps)
-        assertEquals("opus", result.audioCodec)
+        assertEquals("raw", result.audioCodec)
         result.validate()
     }
 

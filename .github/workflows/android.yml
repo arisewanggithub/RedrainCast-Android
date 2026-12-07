@@ -40,9 +40,12 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Install native build tools
         run: sdkmanager "platforms;android-37.0" "build-tools;37.0.0" "ndk;30.0.16248370" "cmake;4.1.2"
+      - name: Prepare Linux JVM resampler JNI
+        run: bash tools/build-host-resampler.sh
       - name: Unit tests, lint, debug and unsigned optimized release
         env:
           JAVA_TOOL_OPTIONS: -Djava.util.concurrent.ForkJoinPool.common.parallelism=3
+          REDRAIN_HOST_JNI_DIRECTORY: ${{ github.workspace }}/build/host-resampler
         run: bash ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleRelease --console=plain
       - name: Test generated receiver collector contract
         env:

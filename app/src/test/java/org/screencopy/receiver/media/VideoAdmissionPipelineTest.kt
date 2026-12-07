@@ -104,8 +104,10 @@ class VideoAdmissionPipelineTest {
         val decodedVideo = CountDownLatch(1)
         val decodedAudio = CountDownLatch(1)
         val errors = ConcurrentLinkedQueue<String>()
+        val statuses = ConcurrentLinkedQueue<String>()
         ReceiverServer.forProtocolTests("Receiver", bindAddress = InetAddress.getLoopbackAddress(),
             discoveryEnabled = false, onFailure = { errors.add(it.logMessage()) },
+            onStatus = { phase, detail -> statuses.add("$phase: $detail") },
             videoFactory = { format, clock, failed, generation ->
                 val decoder = BoundedDecoder(now)
                 VideoPlayer(format, clock, failed, object : VideoDecoder by decoder {
@@ -147,8 +149,9 @@ class VideoAdmissionPipelineTest {
                     media.write(Message.json(Type.STREAM_CONFIG,
                         JSONObject().put("codec", "opus").put("sampleRate", 48000).put("channels", 2)
                             .put("csd", JSONArray().put(Base64.getEncoder().encodeToString(head)))
-                            .put("codecDelayNs", 0).put("seekPrerollNs", 80_000_000), 41, 2, 1))
-                    expect(Type.STREAM_READY)
+                            .put("codecDelayNs", 0).put("seekPrerollNs", 80_000_000)
+                            .put("audioRecovery", AudioRecoveryCommit.MODE), 41, 2, 1))
+                    commitAudio(peer, expect(Type.STREAM_READY), 1_000_000)
                     val blockedPlayer: TrackWorker = if (blockedTrack == 1) checkNotNull(video.get()) else checkNotNull(audio.get())
                     val monitor = checkNotNull(TrackWorker::class.java.getDeclaredField("monitor").apply { isAccessible = true }
                         .get(blockedPlayer))
@@ -169,13 +172,22 @@ class VideoAdmissionPipelineTest {
                             otherTrackProgress.await(1, TimeUnit.SECONDS))
                     }
                     assertTrue(decodedVideo.await(1, TimeUnit.SECONDS))
-                    expectVideoRecoveryProof(peer, 1L)
+                    if (!expectVideoRecoveryProof(peer, 1L)) {
+                        val complete = expect(Type.STATUS)
+                        assertEquals(StreamRecoveryProtocol.COMPLETE, complete.json().getString("state"))
+                        assertEquals(2, complete.json().getInt("track"))
+                        assertEquals(1, complete.json().getInt("generation"))
+                        assertEquals(1, complete.json().getInt("incarnation"))
+                        assertEquals(1_000_000L, StreamRecoveryProtocol.timestamp(complete.json(), "audioPtsUs"))
+                    }
+                    control(Type.PING, JSONObject().put("nonce", 17))
+                    assertEquals(17, expect(Type.PONG).json().getInt("nonce"))
                     control(Type.STOP, JSONObject().put("reason", "test complete"))
                     expect(Type.SESSION_END)
                 }
             }
         }
-        assertTrue(errors.toString(), errors.isEmpty())
+        assertTrue("errors=$errors statuses=${statuses.toList().takeLast(6)}", errors.isEmpty())
     }
 
     @Test fun negotiatedRotationCrossesRealTcpAndChangesPresentationWithoutANewDecoderGeneration() {
@@ -371,8 +383,9 @@ class VideoAdmissionPipelineTest {
                 val head = "OpusHead".toByteArray() + byteArrayOf(1, 2, 0, 0, 0x80.toByte(), 0xbb.toByte(), 0, 0, 0, 0, 0)
                 control(Type.STREAM_CONFIG, JSONObject().put("codec", "opus").put("sampleRate", 48000).put("channels", 2)
                     .put("csd", JSONArray().put(Base64.getEncoder().encodeToString(head)))
-                    .put("codecDelayNs", 0).put("seekPrerollNs", 80_000_000), 2, 1)
-                expect(Type.STREAM_READY)
+                    .put("codecDelayNs", 0).put("seekPrerollNs", 80_000_000)
+                    .put("audioRecovery", AudioRecoveryCommit.MODE), 2, 1)
+                commitAudio(peer, expect(Type.STREAM_READY), base)
                 var start = 0L
                 val scenarioStart = now()
                 var previousClock = Long.MIN_VALUE
@@ -450,6 +463,15 @@ class VideoAdmissionPipelineTest {
         assertTrue(output.closed)
     }
 
+    private fun commitAudio(peer: Socket, ready: Message, firstPtsUs: Long) {
+        assertEquals(2, ready.track)
+        val nonce = AudioRecoveryCommit.requireReady(ready.json())
+        Wire.write(peer.outputStream, Message.json(Type.AUDIO_RECOVERY_COMMIT, JSONObject()
+            .put("incarnation", ready.json().getInt("incarnation"))
+            .put("readyNonce", nonce).put("recoveryPtsUs", firstPtsUs.toString())
+            .put("bootstrap", "initial"), ready.session, ready.track, ready.generation))
+    }
+
     private fun senderHello(audioEnabled: Boolean, videoRotation: Boolean = false) =
         V4Fixtures.hello("sender", "Phone").apply {
                 if (videoRotation) put("videoRotation", true)
@@ -475,7 +497,8 @@ class VideoAdmissionPipelineTest {
         assertTrue("Production playback stopped progressing", condition())
     }
 
-    private fun expectVideoRecoveryProof(peer: Socket, generation: Long) {
+    private fun expectVideoRecoveryProof(peer: Socket, generation: Long): Boolean {
+        var audioComplete = false
         fun nextVideo(): Message {
             while (true) {
                 val message = V4Fixtures.readControl(peer)
@@ -485,6 +508,7 @@ class VideoAdmissionPipelineTest {
                 assertEquals(StreamRecoveryProtocol.COMPLETE, message.json().getString("state"))
                 assertEquals(1, message.json().getInt("incarnation"))
                 assertTrue(StreamRecoveryProtocol.timestamp(message.json(), "audioPtsUs") >= 1_000_000)
+                audioComplete = true
             }
         }
         val key = nextVideo()
@@ -497,6 +521,7 @@ class VideoAdmissionPipelineTest {
         assertEquals(StreamRecoveryProtocol.COMPLETE, complete.json().getString("state"))
         assertEquals(1, complete.json().getInt("track"))
         assertEquals(generation, complete.json().getLong("generation"))
+        return audioComplete
     }
 
     private fun paceCapture(start: Long, index: Int, fps: Int, now: () -> Long, sleep: (Long) -> Unit) {

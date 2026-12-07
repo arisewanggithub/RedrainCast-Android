@@ -1760,6 +1760,7 @@ class ReceiverServer private constructor(
         private fun readMediaV4(owner: Connection) {
             val lease = checkNotNull(mediaLaneLease)
             val lanes = checkNotNull(owner.v4Lanes)
+            var failureGeneration: Long? = null
             try {
                 val acknowledgement = lanes.acknowledgement(lease) ?: return
                 synchronized(v4MediaWriteGate) {
@@ -1782,30 +1783,35 @@ class ReceiverServer private constructor(
                 phase = "Media"
                 while (running.get() && !socket.isClosed && (!owner.stopping.get() || owner.orderlyStop)) {
                     val message = read()
-                    if (owner.stopping.get()) {
-                        if (owner.orderlyStop) continue
-                        return
-                    }
-                    if (!lanes.current(lease)) return
-                    protocolRequire(message.session == owner.session && message.track == mediaTrack,
-                        "Packet does not belong to this media lane")
-                    protocolRequire(mediaTrack == 1 || owner.request?.audioCodec != null,
-                        "Audio was not enabled")
-                    if (message.type == Type.STREAM_CONFIG) {
-                        owner.configureV4(message, this, lease)
-                    } else {
-                        protocolRequire(message.type == if (mediaTrack == 1) Type.VIDEO_FRAME else Type.AUDIO_PACKET,
-                            "Unexpected packet on media lane")
-                        val admitted = owner.withTrackLock(mediaTrack) {
-                            if (owner.stopping.get()) return@withTrackLock false
-                            val worker = (if (mediaTrack == 1) owner.video else owner.audio)
-                                ?: throw ProtocolException("PROTOCOL", "Media arrived before track readiness")
-                            protocolRequire(lanes.accepts(lease, message, worker),
-                                "Media arrived before lane readiness")
-                            true
+                    try {
+                        if (owner.stopping.get()) {
+                            if (owner.orderlyStop) continue
+                            return
                         }
-                        if (!admitted) continue
-                        owner.receiveMedia(message, this)
+                        if (!lanes.current(lease)) return
+                        protocolRequire(message.session == owner.session && message.track == mediaTrack,
+                            "Packet does not belong to this media lane")
+                        protocolRequire(mediaTrack == 1 || owner.request?.audioCodec != null,
+                            "Audio was not enabled")
+                        if (message.type == Type.STREAM_CONFIG) {
+                            owner.configureV4(message, this, lease)
+                        } else {
+                            protocolRequire(message.type == if (mediaTrack == 1) Type.VIDEO_FRAME else Type.AUDIO_PACKET,
+                                "Unexpected packet on media lane")
+                            val admitted = owner.withTrackLock(mediaTrack) {
+                                if (owner.stopping.get()) return@withTrackLock false
+                                val worker = (if (mediaTrack == 1) owner.video else owner.audio)
+                                    ?: throw ProtocolException("PROTOCOL", "Media arrived before track readiness")
+                                protocolRequire(lanes.accepts(lease, message, worker),
+                                    "Media arrived before lane readiness")
+                                true
+                            }
+                            if (!admitted) continue
+                            owner.receiveMedia(message, this)
+                        }
+                    } catch (error: Exception) {
+                        failureGeneration = message.generation
+                        throw error
                     }
                 }
             } catch (error: Exception) {
@@ -1813,13 +1819,15 @@ class ReceiverServer private constructor(
                     !(error is EOFException && readStartedAt == null)) owner.failOrderlyStop(error)
                 else if (lanes.current(lease) && owner.accepted && !owner.stopping.get()) {
                     when (error) {
-                        is ProtocolException, is ReceiverOrientationException -> owner.fatalV4LaneIfCurrent(lease, error)
+                        is ProtocolException, is ReceiverOrientationException ->
+                            owner.fatalV4LaneIfCurrent(lease, error, failureGeneration)
                         is PlaybackException -> {
-                            if (error.suppressed.isNotEmpty()) owner.fatalV4LaneIfCurrent(lease, error)
+                            if (error.suppressed.isNotEmpty())
+                                owner.fatalV4LaneIfCurrent(lease, error, failureGeneration)
                             else owner.retireV4Lane(lease, this, error)
                         }
                         is IOException -> owner.retireV4Lane(lease, this, error)
-                        else -> owner.fatalV4LaneIfCurrent(lease, error)
+                        else -> owner.fatalV4LaneIfCurrent(lease, error, failureGeneration)
                     }
                 }
             } finally {
@@ -1827,11 +1835,14 @@ class ReceiverServer private constructor(
             }
         }
 
-        private fun fatalV4LaneIfCurrent(lease: ReceiverV4Lanes.Lease, error: Exception) {
+        private fun fatalV4LaneIfCurrent(lease: ReceiverV4Lanes.Lease, error: Exception,
+                                           failureGeneration: Long? = null) {
             withRetirementLock {
                 withMediaLock {
                     if (v4Lanes?.current(lease) == true && accepted && !stopping.get())
-                        terminateMediaFailure(error)
+                        terminateMediaFailure(error, failureTrack = lease.identity.track,
+                            failureGeneration = failureGeneration ?: currentMediaGeneration(lease.identity.track),
+                            checkGeneration = false)
                 }
             }
         }
@@ -2217,7 +2228,10 @@ class ReceiverServer private constructor(
                     message.ptsUs, message.payload.size.toLong(), keyFrame = packet.keyFrame,
                     reason = if (pressure == null) DiagnosticReason.NONE else DiagnosticReason.CAPACITY)
                 pressure?.let {
-                    if (lane?.mediaLaneLease != null) lane.requestV4Recovery(target, message.generation, admissionEpoch)
+                    if (lane?.mediaLaneLease != null) {
+                        recordTelemetryPressure(it, message.generation.toInt())
+                        lane.requestV4Recovery(target, message.generation, admissionEpoch)
+                    }
                     else requestRecoveryFromAdmission(it, target, message.generation, admissionEpoch)
                 }
                 if (message.track == 2) RemoteDiagnostics.recorder.observe("receiver", session,
@@ -2531,7 +2545,7 @@ class ReceiverServer private constructor(
                     if (!current) return
                     if (error is ProtocolException && error.code == "TIMEOUT")
                         disableV4Audio("TIMEOUT", checkNotNull(error.message))
-                    else fatalV4LaneIfCurrent(lease, error)
+                    else fatalV4LaneIfCurrent(lease, error, generation)
                 }
             }
         }
@@ -3311,6 +3325,8 @@ class ReceiverServer private constructor(
         }
 
         private fun configureV4(message: Message, lane: Connection, lease: ReceiverV4Lanes.Lease) {
+            TelemetryRegistry.evidence("receiver", session, message.track, message.generation.toInt(),
+                IncidentEvidence.Stage.CONFIG_RECEIVED)
             val settings = withTrackLock(message.track) {
                 if (stopping.get() || v4Lanes?.current(lease) != true) return
                 checkNotNull(request)
@@ -3459,7 +3475,11 @@ class ReceiverServer private constructor(
             try {
                 if (!current()) return
                 if (videoFormat != null) {
-                    createdVideo = createVideoPlayer(videoFormat, shared, message.generation, lane) ?: return
+                    createdVideo = (if (lease == null)
+                        createVideoPlayer(videoFormat, shared, message.generation, lane)
+                    else diagnosticRecoveryCall(1, message.generation, DiagnosticPoint.RECOVERY_CONSTRUCT) {
+                        createVideoPlayer(videoFormat, shared, message.generation, lane)
+                    }) ?: return
                     if (lease != null) {
                         val proofOwner = checkNotNull(createdVideo)
                         val proof = ReceiverV4OutputProof(checkNotNull(v4Lanes), lease, message.generation,
@@ -3490,10 +3510,13 @@ class ReceiverServer private constructor(
                     }
                     if (current()) onVideoSize(videoFormat.width, videoFormat.height)
                 } else {
-                    createdAudio = createAudioPlayer(
-                        if (deferredAudio || v4AudioCutoff == null) checkNotNull(audioFormat)
-                        else checkNotNull(audioFormat).copy(preSkip = 0),
-                        shared, message.generation, cutoff = v4AudioCutoff, lane = lane)
+                    val decodedFormat = if (deferredAudio || v4AudioCutoff == null) checkNotNull(audioFormat)
+                        else checkNotNull(audioFormat).copy(preSkip = 0)
+                    createdAudio = if (lease == null)
+                        createAudioPlayer(decodedFormat, shared, message.generation, cutoff = v4AudioCutoff, lane = lane)
+                    else diagnosticRecoveryCall(2, message.generation, DiagnosticPoint.RECOVERY_CONSTRUCT) {
+                        createAudioPlayer(decodedFormat, shared, message.generation, cutoff = v4AudioCutoff, lane = lane)
+                    }
                     if (deferredAudio) {
                         val remaining = checkNotNull(v4Lanes).remainingAudioBudgetMs(checkNotNull(lease))
                         if (remaining <= 0) {
@@ -4262,7 +4285,8 @@ class ReceiverServer private constructor(
                         if (!nativePending) proxyRetired(retired, fatal = true)
                         var terminalFailure = false
                         try {
-                            completeFatalRetirement(cleanupSucceeded)
+                            completeFatalRetirement(cleanupSucceeded,
+                                if (nativePending) ReceiverTelemetrySession.FinalSkipReason.UNAVAILABLE else null)
                             writer?.close()
                         } catch (error: Exception) {
                             terminalFailure = true

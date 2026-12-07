@@ -99,14 +99,17 @@ class SenderAudioSelectionTest {
                     Mockito.mockStatic(android.util.Log::class.java).use {
                         original.audio = enabled
                         val statuses = mutableListOf<String>()
-                        val sender = SenderSession(Mockito.mock(Context::class.java), original,
+                        val context = Mockito.mock(Context::class.java)
+                        Mockito.`when`(context.getString(dev.redrain.cast.R.string.rc_raw_hint))
+                            .thenReturn("Raw PCM audio")
+                        val sender = SenderSession(context, original,
                             ReceiverTarget("127.0.0.1", receiver.listeningPort), statuses::add, {}, {})
                         sender.projectionOwner = Mockito.mock(ProjectionOwner::class.java)
                         original.audio = !enabled
                         sender.run()
                         assertNotNull(statuses.toString(), started)
                         assertEquals(enabled, checkNotNull(started).audio)
-                        assertEquals("opus", checkNotNull(started).audioCodec)
+                        assertEquals("raw", checkNotNull(started).audioCodec)
                         assertEquals(47, checkNotNull(started).maxFps)
                         assertEquals(if (enabled) listOf(1, 2) else listOf(1), requests.last().tracks)
                         assertEquals(requests.last().tracks, acceptedTracks.last())
@@ -116,7 +119,7 @@ class SenderAudioSelectionTest {
                 }
             }
         }
-        assertEquals(listOf("opus", null), requests.map { it.audioCodec })
+        assertEquals(listOf("raw", null), requests.map { it.audioCodec })
         assertEquals(listOf(listOf(1, 2), listOf(1)), acceptedTracks)
         assertEquals(0, audioPlayers)
     }

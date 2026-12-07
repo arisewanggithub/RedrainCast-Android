@@ -96,8 +96,11 @@ class OrderlyStopReceiverTest {
                             media.configure(Message.json(Type.STREAM_CONFIG,
                                 JSONObject().put("codec", "opus").put("sampleRate", 48000).put("channels", 2)
                                     .put("csd", JSONArray().put(java.util.Base64.getEncoder().encodeToString(head)))
-                                    .put("codecDelayNs", 6_500_000).put("seekPrerollNs", 80_000_000), ID, 2, 1))
-                            assertEquals(2, expect(peer, Type.STREAM_READY).track)
+                                    .put("codecDelayNs", 6_500_000).put("seekPrerollNs", 80_000_000)
+                                    .put("audioRecovery", AudioRecoveryCommit.MODE), ID, 2, 1))
+                            val audioReady = expect(peer, Type.STREAM_READY)
+                            assertEquals(2, audioReady.track)
+                            AudioRecoveryCommit.requireReady(audioReady.json())
                             output.play()
                             media.configure(videoConfig(2)) {
                                 if (duringCreation) assertTrue(firstVideoRetired.await(2, TimeUnit.SECONDS))

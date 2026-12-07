@@ -1,5 +1,6 @@
 import javax.inject.Inject
 import org.gradle.process.ExecOperations
+import java.io.File
 import java.security.MessageDigest
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -143,6 +144,13 @@ tasks.configureEach {
 }
 tasks.withType<Test>().configureEach {
     systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+    providers.environmentVariable("REDRAIN_HOST_JNI_DIRECTORY").orNull?.let {
+        val directory = file(it)
+        if (it.isBlank() || !directory.isDirectory || !directory.resolve("libscreencopy_resampler.so").isFile)
+            throw GradleException("REDRAIN_HOST_JNI_DIRECTORY must contain the Linux host resampler JNI library")
+        val inherited = checkNotNull(System.getProperty("java.library.path"))
+        systemProperty("java.library.path", directory.absolutePath + File.pathSeparator + inherited)
+    }
     testLogging.exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
 }
 

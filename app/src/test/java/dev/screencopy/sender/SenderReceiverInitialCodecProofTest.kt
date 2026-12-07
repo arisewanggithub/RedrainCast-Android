@@ -15,17 +15,19 @@ import org.screencopy.receiver.media.*
 import org.screencopy.receiver.net.ReceiverV4Lanes
 import org.screencopy.receiver.net.ReceiverV4OutputProof
 import org.screencopy.receiver.net.ReceiverServer
+import org.screencopy.receiver.protocol.AudioRecoveryCommit
 import org.screencopy.receiver.protocol.Configuration
 import org.screencopy.receiver.protocol.Message
 import org.screencopy.receiver.protocol.Request
 import org.screencopy.receiver.protocol.Type
+import org.screencopy.receiver.protocol.WireV4
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.net.InetAddress
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -33,8 +35,8 @@ import java.util.concurrent.atomic.AtomicReference
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30], manifest = Config.NONE, application = android.app.Application::class)
 class SenderReceiverInitialCodecProofTest {
-    @Test(timeout = 15000) fun initialAacPresentedSourceMatchesSubmittedPreroll() = initialProof("aac")
-    @Test(timeout = 15000) fun initialOpusPreservesPreSkipAndProvesSubmittedPreroll() = initialProof("opus")
+    @Test(timeout = 15000) fun initialAacPreservesDecodedSamplesAndCompletesAfterOutputWrite() = initialProof("aac")
+    @Test(timeout = 15000) fun initialOpusPreservesPreSkipAndCompletesAfterOutputWrite() = initialProof("opus")
     @Test(timeout = 25000) fun initialAacProofReachesLiveSenderOverLoopback() = loopback("aac")
     @Test(timeout = 25000) fun initialOpusProofReachesLiveSenderOverLoopback() = loopback("opus")
 
@@ -51,18 +53,39 @@ class SenderReceiverInitialCodecProofTest {
             val pts = if (codec == "opus") listOf(920_000L, 940_000L, 960_000L, 980_000L, 1_000_000L)
                 else listOf(980_000L, 1_001_333L)
             val bytes = if (codec == "opus") byteArrayOf(0xf8.toByte()) else byteArrayOf(1)
-            pts.forEach { sender.packet(Wire.Message(Wire.AUDIO_PACKET, 0, 61, 2, 1, it, bytes)) }
-            assertTrue(sender.ready(2, 1, 1))
+            pts.forEachIndexed { index, timestamp ->
+                sender.packet(Wire.Message(Wire.AUDIO_PACKET, 0, 61, 2, 1, timestamp, bytes,
+                    encoderStart = index == 0))
+            }
+            val nonce = "b".repeat(32)
+            assertTrue(sender.ready(2, 1, 1, nonce))
+            writeCommit(sender, budget, 61)
             val first = checkNotNull(budget.takeV4(2, 1))
             assertTrue(budget.beginWriteV4(2, 1, first))
-            val proof = first.pts + if (codec == "opus") 6_500 else 0
-            assertTrue(sender.completed(2, 1, 1, proof))
+            val proof = first.pts
+            assertTrue(sender.completed(2, 1, 1, proof, nonce))
             assertFalse(sender.isActive(2))
-            assertThrows(java.io.IOException::class.java) { sender.completed(2, 1, 1, proof + 1) }
+            assertThrows(java.io.IOException::class.java) { sender.completed(2, 1, 1, proof + 1, nonce) }
+            WireV4.write(ByteArrayOutputStream(),
+                Message(Type.AUDIO_PACKET, 61, 2, 1, first.pts, first.flags, first.payload))
+            assertTrue(budget.markForwardedV4(2, 1, first))
             assertTrue(sender.written(2, 1, first))
             assertTrue(sender.isActive(2))
             assertTrue(budget.endWriteV4(2, 1, first))
         }
+    }
+
+    private fun writeCommit(sender: StreamRecoverySenderV4, budget: MediaBudget, session: Long): Message {
+        val commit = checkNotNull(budget.pollLane(0, 0))
+        assertEquals(Wire.AUDIO_RECOVERY_COMMIT, commit.type)
+        assertNull(budget.takeV4(2, commit.json().getInt("incarnation")))
+        budget.beginWrite(commit)
+        val message = Message(Type.AUDIO_RECOVERY_COMMIT, session, 2, commit.generation.toLong(),
+            commit.pts, commit.flags, commit.payload)
+        WireV4.write(ByteArrayOutputStream(), message)
+        assertTrue(sender.audioCommitWritten(commit))
+        budget.endWrite(commit)
+        return message
     }
 
     private fun initialProof(codecName: String) {
@@ -82,19 +105,9 @@ class SenderReceiverInitialCodecProofTest {
             listOf(920_000L, 940_000L, 960_000L, 980_000L, 1_000_000L)
         else listOf(980_000L, 1_001_333L)
         val packet = if (codecName == "opus") byteArrayOf(0xf8.toByte()) else byteArrayOf(1)
-        pts.forEach { sender.packet(Wire.Message(Wire.AUDIO_PACKET, 0, session, 2, 1, it, packet)) }
-        assertTrue(sender.ready(2, 1, 1))
-        val submitted = mutableListOf<Wire.Message>()
-        while (true) {
-            val next = budget.takeV4(2, 1) ?: break
-            assertTrue(budget.beginWriteV4(2, 1, next))
-            assertTrue(sender.written(2, 1, next))
-            assertTrue(budget.endWriteV4(2, 1, next))
-            submitted.add(next)
-        }
-        assertEquals(pts, submitted.map { it.pts })
-        assertThrows(java.io.IOException::class.java) {
-            sender.completed(2, 1, 1, pts.first() - 1)
+        pts.forEachIndexed { index, timestamp ->
+            sender.packet(Wire.Message(Wire.AUDIO_PACKET, 0, session, 2, 1, timestamp, packet,
+                encoderStart = index == 0))
         }
 
         val receiver = ReceiverV4Lanes(session, "a".repeat(64), setOf(2))
@@ -104,9 +117,9 @@ class SenderReceiverInitialCodecProofTest {
         assertTrue(receiver.configure(lease, Message.json(Type.STREAM_CONFIG, wireConfig.json(), session, 2, 1)))
         val format = Configuration.audio(wireConfig.json(), Request("h264", codecName, 60, "test"))
         assertEquals(if (codecName == "opus") 312 else 0, format.preSkip)
-        val written = CountDownLatch(1)
+        val writeEntered = CountDownLatch(1)
+        val releaseWrite = CountDownLatch(1)
         val proof = CountDownLatch(1)
-        val qualified = AtomicBoolean()
         val frames = AtomicLong()
         val firstSample = AtomicInteger(Int.MIN_VALUE)
         val output = object : AudioOutput {
@@ -116,15 +129,14 @@ class SenderReceiverInitialCodecProofTest {
             override fun pause() {}
             override fun write(samples: ShortArray, offset: Int, count: Int): Int {
                 if (count > 0) firstSample.compareAndSet(Int.MIN_VALUE, samples[offset].toInt())
+                writeEntered.countDown()
+                check(releaseWrite.await(3, TimeUnit.SECONDS))
                 frames.addAndGet(count / 2L)
-                written.countDown()
                 return count
             }
             override fun timing(): AudioOutputTiming {
                 val value = frames.get()
-                return AudioOutputTiming(48000, 5760, value, value, value, 0,
-                    if (qualified.get()) AudioClockSource.TIMESTAMP else AudioClockSource.HEAD_UNAVAILABLE,
-                    qualifiedTimestampFrames = value.takeIf { qualified.get() && it > 0 })
+                return AudioOutputTiming(48000, 5760, value, value, value, 0, AudioClockSource.HEAD_UNAVAILABLE)
             }
             override fun setSpeed(speed: Float) {}
             override fun close() {}
@@ -141,13 +153,42 @@ class SenderReceiverInitialCodecProofTest {
         val failure = AtomicReference<Throwable>()
         try {
             assertTrue(receiver.install(lease, 1, player))
-            assertNotNull(receiver.ready(lease, 1, player))
+            player.armDeferredCommit(10_000)
+            val ready = checkNotNull(receiver.ready(lease, 1, player))
+            val nonce = AudioRecoveryCommit.requireReady(ready.json())
+            WireV4.write(ByteArrayOutputStream(), ready)
+            assertTrue(receiver.readyWritten(ready))
+            assertTrue(sender.ready(2, 1, 1, nonce))
+            val commitMessage = writeCommit(sender, budget, session)
+            val commit = AudioRecoveryCommit.parse(commitMessage)
+            checkNotNull(receiver.validateCommit(lease, commitMessage, player) {
+                assertTrue(player.applyAudioCommit(commit))
+            }).join()
+            assertThrows(java.io.IOException::class.java) {
+                sender.completed(2, 1, 1, pts.first(), nonce)
+            }
+            val submitted = mutableListOf<Wire.Message>()
+            while (true) {
+                val next = budget.takeV4(2, 1) ?: break
+                assertTrue(budget.beginWriteV4(2, 1, next))
+                WireV4.write(ByteArrayOutputStream(),
+                    Message(Type.AUDIO_PACKET, session, 2, 1, next.pts, next.flags, next.payload))
+                assertTrue(budget.markForwardedV4(2, 1, next))
+                assertTrue(sender.written(2, 1, next))
+                assertTrue(budget.endWriteV4(2, 1, next))
+                submitted.add(next)
+            }
+            assertEquals(pts, submitted.map { it.pts })
+            assertThrows(java.io.IOException::class.java) {
+                sender.completed(2, 1, 1, pts.first() - 1, nonce)
+            }
             ReceiverV4OutputProof(receiver, lease, 1, player, { message, current ->
                 if (current()) {
                     try {
                         val value = message.json().getLong("audioPtsUs")
                         proofPts.set(value)
-                        assertTrue(sender.completed(2, 1, 1, value))
+                        assertEquals(nonce, message.json().getString("readyNonce"))
+                        assertTrue(sender.completed(2, 1, 1, value, nonce))
                     } catch (error: Throwable) {
                         failure.set(error)
                     } finally { proof.countDown() }
@@ -155,42 +196,59 @@ class SenderReceiverInitialCodecProofTest {
                 true
             }, { failure.set(AssertionError("proof publication failed")); proof.countDown() }).attachAudio(player)
             player.start()
-            submitted.forEach { player.offer(AccessUnit(it.pts, it.payload)) }
-            assertTrue(written.await(3, TimeUnit.SECONDS))
+            submitted.forEach {
+                assertTrue(receiver.accepts(lease,
+                    Message(Type.AUDIO_PACKET, session, 2, 1, it.pts, it.flags, it.payload), player))
+                player.offer(AccessUnit(it.pts, it.payload))
+            }
+            assertTrue(writeEntered.await(3, TimeUnit.SECONDS))
             assertFalse(sender.isActive(2))
             assertEquals(1L, proof.count)
             assertEquals(if (codecName == "opus") 312 else 11, firstSample.get())
-            qualified.set(true)
+            releaseWrite.countDown()
             assertTrue(proof.await(3, TimeUnit.SECONDS))
             assertNull(failure.get()?.toString(), failure.get())
-            assertEquals(if (codecName == "opus") 926_500L else 980_000L, proofPts.get())
-            assertTrue("presented source before the sender's initial cutoff is genuine", proofPts.get() < 1_000_000L)
+            assertEquals(pts.first(), proofPts.get())
             assertTrue(sender.isActive(2))
             assertTrue(retired.toString(), retired.isEmpty())
             assertTrue(sender.retired(2, 1))
             now.set(2_000_000_000)
             sender.attached(2, 2)
             val retryConfig = checkNotNull(budget.takeV4(2, 2))
-            val cutoff = retryConfig.json().getString("recoveryPtsUs").toLong()
+            assertFalse(retryConfig.json().has("recoveryPtsUs"))
             assertTrue(budget.endWriteV4(2, 2, retryConfig))
             val retryPts = if (codecName == "opus")
                 listOf(2_000_000L, 2_020_000L, 2_040_000L, 2_060_000L, 2_080_000L)
             else listOf(2_000_000L, 2_021_333L)
-            retryPts.forEach { sender.packet(Wire.Message(Wire.AUDIO_PACKET, 0, session, 2, 1, it, packet)) }
-            assertTrue(sender.ready(2, 2, 1))
+            retryPts.forEach { sender.packet(Wire.Message(Wire.AUDIO_PACKET, 0, session, 2, 1, it, packet,
+                encoderStart = false)) }
+            val retryNonce = "c".repeat(32)
+            assertTrue(sender.ready(2, 2, 1, retryNonce))
+            val retryCommit = AudioRecoveryCommit.parse(
+                writeCommit(sender, budget, session))
+            assertEquals(AudioRecoveryCommit.Bootstrap.MIDSTREAM, retryCommit.bootstrap)
             while (true) {
                 val next = budget.takeV4(2, 2) ?: break
                 assertTrue(budget.beginWriteV4(2, 2, next))
+                WireV4.write(ByteArrayOutputStream(),
+                    Message(Type.AUDIO_PACKET, session, 2, 1, next.pts, next.flags, next.payload))
+                assertTrue(budget.markForwardedV4(2, 2, next))
                 assertTrue(sender.written(2, 2, next))
                 assertTrue(budget.endWriteV4(2, 2, next))
             }
-            assertFalse(sender.completed(2, 1, 1, proofPts.get()))
+            assertFalse(sender.completed(2, 1, 1, proofPts.get(), nonce))
             assertThrows(java.io.IOException::class.java) {
-                sender.completed(2, 2, 1, retryPts.first())
+                sender.completed(2, 2, 1, retryCommit.recoveryPtsUs, nonce)
             }
-            assertTrue(sender.completed(2, 2, 1, cutoff))
+            assertThrows(java.io.IOException::class.java) {
+                sender.completed(2, 2, 1, retryCommit.recoveryPtsUs + 1, retryNonce)
+            }
+            assertTrue(sender.completed(2, 2, 1, retryCommit.recoveryPtsUs, retryNonce))
             assertTrue(sender.isActive(2))
-        } finally { player.close() }
+        } finally {
+            releaseWrite.countDown()
+            player.close()
+        }
     }
 
     private fun loopback(codecName: String) {
@@ -217,7 +275,8 @@ class SenderReceiverInitialCodecProofTest {
                 val duration = if (codecName == "opus") 20_000L else 21_333L
                 val bytes = if (codecName == "opus") byteArrayOf(0xf8.toByte()) else byteArrayOf(1)
                 repeat(6) { index ->
-                    sink.packet(Wire.Message(Wire.AUDIO_PACKET, 0, session, 2, 1, start + index * duration, bytes))
+                    sink.packet(Wire.Message(Wire.AUDIO_PACKET, 0, session, 2, 1, start + index * duration, bytes,
+                        encoderStart = index == 0))
                 }
             } finally { sourceQueued.countDown() }
             null
@@ -260,7 +319,7 @@ class SenderReceiverInitialCodecProofTest {
                 val active = streaming.await(8, TimeUnit.SECONDS)
                 assertTrue("statuses=$statuses diagnostics=$diagnostics", active)
                 assertTrue(proofWritten.await(3, TimeUnit.SECONDS))
-                assertEquals(base.get() + if (codecName == "opus") 6_500 else 0, proofPts.get())
+                assertEquals(base.get(), proofPts.get())
                 sender.stop()
                 assertTrue(finished.await(5, TimeUnit.SECONDS))
                 assertTrue("native audio attempt did not retire", retired.await(5, TimeUnit.SECONDS))
