@@ -2,6 +2,8 @@ package org.screencopy.receiver.net
 
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * One native attempt per track, shared across receiver sessions. The caller obtains the counted
@@ -29,10 +31,16 @@ internal class ReceiverV4NativeAttempts {
         private val retired = AtomicBoolean()
         private val cleanupStarted = AtomicBoolean()
         private val failure = AtomicReference<Throwable?>()
+        private val completed = CountDownLatch(1)
+        private val succeeded = AtomicBoolean()
 
         fun current(): Boolean = !retired.get() && slot.get() === this
         fun retire() { retired.set(true) }
         fun cleanupFailure(): Throwable? = failure.get()
+        fun settled(): Boolean = completed.count == 0L
+        fun succeeded(): Boolean = settled() && succeeded.get()
+        fun await(timeoutNanos: Long): Boolean =
+            completed.await(timeoutNanos.coerceAtLeast(0), TimeUnit.NANOSECONDS) && succeeded()
 
         /** Run on the native owner, never the session/track bookkeeping path. */
         fun finish(cleanup: () -> Unit): Boolean {
@@ -42,10 +50,13 @@ internal class ReceiverV4NativeAttempts {
                 cleanup()
                 owner.close()
                 check(slot.compareAndSet(this, null))
+                succeeded.set(true)
                 return true
             } catch (error: Throwable) {
                 failure.set(error)
                 throw error
+            } finally {
+                completed.countDown()
             }
         }
     }

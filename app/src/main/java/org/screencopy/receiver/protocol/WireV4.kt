@@ -4,8 +4,7 @@ import java.io.InputStream
 import java.io.OutputStream
 
 /**
- * Isolated v4 codec. Runtime endpoints must both adopt it before changing their
- * advertised version; it intentionally never accepts v3 frames.
+ * V4 codec with incarnation-aware payload validation; it never accepts v3 frames.
  */
 object WireV4 {
     const val VERSION = 4
@@ -92,8 +91,19 @@ data class LaneV4(val session: Long, val track: Int, val token: String, val inca
                 Type.STREAM_CONFIG, Type.STREAM_READY -> {
                     val json = message.json()
                     incarnation(json)
+                    if (message.type == Type.STREAM_CONFIG && json.has("audioRecovery")) {
+                        protocolRequire(message.track == 2, "Audio recovery on non-audio track")
+                        AudioRecoveryCommit.deferred(json)
+                    }
+                    if (message.type == Type.STREAM_CONFIG && json.opt("codec") in setOf("aac", "opus"))
+                        protocolRequire(!json.has("recoveryPtsUs"), "V4 CONFIG cannot commit an audio cutoff")
+                    if (message.type == Type.STREAM_READY && json.has("readyNonce")) {
+                        protocolRequire(message.track == 2, "Audio nonce on non-audio track")
+                        AudioRecoveryCommit.requireNonce(json)
+                    }
                     if (message.type == Type.STREAM_READY) protocolRequire(json.boolean("ok"), "STREAM_READY is not ready")
                 }
+                Type.AUDIO_RECOVERY_COMMIT -> AudioRecoveryCommit.parse(message)
                 else -> Unit
             }
         }

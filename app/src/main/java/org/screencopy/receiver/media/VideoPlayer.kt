@@ -11,7 +11,10 @@ import dev.redrain.cast.MediaThreadRole
 import dev.redrain.cast.BuildConfig
 import dev.redrain.cast.capture.GeometryTrace
 import java.nio.ByteBuffer
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.LockSupport
 
 class VideoPlayer private constructor(
     internal val format: VideoFormat,
@@ -182,9 +185,17 @@ class VideoPlayer private constructor(
         val mode: IsolationMode,
         val order: Long,
         val current: () -> Boolean,
+        val stillCurrent: () -> Boolean,
+        val retireForRecovery: Boolean,
+        val fenceBeforeCut: Boolean,
+        val requestKeyFrame: (() -> Boolean) -> Boolean,
         val applied: (Boolean) -> Unit
     )
     private val isolationRequest = AtomicReference<IsolationRequest?>()
+    @Volatile private var isolationCallbackFence: AtomicBoolean? = null
+    @Volatile private var isolationFenceInProgress = false
+    private var isolationAwaitingKey = false
+    private var isolationActivation: IsolationRequest? = null
     @Volatile private var isolationMode = IsolationMode.NORMAL
     @Volatile internal var isolationIngress: VideoIsolationIngress? = null
         private set
@@ -256,9 +267,14 @@ class VideoPlayer private constructor(
     internal fun requestIsolationMode(mode: IsolationMode, current: () -> Boolean,
                                       replacePending: Boolean = false,
                                       order: Long = 0,
+                                      stillCurrent: () -> Boolean = { true },
+                                      retireForRecovery: Boolean = false,
+                                      fenceBeforeCut: Boolean = false,
+                                      requestKeyFrame: (() -> Boolean) -> Boolean = { true },
                                       applied: (Boolean) -> Unit): Boolean {
         if (!running.get()) return false
-        val request = IsolationRequest(mode, order, current, applied)
+        val request = IsolationRequest(mode, order, current, stillCurrent, retireForRecovery, fenceBeforeCut,
+            requestKeyFrame, applied)
         if (replacePending) {
             while (true) {
                 val old = isolationRequest.get()
@@ -315,13 +331,58 @@ class VideoPlayer private constructor(
         if (!isolationRequest.compareAndSet(request, null)) return
         val applied = running.get() && try { request.current() } catch (_: Exception) { false }
         if (applied) {
+            val validatedKey = firstKeyFrame
+            if (request.mode != IsolationMode.NORMAL && request.fenceBeforeCut) {
+                check(BuildConfig.DEBUG)
+                isolationFenceInProgress = true
+                val drained = AtomicBoolean()
+                isolationCallbackFence = drained
+                decoder.fenceRenderedCallbacks { drained.set(true); wakeWorker() }
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (!drained.get()) {
+                    val remaining = deadline - System.nanoTime()
+                    if (remaining <= 0 || !running.get())
+                        throw PlaybackException("Rendered callback fence did not settle", "TIMEOUT")
+                    LockSupport.parkNanos(remaining)
+                    if (Thread.interrupted() && !running.get())
+                        throw PlaybackException("Rendered callback fence interrupted", "TIMEOUT")
+                }
+                if (!request.stillCurrent()) {
+                    isolationFenceInProgress = false
+                    retireAtWorkerBoundary()
+                    request.applied(false)
+                    return
+                }
+                if (heldOutput >= 0) {
+                    decoder.releaseOutput(heldOutput, null)
+                    heldOutput = -1
+                    protectedRecoveryPictureIndex = -1
+                }
+                decoder.flushForIsolation()
+                isolationCallbackFence = null
+                decodedOutputIndex = -1
+                decodedOutputPtsUs = -1
+                protectedRecoveryPictureIndex = -1
+                if (!request.stillCurrent()) {
+                    isolationFenceInProgress = false
+                    retireAtWorkerBoundary()
+                    request.applied(false)
+                    return
+                }
+                pendingOutputAtNs = null
+                firstKeyFrame = false
+                isolationAwaitingKey = request.mode == IsolationMode.DECODE_DROP
+                if (isolationAwaitingKey && !request.requestKeyFrame(request.stillCurrent))
+                    throw PlaybackException("Isolation keyframe request unavailable", "TIMEOUT")
+                isolationFenceInProgress = false
+            }
             if (request.mode != IsolationMode.NORMAL && isolationMode == IsolationMode.NORMAL) {
                 isolationWorkerFaulted = false
                 isolationEpoch = request.order
-                isolationValidatedKey = firstKeyFrame
+                isolationValidatedKey = validatedKey
                 isolationValidatedPtsUs = lastInputPtsUs ?: -1
                 isolationIngress = VideoIsolationIngress(request.order, request.mode, format,
-                    firstKeyFrame, lastInputPtsUs ?: -1)
+                    validatedKey, lastInputPtsUs ?: -1)
                 isolationInputBuffers = 0
                 isolationInputBytes = 0
                 isolationMaxInputBytes = 0
@@ -363,7 +424,10 @@ class VideoPlayer private constructor(
             }
             if (request.mode == IsolationMode.NORMAL && isolationMode != IsolationMode.NORMAL)
                 publishIsolationSnapshot()
-            if (request.mode == IsolationMode.NORMAL && predecodeIsolation()) {
+            if (request.mode == IsolationMode.NORMAL && isolationMode != IsolationMode.NORMAL &&
+                (predecodeIsolation() || request.retireForRecovery)) {
+                isolationActivation?.applied?.invoke(false)
+                isolationActivation = null
                 // Native retirement is owned by this worker, never close/join from SET_MODE.
                 retireAtWorkerBoundary()
                 request.applied(true)
@@ -393,7 +457,9 @@ class VideoPlayer private constructor(
                 if (protectedRecoveryPictureIndex == index) protectedRecoveryPictureIndex = -1
             }
         }
-        request.applied(applied)
+        if (applied && request.mode == IsolationMode.DECODE_DROP && request.fenceBeforeCut)
+            isolationActivation = request
+        else request.applied(applied)
     }
 
     private fun releaseWithoutRender(index: Int) {
@@ -514,7 +580,7 @@ class VideoPlayer private constructor(
         try {
             stepVideo()
         } catch (error: Exception) {
-            if (isolationMode != IsolationMode.NORMAL) {
+            if (isolationMode != IsolationMode.NORMAL || isolationFenceInProgress) {
                 isolationWorkerFaulted = true
                 publishIsolationSnapshot()
             }
@@ -527,6 +593,33 @@ class VideoPlayer private constructor(
     private fun stepVideo() {
         applyIsolationAtBoundary()
         if (!running.get()) return
+        val activation = isolationActivation
+        if (activation != null && !activation.stillCurrent()) {
+            isolationActivation = null
+            retireAtWorkerBoundary()
+            activation.applied(false)
+            return
+        }
+        if (isolationAwaitingKey) {
+            val packet = waiting ?: nextVideoPacket()
+            waiting = null
+            if (packet == null) return
+            validatePredecodePacket(packet)
+            if (!packet.keyFrame) {
+                isolationBoundaryWaitingDiscards++
+                return
+            }
+            val codec = when (format.mime) {
+                "video/avc" -> "h264"
+                "video/hevc" -> "h265"
+                "video/av01" -> "av1"
+                else -> throw PlaybackException("Unsupported isolation recovery codec", "UNSUPPORTED_CONFIG")
+            }
+            org.screencopy.receiver.protocol.RandomAccessPoint.verify(codec, packet.bytes, format.configuration)
+            isolationAwaitingKey = false
+            waiting = packet
+            waitingAtNs = clock.monotonicNs()
+        }
         if (predecodeIsolation()) {
             onPlaybackStep()
             val boundaryWaiting = waiting != null
@@ -612,7 +705,7 @@ class VideoPlayer private constructor(
                 val renderDelayUs = delayUs?.coerceAtLeast(0) ?: 0
                 val scheduleAtNs = scheduleNowNs
                 val requestedNs = Math.addExact(scheduleAtNs, Math.multiplyExact(renderDelayUs, 1_000L))
-                val renderAtNs = maxOf(requestedNs, lastSubmittedAtNs)
+                val renderAtNs = maxOf(requestedNs, lastSubmittedAtNs, videoTimeline.schedule(heldPtsUs).readAtNs)
                 val mappingAfter = if (timing != null) mappingRevision() else 0L
                 val intendedNs = if (timing != null) delayUs?.let {
                     try { Math.addExact(scheduleAtNs, Math.multiplyExact(it, 1_000L)) }
@@ -778,7 +871,12 @@ class VideoPlayer private constructor(
                 if (isolationMode == IsolationMode.DECODE_DROP) {
                     stage = VideoStage.OUTPUT_RELEASE
                     releaseWithoutRender(output.index)
+                    if (protectedRecoveryPictureIndex == output.index) protectedRecoveryPictureIndex = -1
                     isolationDiscardedPictures++
+                    isolationActivation?.let {
+                        isolationActivation = null
+                        it.applied(true)
+                    }
                     decodedSkipped++
                     return null
                 }
@@ -850,6 +948,7 @@ class VideoPlayer private constructor(
     }
 
     override fun release() {
+        check(isolationCallbackFence?.get() != false) { "Rendered callback fence did not settle" }
         RemoteDiagnostics.recorder.observe("receiver", diagnosticSession, DiagnosticKind.VIDEO_PROGRESS,
             DiagnosticStage.RESET, 1, diagnosticGeneration, pts = lastOutputPtsUs ?: -1, reason = DiagnosticReason.STOPPED)
         stage = VideoStage.CLOSE

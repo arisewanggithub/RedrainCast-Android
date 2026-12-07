@@ -63,9 +63,9 @@ class WireV4Test {
             val case = cases.getJSONObject(index)
             val bytes = case.string("hex").trim().chunked(2).map { it.toInt(16).toByte() }.toByteArray()
             if (case.boolean("valid")) {
-                val message = Wire.read(ByteArrayInputStream(bytes))
-                val actual = ByteArrayOutputStream().also { Wire.write(it, message) }.toByteArray()
-                assertArrayEquals(case.string("name"), bytes, actual)
+                assertEquals("VERSION", assertThrows(ProtocolException::class.java) {
+                    Wire.read(ByteArrayInputStream(bytes))
+                }.code)
                 assertEquals("VERSION", assertThrows(ProtocolException::class.java) {
                     WireV4.read(ByteArrayInputStream(bytes))
                 }.code)
@@ -73,6 +73,12 @@ class WireV4Test {
                 try {
                     Wire.read(ByteArrayInputStream(bytes))
                     fail("Accepted invalid v3 fixture ${case.string("name")}")
+                } catch (_: ProtocolException) {
+                } catch (_: EOFException) {
+                }
+                try {
+                    WireV4.read(ByteArrayInputStream(bytes))
+                    fail("V4 accepted invalid v3 fixture ${case.string("name")}")
                 } catch (_: ProtocolException) {
                 } catch (_: EOFException) {
                 }
@@ -88,9 +94,7 @@ class WireV4Test {
                 WireV4.read(ByteArrayInputStream(changed))
             }.code)
         }
-        assertEquals("VERSION", assertThrows(ProtocolException::class.java) {
-            Wire.read(ByteArrayInputStream(bytes))
-        }.code)
+        assertEquals(Type.HELLO, Wire.read(ByteArrayInputStream(bytes)).type)
         for (length in bytes.indices) assertThrows("length=$length", EOFException::class.java) {
             WireV4.read(ByteArrayInputStream(bytes.copyOf(length)))
         }

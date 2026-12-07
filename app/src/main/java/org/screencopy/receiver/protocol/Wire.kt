@@ -10,7 +10,8 @@ import java.io.EOFException
 enum class Type(val number: Int) {
     HELLO(1), SESSION_REQUEST(3), SESSION_ACCEPT(4), REJECT(5),
     STREAM_CONFIG(6), STREAM_READY(7), VIDEO_FRAME(8), AUDIO_PACKET(9),
-    STATUS(10), ERROR(11), PING(12), PONG(13), STOP(14), SESSION_END(15)
+    STATUS(10), ERROR(11), PING(12), PONG(13), STOP(14), SESSION_END(15),
+    AUDIO_RECOVERY_COMMIT(16)
 }
 
 data class Message(
@@ -31,7 +32,7 @@ data class Message(
 
 object Wire {
     const val MAGIC = 0x53435059
-    const val VERSION = 3
+    const val VERSION = 4
     const val MAX_VIDEO = 4 * 1024 * 1024
     const val MAX_AUDIO = 256 * 1024
     const val MAX_CONTROL = 65536
@@ -42,6 +43,7 @@ object Wire {
         readVersion(input, VERSION, started, received)
 
     internal fun readVersion(input: InputStream, version: Int, started: () -> Unit, received: (Type) -> Unit): Message {
+        require(version == VERSION)
         val first = input.read()
         if (first < 0) throw EOFException()
         started()
@@ -71,6 +73,7 @@ object Wire {
     fun write(output: OutputStream, message: Message) = writeVersion(output, message, VERSION)
 
     internal fun writeVersion(output: OutputStream, message: Message, version: Int) {
+        require(version == VERSION)
         validateMessage(message)
         val stream = DataOutputStream(output)
         stream.writeInt(MAGIC)
@@ -91,7 +94,8 @@ object Wire {
 
     private fun validate(type: Type, length: Long, flags: Int, session: Long, track: Int, generation: Long, pts: Long) {
         val media = type == Type.VIDEO_FRAME || type == Type.AUDIO_PACKET
-        val trackMessage = media || type == Type.STREAM_CONFIG || type == Type.STREAM_READY
+        val trackMessage = media || type == Type.STREAM_CONFIG || type == Type.STREAM_READY ||
+            type == Type.AUDIO_RECOVERY_COMMIT
         val limit = when (type) { Type.VIDEO_FRAME -> MAX_VIDEO; Type.AUDIO_PACKET -> MAX_AUDIO; else -> MAX_CONTROL }
         protocolRequire(length in 0..limit.toLong(), "Message length exceeds limit")
         protocolRequire(!media || length > 0, "Empty media packet")
@@ -101,6 +105,7 @@ object Wire {
         protocolRequire(if (trackMessage) track in 1..2 && generation in 1..Int.MAX_VALUE.toLong() else track == 0 && generation == 0L, "Invalid track/generation")
         protocolRequire(type != Type.VIDEO_FRAME || track == 1, "Video on non-video track")
         protocolRequire(type != Type.AUDIO_PACKET || track == 2, "Audio on non-audio track")
+        protocolRequire(type != Type.AUDIO_RECOVERY_COMMIT || track == 2, "Audio COMMIT on non-audio track")
         protocolRequire(if (media) pts >= 0 else pts == -1L, "Invalid presentation timestamp")
     }
 }

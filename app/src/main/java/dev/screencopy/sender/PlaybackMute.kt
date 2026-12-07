@@ -63,6 +63,16 @@ class PlaybackMute(
             throw IOException("Cannot clear local audio restoration state")
     }
 
+    internal fun release() = synchronized(ownershipLock) {
+        if (closed || !engaged) return
+        try {
+            if (owner === this) restoreRecordedState()
+        } finally {
+            if (owner === this) owner = null
+            engaged = false
+        }
+    }
+
     override fun close() {
         if (lifecycle.compareAndSet(0, 2)) {
             scheduleRecovery({ restore() })

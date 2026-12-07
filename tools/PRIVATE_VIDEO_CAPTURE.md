@@ -8,6 +8,12 @@ LAN diagnostics endpoint; its no-media promise and all existing diagnostic conse
 windows remain unchanged. No server, upload, external codec service or third-party
 transfer is used. Do not attach this file to ordinary diagnostic reports.
 
+The sender can proxy compatible receiver diagnostic records and isolation commands
+without receiver ADB, but those commands carry metadata, not encoded video.
+The implemented private MP4 collector below is a separate receiver-side ADB
+route; a generic diagnostic proxy is not a media export. See the
+[route matrix](LIVE-SUMMARY.md#choose-the-right-route) for alternatives.
+
 ## Collect during an existing cast
 
 Use an already-authorized ADB connection to the **receiver**, the debug app

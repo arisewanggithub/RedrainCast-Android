@@ -18,11 +18,14 @@ Install the experimental APK on the receiver as well as the sender if both
 devices need the same build. The receiver decodes and drops PCM without creating
 an AudioTrack. Audio is intentionally inaudible. A bounded 100 ms virtual FIFO
 advances at nominal sample rate and drives internal audio timing; it is not a
-hardware playback measurement. Audio completion and recovery proof use this
-simulated timing, not native audio presentation. Video scheduling and recovery
-proof use independent video timing. Receiver logcat marks startup,
-first discard and audio recovery proof with `VIRTUAL_AUDIO_*` and
-`physical_playback=false`.
+hardware playback measurement. V4 audio recovery completes when decoded source
+PCM is accepted into this virtual FIFO, not when it is audibly played; raw PCM
+and compressed audio are supported. Compressed audio still requires its ordered
+READY and COMMIT exchange. The normal protocol completion receipt is therefore
+only simulated lifecycle progress in this build, not native presentation or
+acoustic proof. Video scheduling and recovery proof use independent video
+timing. Receiver logcat marks startup, first discard and V4 recovery proof with
+`VIRTUAL_AUDIO_*` and `physical_playback=false`.
 
 To prevent simulated counts being reported as native playback, receiver session
 telemetry, playback statistics and paired/receiver diagnostics are unavailable
@@ -564,7 +567,7 @@ is no automatic upload. Do not port-forward or scan.
    endpoint once (not a port scan):
 
    ```powershell
-   python -B .\tools\collect-diagnostics.py --discover-sender 192.168.1.135
+   python -B .\tools\collect-diagnostics.py --discover-sender SENDER_IPV4
    ```
 
    This is an unauthenticated unicast hint; it requires an updated running

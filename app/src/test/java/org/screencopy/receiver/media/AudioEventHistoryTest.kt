@@ -4,6 +4,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class AudioEventHistoryTest {
@@ -63,13 +64,16 @@ class AudioEventHistoryTest {
         }
     }
 
-    @Test fun stalledProducerDropsRoutineRecordsAndDefersUnderrunWithoutBlocking() {
+    @Test fun stalledQueueProducerCannotBlockHistoryOrPublishOlderQueueEvent() {
         val history = AudioEventHistory()
         history.start(0)
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
-        history.afterRecordLockForTest = { entered.countDown(); release.await() }
-        val producer = Thread { history.record(1, "receive", 1, 1) }
+        val first = AtomicBoolean(true)
+        history.beforeRecordPublicationForTest = {
+            if (first.compareAndSet(true, false)) { entered.countDown(); release.await() }
+        }
+        val producer = Thread { history.recordQueue(1, 1, "admit", 1, 1) }
         producer.start()
         try {
             assertTrue(entered.await(3, TimeUnit.SECONDS))
@@ -77,8 +81,11 @@ class AudioEventHistoryTest {
             val failure = AtomicReference<Throwable>()
             val other = Thread {
                 try {
-                    history.record(2, "admit", 2, 1)
-                    assertTrue(history.dump(3, 1).isEmpty())
+                    history.recordQueue(2, 2, "dequeue", 2, 0)
+                    repeat(511) { history.record(3 + it.toLong(), "receive", it.toLong(), 1) }
+                    val lines = history.dump(1000, 1)
+                    assertTrue(lines.first().contains("native_delta=1"))
+                    assertTrue(lines.first().contains("entries=512"))
                 } catch (error: Throwable) { failure.set(error) }
                 finally { done.countDown() }
             }
@@ -90,12 +97,11 @@ class AudioEventHistoryTest {
             release.countDown()
             producer.join(3000)
         }
-        history.afterRecordLockForTest = null
-        history.record(4, "dequeue", 3, 1)
-        val lines = history.dump(5, 1)
+        history.beforeRecordPublicationForTest = null
+        val lines = history.dump(1_000_001_000, 2)
         assertTrue(lines.first().contains("native_delta=1"))
         assertTrue(lines.first().contains("dropped=1"))
-        assertTrue(lines.last().contains("receive,1,1"))
-        assertTrue(lines.last().contains("dequeue,3,1"))
+        assertTrue(lines.any { it.contains("dequeue,2,0") })
+        assertFalse(lines.any { it.contains("admit,1,1") })
     }
 }

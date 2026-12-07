@@ -11,7 +11,7 @@ class ReceiverIsolationCoordinatorTest {
         var restored = 0L
         var restoredAudio = 0L
         val controller = ReceiverIsolationCoordinator(8, { true },
-            setVideo = { command ->
+            setVideo = { command, _ ->
                 videoMode = command.getString("cut")
                 if (videoMode == "NORMAL") videoReady = false
                 JSONObject().put("status", "accepted")
@@ -19,10 +19,13 @@ class ReceiverIsolationCoordinatorTest {
             videoStatus = { JSONObject().put("effectiveMode", videoMode)
                 .put("pending", false).put("normalRecoveryConfirmed", videoReady) },
             restoreVideo = { restored = it },
-            setAudio = { JSONObject().put("status", "accepted") },
+            setAudio = { _, _ -> JSONObject().put("status", "accepted") },
             audioStatus = { JSONObject().put("effectiveMode", "NORMAL")
                 .put("pending", false).put("normalRecoveryConfirmed", true) },
-            restoreAudio = { restoredAudio = it })
+            restoreAudio = { restoredAudio = it },
+            videoOutcome = { if (videoReady && videoMode == "NORMAL") IsolationExperimentOutcome.RESTORED
+                else IsolationExperimentOutcome.OUTSTANDING },
+            audioOutcome = { IsolationExperimentOutcome.RESTORED })
         fun command(sequence: Long, track: Int, cut: String) = JSONObject().put("session", "8")
             .put("sequence", sequence.toString()).put("track", track).put("cut", cut)
         assertEquals("accepted", controller.setMode(command(1, 1, "QUEUE_DROP")).getString("status"))

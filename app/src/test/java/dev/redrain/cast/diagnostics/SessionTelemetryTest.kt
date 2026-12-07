@@ -97,6 +97,18 @@ class SessionTelemetryTest {
         assertEquals(1, batch.coalesced)
     }
 
+    @Test fun delayedQueueObservationCannotReplaceNewerBoundary() {
+        val collector = SessionTelemetryCollector { 900 }
+        collector.receiverQueueObservation(ReceiverQueueObservation(
+            DiagnosticStage.COMPLETE, 1, 200, 200, 0, DiagnosticReason.NONE, 2))
+        collector.receiverQueueObservation(ReceiverQueueObservation(
+            DiagnosticStage.ADMITTED, 1, 100, 100, 8, DiagnosticReason.NONE, 1))
+        val batch = SessionTelemetryProtocol.parse(collector.publish(final = true))
+        assertEquals(DiagnosticStage.COMPLETE.ordinal, batch.state.single().stage)
+        assertEquals(200L, batch.state.single().value)
+        assertEquals(1L, batch.coalesced)
+    }
+
     @Test fun rowSizeValidationMatchesDecimalEncodingAtBoundaries() {
         fun encodedSize(value: Long, detail: List<Long>) =
             16 + "1".length * 3 + Int.MAX_VALUE.toString().length + Long.MAX_VALUE.toString().length +
@@ -127,6 +139,19 @@ class SessionTelemetryTest {
             checkSize(value, List(20) { if (it < 10) Long.MIN_VALUE else value })
             checkSize(value, List(20) { value })
         }
+    }
+
+    @Test fun delayedQueueStateCannotReplaceNewerState() {
+        val collector = SessionTelemetryCollector { 900 }
+        fun snapshot(count: Int, at: Long) = ReceiverQueueSnapshot(
+            2, 1, count, count * 10, count * 100L, null, 48, 1000, at, at, at)
+        collector.receiverQueueState(snapshot(0, 200))
+        collector.receiverQueueState(snapshot(1, 100))
+        val batch = SessionTelemetryProtocol.parse(collector.publish(final = true))
+        val evidence = batch.state.single { it.kind == TelemetryRow.EVIDENCE_KIND &&
+            it.stage == IncidentEvidence.Stage.QUEUE_STATE.ordinal }
+        assertEquals(0L, evidence.detail[0])
+        assertEquals(2L, batch.coalesced)
     }
 
     @Test fun queueStateMaterializationDoesNotBlockNewerQueueSnapshots() {
@@ -446,6 +471,19 @@ class SessionTelemetryTest {
             SessionTelemetryProtocol.parse(padded.toByteArray())
         }
         assertThrows(IllegalArgumentException::class.java) { row(detail = List(21) { 0 }) }
+    }
+
+    @Test fun telemetryRowLimitCountsOriginalWhitespaceAtBoundary() {
+        val collector = SessionTelemetryCollector { 123 }
+        collector.event(row())
+        val payload = collector.publish().toString(Charsets.UTF_8)
+        val root = StrictJson.decode(payload.toByteArray(Charsets.UTF_8),
+            trackSizes = false, trackArraySizes = true)
+        val rowSize = StrictJson.encodedSize(root.getJSONArray("events").getJSONArray(0))
+        fun padded(size: Int) = payload.replace("\"events\":[[",
+            "\"events\":[[" + " ".repeat(size - rowSize)).toByteArray(Charsets.UTF_8)
+        assertEquals(1, SessionTelemetryProtocol.parse(padded(512)).events.size)
+        assertThrows(ProtocolException::class.java) { SessionTelemetryProtocol.parse(padded(513)) }
     }
 
     @Test fun anchorsRejectWrongStageKindShapeAndRole() {

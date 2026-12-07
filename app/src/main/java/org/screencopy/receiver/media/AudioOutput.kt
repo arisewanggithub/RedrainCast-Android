@@ -20,6 +20,10 @@ interface AudioOutput : AutoCloseable {
     fun setSpeed(speed: Float)
 }
 
+internal interface AudioIsolationOutputFence {
+    fun fenceForIsolation()
+}
+
 internal interface AudioTimingDiagnostic {
     var timingCheckpoint: ((Int) -> Unit)?
 }
@@ -27,7 +31,7 @@ internal interface AudioTimingDiagnostic {
 internal class PlatformAudioOutput private constructor(
     format: AudioFormat, failure: (String, String) -> Unit, platform: AudioOutputPlatform,
     private val prepared: (String) -> Unit
-) : AudioOutput, AudioTimingDiagnostic {
+) : AudioOutput, AudioTimingDiagnostic, AudioIsolationOutputFence {
     constructor(format: AudioFormat, failure: (String, String) -> Unit) :
         this(format, failure, AndroidAudioOutputPlatform, { android.util.Log.i("ScreenCopyReceiver", it) })
     internal constructor(format: AudioFormat, failure: (String, String) -> Unit, platform: AudioOutputPlatform) :
@@ -59,6 +63,11 @@ internal class PlatformAudioOutput private constructor(
     override fun write(samples: ShortArray, offset: Int, count: Int) = device.write(samples, offset, count)
     override fun positionUs(): Long = device.positionUs()
     override fun timing(): AudioOutputTiming = device.timing()
+    override fun fenceForIsolation() {
+        check(dev.redrain.cast.BuildConfig.DEBUG)
+        checkNotNull(device as? AudioIsolationOutputFence) { "Audio output cannot fence pending playback" }
+            .fenceForIsolation()
+    }
     override fun setSpeed(speed: Float) {
         require(speed in AudioOutputPreparation.MIN_SPEED..AudioOutputPreparation.MAX_SPEED) { "Audio output rate exceeds prepared envelope" }
         var reason = OutputPreparationReason.RATE_UNSUPPORTED
@@ -99,7 +108,7 @@ private object AndroidAudioOutputPlatform : AudioOutputPlatform {
 }
 
 private class AndroidRateAudioTrack(format: AudioFormat, bytes: Int, failure: (String, String) -> Unit) :
-    RateAudioTrack, AudioTimingDiagnostic {
+    RateAudioTrack, AudioTimingDiagnostic, AudioIsolationOutputFence {
     override var timingCheckpoint: ((Int) -> Unit)? = null
     private val track: AudioTrack
     private val position: AudioPosition
@@ -148,6 +157,14 @@ private class AndroidRateAudioTrack(format: AudioFormat, bytes: Int, failure: (S
     override val failOnUnsupported: Boolean get() = track.playbackParams.audioFallbackMode == PlaybackParams.AUDIO_FALLBACK_MODE_FAIL
     override fun play() { playing = true; track.play() }
     override fun pause() { playing = false; track.pause() }
+    override fun fenceForIsolation() {
+        check(dev.redrain.cast.BuildConfig.DEBUG)
+        synchronized(position) {
+            pause()
+            track.flush()
+            check(track.playState == AudioTrack.PLAYSTATE_PAUSED) { "Audio output did not pause" }
+        }
+    }
     override fun write(samples: ShortArray, offset: Int, count: Int): Int = synchronized(position) {
         val written = track.write(samples, offset, count, AudioTrack.WRITE_NON_BLOCKING)
         check(written <= count && (written <= 0 || written % channels == 0)) { "AudioTrack returned an invalid sample count" }

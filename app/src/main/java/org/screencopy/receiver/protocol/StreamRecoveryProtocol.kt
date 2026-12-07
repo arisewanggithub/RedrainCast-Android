@@ -19,11 +19,13 @@ internal object StreamRecoveryProtocol {
     }
 
     fun status(state: String, track: Int, generation: Long, pts: Long): JSONObject {
-        protocolRequire(state in setOf(KEY, COMPLETE) && track in 1..2 && (state != KEY || track == 1) &&
+        protocolRequire(state in setOf(KEY, COMPLETE) && track in 1..2 &&
+            (state != KEY || track == 1) &&
             generation in 1..Int.MAX_VALUE.toLong() && pts >= 0,
             "Invalid recovery proof fields")
         return JSONObject().put("state", state).put("message", "Track $track recovery $state")
             .put("track", track).put("generation", generation.toInt())
             .put(if (track == 1) "keyPtsUs" else "audioPtsUs", pts.toString())
     }
+
 }

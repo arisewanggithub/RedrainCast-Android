@@ -12,6 +12,93 @@ import java.util.concurrent.TimeUnit
 import dev.redrain.cast.diagnostics.*
 
 class StreamRecoverySenderTest {
+    @Test(timeout = 10000) fun v4BufferedAudioCommitDoesNotBlockControlDrainOnStreamingCheck() {
+        val budget = MediaBudget(withAudio = true, withVideo = false)
+        val lockHeld = CountDownLatch(1)
+        val writerChecking = CountDownLatch(1)
+        val armed = java.util.concurrent.atomic.AtomicBoolean()
+        val sender = StreamRecoverySenderV4(73, budget, now = {
+            if (armed.compareAndSet(true, false)) {
+                lockHeld.countDown()
+                check(writerChecking.await(3, TimeUnit.SECONDS))
+            }
+            1_000_000_000L
+        }, withVideo = false, retireLane = { _, _, _ -> fail("Healthy audio was retired") })
+        sender.config(2, 1, CodecConfig.audio("aac", byteArrayOf(0x11, 0x90.toByte())))
+        sender.attached(2, 1)
+        val config = checkNotNull(budget.takeV4(2, 1))
+        assertTrue(budget.endWriteV4(2, 1, config))
+        repeat(8) { index ->
+            sender.packet(Wire.Message(Wire.AUDIO_PACKET, 0, 73, 2, 1,
+                1_000_000L + index * 21_334L, byteArrayOf(1, 2), encoderStart = index == 0))
+        }
+        repeat(64) { budget.offer(Wire.control(Wire.PING, 73, Wire.obj("nonce" to it))) }
+        val first = checkNotNull(budget.pollLane(0, 0))
+        assertEquals(0, first.json().getInt("nonce"))
+        budget.offer(Wire.control(Wire.PING, 73, Wire.obj("nonce" to 64)))
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            armed.set(true)
+            val ready = executor.submit<Boolean> { sender.ready(2, 1, 1, "b".repeat(32)) }
+            assertTrue(lockHeld.await(3, TimeUnit.SECONDS))
+            val writer = executor.submit<Wire.Message> {
+                writerChecking.countDown()
+                assertFalse(sender.isActive(2))
+                for (nonce in 1..64) {
+                    val message = checkNotNull(budget.pollLane(0, 1000))
+                    assertEquals(Wire.PING, message.type)
+                    assertEquals(nonce, message.json().getInt("nonce"))
+                }
+                checkNotNull(budget.pollLane(0, 1000))
+            }
+            assertTrue("COMMIT admission must progress while startup checks streaming", ready.get(3, TimeUnit.SECONDS))
+            val commit = writer.get(3, TimeUnit.SECONDS)
+            assertEquals(Wire.AUDIO_RECOVERY_COMMIT, commit.type)
+            assertEquals(1, commit.json().getInt("incarnation"))
+            assertEquals("b".repeat(32), commit.json().getString("readyNonce"))
+            assertTrue(sender.audioCommitCurrent(commit))
+            assertNull("Media stays held until the ordered COMMIT write settles", budget.takeV4(2, 1))
+            budget.beginWrite(commit)
+            org.screencopy.receiver.protocol.WireV4.write(java.io.ByteArrayOutputStream(),
+                org.screencopy.receiver.protocol.Message(org.screencopy.receiver.protocol.Type.AUDIO_RECOVERY_COMMIT,
+                    73, 2, 1, -1, 0, commit.payload))
+            assertTrue(sender.audioCommitWritten(commit))
+            budget.endWrite(commit)
+            val packet = checkNotNull(budget.takeV4(2, 1))
+            assertEquals(commit.json().getString("recoveryPtsUs").toLong(), packet.pts)
+            sender.retired(2, 1)
+            assertFalse(sender.audioCommitCurrent(commit))
+            assertFalse(sender.isActive(2))
+        } finally {
+            writerChecking.countDown()
+            executor.shutdownNow()
+            check(executor.awaitTermination(3, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test fun v4EachRecoveryPhaseHasItsOwnDeadline() {
+        val now = AtomicLong(1_000_000_000)
+        val budget = MediaBudget(true, now::get, 1)
+        val retired = CopyOnWriteArrayList<Triple<Int, Int, String>>()
+        val sender = StreamRecoverySenderV4(73, budget, now::get, retireLane = { track, incarnation, reason ->
+            retired.add(Triple(track, incarnation, reason))
+        })
+        sender.attached(1, 1)
+        now.addAndGet(9_000_000_000)
+        sender.config(1, 1, Wire.obj("codec" to "h264"))
+        val config = checkNotNull(budget.takeV4(1, 1))
+        assertTrue(budget.endWriteV4(1, 1, config))
+        now.addAndGet(9_000_000_000)
+        assertTrue(sender.ready(1, 1, 1))
+        now.addAndGet(9_000_000_000)
+        sender.packet(video(now.get() / 1000, true))
+        now.addAndGet(9_000_000_000)
+        assertFalse(sender.checkDeadline(1))
+        now.addAndGet(1_000_000_000)
+        assertTrue(sender.checkDeadline(1))
+        assertEquals(listOf(Triple(1, 1, "deadline")), retired)
+    }
+
     @Test fun v4InitialRawAudioProofDoesNotStartBeforeSenderCutoff() {
         val now = AtomicLong(1_000_000_000)
         val budget = MediaBudget(true, now::get, 1)
@@ -82,6 +169,8 @@ class StreamRecoverySenderTest {
         finish(2, 1)
         sender.packet(video(1_020_000, true))
         finish(1, 2)
+        assertThrows(IOException::class.java) { sender.completed(1, 2, 1, 1_020_000) }
+        assertFalse("a prior incarnation's KEY cannot authorize this incarnation", sender.isActive(1))
         assertTrue(sender.keyProved(2, 1, 1_020_000))
         assertTrue(sender.completed(1, 2, 1, 1_020_000))
         assertTrue(sender.isActive(1))
@@ -219,7 +308,9 @@ class StreamRecoverySenderTest {
         assertFalse(sender.written(2, 1, packet))
         assertFalse(sender.isActive(2))
         assertFalse(budget.endWriteV4(2, 1, packet))
-        assertEquals(listOf(Triple(2, 1, "deadline")), retired)
+        assertEquals(1, retired.size)
+        assertEquals(2, retired.single().first)
+        assertTrue(retired.single().third.startsWith("TIMEOUT:"))
     }
 
     @Test fun v4AudioSourceReplacementDropsOldPrerollAndFencesOldProofs() {

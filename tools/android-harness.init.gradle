@@ -1,0 +1,28 @@
+import groovy.json.JsonOutput
+
+gradle.projectsEvaluated {
+    def app = gradle.rootProject.project(':app')
+    def unitTest = app.tasks.named('testDebugUnitTest').get()
+    app.tasks.register('androidHarnessClasspath') {
+        dependsOn { unitTest.taskDependencies.getDependencies(unitTest) }
+        doLast {
+            def destination = new File(app.buildDir, 'harness/runtime.json')
+            destination.parentFile.mkdirs()
+            def androidJarDirectory = new File(System.getProperty('user.home'),
+                '.m2/repository/org/robolectric/android-all-instrumented/11-robolectric-6757853-i7')
+            def androidJar = new File(androidJarDirectory, 'android-all-instrumented-11-robolectric-6757853-i7.jar')
+            if (!androidJar.isFile()) throw new GradleException('Cached Robolectric API30 instrumented jar is required; no network download is allowed.')
+            destination.text = JsonOutput.prettyPrint(JsonOutput.toJson([
+                classpath: unitTest.classpath.asPath,
+                jvmArgs: unitTest.allJvmArgs + [
+                    '-Drobolectric.offline=true',
+                    "-Drobolectric.dependency.dir=${androidJarDirectory.absolutePath}"
+                ],
+                robolectricJar: androidJar.absolutePath,
+                main: 'dev.redrain.cast.harness.AndroidHarnessProcessTest',
+                cwd: app.projectDir.absolutePath
+            ]))
+            logger.lifecycle("Android modeled harness runtime: ${destination}")
+        }
+    }
+}

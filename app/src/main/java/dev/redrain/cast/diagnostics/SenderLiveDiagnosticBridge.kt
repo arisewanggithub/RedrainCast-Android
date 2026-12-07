@@ -15,7 +15,9 @@ internal class SenderLiveDiagnosticBridge(
     private val current: () -> Boolean,
     private val send: (JSONObject) -> Unit,
     private val clock: () -> Long = System::nanoTime,
-    private val prearm: LiveSenderPrearm? = null
+    private val prearm: LiveSenderPrearm? = null,
+    private val passive: Boolean = false,
+    private val acceptedFeatures: () -> Set<String> = { emptySet() }
 ) {
     private data class Request(val after: Long, val sequence: Long?, val offset: Int, val id: String,
                                var sentAt: Long = Long.MIN_VALUE, var response: JSONObject? = null,
@@ -23,6 +25,9 @@ internal class SenderLiveDiagnosticBridge(
     private data class ModeRequest(val sequence: Long, val track: Int, val cut: String, val id: String,
                                    var sentAt: Long = Long.MIN_VALUE, var response: JSONObject? = null,
                                    @Volatile var admissionRejected: Boolean = false)
+    private data class InspectionRequest(val id: String, val startedAt: Long,
+                                         var sentAt: Long = Long.MIN_VALUE, var response: JSONObject? = null,
+                                         @Volatile var admissionRejected: Boolean = false)
     private val run = UUID.randomUUID().toString().replace("-", "")
     private val open = AtomicBoolean(true)
     private val worker = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(1),
@@ -31,6 +36,7 @@ internal class SenderLiveDiagnosticBridge(
     private var serial = 0L
     private var pending: Request? = null
     private var modeRequest: ModeRequest? = null
+    private var inspectionRequest: InspectionRequest? = null
     private var captureId: String? = null
     private var clockId: String? = null
     @Volatile private var transportError: String? = null
@@ -39,11 +45,61 @@ internal class SenderLiveDiagnosticBridge(
     fun ownedBy(arm: LiveSenderPrearm): Boolean = prearm === arm
     fun transportFailed(code: String) { transportError = code }
 
+    @Synchronized fun inspect(): JSONObject {
+        if (!passive || !open.get() || !current()) throw DiagnosticError("SESSION_ENDED")
+        if (org.screencopy.receiver.protocol.OptionalFeatureProtocol.DIAGNOSTIC_ISOLATION_INSPECT !in acceptedFeatures())
+            throw DiagnosticError("UNSUPPORTED")
+        transportError?.let { throw DiagnosticError(it) }
+        val now = clock()
+        var request = inspectionRequest
+        if (request == null) {
+            if (serial == Long.MAX_VALUE) throw DiagnosticError("STATE_UNAVAILABLE")
+            request = InspectionRequest("p${++serial}", now)
+            inspectionRequest = request
+        }
+        if (now - request.startedAt >= 3_000_000_000L) {
+            inspectionRequest = null
+            throw DiagnosticError("STATE_UNAVAILABLE")
+        }
+        request.response?.let {
+            inspectionRequest = null
+            if (!current()) throw DiagnosticError("SESSION_ENDED")
+            return JSONObject(it.toString())
+        }
+        if (request.admissionRejected) {
+            inspectionRequest = null
+            throw DiagnosticError("BUSY")
+        }
+        if (request.sentAt == Long.MIN_VALUE || now - request.sentAt >= 1_000_000_000L) {
+            val selected = request
+            try {
+                worker.execute {
+                    if (open.get() && current()) try {
+                        send(JSONObject().put("state", "live-diagnostic-request").put("message", "metadata")
+                            .put("run", run).put("requestId", selected.id).put("after", "0")
+                            .put("sequence", JSONObject.NULL).put("offset", 0)
+                            .put("inspect", JSONObject().put("session", session.toString())))
+                    } catch (_: SenderCongestionException) {
+                        selected.admissionRejected = true
+                    } catch (error: java.io.IOException) {
+                        transportError = "TAIL_TRANSPORT_FAILED"
+                        android.util.Log.w("LiveDiagnosticBridge", "Inspection transport failed", error)
+                    } catch (error: IllegalStateException) {
+                        transportError = "TAIL_TRANSPORT_FAILED"
+                        android.util.Log.w("LiveDiagnosticBridge", "Inspection transport unavailable", error)
+                    }
+                }
+                request.sentAt = now
+            } catch (_: RejectedExecutionException) { throw DiagnosticError("BUSY") }
+        }
+        return JSONObject().put("status", "pending")
+    }
+
     @Synchronized fun setMode(sequence: Long, track: Int, cut: String): JSONObject {
         if (!open.get() || !current()) throw DiagnosticError("SESSION_ENDED")
         transportError?.let { throw DiagnosticError(it) }
         require(sequence > 0 && track in 1..2 &&
-            cut in setOf("NORMAL", "RECEIVE_DROP", "QUEUE_DROP", "DECODE_DROP"))
+            cut in setOf("NORMAL", "RECEIVE_DROP", "QUEUE_DROP", "DECODE_DROP", "OUTPUT_DROP"))
         var request = modeRequest
         if (request == null) {
             if (serial == Long.MAX_VALUE) throw DiagnosticError("STATE_UNAVAILABLE")
@@ -130,8 +186,174 @@ internal class SenderLiveDiagnosticBridge(
         return JSONObject().put("status", "pending")
     }
 
-    @Synchronized fun accept(frame: JSONObject): Boolean {
+    private fun validInspection(result: JSONObject): Boolean {
+        try {
+            if (org.screencopy.receiver.protocol.StrictJson.encodedSize(result) > 8192) return false
+            if (result.opt("status") == "pending")
+                return org.screencopy.receiver.protocol.OptionalFeatureProtocol.DIAGNOSTIC_ISOLATION_INSPECT_PENDING in
+                    acceptedFeatures() && result.keys().asSequence().toSet() == setOf("status")
+            if (result.opt("status") == "error")
+                return result.keys().asSequence().toSet() == setOf("status", "code") &&
+                    result.opt("code") in setOf("STATE_UNAVAILABLE", "SESSION_ENDED", "UNSUPPORTED", "INVALID_ARGUMENT")
+            if (result.keys().asSequence().toSet() !=
+                setOf("status", "version", "revision", "session", "acceptedFeatures", "sequence", "experiment", "tracks") ||
+                result.opt("status") != "available" || result.opt("version") != 1 ||
+                LiveSummaryWire.positive(result.opt("session")) != session ||
+                LiveSummaryWire.count(result.opt("sequence")) == null) return false
+            LiveSummaryWire.positive(result.opt("revision"))
+            val names = result.opt("acceptedFeatures") as? org.json.JSONArray ?: return false
+            val parsed = org.screencopy.receiver.protocol.OptionalFeatureProtocol.supported(
+                JSONObject().put("optionalFeatures", JSONObject().put("version", 1).put("supported", names)))
+            if (parsed != acceptedFeatures()) return false
+            val tracks = result.opt("tracks") as? org.json.JSONArray ?: return false
+            if (tracks.length() != 2) return false
+            for (index in 0..1) {
+                val track = tracks.opt(index) as? JSONObject ?: return false
+                val common = setOf("revision", "mode", "targetMode", "transition", "experimentSequence", "experimentCut",
+                    "leaseDeadlineNs", "leaseRemainingMs", "coverage", "coverageEpoch", "coverageRevision",
+                    "track", "owner", "normalProof",
+                    "normalProofIdentity", "currentProof", "currentProofIdentity", "normalRecoveryConfirmed", "eligibility")
+                val counts = setOf("rawPcmPreparedUnits", "rawPcmOutputDiscardedFrames",
+                    "codecDecodedUnits", "codecOutputDiscardedFrames")
+                val extra = if (index == 1) setOf("codec") else emptySet()
+                val expected = common + extra + if (index == 1 && track.has("rawPcmPreparedUnits"))
+                    counts else emptySet()
+                val modes = setOf("NORMAL", "RECEIVE_DROP", "QUEUE_DROP") +
+                    if (index == 0) "DECODE_DROP" else "OUTPUT_DROP"
+                val coverage = if (index == 0) setOf("unknown") else setOf("unknown",
+                    "audio_timing_validated_receive", "audio_timing_validated_receive_queue",
+                    "audio_raw_pcm_prepared_output", "audio_codec_decoded_output")
+                val proofs = if (index == 0) setOf("none", "video-complete-written")
+                    else setOf("none", "complete-written")
+                if (track.keys().asSequence().toSet() != expected || track.opt("track") != index + 1 ||
+                    LiveSummaryWire.positive(track.opt("revision")) != LiveSummaryWire.positive(result.opt("revision")) ||
+                    track.opt("mode") !in modes + "UNKNOWN" || track.opt("targetMode") !in modes + "UNKNOWN" ||
+                    track.opt("transition") !in setOf("idle", "pending", "blocked", "unavailable") ||
+                    track.opt("coverage") !in coverage || track.opt("normalProof") !in proofs ||
+                    track.opt("currentProof") !in proofs || track.opt("normalRecoveryConfirmed") !is Boolean) return false
+                if (!track.isNull("experimentSequence")) LiveSummaryWire.positive(track.opt("experimentSequence"))
+                if (LiveSummaryWire.positive(track.opt("coverageRevision")) !=
+                    LiveSummaryWire.positive(result.opt("revision"))) return false
+                if (!track.isNull("coverageEpoch")) LiveSummaryWire.positive(track.opt("coverageEpoch"))
+                if (track.opt("coverage") != "unknown" &&
+                    (track.isNull("coverageEpoch") || track.isNull("experimentSequence"))) return false
+                if (track.isNull("experimentSequence") != track.isNull("experimentCut") ||
+                    !track.isNull("experimentCut") && track.opt("experimentCut") !in modes - "NORMAL") return false
+                LiveSummaryWire.timestamp(track.opt("leaseDeadlineNs"))
+                if (LiveSummaryWire.count(track.opt("leaseRemainingMs"))?.let { it > 30_000 } == true) return false
+                val owner = track.opt("owner")
+                if (owner !== JSONObject.NULL) {
+                    if (owner !is JSONObject || owner.keys().asSequence().toSet() !=
+                        setOf("generation", "incarnation", "epoch") ||
+                        (owner.opt("generation") as? Int)?.let { it > 0 } != true ||
+                        (owner.opt("incarnation") as? Int)?.let { it > 0 } != true) return false
+                    if (!owner.isNull("epoch")) LiveSummaryWire.positive(owner.opt("epoch"))
+                }
+                if (track.opt("currentProof") != "none" &&
+                    (owner === JSONObject.NULL || track.opt("mode") != "NORMAL")) return false
+                val identity = track.opt("currentProofIdentity")
+                if (track.opt("currentProof") == "none") {
+                    if (identity !== JSONObject.NULL) return false
+                } else {
+                    if (identity !is JSONObject || owner !is JSONObject ||
+                        LiveSummaryWire.positive(identity.opt("session")) != session ||
+                        identity.opt("generation") != owner.opt("generation") ||
+                        identity.opt("incarnation") != owner.opt("incarnation")) return false
+                    if (index == 0) {
+                        if (identity.keys().asSequence().toSet() != setOf("session", "generation", "incarnation", "keyPtsUs"))
+                            return false
+                        LiveSummaryWire.count(identity.opt("keyPtsUs")) ?: return false
+                    } else {
+                        if (identity.keys().asSequence().toSet() != setOf("session", "generation", "incarnation",
+                                "epoch", "audioPtsUs", "readyNonce", "audioOrigin", "audioOriginEpoch") ||
+                            identity.opt("epoch") != owner.opt("epoch")) return false
+                        LiveSummaryWire.positive(identity.opt("epoch"))
+                        LiveSummaryWire.count(identity.opt("audioPtsUs")) ?: return false
+                        if (!identity.isNull("audioOrigin") || !identity.isNull("audioOriginEpoch")) return false
+                        if (track.opt("codec") in setOf("aac", "opus")) {
+                            if ((identity.opt("readyNonce") as? String)?.matches(Regex("[0-9a-f]{32}")) != true)
+                                return false
+                        } else if (!identity.isNull("readyNonce")) return false
+                    }
+                }
+                val restoration = track.opt("normalProofIdentity")
+                if (track.optBoolean("normalRecoveryConfirmed")) {
+                    if (track.opt("normalProof") == "none" ||
+                        track.opt("normalProof") != track.opt("currentProof") ||
+                        restoration !is JSONObject || identity !is JSONObject ||
+                        restoration.keys().asSequence().toSet() != identity.keys().asSequence().toSet() ||
+                        identity.keys().asSequence().any { restoration.opt(it) != identity.opt(it) }) return false
+                } else if (track.opt("normalProof") != "none" || restoration !== JSONObject.NULL) return false
+                val eligible = track.opt("eligibility") as? JSONObject ?: return false
+                val eligibilityKeys = setOf("receiveDrop", "queueDrop") +
+                    if (index == 0) "decodeDrop" else "outputDrop"
+                if (eligible.keys().asSequence().toSet() != eligibilityKeys ||
+                    eligible.keys().asSequence().any { eligible.opt(it) !in setOf("eligible", "unsupported", "unavailable") })
+                    return false
+                val prefix = if (index == 0) "diagnostic.video." else "diagnostic.audio."
+                if (eligibilityKeys.any { key ->
+                        eligible.opt(key) == "eligible" &&
+                            ("$prefix$key.v1" !in parsed || owner === JSONObject.NULL ||
+                                track.opt("mode") != "NORMAL" || track.opt("transition") != "idle" ||
+                                track.opt("currentProof") == "none" ||
+                                index == 1 && track.opt("codec") != "pcm")
+                    }) return false
+                if (index == 1) {
+                    if (track.opt("codec") !in setOf("pcm", "aac", "opus", JSONObject.NULL)) return false
+                    if (track.optBoolean("normalRecoveryConfirmed") &&
+                        (owner === JSONObject.NULL || track.opt("mode") != "NORMAL" ||
+                            track.opt("normalProof") == "none")) return false
+                    if (counts.any(track::has)) counts.forEach { LiveSummaryWire.count(track.opt(it)) }
+                }
+            }
+            val experiment = result.opt("experiment")
+            if (experiment !== JSONObject.NULL) {
+                if (experiment !is JSONObject || experiment.keys().asSequence().toSet() !=
+                    setOf("sequence", "track", "cut", "transition", "leaseDeadlineNs", "leaseRemainingMs") ||
+                    experiment.opt("track") !in setOf(1, 2) ||
+                    experiment.opt("cut") !in setOf("RECEIVE_DROP", "QUEUE_DROP", "DECODE_DROP", "OUTPUT_DROP") ||
+                    experiment.opt("transition") !in setOf("idle", "pending", "blocked")) return false
+                if (LiveSummaryWire.positive(experiment.opt("sequence")) >
+                    LiveSummaryWire.nonnegative(result.opt("sequence"))) return false
+                LiveSummaryWire.timestamp(experiment.opt("leaseDeadlineNs"))
+                if (LiveSummaryWire.count(experiment.opt("leaseRemainingMs"))?.let { it > 30_000 } == true) return false
+                val selected = tracks.getJSONObject(experiment.getInt("track") - 1)
+                if (experiment.opt("sequence") != selected.opt("experimentSequence") ||
+                    experiment.opt("cut") != selected.opt("experimentCut") ||
+                    selected.opt("targetMode") !in setOf("NORMAL", experiment.opt("cut")) ||
+                    selected.opt("mode") !in setOf("NORMAL", "UNKNOWN", experiment.opt("cut")) ||
+                    experiment.opt("transition") != selected.opt("transition") ||
+                    experiment.opt("leaseDeadlineNs") != selected.opt("leaseDeadlineNs") ||
+                    experiment.opt("leaseRemainingMs") != selected.opt("leaseRemainingMs") ||
+                    experiment.opt("track") == 1 && experiment.opt("cut") == "OUTPUT_DROP" ||
+                    experiment.opt("track") == 2 && experiment.opt("cut") == "DECODE_DROP" ||
+                    !tracks.getJSONObject(2 - experiment.getInt("track")).isNull("experimentSequence")) return false
+            } else if ((0..1).any { !tracks.getJSONObject(it).isNull("experimentSequence") }) {
+                return false
+            }
+            return true
+        } catch (_: IllegalArgumentException) {
+            return false
+        } catch (_: org.json.JSONException) {
+            return false
+        }
+    }
+
+    @Synchronized fun accept(frame: JSONObject, frameSize: Int = org.screencopy.receiver.protocol.StrictJson.encodedSize(frame)): Boolean {
         if (!open.get() || !current() || !open.get() || frame.opt("run") != run) return false
+        val inspection = inspectionRequest
+        if (inspection != null && frame.opt("requestId") == inspection.id) {
+            if (!current()) return false
+            if (clock() - inspection.startedAt >= 3_000_000_000L) return true
+            val result = frame.opt("result") as? JSONObject
+            inspection.response = if (frameSize <= 8192 && frame.opt("state") == "session-live-diagnostic" &&
+                frame.opt("message") == "metadata" &&
+                frame.keys().asSequence().toSet() == setOf("state", "message", "run", "requestId", "result") &&
+                result != null && validInspection(result))
+                JSONObject(result.toString())
+            else JSONObject().put("status", "error").put("code", "INVALID_ARGUMENT")
+            return true
+        }
         val mode = modeRequest
         if (mode != null && frame.opt("requestId") == mode.id &&
             frame.opt("state") == "session-live-diagnostic" && frame.opt("message") == "metadata" &&
@@ -154,7 +376,7 @@ internal class SenderLiveDiagnosticBridge(
                         LiveSummaryWire.positive(result.opt("session")) != session ||
                         LiveSummaryWire.positive(result.opt("sequence")) != mode.sequence ||
                         result.opt("track") != mode.track || result.opt("cut") != mode.cut ||
-                        result.opt("effectiveMode") !in setOf("NORMAL", "RECEIVE_DROP", "QUEUE_DROP", "DECODE_DROP", "UNKNOWN") &&
+                        result.opt("effectiveMode") !in setOf("NORMAL", "RECEIVE_DROP", "QUEUE_DROP", "DECODE_DROP", "OUTPUT_DROP", "UNKNOWN") &&
                             result.opt("effectiveMode") !== JSONObject.NULL ||
                         result.opt("pending") !is Boolean ||
                         result.opt("status") !in setOf("accepted", "unsupported"))
@@ -165,7 +387,8 @@ internal class SenderLiveDiagnosticBridge(
                             metrics.opt("coverage") !in setOf("unknown", "video_decode_input_output",
                                 "video_validated_receive", "video_validated_receive_queue",
                                 "audio_timing_validated_receive", "audio_timing_validated_receive_queue",
-                                "audio_decoder_output")) return false
+                                "audio_decoder_output", "audio_raw_pcm_prepared_output",
+                                "audio_codec_decoded_output")) return false
                     }
                 }
             } catch (_: Exception) { return false }
@@ -231,6 +454,10 @@ internal class SenderLiveDiagnosticBridge(
     fun close() {
         if (!open.compareAndSet(true, false)) return
         worker.queue.clear()
+        if (passive) {
+            worker.shutdown()
+            return
+        }
         try {
             worker.execute {
                 try {

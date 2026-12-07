@@ -17,7 +17,11 @@ class DiagnosticAdmissionTest {
     @Test fun productionReceiverDoesNotAdvertiseOrNegotiateLegacyDiagnostics() {
         org.mockito.Mockito.mockStatic(android.util.Log::class.java).use {
             ReceiverServer("Receiver", org.mockito.Mockito.mock(android.view.Surface::class.java),
-                { _, _ -> }, { _, _ -> }, {}, port = 0).use { server ->
+                { _, _ -> }, { _, _ -> }, {}, port = 0).apply {
+                // Keep the production constructor under test without broadcasting on the host LAN.
+                ReceiverServer::class.java.getDeclaredField("discoveryEnabled").apply { isAccessible = true }
+                    .setBoolean(this, false)
+            }.use { server ->
                 server.start()
                 assertFalse(JSONObject(String(server.advertisement())).has("diagnostic"))
                 connect(server).use { peer ->
@@ -35,8 +39,8 @@ class DiagnosticAdmissionTest {
                 val offer = JSONObject().put("session", "77").put("pairId", "pair")
                     .put("armGeneration", "1").put("receiverFlags", JSONArray().put("session"))
                     .put("durationMs", 1000).put("samplePeriodMs", 100)
-                send(peer, Type.HELLO, JSONObject().put("role", "sender").put("versions", JSONArray().put(3))
-                    .put("name", "Phone").put("diagProxy", JSONObject().put("version", 2).put("offer", offer)))
+                send(peer, Type.HELLO, V4Fixtures.hello("sender", "Phone")
+                    .put("diagProxy", JSONObject().put("version", 2).put("offer", offer)))
                 val response = read(peer)
                 assertEquals(Type.HELLO, response.type)
                 assertEquals(2, response.json().getJSONObject("diagProxy").getInt("version"))
@@ -219,8 +223,7 @@ class DiagnosticAdmissionTest {
     private fun read(peer: Socket) = Wire.read(peer.inputStream)
     private fun hello(peer: Socket, diagnostics: Any? = DiagnosticDelegation.capability(),
                       telemetry: Boolean = false): Message {
-        val hello = JSONObject().put("role", "sender").put("versions", JSONArray().put(3)).put("name", "Phone")
-            .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())
+        val hello = V4Fixtures.hello("sender", "Phone")
         if (diagnostics != null) hello.put("diagnostics", diagnostics)
         if (telemetry) hello.put("sessionTelemetry", dev.redrain.cast.diagnostics.SessionTelemetryProtocol.capability())
         send(peer, Type.HELLO, hello)
@@ -269,9 +272,8 @@ class DiagnosticAdmissionTest {
                 diagnosticSessionAccess = access, diagnosticDiscovery = { DiagnosticDiscovery(43210) }).use { server ->
                 server.start()
                 connect(server).use { peer ->
-                    val offer = JSONObject().put("role", "sender").put("versions", JSONArray().put(3))
-                        .put("name", "Phone").put("diagnostics", DiagnosticDelegation.capability())
-                        .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())
+                    val offer = V4Fixtures.hello("sender", "Phone")
+                        .put("diagnostics", DiagnosticDelegation.capability())
                     send(peer, Type.HELLO, offer)
                     assertEquals(Type.HELLO, read(peer).type)
                     val request = settings(if (diagnostics) true else null)
@@ -344,7 +346,7 @@ class DiagnosticAdmissionTest {
             server.start()
             connect(server).use { peer ->
                 Wire.write(peer.outputStream, Message(Type.HELLO, payload =
-                    """{"role":"sender","versions":[3],"name":"Phone","diagnostics":{"version":1.0,"sessionDelegation":true}}""".toByteArray()))
+                    """{"role":"sender","versions":[4],"name":"Phone","audioRecoveryCommitRevision":1,"streamRecovery":true,"streamRecoveryVersion":2,"videoClockVersion":1,"diagnostics":{"version":1.0,"sessionDelegation":true}}""".toByteArray()))
                 assertEquals(Type.ERROR, read(peer).type)
             }
             connect(server).use { peer ->

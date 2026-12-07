@@ -5,6 +5,12 @@ Complete copyright, redistribution conditions and disclaimer:
 assets/OPUS-NOTICE.txt. The pinned source archive and checksum are in third_party/.
 JNI packages and library names are retained from ScrcpyReceive.
 
+Receiver: FFmpeg 7.1.3 libswresample/libavutil, FFmpeg contributors (LGPL-2.1-or-later).
+Checksum-pinned historical standard Android package 7.1.3-r3.
+Complete license, upstream notices and corresponding-source/relink obligations:
+assets/licenses/FFmpeg-LGPL-2.1.txt, FFmpeg-Upstream-Notices.txt,
+and FFmpeg-Build-Source-Relink.txt.
+
 Sender: AndroidX Media3 common/container 1.11.1, Android Open Source Project.
 Apache License 2.0. https://github.com/androidx/media/tree/1.11.1
 The unmodified AV1 OBU/sequence parser validates encoded Custom TCP media.

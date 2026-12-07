@@ -48,7 +48,13 @@ internal class SenderV4Tracks(
     withVideo: Boolean,
     withAudio: Boolean,
     private val requestKeyFrame: () -> Unit,
-    timeoutMillis: Long = 10_000
+    timeoutMillis: Long = 10_000,
+    private val onFailure: (Exception) -> Unit = { throw it },
+    initialIncarnations: Map<Int, Int> = emptyMap(),
+    private val onLaneExhausted: (Int) -> Unit = {},
+    private val onTrackUnavailable: (String) -> Unit = { System.err.println(it) },
+    private val now: () -> Long = System::nanoTime,
+    private val attachAdmission: SenderV4Lane.AttachAdmission = SenderV4Lane.AttachAdmission()
 ) : java.io.Closeable, ScrcpyAdapter.Sink {
     private class Track(track: Int, val transport: SenderV4Lane) {
         val identity = AtomicReference<org.screencopy.receiver.protocol.LaneV4?>()
@@ -56,6 +62,8 @@ internal class SenderV4Tracks(
         var nativeEpoch = 0L
         var nativeFailed = false
         @Volatile var nativeUnavailable = false
+        @Volatile var initializingFirstSource = false
+        @Volatile var exhausted = false
         val wake = Semaphore(0)
         val deadline = Executors.newSingleThreadScheduledExecutor { action ->
             Thread(action, "sender-v4-deadline-$track").apply { isDaemon = true }
@@ -64,13 +72,19 @@ internal class SenderV4Tracks(
     }
     private val closed = AtomicBoolean()
     private val started = AtomicBoolean()
+    private val failureReported = AtomicBoolean()
+    private val availabilityLock = Any()
     private val capture = AtomicReference<ProjectionCapture?>()
     private val tracks = listOfNotNull(1.takeIf { withVideo }, 2.takeIf { withAudio }).associateWith {
-        Track(it, SenderV4Lane(target, session, it, token, timeoutMillis))
+        Track(it, SenderV4Lane(target, session, it, token, timeoutMillis,
+            initialIncarnation = initialIncarnations[it] ?: 0, attachAdmission = attachAdmission))
     }
-    private val recovery = StreamRecoverySenderV4(session, budget, withVideo = withVideo, withAudio = withAudio,
+    private val recovery = StreamRecoverySenderV4(session, budget, now, withVideo = withVideo, withAudio = withAudio,
         retireLane = { track, incarnation, reason ->
-            tracks.getValue(track).transport.retire(incarnation, IOException("Track retired: $reason"))
+            val state = tracks.getValue(track)
+            if (reason.startsWith("AUDIO_FAILED:") || reason.startsWith("TIMEOUT:")) {
+                terminalAudio(reason.substringBefore(':'), reason.substringAfter(": "))
+            } else state.transport.retire(incarnation, IOException("Track retired: $reason"))
         })
 
     fun start() {
@@ -78,26 +92,46 @@ internal class SenderV4Tracks(
         for ((track, state) in tracks) {
             state.writer = Thread({ write(track, state) }, "sender-v4-write-$track").apply { start() }
             state.transport.start(onAttached = { identity ->
-                if (!closed.get()) {
-                    recovery.attached(track, identity.incarnation)
+                if (!closed.get() && !attachAdmission.stopped) {
                     val usable = synchronized(state.sourceGate) {
-                        state.identity.set(identity)
-                        !closed.get() && !state.nativeUnavailable
+                        if (closed.get() || attachAdmission.stopped || state.nativeUnavailable && !state.initializingFirstSource ||
+                            state.exhausted) false else {
+                            state.identity.set(identity)
+                            true
+                        }
                     }
                     if (!usable) {
                         state.transport.retire(identity.incarnation, IOException("Native source unavailable"))
                         retire(track, state, identity.incarnation)
                     }
-                    else state.wake.release()
+                    else {
+                        recovery.attached(track, identity.incarnation)
+                        state.wake.release()
+                    }
                 }
-            }, onRetired = { incarnation, _ -> retire(track, state, incarnation) },
-                canAttach = { !closed.get() && !state.nativeUnavailable })
+            }, onRetired = { incarnation, error ->
+                retire(track, state, incarnation)
+                if (track == 2 && error is IOException && error !is SenderV4Lane.AudioUnavailable &&
+                    !closed.get()) recovery.audioFailureTriggered()
+                when {
+                    error is SenderV4Lane.AudioUnavailable -> terminalAudio(error.code,
+                        error.message?.substringAfter(": ") ?: "Peer rejected audio", peerOrigin = true)
+                    isV4ProtocolFailure(error) -> fail(error)
+                    error is SenderV4Lane.Exhausted -> {
+                        val allUnavailable = exhaust(state)
+                        if (track == 2) capture.get()?.stopAudio()
+                        onLaneExhausted(track)
+                        if (allUnavailable) fail(IOException("CAPTURE_FAILED: all enabled media lanes exhausted", error))
+                    }
+                    error !is IOException -> fail(error)
+                }
+            }, canAttach = { !closed.get() && !attachAdmission.stopped &&
+                (!state.nativeUnavailable || state.initializingFirstSource) && !state.exhausted })
             try { state.deadline.scheduleWithFixedDelay({
                 if (!closed.get()) try {
-                    recovery.checkDeadline(track)
-                    if (track == 1) state.identity.get()?.let {
-                        if (recovery.needsKeyFrame(it.incarnation)) requestKeyFrame()
-                    }
+                    checkDeadline(track)
+                } catch (_: SessionCancelledException) {
+                    // Orderly Stop drains the selected write under its transport deadline.
                 } catch (error: Exception) {
                     state.identity.get()?.let {
                         state.transport.retire(it.incarnation, error)
@@ -111,14 +145,21 @@ internal class SenderV4Tracks(
         }
     }
 
+    fun stopAttachments() {
+        attachAdmission.stop()
+        tracks.values.forEach { it.transport.stopAttachments() }
+    }
+
     override fun config(track: Int, generation: Int, config: JSONObject) {
         if (closed.get()) throw SessionCancelledException()
+        if (tracks.getValue(track).exhausted) return
         if (tracks.getValue(track).nativeUnavailable) throw IOException("CAPTURE_FAILED: native source unavailable")
         recovery.config(track, generation, config)
     }
 
     override fun packet(packet: Wire.Message) {
-        if (!closed.get() && !tracks.getValue(packet.track).nativeUnavailable) recovery.packet(packet)
+        if (!closed.get() && !tracks.getValue(packet.track).nativeUnavailable &&
+            !tracks.getValue(packet.track).exhausted) recovery.packet(packet)
     }
 
     fun createCapture(context: Context, owner: ProjectionOwner, fail: (Exception) -> Unit,
@@ -135,17 +176,19 @@ internal class SenderV4Tracks(
     fun ownCapture(created: ProjectionCapture) {
         check(capture.compareAndSet(null, created)) { "Capture already owned" }
         if (closed.get()) created.cancel()
+        else if (tracks[2]?.exhausted == true) created.stopAudio()
     }
 
     fun sourceStarting(track: Int, epoch: Long): Boolean {
         require(epoch > 0)
         val state = tracks.getValue(track)
         val identity = synchronized(state.sourceGate) {
-            if (closed.get() || epoch <= state.nativeEpoch) return false
+            if (closed.get() || state.exhausted || epoch <= state.nativeEpoch) return false
+            state.initializingFirstSource = state.nativeEpoch == 0L
             state.nativeEpoch = epoch
             state.nativeFailed = false
             state.nativeUnavailable = true
-            state.identity.get()
+            if (state.initializingFirstSource) null else state.identity.get()
         }
         identity?.let {
             state.transport.retire(it.incarnation, IOException("Native source is being replaced"))
@@ -157,16 +200,21 @@ internal class SenderV4Tracks(
     fun sourceStarted(track: Int, epoch: Long): Boolean {
         val state = tracks.getValue(track)
         return synchronized(state.sourceGate) {
-            if (closed.get() || epoch <= 0 || epoch != state.nativeEpoch || state.nativeFailed) false
-            else { state.nativeUnavailable = false; true }
+            if (closed.get() || state.exhausted || epoch <= 0 || epoch != state.nativeEpoch || state.nativeFailed) false
+            else {
+                state.nativeUnavailable = false
+                state.initializingFirstSource = false
+                true
+            }
         }
     }
 
     fun sourceFailed(track: Int, epoch: Long, error: Exception): Boolean {
         val state = tracks.getValue(track)
         val identity = synchronized(state.sourceGate) {
-            if (closed.get() || epoch != state.nativeEpoch) return false
+            if (closed.get() || state.exhausted || epoch != state.nativeEpoch) return false
             state.nativeFailed = true
+            state.initializingFirstSource = false
             state.nativeUnavailable = true
             state.identity.get()
         }
@@ -174,6 +222,7 @@ internal class SenderV4Tracks(
             state.transport.retire(it.incarnation, error)
             retire(track, state, it.incarnation)
         }
+        if (track == 2) recovery.audioFailureTriggered()
         return true
     }
 
@@ -189,10 +238,15 @@ internal class SenderV4Tracks(
     fun ready(message: Wire.Message): Boolean {
         val state = tracks[message.track] ?: throw IOException("PROTOCOL: disabled media track")
         if (state.nativeUnavailable) return false
+        val json = message.json()
+        if (message.track == 2 && json.has("readyNonce"))
+            org.screencopy.receiver.protocol.AudioRecoveryCommit.requireReady(json)
         if (!state.transport.ready(message)) return false
-        val incarnation = Json.integer(message.json(), "incarnation")
-        val accepted = recovery.ready(message.track, incarnation, message.generation)
-        if (accepted && message.track == 1) requestKeyFrame()
+        val incarnation = Json.integer(json, "incarnation")
+        val accepted = recovery.ready(message.track, incarnation, message.generation,
+            if (json.has("readyNonce"))
+                org.screencopy.receiver.protocol.AudioRecoveryCommit.requireNonce(json) else null)
+        if (accepted && message.track == 1 && recovery.needsKeyFrame(incarnation)) requestKeyFrame()
         return accepted
     }
 
@@ -211,19 +265,113 @@ internal class SenderV4Tracks(
                 if (track != 1) throw IOException("PROTOCOL: audio cannot prove a video key")
                 recovery.keyProved(incarnation, generation, StreamRecoveryProtocol.timestamp(json, "keyPtsUs"))
             }
-            StreamRecoveryProtocol.COMPLETE -> recovery.completed(track, incarnation, generation,
-                StreamRecoveryProtocol.timestamp(json, if (track == 1) "keyPtsUs" else "audioPtsUs"))
+
+            StreamRecoveryProtocol.COMPLETE -> {
+                if (track == 2 && json.has("readyNonce") &&
+                    (json.keys().asSequence().toSet() != setOf("state", "message", "track", "generation",
+                        "incarnation", "audioPtsUs", "readyNonce") ||
+                        json.opt("message") != "Independent track recovery"))
+                    throw IOException("PROTOCOL: invalid compressed audio COMPLETE fields")
+                val pts = StreamRecoveryProtocol.timestamp(json, if (track == 1) "keyPtsUs" else "audioPtsUs")
+                if (json.has("audioOrigin") || json.has("audioOriginEpoch"))
+                    throw IOException("PROTOCOL: retired audio origin fields")
+                recovery.completed(track, incarnation, generation, pts,
+                    if (json.has("readyNonce"))
+                        org.screencopy.receiver.protocol.AudioRecoveryCommit.requireNonce(json) else null)
+            }
             else -> throw IOException("PROTOCOL: unexpected lane recovery status")
         }
     }
 
-    fun checkDeadline(track: Int) = recovery.checkDeadline(track)
+    fun isolationKeyFrame(incarnation: Int, generation: Int) {
+        val state = tracks[1] ?: return
+        if (recovery.sourceGeneration(1) != generation) return
+        val current = synchronized(state.sourceGate) {
+            !closed.get() && !state.nativeUnavailable && state.identity.get()?.incarnation == incarnation
+        }
+        if (current) requestKeyFrame()
+    }
 
-    fun isActive(track: Int) = !tracks.getValue(track).nativeUnavailable && recovery.isActive(track)
+    fun checkDeadline(track: Int): Boolean {
+        val expired = recovery.checkDeadline(track)
+        if (track == 1) tracks.getValue(track).identity.get()?.let {
+            if (recovery.needsKeyFrame(it.incarnation)) requestKeyFrame()
+        }
+        return expired
+    }
+
+    fun unavailable(message: Wire.Message): Boolean {
+        if (message.type != Wire.ERROR || message.session != session)
+            throw IOException("PROTOCOL: invalid track-local audio failure")
+        val failure = org.screencopy.receiver.protocol.AudioTrackFailure.parse(
+            org.screencopy.receiver.protocol.Message(org.screencopy.receiver.protocol.Type.ERROR, message.session, message.track,
+                message.generation.toLong(), message.pts, message.flags, message.payload))
+        return terminalAudio(failure.code, failure.detail, peerOrigin = true, peer = failure)
+    }
+
+    private fun terminalAudio(code: String, detail: String, peerOrigin: Boolean = false,
+                              peer: org.screencopy.receiver.protocol.AudioTrackFailure? = null): Boolean {
+        val state = tracks[2] ?: throw IOException("PROTOCOL: audio failure for disabled track")
+        val (result, allUnavailable) = synchronized(state.sourceGate) {
+            val terminal = state.transport.terminateAudio(SenderV4Lane.AudioUnavailable(code, detail), peer)
+            var all = false
+            if (terminal.changed) {
+                all = exhaust(state)
+                state.identity.set(null)
+            }
+            terminal to all
+        }
+        if (!result.changed) return false
+        recovery.stopAudio()
+        state.wake.release()
+        capture.get()?.stopAudio()
+        onTrackUnavailable("Audio unavailable: $code: $detail")
+        val identity = result.identity
+        if (!peerOrigin && identity != null && !closed.get()) {
+            try {
+                state.deadline.execute {
+                    try {
+                        val error = org.screencopy.receiver.protocol.AudioTrackFailure(code, detail,
+                            identity.first, identity.second).message(session)
+                        budget.offer(Wire.Message(Wire.ERROR, 0, session, 0, 0, -1, error.payload))
+                    } catch (failure: IOException) {
+                        onTrackUnavailable("Audio unavailable: $code; terminal notification failed: ${failure.javaClass.simpleName}")
+                    } catch (failure: ProtocolException) {
+                        onTrackUnavailable("Audio unavailable: $code; invalid terminal notification: ${failure.message}")
+                    }
+                }
+            } catch (failure: java.util.concurrent.RejectedExecutionException) {
+                onTrackUnavailable("Audio unavailable: $code; terminal notification rejected: ${failure.javaClass.simpleName}")
+            }
+        }
+        if (allUnavailable) fail(IOException("CAPTURE_FAILED: all enabled media lanes exhausted"))
+        return true
+    }
+
+    private fun exhaust(state: Track): Boolean = synchronized(availabilityLock) {
+        state.exhausted = true
+        tracks.values.all { it.exhausted }
+    }
+
+    fun isActive(track: Int) = !tracks.getValue(track).nativeUnavailable &&
+        !tracks.getValue(track).exhausted && recovery.isActive(track)
+
+    fun audioCommitCurrent(message: Wire.Message): Boolean =
+        !closed.get() && recovery.audioCommitCurrent(message)
+
+    fun audioCommitWritten(message: Wire.Message): Boolean =
+        audioCommitCurrent(message) && recovery.audioCommitWritten(message)
+
+    private fun fail(error: Exception) {
+        if ((!closed.get() || isV4ProtocolFailure(error)) && failureReported.compareAndSet(false, true)) {
+            val classified = if (error is ProtocolException) IOException("${error.code}: ${error.message}", error) else error
+            onFailure(classified)
+        }
+    }
 
     private fun retire(track: Int, state: Track, incarnation: Int) {
-        recovery.retired(track, incarnation)
         val identity = state.identity.get()
+        recovery.retired(track, incarnation)
         if (identity?.incarnation == incarnation) state.identity.compareAndSet(identity, null)
         state.wake.release()
     }
@@ -240,15 +388,18 @@ internal class SenderV4Tracks(
                 if (!budget.beginWriteV4(track, identity.incarnation, message)) continue
                 try {
                     val receipt = state.transport.send(identity.incarnation, message)
-                    budget.markForwardedV4(receipt.track, receipt.incarnation, message)
-                    recovery.written(receipt.track, receipt.incarnation, message)
+                    val currentWrite = budget.markForwardedV4(receipt.track, receipt.incarnation, message)
+                    if (currentWrite) recovery.written(receipt.track, receipt.incarnation, message)
+                    state.transport.pendingReady()?.let { ready(it) }
                 } catch (error: Exception) {
                     state.transport.retire(identity.incarnation, error)
                     retire(track, state, identity.incarnation)
+                    if (isV4ProtocolFailure(error) || error !is IOException) fail(error)
                 } finally {
                     budget.endWriteV4(track, identity.incarnation, message)
                 }
             }
+        } catch (_: SessionCancelledException) {
         } catch (error: InterruptedException) {
             Thread.currentThread().interrupt()
         }
@@ -257,21 +408,28 @@ internal class SenderV4Tracks(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         capture.get()?.cancel()
+        val deadline = System.nanoTime() + 2_000_000_000L
+        var failure: IOException? = null
         for ((track, state) in tracks) {
             state.deadline.shutdownNow()
-            state.transport.close()
+            try { state.transport.close(deadline) } catch (error: IOException) {
+                if (failure == null) failure = error else failure?.addSuppressed(error)
+            }
             state.identity.get()?.let { retire(track, state, it.incarnation) }
             state.wake.release()
             state.writer?.interrupt()
         }
-        val deadline = System.nanoTime() + 2_000_000_000L
         for (state in tracks.values) state.writer?.let { writer ->
             if (writer !== Thread.currentThread()) {
                 val remaining = deadline - System.nanoTime()
                 if (remaining > 0) writer.join(maxOf(1, remaining / 1_000_000))
-                if (writer.isAlive) throw IOException("V4 lane writer did not stop; ownership retained")
+                if (writer.isAlive) {
+                    val error = IOException("V4 lane writer did not stop; ownership retained")
+                    if (failure == null) failure = error else failure?.addSuppressed(error)
+                }
             }
         }
+        failure?.let { throw it }
     }
 }
 
@@ -320,8 +478,7 @@ internal fun finishSenderDiagnostic(
  * The service owns that projection across size switches and closes it after [finished].
  * Capture requires an explicitly advertised videoRotation capability; it never falls back
  * to a display-relative encoder raster for older receivers.
- * The internal v4 runtime entry point remains explicit until the receiver's native adapter
- * is validated; selecting it never retries or negotiates a v3 cast.
+ * The public runtime uses mandatory v4 and never negotiates a v3 cast.
  */
 class SenderSession internal constructor(
     private val context: Context, settings: Settings, private val receiver: ReceiverTarget,
@@ -330,16 +487,18 @@ class SenderSession internal constructor(
     private val diagnosticBeforeReadyCommit: () -> Unit = {},
     private val diagnosticAfterReadyCheck: () -> Unit = {},
     private val liveHelloGateFactory: ((ReceiverTarget, Any) -> LiveCastHelloGate?)? = null,
-    private val mandatoryV4: Boolean = false,
-    private val captureFactory: ((Context, ProjectionOwner, (Exception) -> Unit, VideoFrameTrace?) -> ProjectionCapture)? = null
+    private val mandatoryV4: Boolean = true,
+    private val captureFactory: ((Context, ProjectionOwner, (Exception) -> Unit, VideoFrameTrace?) -> ProjectionCapture)? = null,
+    private val intakeObservation: SenderIntakeObservation? = null
 ) : Runnable, ScrcpyAdapter.Sink {
+    init { require(mandatoryV4) { "Only protocol V4 is supported" } }
     constructor(context: Context, settings: Settings, receiver: ReceiverTarget,
                 status: (String) -> Unit, finished: () -> Unit) :
         this(context, settings, receiver, status, finished, {
             android.util.Log.i("ScreenCopySender", it)
             try { SenderFailureStore.enqueue(context, it) }
             catch (e: Exception) { android.util.Log.w("ScreenCopySender", "diagnostic_store=${e.javaClass.simpleName}") }
-        })
+        }, mandatoryV4 = true)
     private var settings = Settings.from(settings.saved(), validate = false)
     private val requestedStatistics = settings.showPlaybackStatistics
     private var statisticsUnavailable = false
@@ -401,6 +560,7 @@ class SenderSession internal constructor(
     @Volatile private var backend: ProjectionCapture? = null
     @Volatile private var recovery: StreamRecoverySender? = null
     @Volatile private var v4Tracks: SenderV4Tracks? = null
+    private val v4AttachAdmission = SenderV4Lane.AttachAdmission()
     @Volatile private var telemetryNegotiated = false
     @Volatile private var telemetry: SenderTelemetrySession? = null
     @Volatile private var liveTailNegotiated = false
@@ -425,6 +585,9 @@ class SenderSession internal constructor(
     private val stopping get() = outcome.stopping
     @Volatile private var requestSent = false
     @Volatile private var acceptedSession = false
+    val receiverOptionalFeatures: Set<String>
+        get() = if (acceptedSession && !stopping && !closing && !linkClosed)
+            link?.sessionOptionalFeatures ?: emptySet() else emptySet()
     private var receiverReaderStarted = false
     @Volatile private var remoteStop = false
     @Volatile private var closing = false
@@ -476,6 +639,8 @@ class SenderSession internal constructor(
         val committed = synchronized(streamingPublication) {
             synchronized(outcomePublication) {
                 outcome.requestStop {
+                    v4AttachAdmission.stop()
+                    v4Tracks?.stopAttachments()
                     stopDrainMedia = orderlyTeardown
                     proxyClaim?.commitTerminal(now())
                 }
@@ -606,6 +771,20 @@ class SenderSession internal constructor(
     }
 
     override fun run() {
+        intakeObservation?.startProducer()
+        var returned = false
+        try {
+            runSession()
+            returned = true
+        } catch (error: Throwable) {
+            intakeObservation?.fail()
+            throw error
+        } finally {
+            intakeObservation?.endProducer(returned, cleanupComplete && cleanupSucceeded && outcome.failure == null)
+        }
+    }
+
+    private fun runSession() {
         if (LiveSummaryFeature.available) synchronized(this) { liveRunStarted = true }
         mux.diagnosticSession = session
         var setupStage = "hello"
@@ -678,7 +857,7 @@ class SenderSession internal constructor(
             val connected = if (mandatoryV4)
                 ReceiverLink.v4Control(receiver, settings.video, liveHelloGate, liveSessions != null, beforeHello)
             else if (liveHelloGate == null && liveSessions == null)
-                ReceiverLink(receiver, senderVideoEnabled = settings.video)
+                ReceiverLink(receiver, settings.video, null, checkCastBeforeHelloWrite = {})
             else ReceiverLink(receiver, settings.video, liveHelloGate,
                 recordLiveAdmission = liveSessions != null, checkCastBeforeHelloWrite = beforeHello)
             connected.diagnosticPrearm = RemoteDiagnostics.recorder.senderPrearm(session)
@@ -721,6 +900,8 @@ class SenderSession internal constructor(
                             playing = false
                     }) else null)).also { backend = it }
             settings = capture.validate(settings)
+            if (settings.audio && settings.audioCodec == "raw")
+                status(context.getString(dev.redrain.cast.R.string.rc_raw_hint))
             diagnostic("event=VIDEO_ROTATION_NEGOTIATED fixed_natural=${connected.videoRotation}")
             phase("Negotiating", SessionStopTrace.Phase.NEGOTIATING)
             val options = connected.receiverOptions.select(requestedStatistics)
@@ -783,6 +964,7 @@ class SenderSession internal constructor(
                     LiveTrackApplicability(if (settings.video) "enabled" else "disabled",
                         if (settings.audio) "enabled" else "disabled"),
                     startCoverage = receiverStartCoverage,
+                    optionalFeatures = { receiverOptionalFeatures },
                     queues = mux::liveQueueSource)
                 connected.diagnosticPrearm?.let { telemetry?.bindLivePrearm(it) }
                 telemetry?.let { TelemetryRegistry.beginSender(session, it) }
@@ -791,10 +973,13 @@ class SenderSession internal constructor(
                     settings.videoBitrate.takeIf { settings.video } ?: -1,
                     settings.audioBitrate.takeIf { settings.audio && settings.audioCodec != "raw" })
             } catch (e: Exception) {
+                intakeObservation?.fail()
                 android.util.Log.w("SessionTelemetry", "telemetry_start_failed=${e.javaClass.simpleName}")
             }
             check()
             acceptedSession = true
+            intakeObservation?.bind(connected.liveControlSocket, telemetry, telemetryNegotiated, session,
+                accepted.type == Wire.SESSION_ACCEPT)
             try {
                 telemetry?.primeLivePrearm()
             } catch (_: Exception) {
@@ -823,7 +1008,8 @@ class SenderSession internal constructor(
                 val selection = connected.acceptedDiagnosticProxy(acceptedJson, armed)
                 check()
                 val client = DiagnosticProxyClient(receiver, DiagnosticAccess.arms, armed, timer,
-                    beforeReadyCommit = diagnosticBeforeReadyCommit, startupStopped = { outcome.stopping })
+                    beforeReadyCommit = diagnosticBeforeReadyCommit, startupStopped = { outcome.stopping },
+                    v4Control = connected.usesV4)
                 proxyClient = client
                 check()
                 client.start(selection, proxyDeadline, commitReady = { commit ->
@@ -915,17 +1101,23 @@ class SenderSession internal constructor(
                 outcome.failure != null, { proxyClient?.retire() }, DiagnosticAccess::dispatch,
                 outcome.failure?.let { SessionOutcome.errorCode(it) })
             TelemetryRegistry.end("sender", telemetry)
-            telemetry?.finish(cleanupSucceeded)
+            if (telemetry?.finish(cleanupSucceeded) == false) intakeObservation?.fail()
             finished()
         }
     }
 
     internal fun attachReceiver(connected: ReceiverLink, accepted: Wire.Message) {
         if (connected.usesV4) {
-            val tracks = connected.prepareV4Media(session, accepted, settings, mux) {
+            val tracks = connected.prepareV4Media(session, accepted, settings, mux,
+                onFailure = { fail(it, SessionOutcome.Origin.RECEIVER_WRITE) },
+                onTrackUnavailable = { message ->
+                    diagnostic(message)
+                    if (!stopping && !closing) status(message)
+                }, attachAdmission = v4AttachAdmission) {
                 if (!stopping && !closing) backend?.requestKeyFrame()
             }
             v4Tracks = tracks
+            if (v4AttachAdmission.stopped) tracks.stopAttachments()
             tracks.ownCapture(checkNotNull(backend))
             startReceiverReader()
             return
@@ -1137,8 +1329,8 @@ class SenderSession internal constructor(
         try { link?.close() } catch (e: IOException) { fail(e, SessionOutcome.Origin.CLEANUP) }
         trace.mark(SessionStopTrace.Stage.LINK_CLOSED)
     }
-    private fun recordReceiverTerminal(json: JSONObject) {
-        if (!telemetryNegotiated) return
+    private fun recordReceiverTerminal(json: JSONObject): Boolean {
+        if (!telemetryNegotiated) return false
         val rawSequence = json.opt("finalSeq")
         val sequence = if (rawSequence == null || rawSequence === JSONObject.NULL) null
             else SessionTelemetryProtocol.number(rawSequence).also {
@@ -1172,14 +1364,32 @@ class SenderSession internal constructor(
             if (elapsed < 0 || producers < 0) throw IOException("PROTOCOL: invalid preparation duration")
             DiagnosticPreparationTimeout(phase, elapsed, producers)
         }
-        telemetry?.terminal(sequence, cleanup == true, skipReason = skip)
+        val admitted = telemetry?.terminal(sequence, cleanup == true, skipReason = skip) == true
         RemoteDiagnostics.recorder.observe("sender", session, DiagnosticKind.SESSION, DiagnosticStage.SAMPLE,
             metadata = DiagnosticTerminalCoverage(sequence, cleanup as Boolean?, skip, preparation))
+        return admitted
     }
-    private fun worker(name: String, action: () -> Unit) { threads.add(Thread(action, name).also { it.start() }) }
+    private fun worker(name: String, action: () -> Unit) {
+        val reader = name == "receiver-read"
+        if (reader) intakeObservation?.reserveReader()
+        val thread = Thread({
+            var returned = false
+            try { action(); returned = true }
+            finally { if (reader) intakeObservation?.endReader(returned, outcome.failure == null) }
+        }, name)
+        try { threads.add(thread.also { it.start() }) }
+        catch (error: Throwable) {
+            if (reader) { intakeObservation?.fail(); intakeObservation?.endReader(false) }
+            throw error
+        }
+    }
+    private fun admitReceiverTerminal(connected: ReceiverLink, message: Wire.Message, action: () -> Boolean): Boolean =
+        intakeObservation?.terminal(connected.liveControlSocket, telemetry, message, action) ?: action()
+
     private fun readLoop() {
         try {
             val connected = checkNotNull(link) { "Receiver connection missing" }
+            intakeObservation?.enterReader(connected.liveControlSocket, telemetry)
             while (!linkClosed) {
                 val message = connected.receive()
                 lastIncoming = now()
@@ -1219,21 +1429,52 @@ class SenderSession internal constructor(
                     }
                     Wire.PONG -> Json.integer(json, "nonce")
                     Wire.STATUS -> {
+                        if (json.opt("state") != "session-live-diagnostic" &&
+                            json.has("run") && json.has("requestId")) {
+                            telemetry?.let { owner ->
+                                if (!SenderVideoTraceWriter.submit { owner.acceptLiveDiagnostics(json, message.payload.size) })
+                                    owner.liveTailFailed("RESPONSE_DROPPED")
+                            }
+                        }
                         val state = Json.string(json, "state")
                         if (state.length > 80)
                             throw IOException("PROTOCOL: oversized STATUS fields")
                         if (telemetryStatus) {
-                            if (telemetryNegotiated) telemetry?.acceptPeer(message.payload)
+                            if (telemetryNegotiated) {
+                                val owner = telemetry
+                                val observation = intakeObservation
+                                if (observation == null) owner?.acceptPeer(message.payload)
+                                else observation.status(connected.liveControlSocket, owner, message) {
+                                    owner?.acceptPeer(message.payload) == true
+                                }
+                            }
                             continue
                         }
                         if (state == "session-live-diagnostic") {
                             telemetry?.let { owner ->
-                                if (!SenderVideoTraceWriter.submit { owner.acceptLiveDiagnostics(json) })
+                                if (!SenderVideoTraceWriter.submit { owner.acceptLiveDiagnostics(json, message.payload.size) })
                                     owner.liveTailFailed("RESPONSE_DROPPED")
                             }
                             continue
                         }
-                        if (state in setOf(StreamRecoveryProtocol.REQUEST, StreamRecoveryProtocol.KEY, StreamRecoveryProtocol.COMPLETE)) {
+                        if (state == "diagnostic-video-key-request") {
+                            if ("diagnostic.video.decodeDrop.v1" !in receiverOptionalFeatures ||
+                                org.screencopy.receiver.protocol.OptionalFeatureProtocol.DIAGNOSTIC_VIDEO_KEY_REQUEST !in
+                                    receiverOptionalFeatures ||
+                                json.keys().asSequence().toSet() !=
+                                setOf("state", "message", "track", "generation", "incarnation") ||
+                                Json.string(json, "message") != "Isolation decoder flush" ||
+                                Json.integer(json, "track") != 1)
+                                throw IOException("PROTOCOL: invalid isolation key request")
+                            val generation = Json.integer(json, "generation")
+                            val incarnation = Json.integer(json, "incarnation")
+                            if (generation <= 0 || incarnation <= 0)
+                                throw IOException("PROTOCOL: invalid isolation key identity")
+                            v4Tracks?.isolationKeyFrame(incarnation, generation)
+                            continue
+                        }
+                        if (state in setOf(StreamRecoveryProtocol.REQUEST, StreamRecoveryProtocol.KEY,
+                            StreamRecoveryProtocol.COMPLETE)) {
                             val track = StreamRecoveryProtocol.track(json)
                             val generation = Json.integer(json, "generation")
                             if (track == 2 && !settings.audio || track == 1 && json.has("audioPtsUs") ||
@@ -1266,27 +1507,48 @@ class SenderSession internal constructor(
                     Wire.ERROR -> {
                         val code = Json.string(json, "code"); val text = Json.string(json, "message")
                         val error = ReceiverReportedFailure(code, text)
-                        if (Json.bool(json, "fatal")) {
-                            recordReceiverTerminal(json)
-                            proxyClaim?.commitTerminal(now())
-                            receiverTerminal.set(true)
-                            diagnostic("receiver_session_error ${Wire.obj("code" to code, "fatal" to true)}")
+                        val fatal = Json.bool(json, "fatal")
+                        if (connected.usesV4 && (json.has("track") || json.has("generation") ||
+                                json.has("incarnation") || !fatal && code in setOf("AUDIO_FAILED", "TIMEOUT"))) {
+                            val media = v4Tracks ?: throw IOException("PROTOCOL: audio failure before media initialization")
+                            media.unavailable(message)
+                            status("Receiver warning: $code: $text")
+                            continue
+                        }
+                        if (fatal) {
+                            admitReceiverTerminal(connected, message) {
+                                val admitted = recordReceiverTerminal(json)
+                                proxyClaim?.commitTerminal(now())
+                                receiverTerminal.set(true)
+                                diagnostic("receiver_session_error ${Wire.obj("code" to code, "fatal" to true)}")
+                                admitted
+                            }
                             throw error
                         }
                         status("Receiver warning: $code: $text")
                     }
                     Wire.SESSION_END -> {
                         Json.string(json, "reason")
-                        recordReceiverTerminal(json)
-                        proxyClaim?.commitTerminal(now())
-                        receiverTerminal.set(true)
-                        if (sizeSwitch.requested) sizeSwitch.acknowledge()
-                        else { remoteStop = true; stop(); return }
+                        var end = false
+                        admitReceiverTerminal(connected, message) {
+                            val admitted = recordReceiverTerminal(json)
+                            proxyClaim?.commitTerminal(now())
+                            receiverTerminal.set(true)
+                            if (sizeSwitch.requested) sizeSwitch.acknowledge()
+                            else { remoteStop = true; stop(); end = true }
+                            admitted
+                        }
+                        if (end) return
                     }
                     Wire.STOP -> {
-                        Json.string(json, "reason"); recordReceiverTerminal(json)
-                        proxyClaim?.commitTerminal(now())
-                        receiverTerminal.set(true); remoteStop = true; stop(); return
+                        Json.string(json, "reason")
+                        admitReceiverTerminal(connected, message) {
+                            val admitted = recordReceiverTerminal(json)
+                            proxyClaim?.commitTerminal(now())
+                            receiverTerminal.set(true); remoteStop = true; stop()
+                            admitted
+                        }
+                        return
                     }
                     else -> throw IOException("PROTOCOL: unexpected receiver message ${message.type}")
                 }
@@ -1307,7 +1569,11 @@ class SenderSession internal constructor(
     }
     private fun writeCompleted(message: Wire.Message) {
         if (stopping || closing) return
-        if (v4Tracks != null) { publishStreaming(); return }
+        v4Tracks?.let {
+            if (message.type == Wire.AUDIO_RECOVERY_COMMIT) it.audioCommitWritten(message)
+            publishStreaming()
+            return
+        }
         mux.markForwarded(message)
         recovery?.written(message)
         if (mux.allReady() && mux.allForwarding()) phaseDeadline = 0
@@ -1325,6 +1591,7 @@ class SenderSession internal constructor(
                 active) {
                 playing = true
                 established = true
+                // UI/startup progress only, never a future qualified-profile proof deadline.
                 phaseDeadline = 0
                 trace.phase(SessionStopTrace.Phase.STREAMING)
                 streamingStatus("Streaming")
@@ -1347,6 +1614,21 @@ class SenderSession internal constructor(
         }
     }
 
+    private fun isSessionTerminal(message: Wire.Message): Boolean {
+        if (message.type != Wire.ERROR) return message.type in setOf(Wire.STOP, Wire.SESSION_END)
+        val json = message.json()
+        if (Json.bool(json, "fatal")) return true
+        if (json.has("track") || json.has("generation") || json.has("incarnation") ||
+            Json.string(json, "code") in setOf("AUDIO_FAILED", "TIMEOUT")) {
+            if (message.session != session) throw IOException("PROTOCOL: invalid track-local audio failure session")
+            org.screencopy.receiver.protocol.AudioTrackFailure.parse(
+                org.screencopy.receiver.protocol.Message(org.screencopy.receiver.protocol.Type.ERROR,
+                    message.session, message.track, message.generation.toLong(), message.pts, message.flags, message.payload))
+            return false
+        }
+        return true
+    }
+
     private fun writeLoop(lane: Int) {
         var ping = 0L
         try {
@@ -1360,8 +1642,15 @@ class SenderSession internal constructor(
                 if (message != null) {
                     if (lane == 0) writeStarted = now()
                     mux.beginWrite(message)
-                    if (message.type in setOf(Wire.STOP, Wire.SESSION_END, Wire.ERROR)) terminalWriting = true
+                    if (message.type == Wire.AUDIO_RECOVERY_COMMIT &&
+                        v4Tracks?.audioCommitCurrent(message) != true) {
+                        mux.endWrite(message)
+                        continue
+                    }
+                    val sessionTerminal: Boolean
                     try {
+                        sessionTerminal = isSessionTerminal(message)
+                        if (sessionTerminal) terminalWriting = true
                         if (message.type == Wire.VIDEO_FRAME) RemoteDiagnostics.recorder.video(
                             "sender", session, message.generation, DiagnosticVideoStage.WRITE_STARTED, message.pts,
                             message.payload.size.toLong(), keyFrame = message.flags and 1 != 0)
@@ -1407,7 +1696,7 @@ class SenderSession internal constructor(
                         mux.endWrite(message)
                         if (lane == 0) writeStarted = 0
                     }
-                    if (message.type in setOf(Wire.STOP, Wire.SESSION_END, Wire.ERROR)) {
+                    if (sessionTerminal) {
                         terminalWrittenAt = now()
                         if (orderlyTeardown) {
                             mediaRetiring = true

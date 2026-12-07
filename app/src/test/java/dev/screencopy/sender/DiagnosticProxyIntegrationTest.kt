@@ -8,6 +8,7 @@ import dev.redrain.cast.diagnostics.DiagnosticRecorder
 import dev.redrain.cast.diagnostics.DiagnosticStage
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.After
 import org.mockito.Mockito
 import org.screencopy.receiver.media.VideoPlayer
 import org.screencopy.receiver.net.ReceiverServer
@@ -28,9 +29,23 @@ import java.util.concurrent.atomic.AtomicReference
 
 class DiagnosticProxyIntegrationTest {
     private val session = 77L
+    private val mediaSockets = java.util.concurrent.CopyOnWriteArrayList<Socket>()
 
-    private fun videoOnlyRequest(link: ReceiverLink): org.json.JSONObject {
-        val settings = Settings().apply { audio = false }
+    @After fun closeMediaSockets() {
+        mediaSockets.forEach { it.close() }
+    }
+
+    private fun attachVideo(server: ReceiverServer, accepted: Wire.Message, incarnation: Int = 1): Socket =
+        org.screencopy.receiver.net.MediaSockets.connect(server, accepted.session,
+            accepted.json().getString("mediaToken"), "video", incarnation).also { mediaSockets.add(it) }
+
+    private fun legacyLink(target: ReceiverTarget) =
+        ReceiverLink(target, true, null, checkCastBeforeHelloWrite = {})
+
+    private fun videoOnlyRequest(link: ReceiverLink) = mediaRequest(link, audio = false)
+
+    private fun mediaRequest(link: ReceiverLink, audio: Boolean): org.json.JSONObject {
+        val settings = Settings().apply { this.audio = audio }
         return settings.request().also {
             link.selectReceiverOptions(it, settings, playbackStats = false)
             link.selectVideoClock(it, settings)
@@ -48,16 +63,17 @@ class DiagnosticProxyIntegrationTest {
             val failure = AtomicReference<Exception>()
             val timer = Executors.newSingleThreadScheduledExecutor()
             try {
-                ReceiverServer.forProtocolTests("Receiver", proxyRecorder = source).use { server ->
+                ReceiverServer.forProtocolTests("Receiver", protocolVersionForTests = 4,
+                    proxyRecorder = source).use { server ->
                     server.start()
                     val target = ReceiverTarget("127.0.0.1", server.listeningPort)
-                    ReceiverLink(target).use { link ->
+                    ReceiverLink(target, senderVideoEnabled = true).use { link ->
                         link.connectArmed(5000, claim) { registry.remainingMs(claim) }
                         val request = videoOnlyRequest(link)
                         link.selectDiagnosticProxy(request, claim)
                         link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                         val accepted = link.receive()
-                        val client = DiagnosticProxyClient(target, registry, claim, timer,
+                        val client = DiagnosticProxyClient(target, registry, claim, timer, v4Control = true,
                             onFailure = { failure.set(it); received.completeExceptionally(it) },
                             onRecord = {
                                 val records = registry.receiverFetch(claim, 0, 32).getJSONArray("records")
@@ -109,6 +125,7 @@ class DiagnosticProxyIntegrationTest {
         val closed = CountDownLatch(1)
         val retirement = AtomicReference<Runnable>()
         val retirementDelay = AtomicLong()
+        val clientFailure = AtomicReference<Exception>()
         val timer = Executors.newSingleThreadScheduledExecutor()
         val retirementTimer = Mockito.mock(ScheduledExecutorService::class.java)
         val future = Mockito.mock(ScheduledFuture::class.java)
@@ -125,7 +142,7 @@ class DiagnosticProxyIntegrationTest {
             }).use { server ->
                 server.start()
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
-                ReceiverLink(target).use { link ->
+                legacyLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
                     val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
@@ -133,7 +150,8 @@ class DiagnosticProxyIntegrationTest {
                     val accepted = link.receive()
                     val selection = link.acceptedDiagnosticProxy(accepted.json(), claim)
                     val client = DiagnosticProxyClient(target, registry, claim, timer,
-                        retirementTimer = retirementTimer, onFailure = {}, onClosed = { closed.countDown() })
+                        retirementTimer = retirementTimer, onFailure = { clientFailure.set(it) },
+                        onClosed = { closed.countDown() })
                     try {
                         client.start(selection, System.nanoTime() + 5_000_000_000L) { registry.remainingMs(claim) }
                         registry.beginMedia(claim)
@@ -151,7 +169,9 @@ class DiagnosticProxyIntegrationTest {
                         assertEquals(Wire.SESSION_END, link.receive().type)
                         claim.commitTerminal(System.nanoTime())
                         finishSenderDiagnostic(sender, registry, claim, session, false, { client.retire() }, { it() })
-                        assertEquals("draining", registry.status("collector", claim.pairId).getString("state"))
+                        val retiring = registry.status("collector", claim.pairId)
+                        assertEquals("failure=${clientFailure.get()} status=$retiring",
+                            "draining", retiring.getString("state"))
                         assertEquals(1L, closed.count)
                         assertTrue(retirementDelay.get() in 100..1000)
                         val timeout = checkNotNull(retirement.get())
@@ -220,7 +240,7 @@ class DiagnosticProxyIntegrationTest {
             ReceiverServer.forProtocolTests("Receiver", proxyRecorder = DiagnosticRecorder()).use { server ->
                 server.start()
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
-                ReceiverLink(target).use { link ->
+                legacyLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
                     val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
@@ -293,7 +313,7 @@ class DiagnosticProxyIntegrationTest {
             ReceiverServer.forProtocolTests("Receiver", proxyRecorder = DiagnosticRecorder()).use { server ->
                 server.start()
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
-                ReceiverLink(target).use { link ->
+                legacyLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
                     val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
@@ -353,7 +373,7 @@ class DiagnosticProxyIntegrationTest {
                 }, proxyAfterOrdinaryCleanupFence = { cleanupEntered.countDown() }).use { server ->
                 server.start()
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
-                ReceiverLink(target).use { link ->
+                legacyLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
                     val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
@@ -364,7 +384,7 @@ class DiagnosticProxyIntegrationTest {
                     try {
                         client.start(link.acceptedDiagnosticProxy(accepted.json(), claim),
                             System.nanoTime() + 5_000_000_000L) { registry.remainingMs(claim) }
-                        link.attach(session, accepted, false)
+                        attachVideo(server, accepted)
                         link.send(Wire.control(Wire.STOP, session, Wire.obj("reason" to "test")))
                         assertTrue(entered.await(3, TimeUnit.SECONDS))
                         assertTrue("control cleanup must not wait for the proxy writer",
@@ -407,7 +427,7 @@ class DiagnosticProxyIntegrationTest {
             ReceiverServer.forProtocolTests("Receiver", proxyRecorder = DiagnosticRecorder()).use { server ->
                 server.start()
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
-                ReceiverLink(target).use { link ->
+                legacyLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
                     val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
@@ -466,7 +486,7 @@ class DiagnosticProxyIntegrationTest {
                 proxyAfterRetirement = { check(controlRelease.await(5, TimeUnit.SECONDS)) }).use { server ->
                 server.start()
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
-                ReceiverLink(target).use { link ->
+                legacyLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
                     val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
@@ -481,7 +501,7 @@ class DiagnosticProxyIntegrationTest {
                     try {
                         client.start(link.acceptedDiagnosticProxy(accepted.json(), claim),
                             System.nanoTime() + 5_000_000_000L) { registry.remainingMs(claim) }
-                        link.attach(session, accepted, false)
+                        attachVideo(server, accepted)
                         link.send(Wire.control(Wire.STOP, session, Wire.obj("reason" to "test")))
                         assertTrue(reserved.await(3, TimeUnit.SECONDS))
                         val role = registry.status("collector", claim.pairId).getJSONObject("receiverRole")
@@ -513,7 +533,7 @@ class DiagnosticProxyIntegrationTest {
             ReceiverServer.forProtocolTests("Receiver", proxyRecorder = DiagnosticRecorder()).use { server ->
                 server.start()
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
-                ReceiverLink(target).use { link ->
+                legacyLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
                     val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
@@ -571,15 +591,14 @@ class DiagnosticProxyIntegrationTest {
                                 .apply { soTimeout = 3000 }
                             idle.add(socket)
                             Wire.write(socket.outputStream, Wire.control(Wire.HELLO, 0,
-                                Wire.obj("role" to "sender", "versions" to org.json.JSONArray().put(3),
-                                    "name" to "idle")))
+                                org.screencopy.receiver.protocol.V4Fixtures.hello("sender", "idle")))
                             assertEquals(Wire.HELLO, Wire.read(socket.inputStream).type)
                         }
                         val target = ReceiverTarget("127.0.0.1", server.listeningPort)
-                        ReceiverLink(target).use { link ->
+                        legacyLink(target).use { link ->
                             link.connectArmed(5000, claim) { registry.remainingMs(claim) }
                             assertEquals(30, pool.ordinaryCount())
-                            val request = videoOnlyRequest(link)
+                            val request = mediaRequest(link, audio = true)
                             link.selectDiagnosticProxy(request, claim)
                             link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                             val accepted = link.receive()
@@ -660,11 +679,11 @@ class DiagnosticProxyIntegrationTest {
                         .apply { soTimeout = 3000 }
                     idle.add(socket)
                     Wire.write(socket.outputStream, Wire.control(Wire.HELLO, 0,
-                        Wire.obj("role" to "sender", "versions" to org.json.JSONArray().put(3), "name" to "idle")))
+                        org.screencopy.receiver.protocol.V4Fixtures.hello("sender", "idle")))
                     assertEquals(Wire.HELLO, Wire.read(socket.inputStream).type)
                 }
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
-                ReceiverLink(target).use { old ->
+                legacyLink(target).use { old ->
                     old.connectArmed(5000, claim) { registry.remainingMs(claim) }
                     val request = videoOnlyRequest(old)
                     old.selectDiagnosticProxy(request, claim)
@@ -693,10 +712,10 @@ class DiagnosticProxyIntegrationTest {
                             assertTrue(reserved.javaClass.getDeclaredField("writerExited")
                                 .apply { isAccessible = true }.getBoolean(reserved))
                         }
-                        ReceiverLink(target).use { next ->
+                        legacyLink(target).use { next ->
                             next.connect()
                             val nextSession = session + 1
-                            next.send(Wire.control(Wire.SESSION_REQUEST, nextSession, videoOnlyRequest(next)))
+                            next.send(Wire.control(Wire.SESSION_REQUEST, nextSession, mediaRequest(next, audio = true)))
                             val nextAccepted = next.receive()
                             assertEquals(Wire.SESSION_ACCEPT, nextAccepted.type)
                             val token = nextAccepted.json().getString("mediaToken")
@@ -719,7 +738,7 @@ class DiagnosticProxyIntegrationTest {
                         replacementRegistry.start("collector", setOf("session"), setOf("session"), 10_000, 100)
                         val replacement = checkNotNull(replacementRegistry.claim(session + 2))
                         try {
-                            ReceiverLink(target).use { armed ->
+                            legacyLink(target).use { armed ->
                                 armed.connectArmed(5000, replacement) { replacementRegistry.remainingMs(replacement) }
                                 val armedRequest = videoOnlyRequest(armed)
                                 armed.selectDiagnosticProxy(armedRequest, replacement)
@@ -777,7 +796,7 @@ class DiagnosticProxyIntegrationTest {
                 ReceiverServer.forProtocolTests("Receiver", proxyRecorder = DiagnosticRecorder()).use { server ->
                     server.start()
                     val target = ReceiverTarget("127.0.0.1", server.listeningPort)
-                    ReceiverLink(target).use { link ->
+                    legacyLink(target).use { link ->
                         link.connectArmed(5000, claim) { registry.remainingMs(claim) }
                         val request = videoOnlyRequest(link)
                         link.selectDiagnosticProxy(request, claim)
@@ -837,7 +856,7 @@ class DiagnosticProxyIntegrationTest {
             }).use { server ->
                 server.start()
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
-                ReceiverLink(target).use { link ->
+                legacyLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
                     val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
@@ -875,6 +894,7 @@ class DiagnosticProxyIntegrationTest {
         val availabilityCount = AtomicInteger()
         val timer = Executors.newSingleThreadScheduledExecutor()
         val player = Mockito.mock(VideoPlayer::class.java)
+        Mockito.`when`(player.supportsRenderedProof()).thenReturn(true)
         Mockito.doAnswer {
             entered.countDown()
             check(release.await(10, TimeUnit.SECONDS))
@@ -896,7 +916,7 @@ class DiagnosticProxyIntegrationTest {
                 try {
                     server.start()
                     val target = ReceiverTarget("127.0.0.1", server.listeningPort)
-                    ReceiverLink(target).use { link ->
+                    legacyLink(target).use { link ->
                         link.connectArmed(5000, claim) { registry.remainingMs(claim) }
                         val request = videoOnlyRequest(link)
                         link.selectDiagnosticProxy(request, claim)
@@ -909,11 +929,12 @@ class DiagnosticProxyIntegrationTest {
                         try {
                             client.start(selection, System.nanoTime() + 5_000_000_000L) { registry.remainingMs(claim) }
                             registry.beginMedia(claim)
-                            link.attach(session, accepted, false)
+                            val video = attachVideo(server, accepted)
                             assertTrue(firstRecord.await(3, TimeUnit.SECONDS))
                             assertTrue("diagnostic writer did not block", writerBlocked.await(3, TimeUnit.SECONDS))
-                            link.send(Wire.config(session, 1, 1, Wire.obj("codec" to "h264", "width" to 720,
-                                "height" to 1280, "csd" to org.json.JSONArray().put("AAAAAQE="))))
+                            Wire.write(video.outputStream, Wire.config(session, 1, 1,
+                                Wire.obj("codec" to "h264", "width" to 720, "height" to 1280,
+                                    "csd" to org.json.JSONArray().put("AAAAAQE="), "incarnation" to 1)))
                             assertEquals(Wire.STREAM_READY, link.receive().type)
                             val owner = checkNotNull((ReceiverServer::class.java.getDeclaredField("active")
                                 .apply { isAccessible = true }.get(server) as AtomicReference<*>).get())
@@ -959,12 +980,12 @@ class DiagnosticProxyIntegrationTest {
                             release.countDown()
                             assertTrue("ownership was not released after retirement",
                                 availableAgain.await(4, TimeUnit.SECONDS))
-                            ReceiverLink(target).use { later ->
+                            legacyLink(target).use { later ->
                                 later.connect()
                                 later.send(Wire.control(Wire.SESSION_REQUEST, session + 1, videoOnlyRequest(later)))
                                 val laterAccepted = later.receive()
                                 assertEquals(Wire.SESSION_ACCEPT, laterAccepted.type)
-                                later.attach(session + 1, laterAccepted, false)
+                                attachVideo(server, laterAccepted)
                                 later.send(Wire.control(Wire.STOP, session + 1, Wire.obj("reason" to "later")))
                                 assertEquals(Wire.SESSION_END, later.receive().type)
                             }
@@ -1012,7 +1033,7 @@ class DiagnosticProxyIntegrationTest {
                     if (it == org.screencopy.receiver.ui.ReceiverScreenEvent.CleanupFinished &&
                         availabilityCount.incrementAndGet() == 2) availableAgain.countDown()
                 },
-                controlWrite = { socket, message ->
+                v4ControlWriteForTests = { socket, message ->
                     if (mode == "crossed" && message.type == org.screencopy.receiver.protocol.Type.STOP) {
                         controlWriting.countDown()
                         check(releaseControl.await(5, TimeUnit.SECONDS))
@@ -1021,7 +1042,7 @@ class DiagnosticProxyIntegrationTest {
                 }).use { server ->
                 server.start()
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
-                ReceiverLink(target).use { link ->
+                legacyLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
                     val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
@@ -1038,7 +1059,7 @@ class DiagnosticProxyIntegrationTest {
                     try {
                         client.start(selection, System.nanoTime() + 5_000_000_000L) { registry.remainingMs(claim) }
                         registry.beginMedia(claim)
-                        link.attach(session, accepted, false)
+                        attachVideo(server, accepted)
                         assertTrue(readerEntered.await(3, TimeUnit.SECONDS))
                         if (mode == "eof") {
                             claim.commitTerminal(System.nanoTime())
@@ -1155,12 +1176,12 @@ class DiagnosticProxyIntegrationTest {
                         if (mode == "eof") {
                             assertTrue("receiver ownership did not retire", availableAgain.await(3, TimeUnit.SECONDS))
                             val receiverCursor = receiverPage.getString("nextAfterSeq").toLong()
-                            ReceiverLink(target).use { later ->
+                            legacyLink(target).use { later ->
                                 later.connect()
                                 later.send(Wire.control(Wire.SESSION_REQUEST, session + 1, videoOnlyRequest(later)))
                                 val laterAccepted = later.receive()
                                 assertEquals(Wire.SESSION_ACCEPT, laterAccepted.type)
-                                later.attach(session + 1, laterAccepted, false)
+                                attachVideo(server, laterAccepted)
                                 later.send(Wire.control(Wire.STOP, session + 1, Wire.obj("reason" to "later")))
                                 assertEquals(Wire.SESSION_END, later.receive().type)
                             }
@@ -1192,7 +1213,7 @@ class DiagnosticProxyIntegrationTest {
             ReceiverServer.forProtocolTests("Receiver", proxyRecorder = receiver).use { server ->
                 server.start()
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
-                ReceiverLink(target).use { link ->
+                legacyLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
                     val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
@@ -1204,7 +1225,8 @@ class DiagnosticProxyIntegrationTest {
                     Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { early ->
                         early.soTimeout = 3000
                         Wire.write(early.outputStream, Wire.control(Wire.HELLO, session,
-                            Wire.obj("role" to "media", "channel" to "video", "token" to mediaToken)))
+                            Wire.obj("role" to "media", "channel" to "video", "token" to mediaToken,
+                                "incarnation" to 1)))
                         assertEquals(Wire.ERROR, Wire.read(early.inputStream).type)
                     }
                     val record = CountDownLatch(1)
@@ -1238,7 +1260,7 @@ class DiagnosticProxyIntegrationTest {
                         assertEquals("frozen", registry.end("collector", claim.pairId).getString("state"))
                         client.cancel("collector_end")
                         registry.beginMedia(claim)
-                        link.attach(session, accepted, false)
+                        attachVideo(server, accepted, incarnation = 2)
                         claim.terminalCommitted.set(true)
                         link.send(Wire.control(Wire.STOP, session, Wire.obj("reason" to "done")))
                     } finally {
@@ -1270,7 +1292,7 @@ class DiagnosticProxyIntegrationTest {
             }).use { server ->
                 server.start()
                 val target = ReceiverTarget("127.0.0.1", server.listeningPort)
-                ReceiverLink(target).use { link ->
+                legacyLink(target).use { link ->
                     link.connectArmed(5000, claim) { registry.remainingMs(claim) }
                     val request = videoOnlyRequest(link)
                     link.selectDiagnosticProxy(request, claim)
@@ -1290,7 +1312,7 @@ class DiagnosticProxyIntegrationTest {
                             early.soTimeout = 3000
                             Wire.write(early.outputStream, Wire.control(Wire.HELLO, session,
                                 Wire.obj("role" to "media", "channel" to "video",
-                                    "token" to accepted.json().getString("mediaToken"))))
+                                    "token" to accepted.json().getString("mediaToken"), "incarnation" to 1)))
                             assertEquals(Wire.ERROR, Wire.read(early.inputStream).type)
                         }
                     } finally { release.countDown(); client.cancel("test_done") }
@@ -1325,7 +1347,7 @@ class DiagnosticProxyIntegrationTest {
                             }).use { server ->
                             server.start()
                             val target = ReceiverTarget("127.0.0.1", server.listeningPort)
-                            ReceiverLink(target).use { link ->
+                            legacyLink(target).use { link ->
                                 link.connectArmed(5000, claim) { registry.remainingMs(claim) }
                                 val request = videoOnlyRequest(link)
                                 link.selectDiagnosticProxy(request, claim)
@@ -1338,7 +1360,7 @@ class DiagnosticProxyIntegrationTest {
                                 try {
                                     client.start(selection, System.nanoTime() + 5_000_000_000L) { registry.remainingMs(claim) }
                                     registry.beginMedia(claim)
-                                    link.attach(session, accepted, false)
+                                    attachVideo(server, accepted)
                                     assertTrue(record.await(3, TimeUnit.SECONDS))
                                     link.send(Wire.control(Wire.STOP, session, Wire.obj("reason" to "test")))
                                     assertTrue(controlEntered.await(3, TimeUnit.SECONDS))

@@ -27,6 +27,8 @@ internal class DiagnosticProtocol(
     private var ownership: Ownership? = null
     private var live: TelemetryRegistry.LiveSession? = null
     private val liveRecords = java.util.concurrent.atomic.AtomicReference<SenderLiveDiagnosticBridge?>()
+    private val liveInspection =
+        java.util.concurrent.atomic.AtomicReference<Pair<TelemetryRegistry.LiveSession, SenderLiveDiagnosticBridge>?>()
     private val localRecords = java.util.concurrent.atomic.AtomicReference<AdmittedLiveDiagnosticSource?>()
     private val armedLive = java.util.concurrent.atomic.AtomicReference<Pair<String, LiveSenderPrearm>?>()
     private val liveClosed = java.util.concurrent.atomic.AtomicBoolean()
@@ -45,6 +47,7 @@ internal class DiagnosticProtocol(
 
     fun closeLiveRecords() {
         liveClosed.set(true)
+        liveInspection.getAndSet(null)?.let { (handle, bridge) -> handle.closeInspection(bridge) }
         val armed = armedLive.getAndSet(null)
         armed?.second?.cancel()
         releaseLiveRecords()
@@ -65,7 +68,7 @@ internal class DiagnosticProtocol(
         val op = (request.opt("op") as? String)?.takeIf { it.length in 1..64 }
         val responseOp = op?.takeIf { it in setOf("HELLO", "START", "STATUS", "CONNECTIONS", "FETCH",
             "END", "CLEAR", "CLOCK", "PING", "LIVE_ARM", "LIVE_INSPECT", "LIVE_FETCH", "LIVE_RECORD_FETCH",
-            "LIVE_SET_MODE") }
+            "LIVE_SET_MODE", "LIVE_ISOLATION_INSPECT") }
         val response = JSONObject().put("v", 2).put("id", id ?: JSONObject.NULL).put("op", responseOp ?: JSONObject.NULL)
         val received = clock()
         var reserved = false
@@ -105,6 +108,7 @@ internal class DiagnosticProtocol(
                         .put("connectionId", connectionId).put("pairedNextCast", 1)
                         .put("liveTelemetry", 1)
                         .put("liveRecordProxy", 1)
+                        .put("liveIsolationInspection", 1)
                         .put("senderFlags", JSONArray(DiagnosticRecorder.capabilities.getValue("sender").sorted()))
                         .put("receiverFlags", JSONArray(DiagnosticRecorder.capabilities.getValue("receiver").sorted()))
                         .put("limits", DiagnosticRecorder.limits()).put("delivery", "fetch")
@@ -190,6 +194,24 @@ internal class DiagnosticProtocol(
                             .put("liveSummaryV1", false).put("cumulativeAudio", false)
                             .put("cumulativeVideo", false).put("diagnosticLogs", false))
                 }
+                "LIVE_ISOLATION_INSPECT" -> {
+                    fields(args)
+                    if (liveClosed.get() || !livePermitted()) throw DiagnosticError("PERMISSION_REQUIRED")
+                    var binding = liveInspection.get()
+                    if (binding == null) {
+                        val handle = TelemetryRegistry.liveSession(livePermitted) ?: throw DiagnosticError("SESSION_ENDED")
+                        val bridge = handle.openInspection()
+                        val opened = handle to bridge
+                        if (!liveInspection.compareAndSet(null, opened) || liveClosed.get()) {
+                            liveInspection.compareAndSet(opened, null)
+                            handle.closeInspection(bridge)
+                            throw DiagnosticError("SESSION_ENDED")
+                        }
+                        binding = opened
+                    }
+                    if (!binding.first.active()) throw DiagnosticError("SESSION_ENDED")
+                    binding.second.inspect()
+                }
                 "LIVE_FETCH" -> {
                     fields(args, "session", "role", "afterSeq")
                     val handle = live ?: throw DiagnosticError("SESSION_ENDED")
@@ -273,7 +295,7 @@ internal class DiagnosticProtocol(
                     val track = integer(args, "track")
                     val cut = string(args, "cut", 32)
                     if (sequence <= 0 || track !in 1..2 ||
-                        cut !in setOf("NORMAL", "RECEIVE_DROP", "QUEUE_DROP", "DECODE_DROP"))
+                        cut !in setOf("NORMAL", "RECEIVE_DROP", "QUEUE_DROP", "DECODE_DROP", "OUTPUT_DROP"))
                         throw DiagnosticError("INVALID_ARGUMENT")
                     var bridge = liveRecords.get()
                     if (bridge == null) {
@@ -332,6 +354,8 @@ internal class DiagnosticProtocol(
                 JSONObject().put("code", "SESSION_ENDED").put("message", "SESSION_ENDED"))
             return true
         }
+        if (op == "LIVE_ISOLATION_INSPECT" && response.optBoolean("ok"))
+            return !liveClosed.get() && liveInspection.get()?.first?.active() == true
         if (op !in setOf("LIVE_INSPECT", "LIVE_FETCH", "LIVE_RECORD_FETCH", "LIVE_SET_MODE") ||
             !response.optBoolean("ok"))
             return true

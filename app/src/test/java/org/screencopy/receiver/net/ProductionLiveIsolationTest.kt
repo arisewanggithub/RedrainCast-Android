@@ -34,14 +34,20 @@ class ProductionLiveIsolationTest {
         }
         try {
             ReceiverServer("Receiver", Mockito.mock(Surface::class.java), { _, _ -> },
-                { _, _ -> }, {}, port = 0, liveCastAccess = access).use { server ->
+                { _, _ -> }, {}, port = 0, liveCastAccess = access).apply {
+                // Keep the production constructor under test without broadcasting on the host LAN.
+                ReceiverServer::class.java.getDeclaredField("discoveryEnabled").apply { isAccessible = true }
+                    .setBoolean(this, false)
+            }.use { server ->
                 server.start()
                 fun connect() = Socket(InetAddress.getLoopbackAddress(), server.listeningPort).apply { soTimeout = 3000 }
                 fun send(socket: Socket, type: Type, json: JSONObject, session: Long = 0) =
                     Wire.write(socket.outputStream, Message.json(type, json, session))
                 connect().use { control ->
                     send(control, Type.HELLO, JSONObject().put("role", "sender")
-                        .put("versions", JSONArray().put(3)).put("name", "test").put("audioOnlyVersion", 1)
+                        .put("versions", JSONArray().put(4)).put("name", "test").put("audioOnlyVersion", 1)
+                        .put("streamRecovery", true).put("streamRecoveryVersion", 2).put("videoClockVersion", 1)
+                        .put("audioRecoveryCommitRevision", org.screencopy.receiver.protocol.AudioRecoveryCommit.REVISION)
                         .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())
                         .put("liveSummary", JSONObject().put("version", 1)))
                     val hello = Wire.read(control.inputStream)
@@ -55,11 +61,11 @@ class ProductionLiveIsolationTest {
                     val token = accepted.json().getString("mediaToken")
                     connect().use { video ->
                         send(video, Type.HELLO, JSONObject().put("role", "media").put("channel", "video")
-                            .put("token", token), 71)
-                        assertEquals(Type.HELLO, Wire.read(video.inputStream).type)
+                            .put("token", token).put("incarnation", 1), 71)
+                        assertEquals(Type.ERROR, Wire.read(video.inputStream).type)
                         connect().use { audio ->
                             send(audio, Type.HELLO, JSONObject().put("role", "media").put("channel", "audio")
-                                .put("token", token), 71)
+                                .put("token", token).put("incarnation", 1), 71)
                             assertEquals(Type.HELLO, Wire.read(audio.inputStream).type)
                             send(control, Type.PING, JSONObject().put("nonce", 12), 71)
                             assertEquals(Type.PONG, Wire.read(control.inputStream).type)

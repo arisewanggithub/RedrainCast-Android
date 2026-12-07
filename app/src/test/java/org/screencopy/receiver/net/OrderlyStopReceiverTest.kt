@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.BeforeClass
 import org.mockito.Mockito
 import org.screencopy.receiver.media.*
 import org.screencopy.receiver.protocol.*
@@ -26,8 +27,12 @@ class OrderlyStopReceiverTest {
             val entered = CountDownLatch(1)
             val resume = CountDownLatch(1)
             val paused = CountDownLatch(1)
+            val leaseClosed = CountDownLatch(1)
+            val firstVideoRetired = CountDownLatch(1)
             val active = AtomicBoolean()
             val failures = ConcurrentLinkedQueue<FailureDiagnostic>()
+            val events = ConcurrentLinkedQueue<String>()
+            val statuses = ConcurrentLinkedQueue<String>()
             val players = ConcurrentLinkedQueue<VideoPlayer>()
             val output = Mockito.mock(AudioOutput::class.java)
             Mockito.`when`(output.timing()).thenReturn(
@@ -35,20 +40,29 @@ class OrderlyStopReceiverTest {
             Mockito.`when`(output.playbackActive).thenAnswer { active.get() }
             Mockito.doAnswer { active.set(true); null }.`when`(output).play()
             Mockito.doAnswer { active.set(false); paused.countDown(); null }.`when`(output).pause()
+            val preparedPlayers = (1L..2L).associateWith { generation ->
+                Mockito.mock(VideoPlayer::class.java).also { player ->
+                    Mockito.`when`(player.supportsRenderedProof()).thenReturn(true)
+                    if (!duringCreation && generation == 1L) Mockito.doAnswer {
+                        entered.countDown()
+                        check(resume.await(10, TimeUnit.SECONDS))
+                        null
+                    }.`when`(player).close()
+                }
+            }
             ReceiverServer.forProtocolTests("Receiver", timeMilliseconds = clock::get, onFailure = failures::add,
+                onDiscoveryDiagnostic = events::add,
+                onStatus = { title, detail -> statuses.add("$title: ${detail.take(240)}") },
+                acquireSession = { AutoCloseable { leaseClosed.countDown() } },
+                v4RetiredForTests = { track, incarnation ->
+                    if (track == 1 && incarnation == 1) firstVideoRetired.countDown()
+                },
                 videoFactory = { _, _, _, generation ->
                     if (duringCreation && generation == 2L) {
                         entered.countDown()
-                        check(resume.await(5, TimeUnit.SECONDS))
+                        check(resume.await(10, TimeUnit.SECONDS))
                     }
-                    Mockito.mock(VideoPlayer::class.java).also { player ->
-                        players.add(player)
-                        if (!duringCreation && generation == 1L) Mockito.doAnswer {
-                            entered.countDown()
-                            check(resume.await(5, TimeUnit.SECONDS))
-                            null
-                        }.`when`(player).close()
-                    }
+                    preparedPlayers.getValue(generation).also(players::add)
                 },
                 audioFactory = { format, clock, failed ->
                     testAudioPlayer(format, clock, failed, { output }, opusFactory = {
@@ -62,35 +76,54 @@ class OrderlyStopReceiverTest {
                     server.start()
                     control(server).use { peer ->
                         MediaSockets.attach(server, negotiate(peer, withAudio = true)).use { media ->
+                            val connection = owner(server)
+                            await({ "Media owners did not commit both HELLO acknowledgements: $events" }) {
+                                (0..1).all { field(mediaLane(connection, it), "phase") == "Media" }
+                            }
                             clock.addAndGet(2000)
-                            tick(owner(server))
+                            tick(connection)
                             fun videoConfig(generation: Long) = Message.json(Type.STREAM_CONFIG,
                                 JSONObject().put("codec", "h265").put("width", 720).put("height", 1280)
                                     .put("csd", JSONArray().put("AAAAAQE=")), ID, 1, generation)
-                            Wire.write(media.video.outputStream, videoConfig(1))
-                            assertEquals(1, expect(peer, Type.STREAM_READY).track)
+                            media.configure(videoConfig(1))
+                            try {
+                                assertEquals(1, expect(peer, Type.STREAM_READY).track)
+                            } catch (error: Exception) {
+                                throw AssertionError("duringCreation=$duringCreation events=$events statuses=$statuses", error)
+                            }
                             val head = "OpusHead".toByteArray() +
                                 byteArrayOf(1, 2, 0x38, 1, 0x80.toByte(), 0xbb.toByte(), 0, 0, 0, 0, 0)
-                            Wire.write(media.audio.outputStream, Message.json(Type.STREAM_CONFIG,
+                            media.configure(Message.json(Type.STREAM_CONFIG,
                                 JSONObject().put("codec", "opus").put("sampleRate", 48000).put("channels", 2)
                                     .put("csd", JSONArray().put(java.util.Base64.getEncoder().encodeToString(head)))
                                     .put("codecDelayNs", 6_500_000).put("seekPrerollNs", 80_000_000), ID, 2, 1))
                             assertEquals(2, expect(peer, Type.STREAM_READY).track)
                             output.play()
-                            Wire.write(media.video.outputStream, videoConfig(2))
+                            media.configure(videoConfig(2)) {
+                                if (duringCreation) assertTrue(firstVideoRetired.await(2, TimeUnit.SECONDS))
+                            }
                             assertTrue(entered.await(2, TimeUnit.SECONDS))
                             assertTrue(active.get())
                             val stopping = java.util.concurrent.CompletableFuture.runAsync { server.disconnect("user") }
-                            expect(peer, Type.STOP)
+                            try {
+                                expect(peer, Type.STOP)
+                            } catch (error: Exception) {
+                                val stopThreads = Thread.getAllStackTraces().filterValues { trace ->
+                                    trace.any { it.methodName in setOf("requestStop", "stopPlaybackAndRecovery") }
+                                }.map { (thread, trace) -> "${thread.name}: ${trace.take(12).joinToString(" <- ")}" }
+                                throw AssertionError("duringCreation=$duringCreation stopDone=${stopping.isDone} " +
+                                    "failures=$failures stopThreads=$stopThreads", error)
+                            }
                             assertTrue("Healthy output must halt before waiting for recovery retirement",
                                 paused.await(1, TimeUnit.SECONDS))
                             assertFalse(active.get())
-                            assertFalse("Recovery still owns its track operation", stopping.isDone)
+                            assertEquals("Pending native recovery must retain session ownership", 1L, leaseClosed.count)
                             resume.countDown()
                             stopping.get(3, TimeUnit.SECONDS)
                             send(peer, Type.SESSION_END, JSONObject().put("reason", "user"))
                             assertEquals(-1, peer.inputStream.read())
                             await { !server.busyForUpdate }
+                            assertTrue(leaseClosed.await(2, TimeUnit.SECONDS))
                             assertEquals(if (duringCreation) 2 else 1, players.size)
                             for (player in players) Mockito.verify(player).close()
                             assertTrue(failures.toString(), failures.isEmpty())
@@ -107,7 +140,7 @@ class OrderlyStopReceiverTest {
         val resume = CountDownLatch(1)
         val failures = ConcurrentLinkedQueue<FailureDiagnostic>()
         ReceiverServer.forProtocolTests("Receiver", timeMilliseconds = clock::get, onFailure = failures::add,
-            controlWrite = { socket, message ->
+            v4ControlWriteForTests = { socket, message ->
                 if (message.type == Type.PONG) {
                     entered.countDown()
                     check(resume.await(5, TimeUnit.SECONDS))
@@ -146,7 +179,7 @@ class OrderlyStopReceiverTest {
         val resume = CountDownLatch(1)
         val failures = ConcurrentLinkedQueue<FailureDiagnostic>()
         ReceiverServer.forProtocolTests("Receiver", timeMilliseconds = clock::get, onFailure = failures::add,
-            controlWrite = { socket, message ->
+            v4ControlWriteForTests = { socket, message ->
                 if (message.type == Type.PONG) {
                     entered.countDown()
                     check(resume.await(5, TimeUnit.SECONDS))
@@ -172,7 +205,7 @@ class OrderlyStopReceiverTest {
                         }
                         clock.addAndGet(3000)
                         tick(owner)
-                        assertEquals(true, field(owner, "accepted"))
+                        assertTrue("Queued control terminal must retain session ownership", server.busyForUpdate)
                         assertTrue(failures.toString(), failures.isEmpty())
                         resume.countDown()
                         assertEquals(Type.PONG, Wire.read(peer.inputStream).type)
@@ -212,7 +245,7 @@ class OrderlyStopReceiverTest {
         val target = AtomicReference<Socket>()
         val failures = ConcurrentLinkedQueue<FailureDiagnostic>()
         ReceiverServer.forProtocolTests("Receiver", onFailure = failures::add,
-            controlWrite = { socket, message ->
+            v4ControlWriteForTests = { socket, message ->
                 if (message.type == Type.STOP) {
                     target.set(socket)
                     entered.countDown()
@@ -268,7 +301,7 @@ class OrderlyStopReceiverTest {
         val resume = CountDownLatch(1)
         val failures = ConcurrentLinkedQueue<FailureDiagnostic>()
         ReceiverServer.forProtocolTests("Receiver", timeMilliseconds = clock::get, onFailure = failures::add,
-            controlWrite = { socket, message ->
+            v4ControlWriteForTests = { socket, message ->
                 if (message.type == Type.PONG) {
                     entered.countDown()
                     check(resume.await(5, TimeUnit.SECONDS))
@@ -316,7 +349,8 @@ class OrderlyStopReceiverTest {
             videoFactory = { _, _, _, _ -> creations.incrementAndGet(); error("Stop must not create a decoder") }).use { server ->
             server.start()
             control(server).use { peer ->
-                MediaSockets.attach(server, negotiate(peer)).use { media ->
+                val accepted = negotiate(peer)
+                MediaSockets.attach(server, accepted).use { media ->
                     val owner = owner(server)
                     val lane = mediaLane(owner, 0)
                     val bytes = frameBytes()
@@ -324,6 +358,13 @@ class OrderlyStopReceiverTest {
                     await { field(lane, "readStartedAt") != null }
                     server.disconnect("user")
                     assertEquals(Type.STOP, Wire.read(peer.inputStream).type)
+                    control(server).use { replacement ->
+                        Wire.write(replacement.outputStream, Message.json(Type.HELLO,
+                            JSONObject().put("role", "media").put("channel", "video")
+                                .put("token", accepted.json().getString("mediaToken"))
+                                .put("incarnation", 2), ID))
+                        assertEquals(Type.ERROR, Wire.read(replacement.inputStream).type)
+                    }
                     clock.addAndGet(2_500)
                     tick(owner); tick(lane)
                     assertTrue(failures.toString(), failures.isEmpty())
@@ -331,8 +372,13 @@ class OrderlyStopReceiverTest {
                     await { field(lane, "readStartedAt") == null }
                     clock.incrementAndGet()
                     Wire.write(media.video.outputStream, Message.json(Type.STREAM_CONFIG,
-                        JSONObject().put("codec", "h264").put("recoveryPtsUs", 0), ID, 1, 2))
-                    await { field(lane, "lastRead") == clock.get() && field(lane, "readStartedAt") == null }
+                        JSONObject().put("codec", "h264").put("recoveryPtsUs", 0).put("incarnation", 1), ID, 1, 2))
+                    await({
+                        "lastRead=${field(lane, "lastRead")} clock=${clock.get()} " +
+                            "started=${field(lane, "readStartedAt")} lanePhase=${field(lane, "phase")} " +
+                            "ownerStopping=${field(owner, "stopping")} ownerError=${field(owner, "terminalError")} " +
+                            "failures=$failures"
+                    }) { field(lane, "lastRead") == clock.get() && field(lane, "readStartedAt") == null }
                     clock.incrementAndGet()
                     Wire.write(media.video.outputStream, Message(Type.VIDEO_FRAME, ID, 1, 2, 1,
                         payload = byteArrayOf(1)))
@@ -409,7 +455,7 @@ class OrderlyStopReceiverTest {
         val resume = CountDownLatch(1)
         val failures = ConcurrentLinkedQueue<FailureDiagnostic>()
         ReceiverServer.forProtocolTests("Receiver", timeMilliseconds = clock::get, onFailure = failures::add,
-            controlWrite = { socket, message ->
+            v4ControlWriteForTests = { socket, message ->
                 if (message.type == Type.STOP) {
                     entered.countDown()
                     check(resume.await(5, TimeUnit.SECONDS))
@@ -443,7 +489,7 @@ class OrderlyStopReceiverTest {
     @Test(timeout = 10_000) fun failedStopWriteIsFatalAndNeverPublishesSuccessfulWriteFence() {
         val failures = ConcurrentLinkedQueue<FailureDiagnostic>()
         ReceiverServer.forProtocolTests("Receiver", onFailure = failures::add,
-            controlWrite = { socket, message ->
+            v4ControlWriteForTests = { socket, message ->
                 if (message.type == Type.STOP) throw IOException("broken pipe")
                 Wire.write(socket.outputStream, message)
             }).use { server ->
@@ -460,41 +506,34 @@ class OrderlyStopReceiverTest {
         }
     }
 
-    @Test(timeout = 10_000) fun missingAckFailsAtExactlyTwentyTwoSecondsAndLegacyStillClosesAtTwo() {
-        for (v2 in listOf(false, true)) {
-            val clock = AtomicLong(100_000)
-            val failures = ConcurrentLinkedQueue<FailureDiagnostic>()
-            ReceiverServer.forProtocolTests("Receiver", timeMilliseconds = clock::get, onFailure = failures::add).use { server ->
-                server.start()
-                control(server).use { peer ->
-                    MediaSockets.attach(server, negotiate(peer, v2)).use {
-                        val owner = owner(server)
-                        server.disconnect("user")
-                        assertEquals(Type.STOP, Wire.read(peer.inputStream).type)
-                        await { field(owner, "stopWrittenAt") != null }
-                        val deadline = if (v2) 22_000L else 2_000L
-                        clock.addAndGet(deadline - 1)
-                        tick(owner)
-                        peer.soTimeout = 100
-                        assertThrows(SocketTimeoutException::class.java) { peer.inputStream.read() }
-                        clock.incrementAndGet()
-                        tick(owner)
-                        await { !server.busyForUpdate }
-                        if (v2) assertEquals("TIMEOUT", failures.single().code)
-                    }
+    @Test(timeout = 10_000) fun missingAckFailsAtExactlyTwentyTwoSecondsWithoutLegacyTimeoutFallback() {
+        val clock = AtomicLong(100_000)
+        val failures = ConcurrentLinkedQueue<FailureDiagnostic>()
+        ReceiverServer.forProtocolTests("Receiver", timeMilliseconds = clock::get, onFailure = failures::add).use { server ->
+            server.start()
+            control(server).use { peer ->
+                MediaSockets.attach(server, negotiate(peer)).use {
+                    val owner = owner(server)
+                    server.disconnect("user")
+                    assertEquals(Type.STOP, Wire.read(peer.inputStream).type)
+                    await { field(owner, "stopWrittenAt") != null }
+                    val deadline = 22_000L
+                    clock.addAndGet(deadline - 1)
+                    tick(owner)
+                    peer.soTimeout = 100
+                    assertThrows(SocketTimeoutException::class.java) { peer.inputStream.read() }
+                    clock.incrementAndGet()
+                    tick(owner)
+                    await { !server.busyForUpdate }
+                    assertEquals("TIMEOUT", failures.single().code)
                 }
             }
         }
     }
 
     private fun control(server: ReceiverServer) = Socket("127.0.0.1", server.listeningPort).apply { soTimeout = 3000 }
-    private fun negotiate(peer: Socket, v2: Boolean = true, withAudio: Boolean = false): Message {
-        Wire.write(peer.outputStream, Message.json(Type.HELLO,
-            JSONObject().put("role", "sender").put("name", "Fixture").put("versions", JSONArray().put(3)).apply {
-                if (v2) put("streamRecovery", true).put("streamRecoveryVersion", StreamRecoveryProtocol.VERSION)
-                put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())
-                if (withAudio) put("videoClockVersion", VideoClockProtocol.VERSION)
-            }))
+    private fun negotiate(peer: Socket, withAudio: Boolean = false): Message {
+        Wire.write(peer.outputStream, Message.json(Type.HELLO, V4Fixtures.hello("sender", "Fixture")))
         assertEquals(Type.HELLO, Wire.read(peer.inputStream).type)
         val settings = dev.screencopy.sender.Settings().apply {
             audio = withAudio
@@ -512,16 +551,10 @@ class OrderlyStopReceiverTest {
 
     private fun send(peer: Socket, type: Type, json: JSONObject) = Wire.write(peer.outputStream, Message.json(type, json, ID))
     private fun expect(peer: Socket, type: Type): Message {
-        while (true) {
-            val message = Wire.read(peer.inputStream)
-            assertEquals(ID, message.session)
-            if (message.type == Type.PING) {
-                send(peer, Type.PONG, JSONObject().put("nonce", message.json().getInt("nonce")))
-                continue
-            }
-            assertEquals(type, message.type)
-            return message
-        }
+        val message = V4Fixtures.readControl(peer)
+        assertEquals(ID, message.session)
+        assertEquals(type, message.type)
+        return message
     }
 
     private fun frameBytes() = ByteArrayOutputStream().apply {
@@ -533,10 +566,18 @@ class OrderlyStopReceiverTest {
         target.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(target)
     private fun mediaLane(owner: Any, index: Int): Any = (field(owner, "mediaChannels") as Array<*>)[index]!!
     private fun tick(target: Any) { target.javaClass.getDeclaredMethod("tick").apply { isAccessible = true }.invoke(target) }
-    private fun await(condition: () -> Boolean) {
+    private fun await(description: () -> String = { "Condition did not become true" }, condition: () -> Boolean) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
         while (!condition() && System.nanoTime() < deadline) Thread.sleep(1)
-        assertTrue("Condition did not become true", condition())
+        assertTrue(description(), condition())
     }
-    companion object { private const val ID = 81L }
+    companion object {
+        private const val ID = 81L
+
+        @BeforeClass @JvmStatic fun prepareNativeFixtureTypes() {
+            // Bytecode instrumentation is setup, not part of the timed native/wire scenario.
+            Mockito.mock(AudioOutput::class.java)
+            Mockito.mock(VideoPlayer::class.java)
+        }
+    }
 }

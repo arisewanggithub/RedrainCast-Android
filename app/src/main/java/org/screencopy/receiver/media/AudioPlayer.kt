@@ -9,6 +9,8 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import dev.redrain.cast.diagnostics.*
 
@@ -64,7 +66,7 @@ class AudioPlayer(
     private val onUnderrunRecovery: (AudioUnderrunDiagnostic) -> Unit = {},
     opusFactory: (AudioFormat) -> OpusPacketDecoder = { OpusDecoder(it.channels, it.outputGainQ8) },
     private val onRegulation: (AudioRegulationDiagnostic) -> Unit = {},
-    resamplerFactory: (Int, Int) -> PcmResampler = ::FfmpegPcmResampler,
+    private val resamplerFactory: (Int, Int) -> PcmResampler = ::FfmpegPcmResampler,
     private val onServiceDiagnostic: ((String) -> Unit)? = null,
     private val threadCpuNs: () -> Long = android.os.Debug::threadCpuTimeNanos,
     prepareThread: () -> Unit = { MediaThreadDiagnostic.report(MediaThreadRole.AUDIO) },
@@ -72,18 +74,24 @@ class AudioPlayer(
     audioQueueSpanUs: Long = DEFAULT_AUDIO_QUEUE_SPAN_US
 ) : TrackWorker("ScreenCopy-audio", 512 * 1024, { code, detail -> failure(if (code == "DECODER_FAILED") "AUDIO_FAILED" else code, detail) },
     track = 2, prepareThread = prepareThread, maxPackets = AUDIO_QUEUE_MAX_PACKETS, maxSpanUs = audioQueueSpanUs) {
-    internal enum class IsolationMode { NORMAL, RECEIVE_DROP, QUEUE_DROP, DECODE_DROP }
+    internal enum class IsolationMode { NORMAL, RECEIVE_DROP, QUEUE_DROP, DECODE_DROP, OUTPUT_DROP }
     private data class IsolationRequest(val mode: IsolationMode, val order: Long,
-        val current: () -> Boolean, val applied: (Boolean) -> Unit)
+        val current: () -> Boolean, val stillCurrent: () -> Boolean,
+        val ownerCurrent: () -> Boolean, val fenceBeforeCut: Boolean, val applied: (Boolean) -> Unit,
+        val snapshotChanged: (() -> Unit)?)
     private val isolationRequest = AtomicReference<IsolationRequest?>()
     @Volatile private var isolationMode = IsolationMode.NORMAL
+    @Volatile private var isolationOutputFenced = false
+    private var isolationOwnerCurrent: () -> Boolean = { true }
     @Volatile internal var isolationIngress: AudioIsolationIngress? = null
         private set
     @Volatile internal var isolationWorkerFaulted = false
         private set
     @Volatile internal var onIsolationAppliedForTests: ((IsolationMode) -> Unit)? = null
+    @Volatile internal var onIsolationDiscardedForTests: (() -> Unit)? = null
     @Volatile private var isolationSnapshotRequested = false
     @Volatile private var isolationPublished: AudioIsolationSnapshot? = null
+    @Volatile private var isolationSnapshotChanged: (() -> Unit)? = null
     private var isolationEpoch = 0L
     private var isolationDequeued = 0L
     private var isolationDequeuedBytes = 0L
@@ -93,6 +101,10 @@ class AudioPlayer(
     private var isolationMaxDequeueGapNs = 0L
     private var isolationDecoded = 0L
     private var isolationDecodedBytes = 0L
+    private var isolationRawPreparedUnits = 0L
+    private var isolationRawDiscardedFrames = 0L
+    private var isolationCodecDecodedUnits = 0L
+    private var isolationCodecDiscardedFrames = 0L
     private var isolationFirstDecodedPts = -1L
     private var isolationLastDecodedPts = -1L
     private var isolationLastDecodedNs = 0L
@@ -109,6 +121,7 @@ class AudioPlayer(
 
     internal fun supportsCompressedIsolation(): Boolean = format.codec == "aac" || format.codec == "opus"
     internal val isolationCodec: String get() = format.codec
+    internal fun supportsIsolationOutputFence(): Boolean = output is AudioIsolationOutputFence
     internal fun isolationActive(): Boolean = isolationMode != IsolationMode.NORMAL
     internal fun receiveIsolationCurrent(ingress: AudioIsolationIngress): Boolean =
         running.get() && !workerRetirementStarted && isolationMode == IsolationMode.RECEIVE_DROP &&
@@ -117,10 +130,15 @@ class AudioPlayer(
         isolationSnapshotRequested = true
         return isolationPublished
     }
+    internal fun publishedIsolationSnapshot(): AudioIsolationSnapshot? = isolationPublished
     internal fun requestIsolationMode(mode: IsolationMode, current: () -> Boolean, order: Long,
-                                      applied: (Boolean) -> Unit): Boolean {
+                                      applied: (Boolean) -> Unit, fenceBeforeCut: Boolean = false,
+                                      stillCurrent: () -> Boolean = { true },
+                                      ownerCurrent: () -> Boolean = { true },
+                                      snapshotChanged: (() -> Unit)? = null): Boolean {
         if (!running.get()) return false
-        val request = IsolationRequest(mode, order, current, applied)
+        val request = IsolationRequest(mode, order, current, stillCurrent, ownerCurrent, fenceBeforeCut, applied,
+            snapshotChanged)
         while (true) {
             val old = isolationRequest.get()
             if (old != null && old.order > order) return false
@@ -143,9 +161,12 @@ class AudioPlayer(
             isolationLastDecodedNs.takeIf { isolationDecoded > 0 }, isolationMaxDecodedGapNs,
             isolationAacOutputs, isolationAacConfiguration, isolationAacEmpty,
             isolationAacReleaseAttempts, isolationAacReleaseSuccesses, isolationAacReleaseFailures,
-            isolationBoundaryQueue, isolationBoundaryHeld, queuedPackets())
+            isolationBoundaryQueue, isolationBoundaryHeld, queuedPackets(),
+            isolationRawPreparedUnits, isolationRawDiscardedFrames,
+            isolationCodecDecodedUnits, isolationCodecDiscardedFrames)
         isolationSnapshotAt = at
-        isolationSnapshotRequested = false
+        isolationSnapshotRequested = isolationSnapshotChanged != null
+        isolationSnapshotChanged?.invoke()
     }
     private fun applyIsolationAtBoundary() {
         val request = isolationRequest.get() ?: return
@@ -162,6 +183,32 @@ class AudioPlayer(
                 return
             }
             if (request.mode != IsolationMode.NORMAL) {
+                if (request.fenceBeforeCut) {
+                    try {
+                        check(dev.redrain.cast.BuildConfig.DEBUG)
+                        isolationOutputFenced = true
+                        checkNotNull(output as? AudioIsolationOutputFence) {
+                            "Audio output cannot fence pending playback"
+                        }.fenceForIsolation()
+                        clearPending()
+                        recoveryAudio.clear()
+                        clearInputRetention()
+                        waiting = null
+                        regulator.clear()
+                        resampler.close()
+                        resampler = resamplerFactory(format.sampleRate, format.channels)
+                        resampledTimeline = ResampledAudioTimeline(format.sampleRate)
+                        val boundary = inputQueueBoundary()
+                        while (running.get() && !dequeuedThrough(boundary)) next()
+                        check(running.get() && request.stillCurrent()) {
+                            "Audio isolation owner changed during output fence"
+                        }
+                    } catch (error: Exception) {
+                        isolationWorkerFaulted = true
+                        request.applied(false)
+                        throw error
+                    }
+                }
                 isolationWorkerFaulted = false
                 isolationEpoch = request.order
                 isolationDequeued = 0
@@ -172,6 +219,10 @@ class AudioPlayer(
                 isolationMaxDequeueGapNs = 0
                 isolationDecoded = 0
                 isolationDecodedBytes = 0
+                isolationRawPreparedUnits = 0
+                isolationRawDiscardedFrames = 0
+                isolationCodecDecodedUnits = 0
+                isolationCodecDiscardedFrames = 0
                 isolationFirstDecodedPts = -1
                 isolationLastDecodedPts = -1
                 isolationLastDecodedNs = 0
@@ -187,7 +238,9 @@ class AudioPlayer(
                     regulator.bufferedFrames > 0
                 isolationSnapshotAt = Long.MIN_VALUE
                 isolationSnapshotRequested = true
-                isolationIngress = AudioIsolationIngress(request.order, request.mode)
+                isolationOwnerCurrent = request.ownerCurrent
+                isolationSnapshotChanged = request.snapshotChanged
+                isolationIngress = AudioIsolationIngress(request.order, request.mode, request.snapshotChanged)
             }
             isolationMode = request.mode
         }
@@ -196,6 +249,7 @@ class AudioPlayer(
     }
     private fun discardQueuedIsolationPacket() {
         val packet = next() ?: return
+        if (!running.get() || workerRetirementStarted || !isolationOwnerCurrent()) return
         val at = clock.monotonicNs()
         if (isolationDequeued == 0L) isolationFirstDequeuedPts = packet.ptsUs
         else isolationMaxDequeueGapNs = maxOf(isolationMaxDequeueGapNs,
@@ -206,21 +260,52 @@ class AudioPlayer(
         isolationLastDequeueNs = at
     }
     private fun discardDecodedIsolation(samples: Int, ptsUs: Long) {
+        if (!running.get() || workerRetirementStarted || !isolationOwnerCurrent()) return
         val at = clock.monotonicNs()
         if (isolationDecoded == 0L) isolationFirstDecodedPts = ptsUs
         else isolationMaxDecodedGapNs = maxOf(isolationMaxDecodedGapNs,
             (at - isolationLastDecodedNs).coerceAtLeast(0))
         isolationDecoded++
         isolationDecodedBytes += samples.toLong() * 2
+        if (format.codec == "pcm") {
+            isolationRawPreparedUnits++
+            isolationRawDiscardedFrames += samples / format.channels
+        } else {
+            isolationCodecDecodedUnits++
+            isolationCodecDiscardedFrames += samples / format.channels
+        }
         isolationLastDecodedPts = ptsUs
         isolationLastDecodedNs = at
+        onIsolationDiscardedForTests?.let {
+            publishIsolationSnapshot(force = true)
+            it()
+        }
     }
     private val output: AudioOutput
     internal fun supportsAudibleProof(): Boolean = output !is VirtualDiscardAudioOutput
+    internal fun supportsVirtualExperimentProgress(): Boolean =
+        dev.redrain.cast.BuildConfig.DEBUG && dev.redrain.cast.BuildConfig.VIRTUAL_AUDIO_EXPERIMENT &&
+            output is VirtualDiscardAudioOutput
     private val opus: OpusPacketDecoder?
     private val aac: MediaCodec?
-    private val resampler: PcmResampler
-    private val resampledTimeline = ResampledAudioTimeline(format.sampleRate)
+    private var resampler: PcmResampler
+    private val audioCommit = AtomicReference<org.screencopy.receiver.protocol.AudioRecoveryCommit.Commit?>()
+    private val deferredCommitApplied = CountDownLatch(1)
+    private var deferredCommitDeadlineNs: Long? = null
+    private var bootstrapApplied = false
+    internal fun requiresAudioCommit(): Boolean = deferredCommitDeadlineNs != null
+    internal fun applyAudioCommit(commit: org.screencopy.receiver.protocol.AudioRecoveryCommit.Commit): Boolean {
+        if (!running.get() || workerRetirementStarted || !requiresAudioCommit()) return false
+        check(audioCommit.compareAndSet(null, commit)) { "Audio COMMIT was already applied" }
+        recoveryCutoffUs = commit.recoveryPtsUs
+        deferredCommitApplied.countDown()
+        return true
+    }
+    internal fun armDeferredCommit(remainingBudgetMs: Long) {
+        require(remainingBudgetMs in 1..10_000 && deferredCommitDeadlineNs == null)
+        deferredCommitDeadlineNs = Math.addExact(clock.monotonicNs(), remainingBudgetMs * 1_000_000)
+    }
+    private var resampledTimeline = ResampledAudioTimeline(format.sampleRate)
     private var contiguousSourceStartUs: Long? = null
     private var contiguousSourceEndUnits: Long? = null
     @Volatile private var discardCoverage: AudioPresentationTimeline.Coverage? = null
@@ -230,7 +315,8 @@ class AudioPlayer(
     private val recoveryAudio = ArrayDeque<DecodedAudio>()
     private var decodeReservation = 0
     private var recoveryStartAtNs: Long? = null
-    private val startup = StartupTrim(format.preSkip, format.sampleRate)
+    private var startup = StartupTrim(format.preSkip, format.sampleRate)
+    private var codecWarmup = StartupTrim(0, format.sampleRate)
     @Volatile private var totalFrames = 0L
     @Volatile private var sourceWrittenUnits = 0L
     internal val sourceSubmittedFrames: Long get() = sourceWrittenUnits / 1_000_000
@@ -451,8 +537,8 @@ class AudioPlayer(
     internal fun packetReceived(ptsUs: Long, bytes: Int) {
         eventHistory?.record(clock.monotonicNs(), "receive", ptsUs, bytes.toLong())
     }
-    override fun packetEvent(kind: String, packet: AccessUnit, queued: Int) {
-        eventHistory?.record(clock.monotonicNs(), kind, packet.ptsUs, queued.toLong())
+    override fun packetEvent(kind: String, packet: AccessUnit, queued: Int, sequence: Long, atNs: Long) {
+        eventHistory?.recordQueue(sequence, atNs, kind, packet.ptsUs, queued.toLong())
     }
 
     val decoderDescription: String
@@ -487,11 +573,13 @@ class AudioPlayer(
             resampler = createdResampler
             createdOpus = if (format.codec == "opus") opusFactory(format) else null
             opus = createdOpus
-            aac = if (format.codec == "aac") (aacFactory ?: ::createAac)(format) else null
+            aac = if (format.codec == "aac") createAac(format, aacFactory) else null
         } catch (e: Exception) {
             try { createdOpus?.close() } catch (cleanup: Exception) { e.addSuppressed(cleanup) }
             try { createdResampler?.close() } catch (cleanup: Exception) { e.addSuppressed(cleanup) }
             try { output.close() } catch (cleanup: Exception) { e.addSuppressed(cleanup) }
+            if (e.suppressed.isNotEmpty())
+                throw IllegalStateException("Audio construction cleanup failed", e)
             throw e
         }
     }
@@ -500,6 +588,10 @@ class AudioPlayer(
         try {
             applyIsolationAtBoundary()
             if (!running.get()) return
+            if (isolationOutputFenced && !isolationOwnerCurrent()) {
+                retireAtWorkerBoundary()
+                return
+            }
             if (isolationMode == IsolationMode.RECEIVE_DROP || isolationMode == IsolationMode.QUEUE_DROP) {
                 discardQueuedIsolationPacket()
                 return
@@ -584,17 +676,38 @@ class AudioPlayer(
     }
 
     private fun serviceStep() {
+        deferredCommitDeadlineNs?.let { deadline ->
+            if (deferredCommitApplied.count != 0L) {
+                stage = "COMMIT_HOLD"
+                val remaining = deadline - clock.monotonicNs()
+                if (remaining <= 0 || !deferredCommitApplied.await(remaining, TimeUnit.NANOSECONDS))
+                    throw PlaybackException("Audio COMMIT did not apply within the original recovery budget", "TIMEOUT")
+                if (!running.get() || workerRetirementStarted) throw TrackStoppedException()
+            }
+            if (!bootstrapApplied) {
+                val initial = checkNotNull(audioCommit.get()).bootstrap ==
+                    org.screencopy.receiver.protocol.AudioRecoveryCommit.Bootstrap.INITIAL
+                startup = StartupTrim(if (initial) format.preSkip else 0, format.sampleRate)
+                val warmup = if (initial) 0 else when (format.codec) {
+                    "opus" -> format.sampleRate * 80 / 1000
+                    "aac" -> org.screencopy.receiver.protocol.AacSpecificConfig.parse(format.configuration).samplesPerFrame
+                    else -> 0
+                }
+                codecWarmup = StartupTrim(warmup, format.sampleRate)
+                bootstrapApplied = true
+            }
+        }
         stage = "STARTUP_CHECK"
         clock.checkStartup()
         if (pending != null || firstPtsUs == null && recoveryAudio.isNotEmpty()) {
             flushPending()
         }
-        measured("refill") { pumpOutput(allowSilence = false) }
+        if (!isolationOutputFenced) measured("refill") { pumpOutput(allowSilence = false) }
         if (firstPtsUs != null && recoveryAudio.isNotEmpty() &&
             regulator.bufferedFrames < regulator.targetFrames) {
             val decoded = recoveryAudio.removeFirst()
             releaseDecodedInput(decoded.samples.size * 2)
-            queueResampled(decoded.samples, decoded.slice, decoded.rawPtsUs)
+            queueRecoveryPcm(decoded.samples, decoded.slice, decoded.rawPtsUs)
         }
         recoveryQueueEmpty()
         if ((startupCatchup || preservingRecovery) && regulator.bufferedFrames >= regulator.targetFrames) {
@@ -654,8 +767,10 @@ class AudioPlayer(
                 }
             }
         }
-        measured("refill") { pumpOutput() }
-        timedAudioWork(DiagnosticAudioTiming.UNDERRUN) { observeUnderruns() }
+        if (!isolationOutputFenced) {
+            measured("refill") { pumpOutput() }
+            timedAudioWork(DiagnosticAudioTiming.UNDERRUN) { observeUnderruns() }
+        }
     }
 
     private fun stepAac() {
@@ -681,8 +796,6 @@ class AudioPlayer(
 
     private fun finishRecoveryPreservation() {
         val boundary = recoverySourceBoundary ?: return
-        // Submitted source units include neither silence nor newer FIFO samples that
-        // have not yet reached AudioTrack. Filter-held samples remain unmapped.
         if (sourceWrittenUnits / 1_000_000 >= boundary)
             preservingRecovery = false
     }
@@ -720,7 +833,8 @@ class AudioPlayer(
             ) { "AAC decoder changed requested PCM output format" }
         } else if (index >= 0) {
             stage = "AAC_OUTPUT"
-            val isolationOutput = isolationMode == IsolationMode.DECODE_DROP
+            val isolationOutput = isolationMode == IsolationMode.DECODE_DROP ||
+                isolationMode == IsolationMode.OUTPUT_DROP
             if (isolationOutput) {
                 isolationAacOutputs++
                 if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) isolationAacConfiguration++
@@ -778,13 +892,15 @@ class AudioPlayer(
             discardDecodedIsolation(samples.size, ptsUs)
             return
         }
-        clock.noteAudioPacket()
+        if (isolationMode != IsolationMode.OUTPUT_DROP) clock.noteAudioPacket()
         require(samples.size % format.channels == 0) { "PCM packet is not frame aligned" }
         var slice = startup.apply(samples.size / format.channels, ptsUs)
+        val warmed = codecWarmup.apply(slice.frames, slice.audiblePtsUs)
+        slice = warmed.copy(skipFrames = slice.skipFrames + warmed.skipFrames)
         var trimReason = if (slice.audiblePtsUs != ptsUs) 0L else -1L
         var trimCutoff = if (trimReason == 0L) slice.audiblePtsUs else -1L
         recordTrim(0, TrimmedAudio(0, samples.size / format.channels, ptsUs), slice, -1, -1)
-        recoveryCutoffUs?.let { cutoff ->
+        recoveryCutoffUs?.takeUnless { requiresAudioCommit() }?.let { cutoff ->
             val position = if (firstPtsUs == null) clock.recoveryTrimPositionUs() else null
             val before = slice
             val effectiveCutoff = if (firstPtsUs == null) maxOf(cutoff, position ?: cutoff) else cutoff
@@ -798,10 +914,11 @@ class AudioPlayer(
         val intervalStartUnits = Math.addExact(Math.multiplyExact(ptsUs, format.sampleRate.toLong()),
             slice.skipFrames * 1_000_000L)
         val intervalEndUnits = Math.addExact(intervalStartUnits, slice.frames * 1_000_000L)
-        if (contiguousSourceStartUs?.let { slice.audiblePtsUs < it } == true ||
+        if (isolationMode != IsolationMode.OUTPUT_DROP &&
+            (contiguousSourceStartUs?.let { slice.audiblePtsUs < it } == true ||
             contiguousSourceEndUnits?.let { end ->
                 abs(intervalStartUnits - end) >= format.sampleRate && intervalEndUnits > end
-            } == true) {
+            } == true)) {
             presentation.disableDiscardMapping()
             discardCoverage = null
             sourceClock?.let { clock.invalidateAudioDiscardCutoff(it) }
@@ -831,6 +948,10 @@ class AudioPlayer(
                 DiagnosticAudioTiming.DROPPED, ptsUs, 0)
             return
         }
+        if (isolationMode == IsolationMode.OUTPUT_DROP) {
+            discardDecodedIsolation(resamplePcm(samples, slice).size, ptsUs)
+            return
+        }
         if (firstPtsUs == null) {
             val decoded = DecodedAudio(samples, slice, ptsUs, trimCutoff, trimReason, timing, packetId)
             if (recoveryCutoffUs != null) {
@@ -848,7 +969,7 @@ class AudioPlayer(
             }
         } else if (recoveryAudio.isNotEmpty()) {
             retainRecoveryAudio(DecodedAudio(samples, slice, ptsUs, trimCutoff, trimReason, timing, packetId))
-        } else queueResampled(samples, slice, ptsUs)
+        } else queueRecoveryPcm(samples, slice, ptsUs)
     }
 
     private fun retainRecoveryAudio(decoded: DecodedAudio) {
@@ -869,13 +990,13 @@ class AudioPlayer(
     private fun flushPending() {
         if (pending == null && firstPtsUs == null && recoveryAudio.isNotEmpty())
             pending = recoveryAudio.removeFirst()
-        val decoded = pending ?: return
+        var decoded = pending ?: return
         while (running.get()) {
             var gateCutoff = decoded.cutoffUs
             var gateTrimReason = decoded.trimReason
             val slice = timedAudioWork(DiagnosticAudioTiming.PREPARATION, decoded.timing, decoded.packetId) {
                 stage = "STARTUP_SYNC"
-                val fresh = recoveryCutoffUs?.let { cutoff ->
+                val fresh = recoveryCutoffUs?.takeUnless { requiresAudioCommit() }?.let { cutoff ->
                     val position = clock.recoveryTrimPositionUs()
                     val effectiveCutoff = maxOf(cutoff, position ?: cutoff)
                     trimRecoveryAudio(decoded.slice, effectiveCutoff, format.sampleRate).also {
@@ -1110,7 +1231,12 @@ class AudioPlayer(
         }
     }
 
-    private fun queueResampled(samples: ShortArray, slice: TrimmedAudio, rawPtsUs: Long): Unit = timedAudioWork(DiagnosticAudioTiming.RESAMPLING) {
+    private fun queueRecoveryPcm(samples: ShortArray, slice: TrimmedAudio, rawPtsUs: Long) {
+        if (slice.frames > 0) queueResampled(samples, slice, rawPtsUs)
+    }
+
+    private fun queueResampled(samples: ShortArray, slice: TrimmedAudio, rawPtsUs: Long): Unit =
+        timedAudioWork(DiagnosticAudioTiming.RESAMPLING) {
         stage = "PCM_RESAMPLE"
         if (contiguousSourceStartUs == null) contiguousSourceStartUs = slice.audiblePtsUs
         // A point in a gapped/overlapping FIFO is not proof that every earlier PTS was played.
@@ -1123,20 +1249,18 @@ class AudioPlayer(
         }
         contiguousSourceEndUnits = Math.addExact(startUnits, slice.frames * 1_000_000L)
         resampledTimeline.offer(slice.frames, slice.audiblePtsUs, startUnits)
-        val converted = diagnosticCall(DiagnosticPoint.RESAMPLE, slice.audiblePtsUs, slice.frames.toLong()) {
-            resampler.convert(samples, slice.skipFrames, slice.frames)
-        }
-        if (converted.size % format.channels != 0)
-            throw PlaybackException("Resampler returned unaligned PCM")
+        val converted = resamplePcm(samples, slice)
         val frames = converted.size / format.channels
-        if (frames > format.sampleRate * 120 / 1000 + 256)
-            throw PlaybackException("Resampler output exceeded its converted-frame bound", "CONGESTION")
         val timing = RemoteDiagnostics.recorder.audioTiming(diagnosticSession)
         val beforeDiscarded = regulator.discardedFrames
+        var audibleFrames = 0
         for (span in resampledTimeline.output(frames, resampler.delayFrames)) {
+            audibleFrames += span.frames
             regulator.offer(converted, TrimmedAudio(span.offsetFrames, span.frames, span.ptsUs), span.sourceUnits,
                 observe = false, preserve = preservingRecovery, originalStartUnits = span.originalStartUnits)
         }
+        processedSourceFrames = Math.addExact(processedSourceFrames, slice.frames.toLong())
+        finishRecoveryPreservation()
         if (regulator.discardedFrames >= beforeDiscarded)
             cumulativeAudio.discarded(regulator.discardedFrames - beforeDiscarded)
         else cumulativeAudio.discardedCounterDiscontinuity()
@@ -1148,7 +1272,7 @@ class AudioPlayer(
         if (timing != null && regulator.discardedFrames > beforeDiscarded)
             timing.record(clock.monotonicNs(), diagnosticGeneration, 0, DiagnosticAudioTiming.REGULATOR_DROP,
                 regulator.discardedFrames - beforeDiscarded, regulator.bufferedFrames.toLong())
-        regulator.converted(slice.frames, frames)?.let { compensation ->
+        regulator.converted(slice.frames, audibleFrames)?.let { compensation ->
             stage = "PCM_COMPENSATION"
             timedAudioWork(DiagnosticAudioTiming.COMPENSATION) {
                 diagnosticCall(DiagnosticPoint.COMPENSATE, count = compensation.distance.toLong()) {
@@ -1161,7 +1285,17 @@ class AudioPlayer(
                 reportDiagnostic(regulator.diagnostic(), onRegulation)
             }
         }
-        processedSourceFrames = Math.addExact(processedSourceFrames, slice.frames.toLong())
+    }
+
+    private fun resamplePcm(samples: ShortArray, slice: TrimmedAudio): ShortArray {
+        val converted = diagnosticCall(DiagnosticPoint.RESAMPLE, slice.audiblePtsUs, slice.frames.toLong()) {
+            resampler.convert(samples, slice.skipFrames, slice.frames)
+        }
+        if (converted.size % format.channels != 0)
+            throw PlaybackException("Resampler returned unaligned PCM")
+        if (converted.size / format.channels > format.sampleRate * 120 / 1000 + 256)
+            throw PlaybackException("Resampler output exceeded its converted-frame bound", "CONGESTION")
+        return converted
     }
 
     private fun sourcePacket(audiblePtsUs: Long) {
@@ -1226,7 +1360,8 @@ class AudioPlayer(
         try {
             sourceClock?.let { source ->
                 try {
-                    observePresentation(diagnosticCall(DiagnosticPoint.TIMING) { output.timing() }, clock.monotonicNs())
+                    if (!isolationOutputFenced)
+                        observePresentation(diagnosticCall(DiagnosticPoint.TIMING) { output.timing() }, clock.monotonicNs())
                 } finally {
                     clock.detachObservedAudio(source)
                 }
@@ -1251,8 +1386,9 @@ class AudioPlayer(
     private fun observePresentation(timing: AudioOutputTiming, observedAtNs: Long) {
         val coverage = presentation.discardCoverage(timing)
         discardCoverage = coverage?.first
-        if (!audibleSourceReported && running.get() && output.playbackActive == true) {
-            presentation.presentedSourceProof(timing, observedAtNs)?.let {
+        if (!isolationOutputFenced && !audibleSourceReported && running.get() && output.playbackActive == true) {
+            val proof = presentation.presentedSourceProof(timing, observedAtNs)
+            proof?.let {
                 audibleSourceReported = true
                 onAudibleSource(it)
             }
@@ -1300,7 +1436,17 @@ class AudioPlayer(
                 Math.addExact(slice.audiblePtsUs, skip * 1_000_000L / rate))
         }
 
-        private fun createAac(format: AudioFormat): MediaCodec {
+        private fun createAac(format: AudioFormat, factory: ((AudioFormat) -> MediaCodec)?): MediaCodec {
+            fun constructionFailure(error: IllegalStateException): IllegalStateException =
+                if (error.suppressed.isNotEmpty())
+                    IllegalStateException("AAC decoder construction cleanup failed", error)
+                else PlaybackException(error.message ?: "AAC native decoder construction failed",
+                    "AUDIO_FAILED").also { it.initCause(error) }
+            if (factory != null) {
+                // The injection replaces codec creation/configuration/start, not player resources.
+                return try { factory(format) }
+                catch (error: IllegalStateException) { throw constructionFailure(error) }
+            }
             require(format.configuration.isNotEmpty()) { "AAC AudioSpecificConfig is required" }
             val mediaFormat = MediaFormat.createAudioFormat("audio/mp4a-latm", format.sampleRate, format.channels).apply {
                 setByteBuffer("csd-0", ByteBuffer.wrap(format.configuration))
@@ -1308,12 +1454,18 @@ class AudioPlayer(
             }
             val name = findPreferredDecoder(mediaFormat)
                 ?: throw PlaybackException("No compatible AAC decoder")
-            return MediaCodec.createByCodecName(name).also {
+            val codec = try { MediaCodec.createByCodecName(name) }
+            catch (error: IllegalStateException) { throw constructionFailure(error) }
+            return codec.also {
                 try {
                     it.configure(mediaFormat, null, null, 0)
                     it.start()
                 } catch (e: Exception) {
-                    it.release()
+                    try { it.release() } catch (cleanup: Exception) {
+                        e.addSuppressed(cleanup)
+                        throw IllegalStateException("AAC decoder construction cleanup failed", e)
+                    }
+                    if (e is IllegalStateException) throw constructionFailure(e)
                     throw e
                 }
             }

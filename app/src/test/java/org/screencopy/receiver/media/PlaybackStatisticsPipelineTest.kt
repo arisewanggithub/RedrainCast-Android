@@ -25,14 +25,18 @@ class PlaybackStatisticsPipelineTest {
     @Test(timeout = 15_000) fun advancedGenerationNeverPublishesRetiringVideoWorkerAsCurrent() =
         stream(false, mismatchedGeneration = true)
 
-    private fun stream(recovery: Boolean, blocked: Boolean = false, mismatchedGeneration: Boolean = false) {
+    private fun stream(hiddenReplacementStatistics: Boolean, blocked: Boolean = false, mismatchedGeneration: Boolean = false) {
         val failures = ConcurrentLinkedQueue<String>()
         val clocks = ConcurrentLinkedQueue<PlaybackClock>()
         val workers = ConcurrentLinkedQueue<VideoPlayer>()
         val nativeEntered = CountDownLatch(1)
         val nativeRelease = CountDownLatch(if (blocked) 1 else 0)
+        val firstRetired = CountDownLatch(1)
         ReceiverServer.forProtocolTests("Receiver", supportsPlaybackStatistics = true,
             onFailure = { failures.add(it.logMessage()) },
+            v4RetiredForTests = { track, incarnation ->
+                if (track == 1 && incarnation == 1) firstRetired.countDown()
+            },
             videoFactory = { format, clock, failed, generation ->
                 clocks.add(clock)
                 VideoPlayer(format, clock, failed, Decoder(nativeEntered, nativeRelease), generation).also { workers.add(it) }
@@ -45,10 +49,11 @@ class PlaybackStatisticsPipelineTest {
                     Wire.write(peer.outputStream, Message.json(type, json, session))
                 fun expect(type: Type): Message {
                     while (true) {
-                        val packet = Wire.read(peer.inputStream)
-                        if (packet.type == Type.PING) { send(Type.PONG, packet.json()); continue }
-                        if (recovery && packet.type == Type.STATUS) {
+                        val packet = V4Fixtures.readControl(peer)
+                        if (packet.type == Type.STATUS) {
                             assertTrue(packet.json().getString("state") in listOf(StreamRecoveryProtocol.KEY, StreamRecoveryProtocol.COMPLETE))
+                            assertEquals(1, packet.json().getInt("track"))
+                            assertEquals(packet.json().getInt("generation"), packet.json().getInt("incarnation"))
                             if (packet.json().getString("state") == StreamRecoveryProtocol.COMPLETE)
                                 completed.add(packet.json().getLong("generation"))
                             continue
@@ -57,20 +62,18 @@ class PlaybackStatisticsPipelineTest {
                         return packet
                     }
                 }
-                val hello = JSONObject().put("role", "sender").put("name", "stats fixture")
-                    .put("versions", JSONArray().put(3))
-                    .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())
-                if (recovery) hello.put("streamRecovery", true).put("streamRecoveryVersion", 2)
-                send(Type.HELLO, hello, 0)
+                send(Type.HELLO, V4Fixtures.hello("sender", "stats fixture"), 0)
                 assertTrue(ReceiverOptionProtocol.capabilities(expect(Type.HELLO).json()).playbackStats)
                 send(Type.SESSION_REQUEST, ReceiverOptionProtocol.apply(
                     Settings().apply { audio = false }.request(),
                     ReceiverOptions(playbackStats = true, videoQueueLimitMs = 250)))
                 MediaSockets.attach(server, expect(Type.SESSION_ACCEPT)).use { media ->
                     fun configure(generation: Long): Long {
-                        Wire.write(media.video.outputStream, Message.json(Type.STREAM_CONFIG,
+                        media.configure(Message.json(Type.STREAM_CONFIG,
                             JSONObject().put("codec", "h264").put("width", 640).put("height", 360)
-                                .put("csd", JSONArray().put("AAAAAWdC")), 73, 1, generation))
+                                .put("csd", JSONArray().put("AAAAAWdC")), 73, 1, generation)) {
+                            if (generation > 1) assertTrue(firstRetired.await(2, TimeUnit.SECONDS))
+                        }
                         expect(Type.STREAM_READY)
                         val pts = maxOf(1_000_000 + generation * 20_000,
                             clocks.last().currentUs() ?: 0)
@@ -129,10 +132,10 @@ class PlaybackStatisticsPipelineTest {
                     await { server.playbackStatistics != null }
                     assertNull(checkNotNull(server.playbackStatistics).rxFps)
                     assertNull(checkNotNull(server.playbackStatistics).input.video?.renderedPtsUs)
-                    if (recovery) server.showPlaybackStatistics(false)
+                    if (hiddenReplacementStatistics) server.showPlaybackStatistics(false)
                     val nextPts = configure(2)
                     await { workers.last().videoStatistics().scheduled >= 1 }
-                    val expectedPts = if (recovery) {
+                    val expectedPts = if (hiddenReplacementStatistics) {
                         assertEquals(0L, workers.last().videoStatistics().rendered)
                         assertNull(workers.last().panelQueueStatistics())
                         server.showPlaybackStatistics(true)
@@ -149,10 +152,10 @@ class PlaybackStatisticsPipelineTest {
                     assertEquals(2L, next.input.generation)
                     assertEquals(1L, next.input.video?.rendered)
                     assertEquals(expectedPts, next.input.video?.renderedPtsUs)
-                    if (recovery) assertSame(clocks.first(), clocks.last())
+                    assertSame(clocks.first(), clocks.last())
                     send(Type.STOP, JSONObject().put("reason", "statistics complete"))
                     expect(Type.SESSION_END)
-                    if (recovery) assertEquals(setOf(1L, 2L), completed)
+                    assertEquals(setOf(1L, 2L), completed)
                     assertNull(server.playbackStatistics)
                 }
             }
@@ -174,21 +177,18 @@ class PlaybackStatisticsPipelineTest {
                     Wire.write(peer.outputStream, Message.json(type, json, session))
                 fun expect(type: Type): Message {
                     while (true) {
-                        val packet = Wire.read(peer.inputStream)
-                        if (packet.type == Type.PING) { send(Type.PONG, packet.json()); continue }
+                        val packet = V4Fixtures.readControl(peer)
                         assertEquals(type, packet.type)
                         return packet
                     }
                 }
-                send(Type.HELLO, JSONObject().put("role", "sender").put("name", "no stats")
-                    .put("versions", JSONArray().put(3))
-                    .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue()), 0)
+                send(Type.HELLO, V4Fixtures.hello("sender", "no stats"), 0)
                 expect(Type.HELLO)
                 send(Type.SESSION_REQUEST, ReceiverOptionProtocol.apply(
                     Settings().apply { audio = false }.request(), ReceiverOptions(videoQueueLimitMs = 250)))
                 MediaSockets.attach(server, expect(Type.SESSION_ACCEPT)).use { media ->
                     server.showPlaybackStatistics(true)
-                    Wire.write(media.video.outputStream, Message.json(Type.STREAM_CONFIG,
+                    media.configure(Message.json(Type.STREAM_CONFIG,
                         JSONObject().put("codec", "h264").put("width", 640).put("height", 360)
                             .put("csd", JSONArray().put("AAAAAWdC")), 73, 1, 1))
                     expect(Type.STREAM_READY)

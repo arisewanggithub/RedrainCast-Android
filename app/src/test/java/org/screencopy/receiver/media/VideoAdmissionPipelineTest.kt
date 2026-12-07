@@ -48,7 +48,7 @@ class VideoAdmissionPipelineTest {
                     peer.soTimeout = 4000
                     fun control(type: Type, json: JSONObject) =
                         Wire.write(peer.outputStream, Message.json(type, json, if (type == Type.HELLO) 0 else 41))
-                    fun expect(type: Type) = Wire.read(peer.inputStream).also {
+                    fun expect(type: Type) = V4Fixtures.expect(peer, type).also {
                         assertEquals("Unexpected peer reply: ${it.type}; $errors", type, it.type)
                     }
                     control(Type.HELLO, senderHello(audioEnabled = false))
@@ -58,7 +58,7 @@ class VideoAdmissionPipelineTest {
                         audioEnabled = false))
                     MediaSockets.attach(server, expect(Type.SESSION_ACCEPT)).use { media ->
                         fun configure(generation: Long) {
-                            Wire.write(media.video.outputStream, Message.json(Type.STREAM_CONFIG,
+                            media.write(Message.json(Type.STREAM_CONFIG,
                                 JSONObject().put("codec", "h265").put("width", 1080).put("height", 1920)
                                     .put("csd", JSONArray().put("AAAAAQE=")), 41, 1, generation))
                             expect(Type.STREAM_READY)
@@ -130,7 +130,7 @@ class VideoAdmissionPipelineTest {
                 peer.soTimeout = 3000
                 fun control(type: Type, json: JSONObject) =
                     Wire.write(peer.outputStream, Message.json(type, json, if (type == Type.HELLO) 0 else 41))
-                fun expect(type: Type): Message = Wire.read(peer.inputStream).also {
+                fun expect(type: Type): Message = V4Fixtures.expect(peer, type).also {
                     assertEquals("Unexpected peer reply: ${it.type}; $errors", type, it.type)
                 }
                 control(Type.HELLO, senderHello(audioEnabled = true))
@@ -139,12 +139,12 @@ class VideoAdmissionPipelineTest {
                     """{"video":{"codec":"h265","encoder":"","bitrate":20000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":true,"codec":"opus","encoder":"","bitrate":192000,"source":"playback","codecOptions":""}}""".toByteArray()),
                     audioEnabled = true))
                 MediaSockets.attach(server, expect(Type.SESSION_ACCEPT)).use { media ->
-                    Wire.write(media.video.outputStream, Message.json(Type.STREAM_CONFIG,
+                    media.write(Message.json(Type.STREAM_CONFIG,
                         JSONObject().put("codec", "h265").put("width", 1080).put("height", 1920)
                             .put("csd", JSONArray().put("AAAAAQE=")), 41, 1, 1))
                     expect(Type.STREAM_READY)
                     val head = "OpusHead".toByteArray() + byteArrayOf(1, 2, 0, 0, 0x80.toByte(), 0xbb.toByte(), 0, 0, 0, 0, 0)
-                    Wire.write(media.audio.outputStream, Message.json(Type.STREAM_CONFIG,
+                    media.write(Message.json(Type.STREAM_CONFIG,
                         JSONObject().put("codec", "opus").put("sampleRate", 48000).put("channels", 2)
                             .put("csd", JSONArray().put(Base64.getEncoder().encodeToString(head)))
                             .put("codecDelayNs", 0).put("seekPrerollNs", 80_000_000), 41, 2, 1))
@@ -195,11 +195,12 @@ class VideoAdmissionPipelineTest {
             Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { peer ->
                 peer.soTimeout = 4000
                 var media: MediaSockets? = null
-                fun control(type: Type, json: JSONObject, track: Int = 0, generation: Long = 0) =
-                    Wire.write(if (track == 0) peer.outputStream else checkNotNull(media).output(track),
-                        Message.json(type, json, if (type == Type.HELLO) 0 else 41, track, generation))
+                fun control(type: Type, json: JSONObject, track: Int = 0, generation: Long = 0) {
+                    val message = Message.json(type, json, if (type == Type.HELLO) 0 else 41, track, generation)
+                    if (track == 0) Wire.write(peer.outputStream, message) else checkNotNull(media).write(message)
+                }
                 fun expect(type: Type): Message {
-                    val response = Wire.read(peer.inputStream)
+                    val response = V4Fixtures.expect(peer, type)
                     assertEquals("Unexpected peer reply: ${response.type}; $errors", type, response.type)
                     return response
                 }
@@ -218,7 +219,8 @@ class VideoAdmissionPipelineTest {
                     val pts = 8_000_000_000 + index * 20_000L
                     expectedPts += pts
                     Wire.write(checkNotNull(media).video.outputStream, Message(Type.VIDEO_FRAME, 41, 1, 1, pts,
-                        flags = (turns shl 1) or if (index == 0) 1 else 0, payload = byteArrayOf(0, 0, 0, 1, 1)))
+                        flags = (turns shl 1) or if (index == 0) 1 else 0,
+                        payload = byteArrayOf(0, 0, 0, 1, if (index == 0) 0x26 else 0x02, 1)))
                     await { rotations.size > index || errors.isNotEmpty() }
                     assertTrue(errors.toString(), errors.isEmpty())
                 }
@@ -340,11 +342,15 @@ class VideoAdmissionPipelineTest {
                 peer.soTimeout = 4000
                 peer.tcpNoDelay = true
                 var media: MediaSockets? = null
-                fun control(type: Type, json: JSONObject, track: Int = 0, epoch: Long = 0) =
-                    Wire.write(if (track == 0) peer.outputStream else checkNotNull(media).output(track),
-                        Message.json(type, json, if (type == Type.HELLO) 0 else 41, track, epoch))
+                fun control(type: Type, json: JSONObject, track: Int = 0, epoch: Long = 0) {
+                    val message = Message.json(type, json, if (type == Type.HELLO) 0 else 41, track, epoch)
+                    if (track == 0) Wire.write(peer.outputStream, message) else checkNotNull(media).write(message)
+                }
                 fun expect(type: Type): Message {
-                    val result = Wire.read(peer.inputStream)
+                    val result = try { V4Fixtures.expect(peer, type) } catch (error: AssertionError) {
+                        throw AssertionError("fps=$fps transitUs=$transitUs written=${output.written.get()} " +
+                            "events=${events.toList().takeLast(12)} statuses=${statuses.toList().takeLast(6)}", error)
+                    }
                     assertEquals("Unexpected peer response: ${if (result.type == Type.ERROR) result.json() else result.type}; $errors", type, result.type)
                     return result
                 }
@@ -445,8 +451,7 @@ class VideoAdmissionPipelineTest {
     }
 
     private fun senderHello(audioEnabled: Boolean, videoRotation: Boolean = false) =
-        JSONObject().put("role", "sender").put("versions", JSONArray().put(3)).put("name", "Phone")
-            .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue()).apply {
+        V4Fixtures.hello("sender", "Phone").apply {
                 if (videoRotation) put("videoRotation", true)
                 if (audioEnabled) {
                     put("streamRecovery", true).put("streamRecoveryVersion", StreamRecoveryProtocol.VERSION)
@@ -471,12 +476,23 @@ class VideoAdmissionPipelineTest {
     }
 
     private fun expectVideoRecoveryProof(peer: Socket, generation: Long) {
-        val key = Wire.read(peer.inputStream)
+        fun nextVideo(): Message {
+            while (true) {
+                val message = V4Fixtures.readControl(peer)
+                assertEquals(Type.STATUS, message.type)
+                if (message.json().getInt("track") == 1) return message
+                assertEquals(2, message.json().getInt("track"))
+                assertEquals(StreamRecoveryProtocol.COMPLETE, message.json().getString("state"))
+                assertEquals(1, message.json().getInt("incarnation"))
+                assertTrue(StreamRecoveryProtocol.timestamp(message.json(), "audioPtsUs") >= 1_000_000)
+            }
+        }
+        val key = nextVideo()
         assertEquals(Type.STATUS, key.type)
         assertEquals(StreamRecoveryProtocol.KEY, key.json().getString("state"))
         assertEquals(1, key.json().getInt("track"))
         assertEquals(generation, key.json().getLong("generation"))
-        val complete = Wire.read(peer.inputStream)
+        val complete = nextVideo()
         assertEquals(Type.STATUS, complete.type)
         assertEquals(StreamRecoveryProtocol.COMPLETE, complete.json().getString("state"))
         assertEquals(1, complete.json().getInt("track"))
@@ -499,6 +515,10 @@ class VideoAdmissionPipelineTest {
 
     private class BoundedDecoder(private val now: () -> Long) : VideoDecoder {
         override val description = "Bounded deterministic decoder"
+        override val supportsRenderedStatistics = true
+        private var presented: (Long, Long) -> Unit = { _, _ -> }
+        private var outputPts = 0L
+        override fun renderedStatistics(listener: (Long, Long) -> Unit) { presented = listener }
         private val pictures = ConcurrentLinkedQueue<VideoOutput>()
         val inputs = AtomicInteger()
         val inputPts = ConcurrentLinkedQueue<Long>()
@@ -520,6 +540,7 @@ class VideoAdmissionPipelineTest {
         override fun dequeueOutput(): VideoOutput? {
             if (now() < outputReadyAt.get()) return null
             return pictures.poll()?.also {
+                outputPts = it.ptsUs
                 val held = outstanding.incrementAndGet()
                 maxOutstanding.updateAndGet { maxOf(it, held) }
             }
@@ -528,6 +549,7 @@ class VideoAdmissionPipelineTest {
             if (renderAtNs != null) {
                 assertTrue("A future frame must retain its presentation deadline", renderAtNs >= now() - 10_000_000)
                 rendered.incrementAndGet()
+                presented(outputPts, renderAtNs)
             }
             outstanding.decrementAndGet()
             released.incrementAndGet()
@@ -562,8 +584,10 @@ class VideoAdmissionPipelineTest {
         }
         @Synchronized override fun timing(): AudioOutputTiming {
             advance()
+            val presented = (consumed.toLong() - transitUs * 48000 / 1_000_000).coerceAtLeast(0)
             return AudioOutputTiming(48000, 6240, written.get(), consumed.toLong(),
-                (consumed.toLong() - transitUs * 48000 / 1_000_000).coerceAtLeast(0), 0, AudioClockSource.TIMESTAMP)
+                presented, 0, AudioClockSource.TIMESTAMP,
+                qualifiedTimestampFrames = presented.takeIf { it > 0 })
         }
         @Synchronized override fun setSpeed(speed: Float) { advance(); this.speed = speed }
         override fun close() { closed = true }

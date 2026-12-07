@@ -16,7 +16,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 class ReceiverOptionsPipelineTest {
-    @Test fun newAndroidSenderAndReceiverUseTheSameMutualOnOffRequestAndIdleAudioSocket() {
+    @Test fun newAndroidSenderAndReceiverUseTheSameMutualOnOffRequestAndOnlyEnabledMediaLane() {
         for (enabled in listOf(false, true)) {
             val selected = AtomicReference<Request>()
             ReceiverServer.forProtocolTests("Receiver", supportsPlaybackStatistics = true,
@@ -32,13 +32,14 @@ class ReceiverOptionsPipelineTest {
                     link.send(dev.screencopy.sender.Wire.control(dev.screencopy.sender.Wire.SESSION_REQUEST, 73, request))
                     val accepted = link.receive()
                     assertEquals(dev.screencopy.sender.Wire.SESSION_ACCEPT, accepted.type)
-                    link.attach(73, accepted, false)
+                    MediaSockets.connect(server, 73, accepted.json().getString("mediaToken"), "video").use {
                     assertEquals(enabled, selected.get().receiverOptions.playbackStats)
                     settings.showPlaybackStatistics = !enabled
                     assertEquals(enabled, selected.get().receiverOptions.playbackStats)
                     link.send(dev.screencopy.sender.Wire.control(dev.screencopy.sender.Wire.STOP, 73,
                         JSONObject().put("reason", "mutual option complete")))
                     assertEquals(dev.screencopy.sender.Wire.SESSION_END, link.receive().type)
+                    }
                 }
             }
         }
@@ -56,7 +57,7 @@ class ReceiverOptionsPipelineTest {
                 val responder = executor.submit {
                     listener.accept().use { peer ->
                         Wire.read(peer.inputStream)
-                        val raw = """{"role":"receiver","name":"raw fixture","versions":[3],"receiverOptions":$envelope}"""
+                        val raw = """{"role":"receiver","name":"raw fixture","versions":[4],"audioRecoveryCommitRevision":${AudioRecoveryCommit.REVISION},"streamRecovery":true,"streamRecoveryVersion":2,"videoClockVersion":1,"receiverOptions":$envelope}"""
                         Wire.write(peer.outputStream, Message(Type.HELLO, 0, 0, 0, -1, payload = raw.toByteArray()))
                     }
                 }
@@ -83,12 +84,11 @@ class ReceiverOptionsPipelineTest {
                 server.start()
                 Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { peer ->
                     peer.soTimeout = 3000
-                    val hello = JSONObject().put("role", "sender").put("name", "wire fixture")
-                        .put("versions", JSONArray().put(3))
-                    if (offer) hello.put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())
-                    hello.put("streamRecovery", true).put("streamRecoveryVersion", 2)
-                    Wire.write(peer.outputStream, Message.json(Type.HELLO, hello))
-                    val response = Wire.read(peer.inputStream)
+                    val hello = V4Fixtures.hello("sender", "wire fixture").apply {
+                        if (!offer) remove("receiverOptions")
+                    }
+                    WireV4.write(peer.outputStream, Message.json(Type.HELLO, hello))
+                    val response = WireV4.read(peer.inputStream)
                     assertEquals(Type.HELLO, response.type)
                     assertEquals(offer, response.json().has("receiverOptions"))
                     if (!offer) {
@@ -104,14 +104,14 @@ class ReceiverOptionsPipelineTest {
                         videoQueueLimitMs = 250
                     )
                     ReceiverOptionProtocol.apply(request, options, videoEnabled = true, audioEnabled = false)
-                    Wire.write(peer.outputStream, Message.json(Type.SESSION_REQUEST, request, 73))
-                    val acceptance = Wire.read(peer.inputStream)
+                    WireV4.write(peer.outputStream, Message.json(Type.SESSION_REQUEST, request, 73))
+                    val acceptance = WireV4.read(peer.inputStream)
                     assertEquals(Type.SESSION_ACCEPT, acceptance.type)
                     assertEquals(factory && enabled, selected.get().receiverOptions.playbackStats)
                     MediaSockets.attach(server, acceptance).use {
                         assertNull(server.playbackStatistics)
-                        Wire.write(peer.outputStream, Message.json(Type.STOP, JSONObject().put("reason", "done"), 73))
-                        assertEquals(Type.SESSION_END, Wire.read(peer.inputStream).type)
+                        WireV4.write(peer.outputStream, Message.json(Type.STOP, JSONObject().put("reason", "done"), 73))
+                        assertEquals(Type.SESSION_END, WireV4.read(peer.inputStream).type)
                         assertNull(server.playbackStatistics)
                     }
                 }
@@ -126,22 +126,20 @@ class ReceiverOptionsPipelineTest {
                 val received = executor.submit<JSONObject> {
                     listener.accept().use { peer ->
                         peer.soTimeout = 3000
-                        val offer = Wire.read(peer.inputStream).json()
+                        val offer = WireV4.read(peer.inputStream).json()
                         val offered = ReceiverOptionProtocol.capabilities(offer)
                         assertTrue(offered.playbackStats)
                         assertTrue(offered.videoQueueLimitMs)
                         assertTrue(offered.audioQueueLimitMs)
-                        val reply = JSONObject().put("role", "receiver").put("name", "Windows wire fixture")
-                            .put("versions", JSONArray().put(3)).put("videoRotation", true)
-                        if (revision == 1) {
-                            reply.put("streamRecovery", true).put("streamRecoveryVersion", StreamRecoveryProtocol.VERSION)
-                            VideoClockProtocol.offer(reply)
-                        }
+                        val reply = V4Fixtures.hello("receiver", "Windows wire fixture")
+                            .put("videoRotation", true).apply {
+                                remove("receiverOptions")
+                            }
                         if (revision != null) reply.put("receiverOptions",
                             JSONObject().put("version", revision).put("supported", JSONArray()
                                 .put("playbackStats").put("videoQueueLimitMs").put("audioQueueLimitMs")))
-                        Wire.write(peer.outputStream, Message.json(Type.HELLO, reply))
-                        if (revision == 1) Wire.read(peer.inputStream).json() else null
+                        WireV4.write(peer.outputStream, Message.json(Type.HELLO, reply))
+                        if (revision == 1) WireV4.read(peer.inputStream).json() else null
                     }
                 }
                 try {

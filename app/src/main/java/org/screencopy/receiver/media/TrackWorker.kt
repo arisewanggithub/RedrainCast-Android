@@ -3,6 +3,7 @@ package org.screencopy.receiver.media
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import dev.redrain.cast.diagnostics.*
 
 internal class TrackStoppedException : IllegalStateException("Track decoder is stopped")
@@ -30,12 +31,9 @@ abstract class TrackWorker(
     }
     @Volatile internal var diagnosticSession = 0L
     @Volatile internal var diagnosticGeneration = 0
-    private val inputProgress = AudioInputProgress { values, at ->
-        if (track == 2) TelemetryRegistry.causalProgress(diagnosticSession, CausalEvidence.Stage.INPUT,
-            diagnosticGeneration, values, at)
-    }
-    private val workerProgress = AudioCausalProgress { stage, values, at ->
-        if (track == 2) TelemetryRegistry.causalProgress(diagnosticSession, stage, diagnosticGeneration, values, at)
+    private val inputProgress = AudioInputProgress()
+    private val workerProgress = AudioCausalProgress { stage, values, at, sequence ->
+        if (track == 2) TelemetryRegistry.causalProgress(diagnosticSession, stage, diagnosticGeneration, values, at, sequence)
     }
     private fun causalEnabled(): Boolean = track == 2 && TelemetryRegistry.has("receiver", diagnosticSession)
     protected fun causalPhase(phase: Long) {
@@ -47,25 +45,33 @@ abstract class TrackWorker(
     protected open fun causalNowNs(): Long = System.nanoTime()
     @Volatile protected var lastAudioAdmissionNs: Long? = null
         private set
-    private fun diagnosticQueue(stage: DiagnosticStage, packet: AccessUnit) {
-        val diagnostics = RemoteDiagnostics.recorder
-        if (track != 2 || !diagnostics.enabled("receiver", diagnosticSession, DiagnosticKind.AUDIO_QUEUE)) return
-        diagnostics.receiverQueue(diagnosticSession, diagnosticGeneration, stage,
+    private data class QueueDiagnostic(val stage: DiagnosticStage, val session: Long, val generation: Int,
+                                       val firstPts: Long, val lastPts: Long, val count: Int,
+                                       val bytes: Int, val oldestAtNs: Long?, val spanUs: Long,
+                                       val atNs: Long, val sequence: Long,
+                                       val token: DiagnosticRecorder.ReceiverQueueToken)
+    private var queueDiagnosticSequence = 0L
+    private fun captureDiagnosticQueue(stage: DiagnosticStage, packet: AccessUnit, session: Long,
+                                       generation: Int, token: DiagnosticRecorder.ReceiverQueueToken?): QueueDiagnostic? {
+        if (token == null) return null
+        return QueueDiagnostic(stage, session, generation,
             queue.firstOrNull()?.ptsUs ?: packet.ptsUs, queue.lastOrNull()?.ptsUs ?: packet.ptsUs,
-            queue.size, budget.bytesLocked(), maxPackets, maxBytes, admittedAt.firstOrNull(),
-            budget.spanLocked(), maxSpanUs, System.nanoTime())
+            queue.size, budget.bytesLocked(), admittedAt.firstOrNull(), budget.spanLocked(),
+            System.nanoTime(), ++queueDiagnosticSequence, token)
+    }
+    private fun diagnosticQueue(snapshot: QueueDiagnostic?, capture: TelemetryRegistry.ReceiverQueueCapture?) {
+        if (snapshot == null) return
+        val diagnostics = RemoteDiagnostics.recorder
+        diagnostics.receiverQueue(snapshot.session, snapshot.generation, snapshot.stage,
+            snapshot.firstPts, snapshot.lastPts, snapshot.count, snapshot.bytes, maxPackets, maxBytes,
+            snapshot.oldestAtNs, snapshot.spanUs, maxSpanUs, snapshot.atNs, snapshot.sequence,
+            snapshot.token, capture)
     }
     private val monitor = Object()
     private val budget = PacketBudget(maxBytes, maxSpanUs)
     private val liveQueue = LiveQueueSource()
     internal fun liveQueueSource(): LiveQueueSource = liveQueue
 
-    private fun sampleLiveQueue() {
-        val request = liveQueue.beginSample() ?: return
-        liveQueue.publish(request, diagnosticSession, diagnosticGeneration, System.nanoTime(), queue.size,
-            budget.bytesLocked(), admittedAt.firstOrNull().takeIf { admittedAt.size == queue.size },
-            maxPackets, maxBytes)
-    }
     protected val running = AtomicBoolean(true)
     @Volatile internal var workerRetirementStarted = false
         private set
@@ -79,12 +85,22 @@ abstract class TrackWorker(
     }
     private val thread = Thread({ runTrack() }, name)
     internal fun isWorkerThread(): Boolean = Thread.currentThread() === thread
+    protected fun wakeWorker() { java.util.concurrent.locks.LockSupport.unpark(thread) }
 
     fun start() {
         causalPhase(CausalEvidence.phases.indexOf("THREAD_START").toLong())
         thread.start()
     }
-    protected open fun packetEvent(kind: String, packet: AccessUnit, queued: Int) {}
+    protected open fun packetEvent(kind: String, packet: AccessUnit, queued: Int, sequence: Long, atNs: Long) {}
+    private data class PacketEvent(val kind: String, val packet: AccessUnit, val queued: Int,
+                                   val sequence: Long)
+    private var packetEventSequence = 0L
+    private fun capturePacketEvent(kind: String, packet: AccessUnit) =
+        PacketEvent(kind, packet, queue.size, ++packetEventSequence)
+    private fun publishPacketEvent(event: PacketEvent?) {
+        // The sequence marks queue order; this clock reading marks callback publication.
+        if (event != null) packetEvent(event.kind, event.packet, event.queued, event.sequence, causalNowNs())
+    }
     @Volatile protected var retainedInputBytes: Int = 0
         private set
     private var retainedDecodedBytes = 0
@@ -94,20 +110,21 @@ abstract class TrackWorker(
         retentionObservation = RetentionSnapshot(retainedDecodedBytes, retainedDecodedPackets,
             budget.bytesLocked(), queue.size)
     }
-    protected fun reserveInputBytes(bytes: Int): Boolean = synchronized(monitor) {
-        require(bytes >= 0)
-        if (budget.bytesLocked().toLong() + retainedInputBytes + bytes > maxBytes) {
-            if (track == 2) {
-                RemoteDiagnostics.recorder.audioTiming(diagnosticSession)?.let {
-                    it.pressure(causalNowNs(), diagnosticSession, diagnosticGeneration,
-                        DiagnosticAudioTiming.RESERVATION_BYTES)
-                }
+    protected fun reserveInputBytes(bytes: Int): Boolean {
+        val session = diagnosticSession
+        val generation = diagnosticGeneration
+        val timing = if (track == 2) RemoteDiagnostics.recorder.audioTiming(session) else null
+        return synchronized(monitor) {
+            require(bytes >= 0)
+            if (budget.bytesLocked().toLong() + retainedInputBytes + bytes > maxBytes) {
+                if (diagnosticSession == session && diagnosticGeneration == generation)
+                    timing?.pressure(causalNowNs(), session, generation, DiagnosticAudioTiming.RESERVATION_BYTES)
+                false
             }
-            false
-        }
-        else {
-            retainedInputBytes += bytes
-            true
+            else {
+                retainedInputBytes += bytes
+                true
+            }
         }
     }
     protected fun retainDecodedInput(bytes: Int) = synchronized(monitor) {
@@ -156,143 +173,284 @@ abstract class TrackWorker(
             detectedAtNs = causalNowNs(), incomingPtsUs = queue.first().ptsUs,
             encodedBytes = encoded, retainedDecodedBytes = retainedDecodedBytes)
     }
-    private data class QueueObservation(val value: EncodedQueueStatistics, val oldestAtNs: Long?, val epoch: Long)
-    @Volatile private var queueObservation = QueueObservation(
-        EncodedQueueStatistics(0, 0, 0, null, maxBytes, maxPackets, maxSpanUs), null, 0)
+    private data class QueueObservation(val value: EncodedQueueStatistics, val oldestAtNs: Long?,
+                                        val epoch: Long, val sequence: Long)
+    private val queueObservation = AtomicReference(QueueObservation(
+        EncodedQueueStatistics(0, 0, 0, null, maxBytes, maxPackets, maxSpanUs), null, 0, 0))
     internal fun queueStatistics(): EncodedQueueStatistics {
-        val observed = queueObservation
+        val observed = queueObservation.get()
         return observed.value.copy(oldestAgeMs =
             observed.oldestAtNs?.let { (System.nanoTime() - it).coerceAtLeast(0) / 1_000_000 })
     }
     internal fun panelQueueStatistics(): EncodedQueueStatistics? {
         val epoch = statisticsEpoch()
-        val observed = queueObservation
+        val observed = queueObservation.get()
         if (epoch == 0L || observed.epoch != epoch) return null
         return observed.value.copy(oldestAgeMs =
             observed.oldestAtNs?.let { (System.nanoTime() - it).coerceAtLeast(0) / 1_000_000 })
     }
 
-    private fun publishQueueStatistics() {
-        sampleLiveQueue()
-        if (TelemetryRegistry.has("receiver", diagnosticSession) && track in 1..2) {
-            val now = System.nanoTime()
-            TelemetryRegistry.receiverQueueState(diagnosticSession, track, diagnosticGeneration,
-                queue.size, budget.bytesLocked(), budget.spanLocked(), admittedAt.firstOrNull(),
-                maxPackets, maxBytes, now)
-        }
+    private data class QueueState(val sequence: Long, val session: Long, val generation: Int,
+                                  val atNs: Long, val count: Int, val bytes: Int, val spanUs: Long,
+                                  val oldestAtNs: Long?, val liveRequest: Long?,
+                                  val telemetry: TelemetryRegistry.ReceiverQueuePublisher?,
+                                  val epoch: Long)
+    private var queueStateSequence = 0L
+    private var lastQueueStateAtNs = Long.MIN_VALUE
+    private fun captureQueueStatistics(): QueueState? {
+        val request = liveQueue.beginSample()
+        val session = diagnosticSession
+        val telemetry = if (track in 1..2) TelemetryRegistry.receiverQueuePublisher(session) else null
         val epoch = statisticsEpoch()
-        if (epoch == 0L) return
-        queueObservation = QueueObservation(EncodedQueueStatistics(queue.size, budget.bytesLocked(),
-            budget.spanLocked(),
-            null, maxBytes, maxPackets, maxSpanUs), admittedAt.firstOrNull(), epoch)
+        if (request == null && telemetry == null && epoch == 0L) return null
+        val at = maxOf(System.nanoTime(), lastQueueStateAtNs + 1)
+        lastQueueStateAtNs = at
+        return QueueState(++queueStateSequence, session, diagnosticGeneration, at, queue.size,
+            budget.bytesLocked(), budget.spanLocked(),
+            admittedAt.firstOrNull().takeIf { admittedAt.size == queue.size }, request, telemetry, epoch)
     }
 
-    private fun rejected(pressure: QueuePressure, packet: AccessUnit): QueuePressure {
-        val at = causalNowNs()
-        val enriched = pressure.copy(detectedAtNs = at, incomingPtsUs = packet.ptsUs,
-            encodedBytes = budget.bytesLocked(), retainedDecodedBytes = retainedDecodedBytes)
-        if (causalEnabled()) {
-            TelemetryRegistry.receiverRejection(diagnosticSession, diagnosticGeneration, enriched)
-            TelemetryRegistry.freezeReceiver(diagnosticSession, diagnosticGeneration, at)
+    private fun publishQueueStatistics(state: QueueState?) {
+        if (state == null) return
+        state.liveRequest?.let {
+            liveQueue.publish(it, state.session, state.generation, state.atNs, state.count,
+                state.bytes, state.oldestAtNs, maxPackets, maxBytes, state.sequence)
         }
-        return enriched
-    }
-
-    private fun timingAdmission(packet: AccessUnit, pressure: QueuePressure?) {
-        val timing = packet.diagnosticAudioTiming ?: return
-        val now = causalNowNs()
-        if (pressure != null) timing.pressure(now, diagnosticSession, diagnosticGeneration, pressure.limit.ordinal)
-        timing.record(now, diagnosticGeneration, packet.diagnosticPacketId,
-            if (pressure == null) DiagnosticAudioTiming.ADMITTED else DiagnosticAudioTiming.ADMISSION_PRESSURE,
-            queue.size.toLong(), retainedInputBytes.toLong())
-        if (timing.detailEnabled) {
-            val span = budget.spanLocked()
-            val age = admittedAt.firstOrNull()?.let { (now - it).coerceAtLeast(0) } ?: -1
-            timing.record(now, diagnosticGeneration, packet.diagnosticPacketId,
-                DiagnosticAudioTiming.QUEUE_DETAIL, span, age)
+        state.telemetry?.publish(track, state.generation, state.count, state.bytes, state.spanUs,
+            state.oldestAtNs, maxPackets, maxBytes, state.atNs)
+        if (state.epoch == 0L) return
+        val candidate = QueueObservation(EncodedQueueStatistics(state.count, state.bytes, state.spanUs,
+            null, maxBytes, maxPackets, maxSpanUs), state.oldestAtNs, state.epoch, state.sequence)
+        while (true) {
+            val old = queueObservation.get()
+            if (old.sequence >= state.sequence || queueObservation.compareAndSet(old, candidate)) return
         }
     }
 
-    fun tryOffer(packet: AccessUnit, durationUs: Long = -1): QueuePressure? = synchronized(monitor) {
+    private data class InputCheckpoint(val session: Long, val generation: Int, val atNs: Long,
+                                       val sequence: Long, val values: LongArray)
+    private var lastInputCheckpoint: InputCheckpoint? = null
+    private data class WorkerCheckpoint(val session: Long, val generation: Int, val atNs: Long,
+                                        val sequence: Long, val values: LongArray)
+    private var causalQueueSequence = 0L
+    private var lastDequeueCheckpoint: WorkerCheckpoint? = null
+    private data class TimingReservation(val timing: DiagnosticAudioTiming, val event: DiagnosticAudioTiming.QueueEvent)
+    private data class AdmissionAttempt(val pressure: QueuePressure?, val rejected: Boolean,
+                                        val input: List<InputCheckpoint>, val event: PacketEvent?,
+                                        val queueState: QueueState?, val diagnostic: QueueDiagnostic?,
+                                        val freeze: CausalEvidence.Cache.Frozen?, val stale: Boolean)
+    internal var afterRejectionReservationForTest: (() -> Unit)? = null
+    internal var afterAdmissionPressureForTest: (() -> Unit)? = null
+
+    private fun reserveTiming(events: MutableList<TimingReservation>, timing: DiagnosticAudioTiming?,
+                              at: Long, generation: Int, packet: AccessUnit, type: Int, a: Long, b: Long) {
+        timing ?: return
+        timing.reserveQueueEvent(at, generation, packet.diagnosticPacketId, type, a, b)?.let {
+            events.add(TimingReservation(timing, it))
+        }
+    }
+
+    private fun publishTiming(events: MutableList<TimingReservation>) {
+        while (events.isNotEmpty()) {
+            val reservation = events.removeAt(0)
+            reservation.timing.publishQueueEvent(reservation.event)
+        }
+    }
+
+    private fun attempt(packet: AccessUnit, durationUs: Long, started: Long, deadline: Long?,
+                        arrival: Boolean, session: Long, generation: Int,
+                        capture: TelemetryRegistry.ReceiverQueueCapture?,
+                        token: DiagnosticRecorder.ReceiverQueueToken?,
+                        events: MutableList<TimingReservation>): AdmissionAttempt = synchronized(monitor) {
         if (!running.get()) throw TrackStoppedException()
-        if (causalEnabled()) inputProgress.arrival(causalNowNs(), packet.ptsUs, durationUs)
-        packet.diagnosticAudioTiming?.record(causalNowNs(), diagnosticGeneration, packet.diagnosticPacketId,
+        val valid = diagnosticSession == session && diagnosticGeneration == generation &&
+            (capture == null || capture.current())
+        val activeCapture = capture.takeIf { valid }
+        val input = ArrayList<InputCheckpoint>(2)
+        if (arrival && activeCapture != null) {
+            val now = causalNowNs()
+            val checkpoint = InputCheckpoint(session, generation, now, ++causalQueueSequence,
+                inputProgress.arrival(now, packet.ptsUs, durationUs))
+            input.add(checkpoint)
+            lastInputCheckpoint = checkpoint
+        }
+        val timing = packet.diagnosticAudioTiming
+        if (timing != null) reserveTiming(events, timing, causalNowNs(), generation, packet,
             DiagnosticAudioTiming.ADMISSION_CHECK, queue.size.toLong(), retainedInputBytes.toLong())
-        val pressure = budget.pressureLocked(packet, track, maxPackets, retainedBytes = retainedInputBytes)
-        timingAdmission(packet, pressure)
+        val pressure = budget.pressureLocked(packet, track, maxPackets,
+            if (deadline == null) 0 else TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), retainedInputBytes)
+        if (timing != null) {
+            val now = causalNowNs()
+            if (pressure != null) timing.pressure(now, session, generation, pressure.limit.ordinal)
+            reserveTiming(events, timing, now, generation, packet,
+                if (pressure == null) DiagnosticAudioTiming.ADMITTED else DiagnosticAudioTiming.ADMISSION_PRESSURE,
+                queue.size.toLong(), retainedInputBytes.toLong())
+            if (timing.detailEnabled) reserveTiming(events, timing, now, generation, packet,
+                DiagnosticAudioTiming.QUEUE_DETAIL, budget.spanLocked(),
+                admittedAt.firstOrNull()?.let { (now - it).coerceAtLeast(0) } ?: -1)
+        }
+        val rejected = pressure != null && (deadline == null ||
+            deadline - System.nanoTime() <= 0 || packet.bytes.size > pressure.maxBytes)
+        var result = pressure
+        var freeze: CausalEvidence.Cache.Frozen? = null
+        var event: PacketEvent? = null
+        var queueState: QueueState? = null
+        var diagnostic: QueueDiagnostic? = null
         if (pressure == null) {
             budget.addCheckedLocked(packet)
             queue.addLast(packet)
             publishRetention()
             if (track == 2) lastAudioAdmissionNs = System.nanoTime()
-            if (causalEnabled()) inputProgress.admitted(causalNowNs(), packet.ptsUs)
-            packetEvent("admit", packet, queue.size)
+            if (activeCapture != null) {
+                val now = causalNowNs()
+                val checkpoint = InputCheckpoint(session, generation, now, ++causalQueueSequence,
+                    inputProgress.admitted(now, packet.ptsUs))
+                input.add(checkpoint)
+                lastInputCheckpoint = checkpoint
+            }
+            event = capturePacketEvent("admit", packet)
             admittedAt.addLast(System.nanoTime())
-            publishQueueStatistics()
+            queueState = captureQueueStatistics()
+            if (valid) diagnostic = captureDiagnosticQueue(DiagnosticStage.ADMITTED, packet, session, generation, token)
             monitor.notifyAll()
+        } else if (rejected) {
+            val at = causalNowNs()
+            result = pressure.copy(detectedAtNs = at, incomingPtsUs = packet.ptsUs,
+                encodedBytes = budget.bytesLocked(), retainedDecodedBytes = retainedDecodedBytes)
+            if (activeCapture != null) {
+                val worker = lastDequeueCheckpoint?.takeIf { it.session == session && it.generation == generation }
+                val lastInput = lastInputCheckpoint?.takeIf { it.session == session && it.generation == generation }
+                freeze = activeCapture.reserve(generation, result, lastInput?.atNs,
+                    lastInput?.sequence ?: 0, lastInput?.values, worker?.atNs, worker?.sequence ?: 0, worker?.values)
+            }
+            if (valid && deadline == null)
+                diagnostic = captureDiagnosticQueue(DiagnosticStage.REJECTED, packet, session, generation, token)
         }
-        val result = pressure?.let { rejected(it, packet) }
-        diagnosticQueue(if (result == null) DiagnosticStage.ADMITTED else DiagnosticStage.REJECTED, packet)
-        result
+        AdmissionAttempt(result, rejected, input, event, queueState, diagnostic, freeze, !valid)
     }
+
+    private fun publishAttempt(capture: TelemetryRegistry.ReceiverQueueCapture?,
+                               token: DiagnosticRecorder.ReceiverQueueToken?, generation: Int,
+                               attempt: AdmissionAttempt) {
+        if (attempt.freeze != null && capture != null) {
+            afterRejectionReservationForTest?.invoke()
+            capture.commit(attempt.freeze)
+        }
+        if (attempt.stale) {
+            capture?.lost()
+            token?.let { RemoteDiagnostics.recorder.receiverQueueFenced(it, System.nanoTime()) }
+        }
+        attempt.input.forEach { capture?.progress(CausalEvidence.Stage.INPUT, generation, it.atNs, it.values, it.sequence) }
+        publishQueueStatistics(attempt.queueState)
+        diagnosticQueue(attempt.diagnostic, capture)
+        if (attempt.pressure != null && !attempt.rejected) afterAdmissionPressureForTest?.invoke()
+    }
+
+    private fun admission(packet: AccessUnit, durationUs: Long, started: Long, deadline: Long?,
+                          arrival: Boolean): AdmissionAttempt {
+        val session = diagnosticSession
+        val generation = diagnosticGeneration
+        val capture = if (track == 2) TelemetryRegistry.beginReceiverQueueCapture(session) else null
+        val token = if (track == 2) RemoteDiagnostics.recorder.receiverQueueToken(session) else null
+        val events = ArrayList<TimingReservation>(3)
+        val result = try {
+            val value = attempt(packet, durationUs, started, deadline, arrival, session, generation, capture, token, events)
+            publishTiming(events)
+            publishAttempt(capture, token, generation, value)
+            value
+        } finally {
+            try { publishTiming(events) } finally { capture?.close() }
+        }
+        publishPacketEvent(result.event)
+        return result
+    }
+
+    fun tryOffer(packet: AccessUnit, durationUs: Long = -1): QueuePressure? =
+        admission(packet, durationUs, 0, null, true).pressure
 
     fun offer(packet: AccessUnit, durationUs: Long = -1) {
         val started = System.nanoTime()
         val deadline = started + TimeUnit.MILLISECONDS.toNanos(250)
-        synchronized(monitor) {
-            if (causalEnabled()) inputProgress.arrival(causalNowNs(), packet.ptsUs, durationUs)
-            while (true) {
+        var arrival = true
+        while (true) {
+            val result = admission(packet, durationUs, started, deadline, arrival)
+            arrival = false
+            if (result.pressure == null) return
+            if (result.rejected) throw QueueCongestionException(result.pressure)
+            synchronized(monitor) {
                 if (!running.get()) throw TrackStoppedException()
-                packet.diagnosticAudioTiming?.record(causalNowNs(), diagnosticGeneration, packet.diagnosticPacketId,
-                    DiagnosticAudioTiming.ADMISSION_CHECK, queue.size.toLong(), retainedInputBytes.toLong())
-                val pressure = budget.pressureLocked(packet, track, maxPackets, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started),
-                    retainedInputBytes)
-                timingAdmission(packet, pressure)
-                if (pressure == null) {
-                    budget.addCheckedLocked(packet)
-                    queue.addLast(packet)
-                    publishRetention()
-                    if (track == 2) lastAudioAdmissionNs = System.nanoTime()
-                    if (causalEnabled()) inputProgress.admitted(causalNowNs(), packet.ptsUs)
-                    packetEvent("admit", packet, queue.size)
-                    admittedAt.addLast(System.nanoTime())
-                    publishQueueStatistics()
-                    monitor.notifyAll()
-                    diagnosticQueue(DiagnosticStage.ADMITTED, packet)
-                    return
-                }
                 val remaining = deadline - System.nanoTime()
-                if (remaining <= 0 || packet.bytes.size > pressure.maxBytes)
-                    throw QueueCongestionException(rejected(pressure, packet))
-                TimeUnit.NANOSECONDS.timedWait(monitor, remaining)
+                if (remaining > 0 && budget.pressureLocked(packet, track, maxPackets,
+                        retainedBytes = retainedInputBytes) != null)
+                    TimeUnit.NANOSECONDS.timedWait(monitor, remaining)
             }
         }
     }
 
-    protected fun next(onEmpty: () -> Unit = {}): AccessUnit? = synchronized(monitor) {
-        sampleLiveQueue()
-        if (queue.isEmpty() && running.get()) {
-            // Linearize the empty transition with admission; the callback must not block.
-            onEmpty()
-            monitor.wait(2)
-        }
-        if (queue.isEmpty()) null else queue.removeFirst().also {
-            dequeuedPackets = Math.addExact(dequeuedPackets, 1L)
-            it.diagnosticAudioTiming?.record(causalNowNs(), diagnosticGeneration, it.diagnosticPacketId,
-                DiagnosticAudioTiming.DEQUEUED, it.ptsUs, it.bytes.size.toLong())
-            if (admittedAt.isNotEmpty()) admittedAt.removeFirst()
-            budget.removeLocked()
-            publishRetention()
-            if (causalEnabled()) {
-                val now = causalNowNs()
-                inputProgress.dequeued(now, it.ptsUs)
-                workerProgress.dequeue(now, it.ptsUs)
+    protected fun next(onEmpty: () -> Unit = {}): AccessUnit? {
+        val session = diagnosticSession
+        val generation = diagnosticGeneration
+        val capture = if (track == 2) TelemetryRegistry.beginReceiverQueueCapture(session) else null
+        val token = if (track == 2) RemoteDiagnostics.recorder.receiverQueueToken(session) else null
+        val events = ArrayList<TimingReservation>(1)
+        var event: PacketEvent? = null
+        val packet = try {
+            var queueState: QueueState? = null
+            var diagnostic: QueueDiagnostic? = null
+            var input: InputCheckpoint? = null
+            var worker: WorkerCheckpoint? = null
+            var stale = false
+            val packet = synchronized(monitor) {
+                if (queue.isEmpty() && running.get()) {
+                    // This correctness callback linearizes the empty transition with admission.
+                    onEmpty()
+                    monitor.wait(2)
+                }
+                if (queue.isEmpty()) {
+                    queueState = captureQueueStatistics()
+                    null
+                } else queue.removeFirst().also {
+                    val valid = diagnosticSession == session && diagnosticGeneration == generation &&
+                        (capture == null || capture.current())
+                    stale = !valid
+                    dequeuedPackets = Math.addExact(dequeuedPackets, 1L)
+                    if (it.diagnosticAudioTiming != null) reserveTiming(events, it.diagnosticAudioTiming,
+                        causalNowNs(), generation, it, DiagnosticAudioTiming.DEQUEUED, it.ptsUs, it.bytes.size.toLong())
+                    if (admittedAt.isNotEmpty()) admittedAt.removeFirst()
+                    budget.removeLocked()
+                    publishRetention()
+                    if (valid && capture != null) {
+                        val now = causalNowNs()
+                        input = InputCheckpoint(session, generation, now, ++causalQueueSequence,
+                            inputProgress.dequeued(now, it.ptsUs))
+                        lastInputCheckpoint = input
+                        val checkpoint = workerProgress.captureDequeue(now, it.ptsUs)
+                        worker = WorkerCheckpoint(session, generation, now, checkpoint.sequence, checkpoint.values)
+                        lastDequeueCheckpoint = worker
+                    }
+                    queueState = captureQueueStatistics()
+                    if (valid) diagnostic = captureDiagnosticQueue(DiagnosticStage.COMPLETE, it, session, generation, token)
+                    event = capturePacketEvent("dequeue", it)
+                    monitor.notifyAll()
+                }
             }
-            publishQueueStatistics()
-            diagnosticQueue(DiagnosticStage.COMPLETE, it)
-            packetEvent("dequeue", it, queue.size)
-            monitor.notifyAll()
+            publishTiming(events)
+            if (packet != null) {
+                if (stale) {
+                    capture?.lost()
+                    token?.let { RemoteDiagnostics.recorder.receiverQueueFenced(it, System.nanoTime()) }
+                }
+                input?.let { capture?.progress(CausalEvidence.Stage.INPUT, generation, it.atNs, it.values, it.sequence) }
+                worker?.let { capture?.progress(CausalEvidence.Stage.WORKER, it.generation, it.atNs, it.values, it.sequence) }
+            }
+            publishQueueStatistics(queueState)
+            diagnosticQueue(diagnostic, capture)
+            packet
+        } finally {
+            try { publishTiming(events) } finally { capture?.close() }
         }
+        publishPacketEvent(event)
+        return packet
     }
 
     private fun runTrack() {
@@ -357,13 +515,16 @@ abstract class TrackWorker(
                     check(!thread.isAlive) { "Decoder did not stop within two seconds" }
                 }
                 if (!workerRetirementStarted || releaseClaimed.compareAndSet(false, true)) release()
+                else check(workerRetirementComplete) { "Worker-owned decoder retirement did not complete" }
             } finally {
-                synchronized(monitor) {
+                val queueState = synchronized(monitor) {
                     queue.clear(); admittedAt.clear(); budget.clearLocked()
                     publishRetention()
-                    publishQueueStatistics()
+                    val state = captureQueueStatistics()
                     monitor.notifyAll()
+                    state
                 }
+                publishQueueStatistics(queueState)
             }
         }
     }

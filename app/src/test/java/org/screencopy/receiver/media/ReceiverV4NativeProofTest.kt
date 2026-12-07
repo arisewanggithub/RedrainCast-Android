@@ -81,6 +81,18 @@ class ReceiverV4NativeProofTest {
     }
 
     @Test(timeout = 10000) fun concurrentRenderCannotPublishCompletionBeforeKey() {
+        exerciseConcurrentProof(false, false)
+    }
+
+    @Test(timeout = 10000) fun failedProofCleanupCannotBlockConcurrentCallbacksAndIsReportedOnce() {
+        exerciseConcurrentProof(true, false)
+    }
+
+    @Test(timeout = 10000) fun retirementDuringPublicationDropsQueuedProofAndStaleFailure() {
+        exerciseConcurrentProof(true, true)
+    }
+
+    private fun exerciseConcurrentProof(failPublication: Boolean, retireBeforeRelease: Boolean) {
         val session = 34L
         val token = "d".repeat(64)
         val lanes = ReceiverV4Lanes(session, token, setOf(1))
@@ -96,19 +108,29 @@ class ReceiverV4NativeProofTest {
         val release = CountDownLatch(1)
         val renderStarted = CountDownLatch(1)
         val rendered = CountDownLatch(1)
+        val failureEntered = CountDownLatch(1)
+        val releaseFailure = CountDownLatch(1)
+        val failures = java.util.concurrent.atomic.AtomicInteger()
         val published = java.util.concurrent.CopyOnWriteArrayList<String>()
         try {
             assertTrue(lanes.install(lease, 1, player))
             assertNotNull(lanes.ready(lease, 1, player))
-            val proof = ReceiverV4OutputProof(lanes, lease, 1, player, { message, _ ->
+            val proof = ReceiverV4OutputProof(lanes, lease, 1, player, { message, current ->
                 val state = message.json().getString("state")
                 if (state == "stream-recovery-key") {
                     entered.countDown()
                     check(release.await(3, TimeUnit.SECONDS))
                 }
-                published.add(state)
-                true
-            }, { fail("Unexpected proof publication failure") })
+                if (current()) {
+                    published.add(state)
+                    if (failPublication) throw IllegalStateException("Publication failed")
+                    true
+                } else false
+            }, {
+                failures.incrementAndGet()
+                failureEntered.countDown()
+                check(releaseFailure.await(3, TimeUnit.SECONDS))
+            })
             proof.attachVideo(player)
             assertTrue(proof.acceptedVideoKey(1_000_000))
             player.offer(AccessUnit(1_000_000, byteArrayOf(1), true))
@@ -121,13 +143,31 @@ class ReceiverV4NativeProofTest {
                 rendered.countDown()
             }
             assertTrue(renderStarted.await(3, TimeUnit.SECONDS))
-            assertFalse(rendered.await(100, TimeUnit.MILLISECONDS))
+            assertTrue("blocked publication must not hold the proof monitor",
+                rendered.await(1, TimeUnit.SECONDS))
             assertTrue(published.isEmpty())
+            if (retireBeforeRelease) {
+                lanes.claim(Message.json(Type.HELLO, JSONObject().put("role", "media")
+                    .put("channel", "video").put("token", token).put("incarnation", 2), session))
+            }
             release.countDown()
+            if (failPublication && !retireBeforeRelease) {
+                assertTrue(failureEntered.await(2, TimeUnit.SECONDS))
+                CompletableFuture.runAsync {
+                    player.onDecoded(1_000_000)
+                    player.onRendered(1_000_000)
+                    player.onRendered(1_020_000)
+                }.get(1, TimeUnit.SECONDS)
+            }
+            releaseFailure.countDown()
             decoding.get(3, TimeUnit.SECONDS)
             rendering.get(3, TimeUnit.SECONDS)
-            assertEquals(listOf("stream-recovery-key", "stream-recovery-complete"), published)
-        } finally { release.countDown(); player.close() }
+            player.onDecoded(1_000_000)
+            player.onRendered(1_020_000)
+            assertEquals(if (retireBeforeRelease) emptyList<String>()
+                else listOf("stream-recovery-key", "stream-recovery-complete"), published)
+            assertEquals(if (failPublication && !retireBeforeRelease) 1 else 0, failures.get())
+        } finally { release.countDown(); releaseFailure.countDown(); player.close() }
     }
 
     @Test fun virtualDiscardCannotProduceAudibleProof() {
@@ -145,7 +185,10 @@ class ReceiverV4NativeProofTest {
             assertTrue(lanes.install(lease, 1, player))
             assertNotNull(lanes.ready(lease, 1, player))
             val proof = ReceiverV4OutputProof(lanes, lease, 1, player, { _, _ -> true }, {})
-            assertThrows(IllegalArgumentException::class.java) { proof.attachAudio(player) }
+            assertFalse(player.supportsAudibleProof())
+            if (dev.redrain.cast.BuildConfig.DEBUG && dev.redrain.cast.BuildConfig.VIRTUAL_AUDIO_EXPERIMENT)
+                proof.attachAudio(player)
+            else assertThrows(IllegalArgumentException::class.java) { proof.attachAudio(player) }
         } finally { player.close() }
     }
 

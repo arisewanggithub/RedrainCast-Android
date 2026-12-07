@@ -1,3 +1,5 @@
+import javax.inject.Inject
+import org.gradle.process.ExecOperations
 import java.security.MessageDigest
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -75,7 +77,7 @@ android {
     }
 }
 
-val ffmpegPackage = "dev.redraincast.native:ffmpeg-pcm-android:7.1.3-r2@aar"
+val ffmpegPackage = "dev.redraincast.native:ffmpeg-pcm-android:7.1.3-r3@aar"
 val ffmpegVerification by configurations.creating {
     isCanBeConsumed = false
     isTransitive = false
@@ -89,6 +91,17 @@ abstract class VerifyFfmpegPackage : DefaultTask() {
     @get:InputFile
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val expectedChecksum: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val packageVerifier: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val ndkProperties: RegularFileProperty
+
+    @get:Inject
+    abstract val execOperations: ExecOperations
 
     @TaskAction
     fun verify() {
@@ -107,12 +120,22 @@ abstract class VerifyFfmpegPackage : DefaultTask() {
         val actual = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
         if (actual != expected)
             throw GradleException("Pinned FFmpeg prebuilt SHA-256 mismatch: expected $expected, got $actual. Refusing unverified native libraries.")
+        execOperations.exec {
+            commandLine(
+                "python", packageVerifier.get().asFile.absolutePath,
+                "--contract", "historical-standard", "--verify-only",
+                "--aar", archive.get().asFile.absolutePath, "--sha256", expected,
+                "--ndk", ndkProperties.get().asFile.parentFile.absolutePath
+            )
+        }.assertNormalExitValue()
     }
 }
 
 val verifyFfmpegPackage = tasks.register<VerifyFfmpegPackage>("verifyFfmpegPackage") {
     archive.set(layout.file(providers.provider { ffmpegVerification.singleFile }))
-    expectedChecksum.set(rootProject.layout.projectDirectory.file("third_party/ffmpeg-pcm-android-7.1.3-r2.sha256"))
+    expectedChecksum.set(rootProject.layout.projectDirectory.file("third_party/ffmpeg-pcm-android-7.1.3-r3.sha256"))
+    packageVerifier.set(rootProject.layout.projectDirectory.file("tools/verify-native-candidate.py"))
+    ndkProperties.set(androidComponents.sdkComponents.ndkDirectory.map { it.file("source.properties") })
 }
 tasks.named("preBuild") { dependsOn(verifyFfmpegPackage) }
 tasks.configureEach {

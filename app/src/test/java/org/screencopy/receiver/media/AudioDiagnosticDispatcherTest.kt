@@ -10,6 +10,42 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class AudioDiagnosticDispatcherTest {
+    @Test fun concurrentProducersAreBoundedAndPreserveAcceptedPerProducerOrder() {
+        val idle = CountDownLatch(1)
+        val wake = CountDownLatch(1)
+        val dispatcher = AudioDiagnosticDispatcher(64, beforeFirstParkForTest = {
+            idle.countDown()
+            check(wake.await(10, TimeUnit.SECONDS))
+        })
+        val rows = CopyOnWriteArrayList<Pair<Int, Int>>()
+        val accepted = Array(8) { mutableListOf<Int>() }
+        lateinit var delivered: CountDownLatch
+        val start = CountDownLatch(1)
+        try {
+            assertTrue(idle.await(3, TimeUnit.SECONDS))
+            val producers = (0 until 8).map { producer ->
+                Thread {
+                    start.await()
+                    repeat(40) { index ->
+                        if (dispatcher.publishAction { rows.add(producer to index); delivered.countDown() })
+                            accepted[producer].add(index)
+                    }
+                }.apply { start() }
+            }
+            start.countDown()
+            producers.forEach { it.join(3000); assertFalse(it.isAlive) }
+            val count = accepted.sumOf { it.size }
+            assertTrue(count <= 64)
+            assertEquals(320L - count, dispatcher.dropped())
+            delivered = CountDownLatch(count)
+            wake.countDown()
+            assertTrue(delivered.await(3, TimeUnit.SECONDS))
+            repeat(8) { producer ->
+                assertEquals(accepted[producer], rows.filter { it.first == producer }.map { it.second })
+            }
+        } finally { start.countDown(); wake.countDown(); dispatcher.shutdownForTest() }
+    }
+
     @Test fun stalledTypedCallbackDoesNotBlockProducersAndCountsOverflow() {
         val dispatcher = AudioDiagnosticDispatcher(1)
         val entered = CountDownLatch(1)

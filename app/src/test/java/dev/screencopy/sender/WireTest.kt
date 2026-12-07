@@ -70,7 +70,10 @@ class WireTest {
         val cases = JSONObject(readUtf8Strict(fixturePath("v3.json"))).getJSONArray("cases")
         for (index in 0 until cases.length()) {
             val item = cases.getJSONObject(index)
-            val data = unhex(item.getString("hex"))
+            val historical = unhex(item.getString("hex"))
+            val data = if (historical.size >= 6 && java.nio.ByteBuffer.wrap(historical).int == 0x53435059 &&
+                historical[4] == 0.toByte() && historical[5] == 3.toByte())
+                org.screencopy.receiver.protocol.HistoricalV3Fixtures.replayV4(historical) else historical
             try {
                 val input = object : FilterInputStream(ByteArrayInputStream(data)) {
                     override fun read(buffer: ByteArray, offset: Int, length: Int): Int = super.read(buffer, offset, minOf(1, length))
@@ -127,7 +130,7 @@ class WireTest {
         assertTrue(assertThrows(IOException::class.java) { Wire.read(ByteArrayInputStream(tls)) }.message.orEmpty().contains("TLS"))
         val auth = ByteArrayOutputStream().also { out ->
             java.io.DataOutputStream(out).apply {
-                writeInt(0x53435059); writeShort(3); writeShort(2); writeInt(Int.MAX_VALUE)
+                writeInt(0x53435059); writeShort(4); writeShort(2); writeInt(Int.MAX_VALUE)
                 writeInt(0); writeLong(0); writeInt(0); writeInt(0); writeLong(-1)
             }
         }.toByteArray()

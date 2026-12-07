@@ -36,6 +36,7 @@ class ProjectionOwner private constructor(
     private val cleanupStarted = BooleanArray(3)
     private val cleanupDone = BooleanArray(3)
     private var display: VirtualDisplay? = null
+    private var muteCapture: Any? = null
     private var closed = false
     private var released = false
     private var registrationFailed = false
@@ -162,6 +163,31 @@ class ProjectionOwner private constructor(
 
     fun mutePlayback(settings: Settings) = operation(2) {
         if (PlaybackMute.applies(settings)) playbackMute.mute()
+    }
+
+    internal fun mutePlayback(settings: Settings, capture: Any) = operation(2) {
+        if (PlaybackMute.applies(settings)) {
+            playbackMute.mute()
+            muteCapture = capture
+        }
+    }
+
+    internal fun releasePlaybackMute(capture: Any) = audioLock.withLock {
+        synchronized(gate) {
+            if (closed && (leases[2] == 0 || cleanupStarted[2])) return
+            active[2]++
+        }
+        try {
+            if (muteCapture === capture) {
+                playbackMute.release()
+                muteCapture = null
+            }
+        } finally {
+            synchronized(gate) {
+                active[2]--
+                scheduleCleanup()
+            }
+        }
     }
 
     // Called with gate held. No native call or wait is made under this lock.

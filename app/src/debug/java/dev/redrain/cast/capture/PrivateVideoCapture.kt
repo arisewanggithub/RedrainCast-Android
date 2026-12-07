@@ -16,6 +16,9 @@ import java.util.concurrent.atomic.AtomicReference
 object PrivateVideoCapture {
     internal class Binding(val owner: Any, val session: Long, val generation: Long,
         val format: VideoFormat, val current: () -> Boolean)
+    class PreparedConfiguration internal constructor(
+        internal val binding: Binding, internal val trace: GeometryTrace.PreparedEvent?
+    )
     private class Running(val token: String, val binding: Binding, val sample: EncodedSample)
     private val binding = AtomicReference<Binding?>()
     private val active = AtomicReference<Running?>()
@@ -33,9 +36,26 @@ object PrivateVideoCapture {
     })
 
     fun configure(owner: Any, session: Long, generation: Long, format: VideoFormat, current: () -> Boolean) {
-        GeometryTrace.event(owner, "receiver.configure", format.width, format.height, format.rotation, related = format)
-        invalidate(owner)
-        binding.set(Binding(owner, session, generation, format, current))
+        val prepared = prepareConfiguration(owner, session, generation, format, current)
+        bind(prepared)
+        publishConfiguration(prepared)
+    }
+
+    fun prepareConfiguration(owner: Any, session: Long, generation: Long, format: VideoFormat,
+                             current: () -> Boolean): PreparedConfiguration =
+        PreparedConfiguration(Binding(owner, session, generation, format, current),
+            GeometryTrace.prepareEvent(owner, "receiver.configure", format.width, format.height,
+                format.rotation, related = format))
+
+    fun bind(prepared: PreparedConfiguration) {
+        invalidate(prepared.binding.owner)
+        binding.set(prepared.binding)
+    }
+
+    fun publishConfiguration(prepared: PreparedConfiguration) {
+        prepared.trace?.publish {
+            binding.get() === prepared.binding && prepared.binding.current() && binding.get() === prepared.binding
+        }
     }
 
     fun invalidate(owner: Any) {

@@ -16,10 +16,12 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketException
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class ReceiverServerTest {
     @Test fun telemetryNegotiationSelectsOnlySupportedOfferAndRequest() {
@@ -307,7 +309,7 @@ class ReceiverServerTest {
                 MediaSockets.attach(server, read(peer)).use { media ->
                     val config = JSONObject().put("codec", "h265").put("width", 3840).put("height", 2160)
                         .put("csd", JSONArray().put(java.util.Base64.getEncoder().encodeToString(HdrVideoTest.configuration())))
-                    Wire.write(media.video.outputStream, Message.json(Type.STREAM_CONFIG, config, 77, 1, 1))
+                    media.configure(Message.json(Type.STREAM_CONFIG, config, 77, 1, 1))
                     val error = read(peer)
                     assertEquals(Type.ERROR, error.type)
                     assertEquals("UNSUPPORTED_CONFIG", error.json().string("code"))
@@ -361,11 +363,16 @@ class ReceiverServerTest {
     @Test fun hdrGenerationsReachReadinessWithoutChangingSdrControlOrRetirement() {
         val formats = ConcurrentLinkedQueue<org.screencopy.receiver.media.VideoFormat>()
         val closed = AtomicInteger()
+        val firstRetired = java.util.concurrent.CountDownLatch(1)
         ReceiverServer.forProtocolTests("Receiver", receiveCapabilities = { ReceiveCapabilities(true, true) },
+            v4RetiredForTests = { track, incarnation ->
+                if (track == 1 && incarnation == 1) firstRetired.countDown()
+            },
             videoFactory = { format, clock, failure, generation ->
                 formats.add(format)
                 val decoder = object : org.screencopy.receiver.media.VideoDecoder {
                     override val description = "HDR protocol fixture"
+                    override val supportsRenderedStatistics = true
                     override fun dequeueInput() = -1
                     override fun input(index: Int): java.nio.ByteBuffer? = null
                     override fun queueInput(index: Int, size: Int, ptsUs: Long, keyFrame: Boolean) = Unit
@@ -385,10 +392,13 @@ class ReceiverServerTest {
                         .put("csd", JSONArray().put(java.util.Base64.getEncoder().encodeToString(HdrVideoTest.configuration())))
                         .put("videoColor", HdrVideoColor().json())
                     for (generation in 1L..2L) {
-                        Wire.write(media.video.outputStream, Message.json(Type.STREAM_CONFIG, config, 77, 1, generation))
+                        media.configure(Message.json(Type.STREAM_CONFIG, config, 77, 1, generation)) {
+                            if (generation > 1) assertTrue(firstRetired.await(2, TimeUnit.SECONDS))
+                        }
                         val ready = read(peer)
                         assertEquals(Type.STREAM_READY, ready.type)
                         assertEquals(generation, ready.generation)
+                        assertEquals(generation.toInt(), ready.json().integer("incarnation"))
                         assertTrue(ready.json().boolean("ok"))
                     }
                     assertEquals(2, formats.size)
@@ -427,27 +437,33 @@ class ReceiverServerTest {
         }
     }
 
-    @Test fun mediaEofWithoutControlTerminalStillReportsAnExplicitBoundedFailure() {
+    @Test fun mediaEofRetiresOnlyItsIncarnationAndControlStillStopsCleanly() {
         val failures = ConcurrentLinkedQueue<org.screencopy.receiver.ui.FailureDiagnostic>()
-        ReceiverServer.forProtocolTests("Receiver", onFailure = failures::add).use { server ->
+        val retired = java.util.concurrent.CountDownLatch(1)
+        ReceiverServer.forProtocolTests("Receiver", onFailure = failures::add,
+            onDiscoveryDiagnostic = {
+                if (it.startsWith("event=V4_LANE_RETIRED track=1 incarnation=1 ")) retired.countDown()
+            }).use { server ->
             server.start()
             connect(server).use { peer ->
                 hello(peer)
                 send(peer, Type.SESSION_REQUEST, settings(), 77)
-                MediaSockets.attach(server, read(peer)).use { media ->
-                    val started = System.nanoTime()
+                val accepted = read(peer)
+                MediaSockets.attach(server, accepted).use { media ->
                     media.video.close()
-                    val error = read(peer)
-                    val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
-                    assertEquals(Type.ERROR, error.type)
-                    assertEquals("PROTOCOL", error.json().string("code"))
-                    assertTrue("Unexpected media EOF must leave a control-drain opportunity", elapsedMs >= 400)
-                    assertTrue("Media disconnect diagnosis must remain bounded", elapsedMs < 2500)
+                    assertTrue("Lane retirement must remain bounded", retired.await(2, TimeUnit.SECONDS))
+                    send(peer, Type.PING, JSONObject().put("nonce", 123), 77)
+                    assertEquals(Type.PONG, read(peer).type)
+                    assertTrue(server.busyForUpdate)
+                    MediaSockets.connect(server, 77, accepted.json().string("mediaToken"), "video", 2).use {
+                        send(peer, Type.STOP, JSONObject().put("reason", "recovered lane"), 77)
+                        assertEquals(Type.SESSION_END, read(peer).type)
+                    }
                     assertEquals(-1, peer.inputStream.read())
                 }
             }
             await { !server.busyForUpdate }
-            assertEquals(1, failures.size)
+            assertTrue(failures.toString(), failures.isEmpty())
         }
     }
 
@@ -526,18 +542,34 @@ class ReceiverServerTest {
     }
 
     @Test fun nonzeroRotationBitsAreRejectedWithoutNegotiationBeforeTrackAdmission() {
-        ReceiverServer.forProtocolTests("Receiver").use { server ->
+        ReceiverServer.forProtocolTests("Receiver", videoFactory = { format, clock, failure, generation ->
+            val decoder = object : org.screencopy.receiver.media.VideoDecoder {
+                override val description = "Rotation protocol fixture"
+                override val supportsRenderedStatistics = true
+                override fun dequeueInput() = -1
+                override fun input(index: Int): java.nio.ByteBuffer? = null
+                override fun queueInput(index: Int, size: Int, ptsUs: Long, keyFrame: Boolean) = Unit
+                override fun dequeueOutput(): org.screencopy.receiver.media.VideoOutput? = null
+                override fun releaseOutput(index: Int, renderAtNs: Long?) = Unit
+                override fun close() = Unit
+            }
+            org.screencopy.receiver.media.VideoPlayer(format, clock, failure, decoder, generation)
+        }).use { server ->
             server.start()
             connect(server).use { peer ->
                 hello(peer)
                 send(peer, Type.SESSION_REQUEST, settings(), 77)
-                MediaSockets.attach(server, read(peer)).use { media ->
-                Wire.write(media.video.outputStream, Message(Type.VIDEO_FRAME, 77, 1, 1, 1_000_000, 3,
-                    byteArrayOf(0, 0, 0, 1, 0x65)))
-                val error = read(peer)
-                assertEquals(Type.ERROR, error.type)
-                assertEquals("PROTOCOL", error.json().string("code"))
-                assertTrue(error.json().string("message").contains("Video rotation was not negotiated"))
+                MediaSockets.attach(server, V4Fixtures.readControl(peer)).use { media ->
+                    media.configure(Message.json(Type.STREAM_CONFIG, JSONObject().put("codec", "h264")
+                        .put("width", 640).put("height", 360).put("csd", JSONArray().put("AAAAAWdkACg=")),
+                        77, 1, 1))
+                    assertEquals(Type.STREAM_READY, V4Fixtures.readControl(peer).type)
+                    WireV4.write(media.video.outputStream, Message(Type.VIDEO_FRAME, 77, 1, 1, 1_000_000, 3,
+                        byteArrayOf(0, 0, 0, 1, 0x65)))
+                    val error = V4Fixtures.readControl(peer)
+                    assertEquals(Type.ERROR, error.type)
+                    assertEquals("PROTOCOL", error.json().string("code"))
+                    assertTrue(error.json().string("message").contains("Video rotation was not negotiated"))
                 }
             }
         }
@@ -548,8 +580,7 @@ class ReceiverServerTest {
             server.start()
             for (capability in listOf(false, true, "true", JSONObject.NULL)) {
                 connect(server).use { peer ->
-                    send(peer, Type.HELLO, JSONObject().put("role", "sender").put("versions", JSONArray().put(3))
-                        .put("name", "Phone").put("videoRotation", capability))
+                    send(peer, Type.HELLO, helloPayload().put("videoRotation", capability))
                     val response = read(peer)
                     if (capability is Boolean) {
                         assertEquals(Type.HELLO, response.type)
@@ -766,6 +797,52 @@ class ReceiverServerTest {
         }
     }
 
+    @Test fun protocolFixtureMaintenanceHasNoPhysicalLanTargetsByDefault() {
+        val advertised = CountDownLatch(1)
+        val diagnostic = AtomicReference<String>()
+        ReceiverServer.forProtocolTests("Receiver", onDiscoveryDiagnostic = {
+            if (it.startsWith("event=DISCOVERY_ADVERTISE ")) {
+                diagnostic.set(it)
+                advertised.countDown()
+            }
+        }).use { server ->
+            server.start()
+            assertTrue("maintenance did not run", advertised.await(5, TimeUnit.SECONDS))
+            assertTrue(diagnostic.get(), diagnostic.get().contains("targets=0 destinations= udpPort=27183 packets=0"))
+        }
+    }
+
+    @Test fun protocolFixtureCanAdvertisePeriodicallyToLoopback() {
+        DatagramSocket(InetSocketAddress(InetAddress.getLoopbackAddress(), 0)).use { receiver ->
+            receiver.soTimeout = 5000
+            val target = InetSocketAddress(InetAddress.getLoopbackAddress(), receiver.localPort)
+            ReceiverServer.forProtocolTests("Loopback", discoveryTargetsForTests = { listOf(target) }).use { server ->
+                server.start()
+                repeat(2) {
+                    val packet = DatagramPacket(ByteArray(1024), 1024)
+                    receiver.receive(packet)
+                    assertTrue(packet.address.isLoopbackAddress)
+                    val advertisement = StrictJson.decode(packet.data.copyOfRange(packet.offset, packet.offset + packet.length))
+                    assertEquals("Loopback", advertisement.string("name"))
+                    assertEquals(server.listeningPort, advertisement.integer("port"))
+                }
+            }
+        }
+    }
+
+    @Test fun protocolFixtureRejectsNonLoopbackDiscoveryTargets() {
+        val rejected = CountDownLatch(1)
+        ReceiverServer.forProtocolTests("Receiver",
+            discoveryTargetsForTests = { listOf(InetSocketAddress(InetAddress.getByName("192.0.2.1"), 27183)) },
+            onDiscoveryDiagnostic = {
+                if (it.contains("event=DISCOVERY_MAINTENANCE_FAILED stage=ADVERTISEMENT exception=IllegalArgumentException"))
+                    rejected.countDown()
+            }).use { server ->
+            server.start()
+            assertTrue("non-loopback target was not rejected", rejected.await(5, TimeUnit.SECONDS))
+        }
+    }
+
     @Test fun actualDiscoveryDatagramMatchesWindowsFieldsAndStableInstanceId() {
         ReceiverServer.forProtocolTests("Family screen").use { server ->
             server.start()
@@ -782,7 +859,7 @@ class ReceiverServerTest {
                 assertTrue(advertisement.getString("instanceId").matches(Regex("[0-9a-f]{32}")))
                 assertEquals(advertisement.getString("instanceId"), StrictJson.decode(server.advertisement()).getString("instanceId"))
                 assertEquals("screencopy", advertisement.string("protocol"))
-                assertEquals(3, advertisement.integer("version"))
+                assertEquals(4, advertisement.integer("version"))
                 assertEquals("Family screen", advertisement.string("name"))
                 assertEquals(server.listeningPort, advertisement.integer("port"))
                 assertEquals("available", advertisement.string("state"))
@@ -795,7 +872,7 @@ class ReceiverServerTest {
             server.start()
             val prefixes = listOf(byteArrayOf(0x16, 0x03, 0x01, 0x00) to "PROTOCOL",
                 hex("534350590001") to "VERSION", hex("534350590002") to "VERSION",
-                hex("5343505900030002") to "PROTOCOL")
+                hex("534350590003") to "VERSION", hex("5343505900040002") to "PROTOCOL")
             prefixes.forEach { (prefix, code) ->
                 connect(server).use { peer ->
                     peer.outputStream.write(prefix)
@@ -990,16 +1067,16 @@ class ReceiverServerTest {
         val response = read(peer)
         assertEquals(Type.HELLO, response.type)
         assertEquals(0L, response.session)
-        assertEquals(setOf("role", "versions", "name", "uncappedFps", "receiverOptions"),
+        assertEquals(setOf("role", "versions", "name", "uncappedFps", "receiverOptions",
+            "streamRecovery", "streamRecoveryVersion", "videoClockVersion", "audioRecoveryCommitRevision"),
             response.json().keys().asSequence().toSet())
         assertEquals("receiver", response.json().string("role"))
-        assertEquals(3, response.json().array("versions").getInt(0))
+        assertEquals(4, response.json().array("versions").getInt(0))
         return response
     }
-    private fun helloPayload() = JSONObject().put("role", "sender").put("versions", JSONArray().put(3))
-        .put("name", "Phone").put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())
+    private fun helloPayload() = V4Fixtures.hello("sender", "Phone")
     private fun send(peer: Socket, type: Type, json: JSONObject, session: Long = 0) = Wire.write(peer.outputStream, Message.json(type, json, session))
-    private fun read(peer: Socket) = Wire.read(peer.inputStream)
+    private fun read(peer: Socket) = V4Fixtures.readControl(peer)
     private fun hex(text: String) = text.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
     private fun settings() = StrictJson.decode(
         """{"video":{"codec":"h264","encoder":"","bitrate":8000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":false,"codec":"opus","encoder":"","bitrate":192000,"source":"output","codecOptions":""}}""".toByteArray()

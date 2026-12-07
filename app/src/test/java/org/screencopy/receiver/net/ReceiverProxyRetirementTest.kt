@@ -16,6 +16,7 @@ import dev.screencopy.sender.ReceiverTarget
 import dev.screencopy.sender.Settings
 import dev.screencopy.sender.Wire
 import org.junit.Assert.*
+import org.junit.After
 import org.junit.Test
 import org.json.JSONArray
 import org.json.JSONObject
@@ -28,6 +29,7 @@ import org.screencopy.receiver.ui.ReceiverScreenEvent
 import org.screencopy.receiver.ui.FailureOrigin
 import java.io.EOFException
 import java.io.IOException
+import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -38,6 +40,82 @@ import java.util.concurrent.atomic.AtomicReference
 
 class ReceiverProxyRetirementTest {
     private val session = 77L
+    private val mediaSockets = java.util.concurrent.CopyOnWriteArrayList<Socket>()
+
+    @After fun closeMediaSockets() {
+        mediaSockets.forEach { it.close() }
+    }
+
+    private fun attachVideo(server: ReceiverServer, accepted: Wire.Message): Socket {
+        val lane = Socket("127.0.0.1", server.listeningPort)
+        mediaSockets.add(lane)
+        lane.soTimeout = 5000
+        org.screencopy.receiver.protocol.WireV4.write(lane.outputStream,
+            org.screencopy.receiver.protocol.Message.json(Type.HELLO, JSONObject()
+                .put("role", "media").put("channel", "video")
+                .put("token", accepted.json().getString("mediaToken")).put("incarnation", 1), session))
+        val ack = org.screencopy.receiver.protocol.WireV4.read(lane.inputStream)
+        assertEquals(Type.HELLO, ack.type)
+        assertEquals(1, ack.json().getInt("incarnation"))
+        return lane
+    }
+
+    private fun configureVideo(lane: Socket) {
+        org.screencopy.receiver.protocol.WireV4.write(lane.outputStream,
+            org.screencopy.receiver.protocol.Message.json(Type.STREAM_CONFIG,
+                JSONObject().put("codec", "h264").put("width", 640).put("height", 360)
+                    .put("csd", JSONArray().put("AAAAAWdkACg=")).put("incarnation", 1), session, 1, 1))
+    }
+
+    @Test(timeout = 15_000) fun v4StopReportsPendingNativeCleanupAndReleasesOwnershipOnlyAfterItSettles() =
+        stopWithNativeCleanup(releaseBeforeTerminal = false)
+
+    @Test(timeout = 15_000) fun v4StopReportsSuccessAfterNativeCleanupAndRetainedOwnerClose() =
+        stopWithNativeCleanup(releaseBeforeTerminal = true)
+
+    private fun stopWithNativeCleanup(releaseBeforeTerminal: Boolean) {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val ownerClosed = CountDownLatch(1)
+        val executor = Executors.newSingleThreadExecutor()
+        val player = Mockito.mock(VideoPlayer::class.java).also {
+            Mockito.`when`(it.supportsRenderedProof()).thenReturn(true)
+            Mockito.doAnswer {
+                entered.countDown()
+                check(release.await(8, TimeUnit.SECONDS))
+                null
+            }.`when`(it).close()
+        }
+        try {
+            ReceiverServer.forProtocolTests("Receiver", acquireSession = { AutoCloseable { ownerClosed.countDown() } },
+                videoFactory = { _, _, _, _ -> player }).use { server ->
+                server.start()
+                ReceiverLink(ReceiverTarget("127.0.0.1", server.listeningPort)).use { link ->
+                    link.connect()
+                    val request = request(link)
+                    link.selectSessionTelemetry(request)
+                    link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
+                    val accepted = link.receive()
+                    configureVideo(attachVideo(server, accepted))
+                    assertEquals(Wire.STREAM_READY, receiveControl(link).type)
+                    val stop = executor.submit { server.disconnect("test") }
+                    assertTrue(entered.await(3, TimeUnit.SECONDS))
+                    if (releaseBeforeTerminal) release.countDown()
+                    val terminal = receiveControl(link)
+                    assertEquals(Wire.STOP, terminal.type)
+                    assertEquals(releaseBeforeTerminal, terminal.json().getBoolean("cleanupSucceeded"))
+                    if (!releaseBeforeTerminal) assertEquals(1L, ownerClosed.count)
+                    link.send(Wire.control(Wire.SESSION_END, session, Wire.obj("reason" to "test")))
+                    release.countDown()
+                    stop.get(3, TimeUnit.SECONDS)
+                    assertTrue(ownerClosed.await(3, TimeUnit.SECONDS))
+                }
+            }
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+        }
+    }
     private fun request(link: ReceiverLink) = Settings().apply { audio = false }.let { settings ->
         settings.request().also {
             link.selectReceiverOptions(it, settings, playbackStats = false)
@@ -158,7 +236,7 @@ class ReceiverProxyRetirementTest {
                     try {
                         client.start(link.acceptedDiagnosticProxy(accepted.json(), claim),
                             System.nanoTime() + 5_000_000_000L) { registry.remainingMs(claim) }
-                        link.attach(session, accepted, false)
+                        attachVideo(server, accepted)
                         link.send(Wire.control(Wire.ERROR, session,
                             Wire.obj("code" to "AUDIO_FAILED", "message" to "test", "fatal" to true)))
                         assertEquals(Wire.ERROR, receiveControl(link).type)
@@ -184,6 +262,7 @@ class ReceiverProxyRetirementTest {
         val closed = CountDownLatch(1)
         val timer = Executors.newSingleThreadScheduledExecutor()
         val player = Mockito.mock(VideoPlayer::class.java).also {
+            Mockito.`when`(it.supportsRenderedProof()).thenReturn(true)
             Mockito.doAnswer {
                 cleanupEntered.countDown()
                 check(releaseCleanup.await(8, TimeUnit.SECONDS))
@@ -206,10 +285,8 @@ class ReceiverProxyRetirementTest {
                     try {
                         client.start(link.acceptedDiagnosticProxy(accepted.json(), claim),
                             System.nanoTime() + 5_000_000_000L) { registry.remainingMs(claim) }
-                        link.attach(session, accepted, false)
-                        link.send(Wire.config(session, 1, 1,
-                            JSONObject().put("codec", "h264").put("width", 640).put("height", 360)
-                                .put("csd", JSONArray().put("AAAAAWdkACg="))))
+                        val lane = attachVideo(server, accepted)
+                        configureVideo(lane)
                         assertEquals(Wire.STREAM_READY, receiveControl(link).type)
                         link.send(Wire.control(Wire.ERROR, session,
                             Wire.obj("code" to "AUDIO_FAILED", "message" to "test", "fatal" to true)))
@@ -283,7 +360,7 @@ class ReceiverProxyRetirementTest {
                         assertNull(worker.tryOffer(packet(1)))
                         assertNotNull(worker.tryOffer(packet(2)))
                         retirementNow.set(System.nanoTime())
-                        link.attach(session, accepted, false)
+                        attachVideo(server, accepted)
                         val field = ReceiverServer::class.java.getDeclaredField("timer").apply { isAccessible = true }
                         (field.get(server) as ScheduledExecutorService).execute {
                             timerBlocked.countDown()
@@ -368,7 +445,7 @@ class ReceiverProxyRetirementTest {
                             System.nanoTime() + 5_000_000_000L) { registry.remainingMs(claim) }
                         assertTrue(fetching.await(3, TimeUnit.SECONDS))
                         checkNotNull(source.audioTiming(session)).pressure(System.nanoTime(), session, 2, 1)
-                        link.attach(session, accepted, false)
+                        attachVideo(server, accepted)
                         // The retirement clock is frozen; gate real-time closure for both STOP and ERROR.
                         val field = ReceiverServer::class.java.getDeclaredField("timer").apply { isAccessible = true }
                         (field.get(server) as ScheduledExecutorService).execute {
@@ -461,7 +538,7 @@ class ReceiverProxyRetirementTest {
                             releaseTimer.await()
                         }
                         assertTrue(timerBlocked.await(3, TimeUnit.SECONDS))
-                        link.attach(session, accepted, false)
+                        attachVideo(server, accepted)
                         link.send(Wire.control(Wire.STOP, session, Wire.obj("reason" to "test")))
                         assertEquals(Wire.SESSION_END, receiveControl(link).type)
                         val budget = checkNotNull(deliveryBudget.get())
@@ -545,7 +622,7 @@ class ReceiverProxyRetirementTest {
                         }
                         source.observe("receiver", session, DiagnosticKind.SESSION, DiagnosticStage.FAILED,
                             metadata = DiagnosticTerminalFailure(1, null))
-                        link.attach(session, accepted, false)
+                        attachVideo(server, accepted)
                         link.send(Wire.control(Wire.STOP, session, Wire.obj("reason" to "test")))
                         releaseFetch.countDown()
                         assertTrue(terminal.await(3, TimeUnit.SECONDS))
@@ -590,8 +667,32 @@ class ReceiverProxyRetirementTest {
         runReceiverStop(telemetry = true, failStopWrite = true)
     }
 
-    @Test(timeout = 15_000) fun failedMediaCleanupStillConfirmsOrdinaryRetirementWithinDeadline() {
-        runReceiverStop(telemetry = true, failMediaCleanup = true)
+    @Test(timeout = 15_000) fun failedMediaCleanupConfirmsRetirementAndQuarantinesItsIsolatedNativeSlot() {
+        val process = ReceiverV4NativeAttempts.process
+        val field = ReceiverV4NativeAttempts::class.java.getDeclaredField("slots").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val slots = field.get(process) as Array<AtomicReference<ReceiverV4NativeAttempts.Attempt?>>
+        val previous = slots.copyOf()
+        previous.forEach { slot ->
+            slot.get()?.let { attempt ->
+                val settled = attempt.await(TimeUnit.SECONDS.toNanos(2))
+                assertTrue("Earlier native attempt did not settle: track=${attempt.track} " +
+                    "failure=${attempt.cleanupFailure()}", settled)
+                assertNull(slot.get())
+            }
+        }
+        slots.indices.forEach { slots[it] = AtomicReference() }
+        try {
+            runReceiverStop(telemetry = true, failMediaCleanup = true)
+            val attempt = checkNotNull(slots[0].get())
+            assertTrue(attempt.settled())
+            assertFalse(attempt.succeeded())
+            assertNotNull(attempt.cleanupFailure())
+            assertNull(process.tryAcquire(1, AutoCloseable {}))
+        } finally {
+            // Only the fake failing cleanup owns this registry; never poison later test sessions.
+            slots.indices.forEach { slots[it] = previous[it] }
+        }
     }
 
     @Test(timeout = 15_000) fun unblockedStopConfirmsCompleteProxyTerminalWithinDeadline() {
@@ -621,7 +722,7 @@ class ReceiverProxyRetirementTest {
                     try {
                         client.start(link.acceptedDiagnosticProxy(accepted.json(), claim),
                             System.nanoTime() + 5_000_000_000L) { registry.remainingMs(claim) }
-                        link.attach(session, accepted, false)
+                        attachVideo(server, accepted)
                         link.send(Wire.control(Wire.STOP, session, Wire.obj("reason" to "test")))
                         assertTrue("unblocked retirement must deliver ENDED", confirmed.await(3, TimeUnit.SECONDS))
                         assertTrue(terminalWritten.await(3, TimeUnit.SECONDS))
@@ -687,7 +788,7 @@ class ReceiverProxyRetirementTest {
                     try {
                         client.start(link.acceptedDiagnosticProxy(accepted.json(), claim),
                             System.nanoTime() + 5_000_000_000L) { registry.remainingMs(claim) }
-                        link.attach(session, accepted, false)
+                        attachVideo(server, accepted)
                         val field = ReceiverServer::class.java.getDeclaredField("timer").apply { isAccessible = true }
                         (field.get(server) as ScheduledExecutorService).execute {
                             timerBlocked.countDown()
@@ -812,9 +913,11 @@ class ReceiverProxyRetirementTest {
         val releaseServerTimer = CountDownLatch(1)
         val controlledWindow = !expire && !failStopWrite
         val laneFailure = AtomicReference<String>()
+        val receiverFailure = AtomicReference<org.screencopy.receiver.ui.FailureDiagnostic>()
         val timer = Executors.newSingleThreadScheduledExecutor()
         val stops = Executors.newSingleThreadExecutor()
         val player = if (failMediaCleanup) Mockito.mock(VideoPlayer::class.java).also {
+            Mockito.`when`(it.supportsRenderedProof()).thenReturn(true)
             Mockito.doThrow(IllegalStateException("media cleanup failed")).`when`(it).close()
         } else null
         val source = if (failMediaCleanup) RemoteDiagnostics.recorder else DiagnosticRecorder()
@@ -823,6 +926,7 @@ class ReceiverProxyRetirementTest {
             ReceiverServer.forProtocolTests(
                 "Receiver",
                 proxyRecorder = source,
+                onFailure = { receiverFailure.set(it) },
                 proxyRetirementNow = if (controlledWindow) retirementNow::get else System::nanoTime,
                 acquireSession = { AutoCloseable { ownershipReleased.countDown() } },
                 videoFactory = if (player != null) { _, _, _, _ -> player } else null,
@@ -843,13 +947,13 @@ class ReceiverProxyRetirementTest {
                     if (it == ReceiverScreenEvent.CleanupFinished && ownershipReleased.count == 0L)
                         cleanupFinished.countDown()
                 },
-                controlWrite = { socket, message ->
+                v4ControlWriteForTests = { socket, message ->
                     if (failStopWrite && message.type == Type.STOP) {
                         check(proxyEntered.await(3, TimeUnit.SECONDS))
                         failedWrite.countDown()
                         throw IOException("STOP write failed")
                     }
-                    org.screencopy.receiver.protocol.Wire.write(socket.outputStream, message)
+                    org.screencopy.receiver.protocol.WireV4.write(socket.outputStream, message)
                 }
             ).use { server ->
                 server.start()
@@ -860,7 +964,7 @@ class ReceiverProxyRetirementTest {
                     if (telemetry) link.selectSessionTelemetry(request)
                     link.selectDiagnosticProxy(request, claim)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
-                    val accepted = link.receive()
+                    val accepted = receiveControl(link)
                     val client = DiagnosticProxyClient(
                         target, registry, claim, timer,
                         onFailure = { laneFailure.set(it.javaClass.simpleName) },
@@ -870,11 +974,9 @@ class ReceiverProxyRetirementTest {
                     try {
                         client.start(link.acceptedDiagnosticProxy(accepted.json(), claim),
                             System.nanoTime() + 5_000_000_000L) { registry.remainingMs(claim) }
-                        link.attach(session, accepted, false)
+                        val lane = attachVideo(server, accepted)
                         if (failMediaCleanup) {
-                            link.send(Wire.config(session, 1, 1,
-                                JSONObject().put("codec", "h264").put("width", 640).put("height", 360)
-                                    .put("csd", JSONArray().put("AAAAAWdkACg="))))
+                            configureVideo(lane)
                             assertEquals(Wire.STREAM_READY, receiveControl(link).type)
                         }
                         if (controlledWindow) {
@@ -965,6 +1067,7 @@ class ReceiverProxyRetirementTest {
                             val records = registry.receiverFetch(claim, 0, 32).getJSONArray("records")
                             val failures = (0 until records.length()).map { records.getJSONObject(it).getJSONObject("record") }
                                 .filter { it.getString("kind") == "SESSION" && it.getJSONObject("data").getString("stage") == "failed" }
+                            assertEquals("receiver failure: ${receiverFailure.get()}; records: $records", 1, failures.size)
                             val failure = failures.single().getJSONObject("data").getJSONObject("metrics")
                             assertEquals("terminal_failure", failure.getString("schema"))
                             assertEquals(FailureOrigin.CLEANUP.ordinal, failure.getInt("origin"))
@@ -989,8 +1092,14 @@ class ReceiverProxyRetirementTest {
     }
 
     private fun receiveControl(link: ReceiverLink): Wire.Message {
-        var message = link.receive()
-        while (message.type == Wire.STATUS) message = link.receive()
-        return message
+        while (true) {
+            val message = link.receive()
+            when (message.type) {
+                Wire.STATUS -> continue
+                Wire.PING -> link.send(Wire.control(Wire.PONG, message.session,
+                    Wire.obj("nonce" to message.json().getInt("nonce"))))
+                else -> return message
+            }
+        }
     }
 }

@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class DiagnosticDiscoveryTest {
     private fun advertisement(extra: String = "") =
-        """{"protocol":"screencopy","version":3,"name":"Receiver","port":27183,"state":"available"$extra}"""
+        """{"protocol":"screencopy","version":4,"name":"Receiver","port":27183,"state":"available"$extra}"""
     private fun decode(value: String) = Discovery.decode(value.toByteArray(), "192.168.1.3", 1)
     private fun rejects(value: String) {
         try { decode(value); fail("Invalid diagnostic advertisement accepted") }
@@ -66,7 +66,7 @@ class DiagnosticDiscoveryTest {
 
     @Test fun receiverNeverAdvertisesStandaloneDiagnosticEndpoint() {
         val called = AtomicInteger()
-        ReceiverServer.forProtocolTests("Receiver", diagnosticDiscovery = {
+        ReceiverServer.forProtocolTests("Receiver", protocolVersionForTests = 4, diagnosticDiscovery = {
             called.incrementAndGet()
             DiagnosticDiscovery(43210)
         }).use { server ->
@@ -77,6 +77,12 @@ class DiagnosticDiscoveryTest {
             server.close()
             assertFalse(JSONObject(String(server.advertisement())).has("diagnostic"))
             assertEquals(0, called.get())
+        }
+    }
+
+    @Test fun v3DiscoveryIsRejected() {
+        assertThrows(java.io.IOException::class.java) {
+            decode(advertisement().replace("\"version\":4", "\"version\":3"))
         }
     }
 

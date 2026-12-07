@@ -312,7 +312,7 @@ class VideoPipelineTest {
         try {
             player.start()
             player.offer(AccessUnit(1_000_000, byteArrayOf(1), true, 90))
-            await { decoder.rendered.size == 1 || errors.isNotEmpty() }
+            await { (decoder.rendered.size == 1 && ui.isNotEmpty()) || errors.isNotEmpty() }
             player.close()
             checkNotNull(ui.poll()).invoke()
             assertFalse(applied)

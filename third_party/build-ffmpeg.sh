@@ -24,9 +24,9 @@ abi=$4
 api=$5
 tools="$ndk/toolchains/llvm/prebuilt/$host/bin"
 if [[ "$host" == windows-x86_64 ]]; then
-    export PATH="$(cygpath -u "$tools"):/usr/bin:$PATH"
+    export PATH="$(cygpath -u "$tools"):/usr/bin:/bin:$(cygpath -u "${SYSTEMROOT:-C:\\Windows}")/System32"
 else
-    export PATH="$tools:/usr/bin:$PATH"
+    export PATH="$tools:/usr/bin:/bin"
 fi
 export TMPDIR="$build_dir"
 mkdir -p "$build_dir"

@@ -9,7 +9,7 @@ two FFmpeg libraries. No FFmpeg codecs, demuxers, networking, GPL, nonfree,
 version-3 components or third-party external libraries are enabled.
 Assembly is disabled; there is no runtime resampler/codec fallback.
 
-Unmodified official FFmpeg source:
+Official FFmpeg base source (package modifications must accompany the binary):
 https://ffmpeg.org/releases/ffmpeg-7.1.3.tar.xz
 SHA-256:
 f0bf043299db9e3caacb435a712fc541fbb07df613c4b893e8b77e67baf3adbe
@@ -17,20 +17,32 @@ f0bf043299db9e3caacb435a712fc541fbb07df613c4b893e8b77e67baf3adbe
 Project: https://github.com/arisewanggithub/RedrainCast-Android
 Native build/package project:
 https://github.com/arisewanggithub/RedrainCast-Native
-The application consumes the pinned public ffmpeg-pcm-android 7.1.3-r2
-AAR/Prefab package from the unified Android and Windows release. GitHub Actions
-builds that package for each ABI. Normal local and application CI builds do not
-compile FFmpeg from source.
-The package release includes upstream source/configuration/provenance
-and checksums. The application verifies the complete AAR checksum.
+The dependency is the immutable standard Android ffmpeg-pcm-android 7.1.3-r3
+AAR/Prefab package, without the retired custom SWR extension. The JNI uses
+standard SWR APIs. Normal application builds do not compile FFmpeg from source.
+AAR SHA-256:
+dc78b2082dc406030cd985381baede6456dee266e5f0daa69281bf02afc05750
+Producer commit: 1ae010e9981ea091100e8c520bec1c0e212962c2
+Release and corresponding build/compliance materials:
+https://github.com/arisewanggithub/RedrainCast-Native/releases/tag/redraincast-ffmpeg-7.1.3-r3
+redraincast-ffmpeg-7.1.3-r3-build-materials.tar.gz SHA-256:
+66a733b6a0834472ad57e2c06a522fd3b480feef2543df1d1120ac4d48f5a0eb
+redraincast-ffmpeg-7.1.3-r3-compliance.tar.gz SHA-256:
+44bf92dc4be67a9d9d433afdf4917c8d66273b608b9ec5fb20e9f0edead989f5
+Preserve the actual package NOTICE, licenses, historical provenance/file maps,
+source/configuration and checksums. Newer keyed compiler/helper receipts are
+not required for this historical package and must not be fabricated.
+Producer NDK 27.2.12479018 / clang 18.0.3 / API 30 is distinct from the
+application consumer toolchain. Integrity and interface acceptance do not
+prove application linking, native loading, playback or device interoperability.
 
 The corresponding-source materials accompanying a binary release must
-include third_party/ffmpeg-7.1.3.tar.xz and its checksum,
-third_party/build-ffmpeg.sh, third_party/FFMPEG.md, the JNI source
+include the checksum-identical upstream ffmpeg-7.1.3.tar.xz, the matching
+historical native build/compliance materials above, application JNI source
 app/src/main/cpp/resampler_jni.cpp and CMakeLists.txt, and any modifications.
 The archive preserves individual source-file copyrights/notices.
 Application build/relink: Android NDK 30.0.16248370, CMake 4.1.2,
-API 30, static libc++. The unchanged FFmpeg prebuilt package's own toolchain
+API 30, static libc++. The actual FFmpeg prebuilt package's own toolchain
 and configuration are documented in its release provenance.
 Supported ABIs: arm64-v8a, armeabi-v7a and x86_64.
 
@@ -38,8 +50,9 @@ Release distributors must also accompany the binary with the matching
 unstripped resampler_jni.cpp.o for every ABI, its link command and the
 corresponding-source/build materials, so recipients can rebuild the LGPL
 libraries, relink screencopy_resampler, replace it in the APK, and re-sign
-and reinstall the modified application. See third_party/FFMPEG.md for
-object paths and extraction of the exact Ninja link command.
+and reinstall the modified application. The application relink helper is
+tools/release-relink.py; retain the exact per-ABI object and Ninja link command
+from the distributed application build, not a regenerated substitute.
 These materials need not be embedded inside the APK, but must be provided
 with the distribution through an LGPL-compliant mechanism.
 

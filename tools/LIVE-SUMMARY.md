@@ -8,10 +8,74 @@ required. The endpoint is unauthenticated plaintext: anyone able to reach it
 can collect diagnostic metadata and control diagnostic captures. Only enable
 it on trusted networks; disable it and save to revoke access.
 
+## Choose the right route
+
+The sender proxy does reach a compatible receiver, but **diagnostic records
+are not video media**. This table describes the current implementation; an
+installed sender or receiver may be older. Never restart a cast, change
+settings or deploy a build merely to make a route available.
+
+| Question | Route and prerequisites | Evidence and limitations |
+|---|---|---|
+| Current latency / throughput | `--live-telemetry --lan --sender HOST:PORT --duration 30` requires sender HELLO `liveTelemetry:1` and an admitted cast. | Lossy latest-value sender/receiver STATUS telemetry; receiver may be unsupported. Coverage explicitly excludes cumulative summaries and diagnostic logs. Not physical display latency or a complete trace. |
+| Current video receive / queue / decode cuts | `--live-records` with `--video-cut RECEIVE_DROP`, `QUEUE_DROP`, or `DECODE_DROP`; sender HELLO `liveRecordProxy:1`, receiver `liveDiagnostics:1`, appropriate negotiated features, and a current admitted cast. | Actively changes receiver video handling. Run only with explicit experiment authorization. A1 requires NORMAL baseline readiness; A2 requires an observed effective B cut and current-owner restoration proof. Unknown or pending is not success. See the detailed procedure below. |
+| Detailed receiver video timing | For a **future** cast, use paired v2 collection with explicit `--receiver-flags session,recovery,video.progress,video.timing,transport.health`. `video.timing` requires `video.progress`, a debug receiver supporting it and compatible peers; flags are strict. | Bounded timing metadata, not frames. The 1–180 second START lease includes waiting; START cannot attach to the current cast. See the [paired runbook](../TROUBLESHOOTING.md#collect-live-paired-v2-diagnostics). |
+| Inspect incoming encoded video | [Private incoming video](PRIVATE_VIDEO_CAPTURE.md): authorized ADB to the **receiver**, debug app, explicit `--allow-private-video`. | Silent pre-decode MP4, including frames later dropped by receiver playback; bounded IDR wait and strict codec/identity checks apply. No current LAN/proxy media export. |
+| Inspect sender projection pixels | [Private projection capture](PRIVATE_PROJECTION_CAPTURE.md): authorized ADB to the **sender**, debug app, explicit `--allow-private-screen`. | Same-frame input/output PNG pair, not receiver video. GPU readback can stall the sender; SDR path only. |
+
+For detailed timing on a subsequent cast, after the listener is enabled and
+before starting that cast:
+
+```powershell
+python -B tools\collect-diagnostics.py --lan --sender HOST:PORT --duration 180 --output .\private-diagnostics `
+  --receiver-flags session,recovery,video.progress,video.timing,transport.health
+```
+
+The current paired v2 route sends receiver records through a token-bound
+diagnostic lane on the receiver's existing cast listener; `START` arms the
+next cast. Live receiver records and isolation requests instead use the
+admitted cast control session. The historical v1 direct LAN receiver listener
+and its explicit receiver-session START are archived, unsupported and not a
+fallback; neither that metadata capture nor the current proxy exports media.
+See the [v1 archive](../protocol/REMOTE_DIAGNOSTICS_V1_ARCHIVE.md) and
+[v2 contract](../protocol/REMOTE_DIAGNOSTICS.md).
+
+For a current cast, for example:
+
+```powershell
+python -B tools\collect-diagnostics.py --live-telemetry --lan --sender HOST:PORT --duration 30
+python -B tools\collect-diagnostics.py --inspect-isolation --lan --sender HOST:PORT
+```
+
+The second command is read-only and independently requires HELLO
+`liveIsolationInspection:1` and the receiver's negotiated
+`diagnostic.isolation.inspect.v1`. It retries `pending` within a four-second
+deadline; `STATE_UNAVAILABLE` means the controller publication/proof could not
+be obtained, **not** that live telemetry or record collection is unavailable.
+Try the appropriate independent route, not a settings change or cast restart.
+`--live-telemetry` and `--live-records` emit sensitive JSON to stdout; redirect
+only to a private location. The listener is plaintext and unauthenticated.
+
+Live record fetches pin session, role, capture and clock identity. A receiver
+`pending` response requires a follow-up with the same cursor; for a chunk,
+continue its sequence and byte offset until complete before advancing `afterSeq`.
+Batches and chunks carry diagnostic JSON only. Check loss, skipped records,
+start coverage and terminal state; neither an empty page nor a drained tail proves
+lossless coverage. Closing the collector fences the source and requests best-effort
+receiver cancellation; the receiver's 60-second lease bounds a lost cancellation.
+Normal-retirement tail draining is separately bounded to ten seconds.
+
+Sender and receiver monotonic clocks differ. Do not subtract their raw timestamps;
+paired v2 `CLOCK` samples bound offsets against the collector with round-trip
+uncertainty, but do not establish drift. Source PTS is not synchronized wall time;
+neither timing nor codec release proves physical scanout or visual fidelity.
+
+## Live records and reversible experiments
+
 Start the collector before the cast (substitute the sender endpoint):
 
 ```powershell
-python tools\collect-diagnostics.py --live-records --lan --sender 192.168.1.2:43211 --wait 180 --duration 180 > .\live-records.jsonl
+python tools\collect-diagnostics.py --live-records --lan --sender SENDER_IPV4:PORT --wait 180 --duration 180 > .\live-records.jsonl
 ```
 
 The collector waits up to `--wait` seconds (1–600, default 180) for an admitted
@@ -29,7 +93,7 @@ For an explicit, LAN-diagnostics-only video isolation experiment, add
 the requested duration and emits `live-isolation` status lines, for example:
 
 ```powershell
-python tools\collect-diagnostics.py --live-records --video-cut DECODE_DROP --lan --sender 192.168.1.2:43211 --duration 180 > .\live-isolation.jsonl
+python tools\collect-diagnostics.py --live-records --video-cut DECODE_DROP --lan --sender SENDER_IPV4:PORT --duration 180 > .\live-isolation.jsonl
 ```
 
 The receiver applies the cut asynchronously at a video-worker boundary; accepted is not the
@@ -90,6 +154,10 @@ only enablement and playback stays NORMAL by default. Phase comparisons remain
 `unknown` unless matched offered load, configuration/content, coverage and
 generation can all be established; these counters alone prove neither loss,
 bit-perfect delivery nor cross-clock latency.
+After an experiment, inspect the A2 result and, where supported, run the
+read-only `--inspect-isolation` command above. If NORMAL/recovery is not
+confirmed, report the state as unknown or blocked; do not claim cleanup succeeded.
+Do not use a cut as an ordinary passive observation.
 The video worker publishes immutable, coherent input/output counters at a
 requested worker boundary, at most once per second during a cut (with final
 publication on restoration or failure). `snapshotAtNs` is receiver-local, and a response

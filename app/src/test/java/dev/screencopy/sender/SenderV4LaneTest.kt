@@ -5,6 +5,7 @@ import org.junit.Test
 import org.screencopy.receiver.protocol.Message
 import org.screencopy.receiver.protocol.Type
 import org.screencopy.receiver.protocol.WireV4
+import org.screencopy.receiver.protocol.ProtocolException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.SocketTimeoutException
@@ -25,6 +26,163 @@ class SenderV4LaneTest {
     private fun ready(track: Int, incarnation: Int, generation: Int) =
         Wire.Message(Wire.STREAM_READY, 0, session, track, generation, -1,
             Wire.obj("ok" to true, "incarnation" to incarnation).toString().toByteArray())
+
+    @Test fun stoppedAdmissionRejectsDirectAttachWithoutOpeningSocket() {
+        server().use { server ->
+            server.soTimeout = 200
+            SenderV4Lane(ReceiverTarget("127.0.0.1", server.localPort), session, 1, token).use { lane ->
+                lane.stopAttachments()
+                assertThrows(SenderV4Lane.StopCancelled::class.java) { lane.attach() }
+                assertThrows(SocketTimeoutException::class.java) { server.accept() }
+                assertNull(lane.activeIncarnation)
+            }
+        }
+    }
+
+    @Test fun malformedAckReadBeforeStopRemainsProtocolFailureDuringCancellation() {
+        server().use { server ->
+            val helloRead = CountDownLatch(1)
+            val sendAck = CountDownLatch(1)
+            val validating = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            val retired = CompletableFuture<Exception>()
+            val peer = CompletableFuture.runAsync {
+                server.accept().use { socket ->
+                    val hello = WireV4.read(socket.inputStream)
+                    helloRead.countDown()
+                    check(sendAck.await(3, TimeUnit.SECONDS))
+                    WireV4.write(socket.outputStream, Message.json(Type.HELLO,
+                        Wire.obj("channel" to "audio", "incarnation" to hello.json().getInt("incarnation")), session))
+                    assertEquals(-1, socket.inputStream.read())
+                }
+                server.soTimeout = 200
+                assertThrows(SocketTimeoutException::class.java) { server.accept() }
+            }
+            SenderV4Lane(ReceiverTarget("127.0.0.1", server.localPort), session, 1, token).use { lane ->
+                lane.start(onAttached = { fail("Malformed acknowledgement accepted") },
+                    onRetired = { _, error -> retired.complete(error) })
+                try {
+                    assertTrue(helloRead.await(2, TimeUnit.SECONDS))
+                    val current = SenderV4Lane::class.java.getDeclaredField("current").apply { isAccessible = true }
+                    val connection = checkNotNull((current.get(lane) as java.util.concurrent.atomic.AtomicReference<*>).get())
+                    val identityField = connection.javaClass.getDeclaredField("identity").apply { isAccessible = true }
+                    val identity = org.mockito.Mockito.spy(identityField.get(connection) as org.screencopy.receiver.protocol.LaneV4)
+                    org.mockito.Mockito.doAnswer {
+                        validating.countDown()
+                        check(resume.await(3, TimeUnit.SECONDS))
+                        it.callRealMethod()
+                    }.`when`(identity).requireAcknowledgement(org.mockito.Mockito.any(Message::class.java)
+                        ?: Message.json(Type.HELLO, Wire.obj(), session))
+                    identityField.set(connection, identity)
+                    sendAck.countDown()
+                    assertTrue(validating.await(2, TimeUnit.SECONDS))
+                    lane.stopAttachments()
+                } finally {
+                    sendAck.countDown()
+                    resume.countDown()
+                }
+                assertTrue(retired.get(2, TimeUnit.SECONDS) is ProtocolException)
+                lane.close()
+            }
+            peer.get(3, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test fun stopCompletesAlreadyStartedHelloButCancelsItsAckAndJoinsOwner() {
+        server().use { server ->
+            val partial = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            val received = CompletableFuture<Message>()
+            val peer = CompletableFuture.runAsync {
+                server.accept().use { socket ->
+                    socket.soTimeout = 2000
+                    received.complete(WireV4.read(socket.inputStream))
+                    assertEquals(-1, socket.inputStream.read())
+                }
+            }
+            SenderV4Lane(ReceiverTarget("127.0.0.1", server.localPort), session, 1, token,
+                writeFrame = { output, message ->
+                    val bytes = java.io.ByteArrayOutputStream().also { WireV4.write(it, message) }.toByteArray()
+                    output.write(bytes, 0, bytes.size / 2)
+                    output.flush()
+                    partial.countDown()
+                    check(resume.await(3, TimeUnit.SECONDS))
+                    output.write(bytes, bytes.size / 2, bytes.size - bytes.size / 2)
+                    output.flush()
+                }).use { lane ->
+                val pending = CompletableFuture.supplyAsync { lane.attach() }
+                try {
+                    assertTrue(partial.await(2, TimeUnit.SECONDS))
+                    lane.stopAttachments()
+                } finally { resume.countDown() }
+                val failure = assertThrows(ExecutionException::class.java) { pending.get(2, TimeUnit.SECONDS) }
+                assertTrue(failure.cause is SenderV4Lane.StopCancelled)
+                assertEquals(Type.HELLO, received.get(2, TimeUnit.SECONDS).type)
+                lane.close()
+                assertNull(lane.activeIncarnation)
+            }
+            peer.get(3, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test fun boundedJoinFailureRetainsStartedHelloAndReportsCleanupFailure() {
+        server().use { server ->
+            val partial = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            val peer = CompletableFuture.runAsync {
+                server.accept().use { socket ->
+                    socket.soTimeout = 3000
+                    assertEquals(Type.HELLO, WireV4.read(socket.inputStream).type)
+                    assertEquals(-1, socket.inputStream.read())
+                }
+            }
+            SenderV4Lane(ReceiverTarget("127.0.0.1", server.localPort), session, 1, token,
+                writeFrame = { output, message ->
+                    val bytes = java.io.ByteArrayOutputStream().also { WireV4.write(it, message) }.toByteArray()
+                    output.write(bytes, 0, 1)
+                    output.flush()
+                    partial.countDown()
+                    check(resume.await(3, TimeUnit.SECONDS))
+                    output.write(bytes, 1, bytes.size - 1)
+                    output.flush()
+                }).use { lane ->
+                val pending = CompletableFuture.supplyAsync { lane.attach() }
+                try {
+                    assertTrue(partial.await(2, TimeUnit.SECONDS))
+                    val error = assertThrows(IOException::class.java) {
+                        lane.close(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100))
+                    }
+                    assertTrue(error.message!!.contains("ownership retained"))
+                    assertFalse(pending.isDone)
+                } finally { resume.countDown() }
+                assertThrows(ExecutionException::class.java) { pending.get(2, TimeUnit.SECONDS) }
+                lane.close()
+            }
+            peer.get(3, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test fun malformedAcknowledgementIsFatalAndNotRetried() {
+        server().use { server ->
+            server.soTimeout = 400
+            val peer = CompletableFuture.runAsync {
+                server.accept().use { socket ->
+                    val hello = WireV4.read(socket.inputStream)
+                    WireV4.write(socket.outputStream, Message.json(Type.HELLO,
+                        Wire.obj("channel" to "audio", "incarnation" to hello.json().getInt("incarnation")), session))
+                }
+                assertThrows(SocketTimeoutException::class.java) { server.accept() }
+            }
+            val failed = CompletableFuture<Exception>()
+            SenderV4Lane(ReceiverTarget("127.0.0.1", server.localPort), session, 1, token,
+                retryMinMillis = 1, retryMaxMillis = 10).use { lane ->
+                lane.start(onAttached = { fail("Malformed acknowledgement accepted") },
+                    onRetired = { _, error -> failed.complete(error) })
+                assertTrue(failed.get(3, TimeUnit.SECONDS) is ProtocolException)
+                peer.get(3, TimeUnit.SECONDS)
+            }
+        }
+    }
 
     @Test fun blockedAudioAcknowledgementDoesNotDelayVideoAndStopClosesOnlyThatLane() {
         server().use { server ->

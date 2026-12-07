@@ -18,7 +18,12 @@ internal class ReceiverVideoIsolation(
     private val recovered: (Long) -> Boolean = { false },
     private val predecodeSupported: () -> Boolean = { true },
     private val normalReady: () -> Boolean = { true },
-    private val reportFailure: (String) -> Unit = {}
+    private val reportFailure: (String) -> Unit = {},
+    private val cutSupported: (String) -> Boolean = { true },
+    private val v4Handoff: Boolean = false,
+    private val passiveReady: () -> Boolean = normalReady,
+    private val requestKeyFrame: (VideoPlayer, () -> Boolean) -> Boolean = { _, _ -> true },
+    private val stateChanged: () -> Unit = {}
 ) {
     private data class State(
         val sequence: Long = 0,
@@ -35,10 +40,13 @@ internal class ReceiverVideoIsolation(
         val recoveryRequested: Boolean = false,
         val transition: Long = 0,
         val experiment: Long? = null,
+        val experimentCut: String? = null,
         val experimentTransition: Long? = null,
         val owner: VideoPlayer? = null,
         val ownerGeneration: Long? = null,
-        val deadlineNs: Long? = null
+        val deadlineNs: Long? = null,
+        val restoredOwner: VideoPlayer? = null,
+        val terminal: IsolationExperimentTerminal? = null
     )
 
     companion object {
@@ -50,18 +58,57 @@ internal class ReceiverVideoIsolation(
     }
 
     private val state = AtomicReference(State())
+    private fun publish(before: State, after: State): Boolean =
+        state.compareAndSet(before, after).also { if (it) stateChanged() }
     private val transitions = AtomicLong()
     private val open = AtomicReference(true)
     private val transitionTimeout = AtomicReference<Pair<Long, java.util.concurrent.ScheduledFuture<*>>?>()
     private val lease = AtomicReference<Pair<Long, java.util.concurrent.ScheduledFuture<*>>?>()
     private val overlapIngress = AtomicReference<VideoIsolationIngress?>()
 
+    fun experimentOutcome(sequence: Long): IsolationExperimentOutcome {
+        val s = state.get()
+        val outcome = s.terminal?.takeIf { it.sequence == sequence }?.outcome
+            ?: return IsolationExperimentOutcome.OUTSTANDING
+        if (outcome == IsolationExperimentOutcome.RESTORED) {
+            val owner = s.restoredOwner
+            if (owner == null || !current() || video() !== owner || !workerCurrent(owner) || state.get() !== s)
+                return IsolationExperimentOutcome.OUTSTANDING
+        }
+        return outcome
+    }
+
+    fun passiveStatus(): Pair<JSONObject, () -> Boolean> {
+        val s = state.get()
+        val owner = video()
+        val valid = open.get() && current() && (owner == null || workerCurrent(owner))
+        val normal = valid && s.experiment == null && s.effective == "NORMAL" && passiveReady()
+        val stable = !s.pending && !s.restorationObligation && !s.applying && s.result != "BLOCKED"
+        val mode = if (!valid || !stable || s.effective == "NORMAL" && !normal) "UNKNOWN" else s.effective
+        val remaining = s.deadlineNs?.let { ((it - System.nanoTime()).coerceAtLeast(0) / 1_000_000) }
+        val noOwner = owner == null && s.experiment == null
+        val result = JSONObject().put("mode", mode).put("targetMode", if (noOwner) "UNKNOWN" else s.targetMode)
+            .put("transition", if (noOwner) "unavailable"
+                else if (!stable) if (s.result == "BLOCKED") "blocked" else "pending" else "idle")
+            .put("experimentSequence", s.experiment?.toString() ?: JSONObject.NULL)
+            .put("experimentCut", if (s.experiment != null) s.experimentCut ?: JSONObject.NULL else JSONObject.NULL)
+            .put("leaseDeadlineNs", s.deadlineNs?.toString() ?: JSONObject.NULL)
+            .put("leaseRemainingMs", remaining?.toString() ?: JSONObject.NULL)
+            .put("coverage", "unknown")
+            .put("coverageEpoch", JSONObject.NULL)
+            .put("normalRecoveryConfirmed", normal && s.restoredOwner === owner && owner != null)
+        return result to { state.get() === s && open.get() && current() && video() === owner &&
+            (owner == null || workerCurrent(owner)) }
+    }
+
     fun ingressOverlap(ingress: VideoIsolationIngress) {
         ingress.overlap()
         overlapIngress.set(ingress)
     }
 
-    fun setMode(command: JSONObject): JSONObject {
+    fun setMode(command: JSONObject): JSONObject = setMode(command, null)
+
+    fun setMode(command: JSONObject, expectedExperiment: Long?): JSONObject {
         val commandSession = command.opt("session") as? String
             ?: return error("INVALID_ARGUMENT")
         if (commandSession != session.toString() || !open.get() || !current()) return error("SESSION_ENDED")
@@ -81,12 +128,14 @@ internal class ReceiverVideoIsolation(
                 return result(before)
             }
             if (seq < before.sequence) return error("STALE_SEQUENCE", next(before.sequence))
-            if (before.pending) return error("BUSY")
+            if (expectedExperiment != null && before.experiment != expectedExperiment) return error("BUSY")
+            if (before.pending || before.restorationObligation || before.applying) return error("BUSY")
             val unsupported = when {
                 track != 1 -> "audio stages are unsupported or unverified"
                 requested in setOf("RECEIVE_DROP", "QUEUE_DROP") && !predecodeSupported() ->
                     "negotiated video stream recovery is required"
                 requested !in setOf("NORMAL", "RECEIVE_DROP", "QUEUE_DROP", "DECODE_DROP") -> "unknown video cut"
+                requested != "NORMAL" && !cutSupported(requested) -> "video cut was not negotiated"
                 requested != "NORMAL" && !normalReady() -> "video recovery is not complete"
                 requested != "NORMAL" && (before.effective != "NORMAL" || before.experiment != null) ->
                     "only NORMAL to one cut to NORMAL is supported"
@@ -111,27 +160,44 @@ internal class ReceiverVideoIsolation(
                 transition = if (changesMode) id else before.transition,
                 experiment = if (unsupported == null && requested != "NORMAL") seq
                     else before.experiment,
+                experimentCut = if (unsupported == null && requested != "NORMAL") requested else before.experimentCut,
                 experimentTransition = if (unsupported == null && requested != "NORMAL") id
                     else before.experimentTransition,
                 owner = if (unsupported == null) owner else before.owner,
                 ownerGeneration = if (unsupported == null && owner != null) owner.generation
                     else before.ownerGeneration,
-                deadlineNs = if (changesMode) null else before.deadlineNs)
-            if (!state.compareAndSet(before, accepted)) continue
+                restoredOwner = if (track == 1 && requested != "NORMAL") null else before.restoredOwner,
+                terminal = if (unsupported == null && requested != "NORMAL") null else before.terminal,
+                deadlineNs = if (changesMode && requested != "NORMAL" && v4Handoff)
+                    saturatingAdd(System.nanoTime(), EFFECTIVE_LEASE_NS)
+                else if (changesMode) null else before.deadlineNs)
+            if (!publish(before, accepted)) continue
             if (unsupported != null) return result(accepted)
             if (!accepted.pending) return result(accepted)
             val target = accepted.owner?.takeIf { it.generation == accepted.ownerGeneration }
             if (requested == "NORMAL") cancelOlderTimers(lease, id)
             armTransitionTimeout(id)
+            if (requested != "NORMAL" && v4Handoff) {
+                val deadline = checkNotNull(accepted.deadlineNs)
+                installTimer(lease, id, (deadline - System.nanoTime()).coerceAtLeast(0),
+                    { leaseExpired(id, deadline) }) {
+                    val value = state.get()
+                    value.transition == id && value.deadlineNs == deadline
+                }
+            }
             if (requested == "NORMAL" && target != null) armHandoff(id, target)
             if (requested == "NORMAL" && target?.workerRetirementStarted == true) return result(state.get())
             if (target == null || !target.requestIsolationMode(
                     VideoPlayer.IsolationMode.valueOf(requested),
                     current = { requestCurrent(id, target, accepted.ownerGeneration, allowInactive = requested == "NORMAL") },
                     replacePending = true, order = id,
+                    stillCurrent = { requestStillCurrent(id, target, accepted.ownerGeneration) },
+                    retireForRecovery = requested == "NORMAL" && v4Handoff,
+                    fenceBeforeCut = requested != "NORMAL" && v4Handoff,
+                    requestKeyFrame = { fence -> requestKeyFrame(target, fence) },
                     applied = { applied -> transitionApplied(id, requested, applied) }) &&
                     requested != "NORMAL") {
-                transitionFailed(id, "BLOCKED")
+                transitionFailed(id, "BLOCKED", neverAppliedEligible = true)
                 return result(checkNotNull(state.get()))
             }
             return result(checkNotNull(state.get()))
@@ -151,9 +217,11 @@ internal class ReceiverVideoIsolation(
         val ownerLost = current.experiment != null && (owner == null || !this.current() || video() !== owner)
         val ownerFaulted = current.experiment != null && owner?.isolationWorkerFaulted == true
         val normalOwner = if (current.effective == "NORMAL") video() else null
-        val normalConfirmed = current.effective == "NORMAL" && !current.pending &&
-            normalOwner != null && normalReady() && video() === normalOwner
-        val recovering = current.effective == "NORMAL" && !normalConfirmed
+        val normalReadyNow = current.effective == "NORMAL" && !current.pending &&
+            normalOwner != null && this.current() && workerCurrent(normalOwner) &&
+            normalReady() && video() === normalOwner
+        val normalConfirmed = normalReadyNow && current.restoredOwner === normalOwner
+        val recovering = current.effective == "NORMAL" && !normalReadyNow
         val covered = !ownerLost && !ownerFaulted && !current.pending &&
             current.effective != "NORMAL" && snapshot != null &&
                 ingress?.transitionOverlap != true && overlapIngress.get() !== ingressOwner &&
@@ -161,10 +229,14 @@ internal class ReceiverVideoIsolation(
                 (current.effective == "DECODE_DROP" || snapshot.boundaryQueuedUnits == 0) &&
                 (current.effective != "RECEIVE_DROP" ||
                     ingress?.admitted == 0L && snapshot.dequeuedUnits == 0L) &&
-                (current.effective == "DECODE_DROP" || ingress != null)
+                (current.effective == "DECODE_DROP" && snapshot.discardedPictures > 0 &&
+                    snapshot.nonRenderReleaseSuccesses > 0 ||
+                    current.effective == "RECEIVE_DROP" && (ingress?.disposed ?: 0) > 0 ||
+                    current.effective == "QUEUE_DROP" && snapshot.predecodeDiscards > 0)
         return JSONObject().put("session", session.toString())
         .put("state", if (ownerLost) "BLOCKED:OWNER_CHANGED" else if (ownerFaulted) "BLOCKED:WORKER_FAILED" else current.result)
         .put("effectiveMode", if (ownerLost || ownerFaulted || recovering) "UNKNOWN" else current.effective).put("targetMode", current.targetMode)
+        .put("normalOutputReady", normalReadyNow)
         .put("normalRecoveryConfirmed", normalConfirmed)
         .put("normalVideoGeneration", if (normalConfirmed) normalOwner?.generation else JSONObject.NULL)
         .put("pending", current.pending)
@@ -250,6 +322,66 @@ internal class ReceiverVideoIsolation(
         requestRestore("restoring", expectedExperiment)
     }
 
+    fun v4OwnerRetired(owner: VideoPlayer) {
+        if (!v4Handoff) return
+        while (true) {
+            val before = state.get()
+            if (before.owner !== owner || before.experiment == null) return
+            if (owner.isolationWorkerFaulted) {
+                transitionFailed(before.transition, "BLOCKED", "video owner failed during isolation")
+                return
+            }
+            if (before.restorationObligation) {
+                if (before.recoveryRequested ||
+                    publish(before, before.copy(recoveryRequested = true))) return
+                continue
+            }
+            val id = transitions.incrementAndGet()
+            val after = before.copy(result = "restoring", targetMode = "NORMAL", pending = true,
+                applying = false, restorationObligation = true, recoveryRequested = true,
+                transition = id, deadlineNs = null)
+            if (!publish(before, after)) continue
+            cancelOlderTimers(lease, id)
+            armTransitionTimeout(id)
+            return
+        }
+    }
+
+    fun v4ProofEpoch(): Long? = state.get().let {
+        it.transition.takeIf { _ -> v4Handoff && it.restorationObligation && it.experiment != null }
+    }
+
+    fun v4ProofWritten(worker: VideoPlayer, epoch: Long) {
+        if (!v4Handoff) return
+        while (true) {
+            val before = state.get()
+            if (before.transition != epoch || before.result == "BLOCKED" ||
+                !before.restorationObligation || before.experiment == null || before.owner === worker ||
+                !current() || video() !== worker) return
+            val after = before.copy(result = if (before.result == "BLOCKED") "BLOCKED" else "effective",
+                effective = "NORMAL", pending = false, applying = false, restorationObligation = false,
+                recoveryRequested = false, experiment = null, experimentTransition = null,
+                owner = null, ownerGeneration = null, deadlineNs = null, restoredOwner = worker,
+                terminal = IsolationExperimentTerminal(before.experiment, IsolationExperimentOutcome.RESTORED))
+            if (publish(before, after)) {
+                cancelTimer(transitionTimeout, before.transition)
+                return
+            }
+        }
+    }
+
+    fun v4RetirementFailed(owner: VideoPlayer) {
+        if (!v4Handoff) return
+        while (true) {
+            val before = state.get()
+            if (before.owner !== owner || before.experiment == null) return
+            if (before.restorationObligation) {
+                if (transitionFailed(before.transition, "BLOCKED", "video native retirement failed")) return
+            } else if (publish(before,
+                    before.copy(result = "BLOCKED", detail = "video native retirement failed"))) return
+        }
+    }
+
     private fun requestCurrent(id: Long, owner: VideoPlayer, generation: Long?, allowInactive: Boolean): Boolean {
         if (!open.get() || !allowInactive && !workerCurrent(owner) ||
             generation == null || owner.generation != generation) return false
@@ -257,8 +389,15 @@ internal class ReceiverVideoIsolation(
             val before = state.get()
             if (before.transition != id || !(before.pending || allowInactive && before.restorationObligation) ||
                 before.applying || before.owner !== owner || before.ownerGeneration != generation) return false
-            if (state.compareAndSet(before, before.copy(applying = true))) return true
+            if (publish(before, before.copy(applying = true))) return true
         }
+    }
+
+    private fun requestStillCurrent(id: Long, owner: VideoPlayer, generation: Long?): Boolean {
+        val current = state.get()
+        return open.get() && this.current() && workerCurrent(owner) && generation != null &&
+            owner.generation == generation && current.transition == id && current.pending &&
+            current.applying && current.owner === owner && current.ownerGeneration == generation
     }
 
     private fun transitionApplied(id: Long, requested: String, applied: Boolean) {
@@ -266,10 +405,23 @@ internal class ReceiverVideoIsolation(
             val before = state.get()
             if (before.transition != id || !(before.pending || requested == "NORMAL" && before.restorationObligation) ||
                 applied && !before.applying) return
-            if (applied && requested == "NORMAL" && before.owner?.predecodeIsolation() == true) return
+            if (applied && requested == "NORMAL" &&
+                (v4Handoff || before.owner?.predecodeIsolation() == true)) return
             val knownNormal = before.effective == "NORMAL" && !before.applying
-            val deadline = if (applied && requested != "NORMAL")
-                saturatingAdd(System.nanoTime(), EFFECTIVE_LEASE_NS) else null
+            val directOwner = before.owner?.takeIf {
+                applied && requested == "NORMAL" &&
+                    it.generation == before.ownerGeneration && current() && video() === it && workerCurrent(it)
+            }
+            val terminal = when {
+                !applied && knownNormal && requested != "NORMAL" && before.experiment != null ->
+                    IsolationExperimentTerminal(before.experiment, IsolationExperimentOutcome.NEVER_APPLIED)
+                directOwner != null && before.experiment != null ->
+                    IsolationExperimentTerminal(before.experiment, IsolationExperimentOutcome.RESTORED)
+                else -> before.terminal
+            }
+            val deadline = if (applied && requested != "NORMAL") {
+                if (v4Handoff) before.deadlineNs else saturatingAdd(System.nanoTime(), EFFECTIVE_LEASE_NS)
+            } else null
             val after = before.copy(result = if (applied && before.result != "BLOCKED") "effective" else "BLOCKED",
                 effective = if (applied) requested else if (knownNormal) "NORMAL" else "UNKNOWN",
                 pending = false, applying = false, restorationObligation = false,
@@ -279,24 +431,30 @@ internal class ReceiverVideoIsolation(
                 owner = if (applied && requested == "NORMAL" || !applied && knownNormal) null else before.owner,
                 ownerGeneration = if (applied && requested == "NORMAL" || !applied && knownNormal)
                     null else before.ownerGeneration,
-                deadlineNs = deadline)
-            if (state.compareAndSet(before, after)) return
+                deadlineNs = deadline, terminal = terminal,
+                restoredOwner = directOwner ?: before.restoredOwner)
+            if (publish(before, after)) return
         }
     }
 
-    private fun transitionFailed(id: Long, result: String, detail: String? = null): Boolean {
+    private fun transitionFailed(id: Long, result: String, detail: String? = null,
+                                 neverAppliedEligible: Boolean = false): Boolean {
         while (true) {
             val before = state.get()
             if (before.transition != id || !(before.pending || before.restorationObligation)) return false
             val knownNormal = before.effective == "NORMAL" && !before.applying
-            if (state.compareAndSet(before, before.copy(result = result, detail = detail ?: before.detail,
+            val terminal = if (neverAppliedEligible && knownNormal && before.targetMode != "NORMAL" &&
+                before.experiment != null)
+                IsolationExperimentTerminal(before.experiment, IsolationExperimentOutcome.NEVER_APPLIED)
+            else before.terminal
+            if (publish(before, before.copy(result = result, detail = detail ?: before.detail,
                     pending = false, applying = false, restorationObligation = false,
                     effective = if (knownNormal) "NORMAL" else "UNKNOWN",
                     experiment = if (knownNormal) null else before.experiment,
                     experimentTransition = if (knownNormal) null else before.experimentTransition,
                     owner = if (knownNormal) null else before.owner,
                     ownerGeneration = if (knownNormal) null else before.ownerGeneration,
-                    deadlineNs = null))) {
+                    deadlineNs = null, terminal = terminal))) {
                 cancelTimer(transitionTimeout, id)
                 return true
             }
@@ -320,7 +478,7 @@ internal class ReceiverVideoIsolation(
                 }
                 return
             }
-            if (!state.compareAndSet(before, before.copy(result = "BLOCKED", pending = false,
+            if (!publish(before, before.copy(result = "BLOCKED", pending = false,
                     applying = if (before.targetMode == "NORMAL") before.applying else false,
                     effective = "UNKNOWN", experiment = before.experiment,
                     deadlineNs = null))) continue
@@ -332,7 +490,7 @@ internal class ReceiverVideoIsolation(
 
     private fun leaseExpired(id: Long, deadline: Long) {
         val before = state.get()
-        if (before.transition != id || before.deadlineNs != deadline || before.effective == "NORMAL") return
+        if (before.transition != id || before.deadlineNs != deadline || before.experiment == null) return
         cancelTimer(lease, id)
         requestRestore("lease_expired", before.experiment)
     }
@@ -348,7 +506,7 @@ internal class ReceiverVideoIsolation(
                 recoveryRequested = false,
                 targetMode = "NORMAL", transition = id,
                 deadlineNs = null)
-            if (state.compareAndSet(before, restoring)) break
+            if (publish(before, restoring)) break
         }
         cancelOlderTimers(lease, id)
         val restoring = state.get()
@@ -363,6 +521,7 @@ internal class ReceiverVideoIsolation(
         target.requestIsolationMode(VideoPlayer.IsolationMode.NORMAL,
                 current = { requestCurrent(id, target, restoring.ownerGeneration, allowInactive = true) },
                 replacePending = true, order = id,
+                retireForRecovery = v4Handoff,
                 applied = { applied -> transitionApplied(id, "NORMAL", applied) })
 
     }
@@ -377,16 +536,25 @@ internal class ReceiverVideoIsolation(
                 transitionFailed(id, "BLOCKED", "video owner failed during restoration")
                 return@schedule
             }
-            val proof = try { recovered(checkNotNull(before.ownerGeneration)) }
+            val proof = try { !v4Handoff && recovered(checkNotNull(before.ownerGeneration)) }
                 catch (error: Exception) { handoffFailed(id, error); return@schedule }
             if (proof) {
-                if (!state.compareAndSet(before, before.copy(result = if (before.result == "BLOCKED") "BLOCKED" else "effective", effective = "NORMAL",
+                val restored = video()
+                if (restored == null || restored === owner || !workerCurrent(restored)) {
+                    armHandoff(id, owner)
+                    return@schedule
+                }
+                if (!publish(before, before.copy(result = if (before.result == "BLOCKED") "BLOCKED" else "effective", effective = "NORMAL",
                     pending = false, applying = false, restorationObligation = false, recoveryRequested = false, experiment = null,
-                    experimentTransition = null, owner = null, ownerGeneration = null))) armHandoff(id, owner)
+                    experimentTransition = null, owner = null, ownerGeneration = null,
+                    restoredOwner = restored,
+                    terminal = before.experiment?.let {
+                        IsolationExperimentTerminal(it, IsolationExperimentOutcome.RESTORED)
+                    }))) armHandoff(id, owner)
                 return@schedule
             }
             if (!before.recoveryRequested && owner.workerRetirementComplete && video() === owner) {
-                if (state.compareAndSet(before, before.copy(recoveryRequested = true))) {
+                if (publish(before, before.copy(recoveryRequested = true))) {
                     val requested = try { recover(owner) }
                         catch (error: Exception) { handoffFailed(id, error); return@schedule }
                     if (!requested) {
@@ -397,7 +565,7 @@ internal class ReceiverVideoIsolation(
             }
             val value = state.get()
             if (value.transition != id || !value.restorationObligation ||
-                !value.pending && !owner.predecodeIsolation() && !owner.workerRetirementStarted) return@schedule
+                !value.pending && !v4Handoff && !owner.predecodeIsolation() && !owner.workerRetirementStarted) return@schedule
             armHandoff(id, owner)
         }, 50, TimeUnit.MILLISECONDS)
     }

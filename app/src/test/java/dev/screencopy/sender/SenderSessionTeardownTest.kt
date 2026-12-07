@@ -8,6 +8,8 @@ import org.junit.Assert.*
 import org.junit.BeforeClass
 import org.junit.Test
 import org.mockito.Mockito
+import org.screencopy.receiver.net.ReceiverV4NativeAttempts
+import org.screencopy.receiver.protocol.OptionalFeatureProtocol
 import java.io.EOFException
 import java.io.FilterInputStream
 import java.net.ServerSocket
@@ -22,7 +24,372 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
+@org.junit.FixMethodOrder(org.junit.runners.MethodSorters.NAME_ASCENDING)
 class SenderSessionTeardownTest {
+    @Test(timeout = 20_000) fun savedCompressedSelectionReachesInitialSessionAndConfig() {
+        for (codec in listOf("opus", "aac")) ServerSocket(0).use { server ->
+            val senderRef = AtomicReference<SenderSession>()
+            val peer = CompletableFuture.runAsync {
+                server.accept().use { control ->
+                    control.soTimeout = 5000
+                    assertEquals(Wire.HELLO, Wire.read(control.inputStream).type)
+                    Wire.write(control.outputStream, Wire.control(Wire.HELLO, 0,
+                        org.screencopy.receiver.protocol.V4Fixtures.hello("receiver", "Fixture")
+                            .put("audioOnlyVersion", 1)))
+                    val request = Wire.read(control.inputStream)
+                    assertEquals(Wire.SESSION_REQUEST, request.type)
+                    val audio = request.json().getJSONObject("audio")
+                    assertEquals(codec, audio.getString("codec"))
+                    assertFalse(audio.has("audioOrigin"))
+                    Wire.write(control.outputStream, Wire.control(Wire.SESSION_ACCEPT, request.session,
+                        Wire.obj("tracks" to JSONArray().put(2), "mediaToken" to "a".repeat(64),
+                            "receiverOptions" to request.json().getJSONObject("receiverOptions"))))
+                    server.accept().use { media ->
+                        media.soTimeout = 5000
+                        val hello = Wire.read(media.inputStream)
+                        assertEquals("audio", hello.json().getString("channel"))
+                        val incarnation = hello.json().getInt("incarnation")
+                        Wire.write(media.outputStream, Wire.control(Wire.HELLO, request.session,
+                            Wire.obj("channel" to "audio", "incarnation" to incarnation)))
+                        val config = Wire.read(media.inputStream)
+                        assertEquals(Wire.STREAM_CONFIG, config.type)
+                        assertEquals(codec, config.json().getString("codec"))
+                        assertEquals("deferred-v1", config.json().getString("audioRecovery"))
+                        assertFalse(config.json().has("audioOrigin"))
+                        Wire.write(control.outputStream, Wire.Message(Wire.STREAM_READY, 0, request.session,
+                            2, config.generation, -1,
+                            Wire.obj("ok" to true, "incarnation" to incarnation,
+                                "readyNonce" to "b".repeat(32)).toString().toByteArray()))
+                        checkNotNull(senderRef.get()).stop()
+                        assertEquals(Wire.STOP, terminal(control, request.session).type)
+                        Wire.write(control.outputStream, Wire.control(Wire.SESSION_END, request.session,
+                            Wire.obj("reason" to "user")))
+                    }
+                }
+            }
+            val saved = Settings().apply { audioCodec = codec; video = false }.saved()
+            val settings = Settings.from(saved)
+            val statuses = mutableListOf<String>()
+            val context = Mockito.mock(Context::class.java)
+            Mockito.`when`(context.getString(Mockito.anyInt())).thenReturn("fixture")
+            val unusedSink = object : ScrcpyAdapter.Sink {
+                override fun config(track: Int, generation: Int, config: JSONObject) = Unit
+                override fun packet(packet: Wire.Message) = Unit
+            }
+            Mockito.mockConstruction(ProjectionCapture::class.java) { capture, _ ->
+                Mockito.`when`(capture.validate(Mockito.any(Settings::class.java) ?: Settings()))
+                    .thenAnswer { it.arguments[0] }
+                Mockito.doAnswer { invocation ->
+                    val sink = invocation.arguments[2] as ScrcpyAdapter.Sink
+                    val csd = if (codec == "opus") WireTest.unhex("4f707573486561640102380180bb0000000000")
+                        else byteArrayOf(0x11, 0x90.toByte())
+                    sink.config(2, 1, CodecConfig.audio(codec, csd))
+                    null
+                }.`when`(capture).start(Mockito.any(Settings::class.java) ?: Settings(), Mockito.anyLong(),
+                    Mockito.any(ScrcpyAdapter.Sink::class.java) ?: unusedSink)
+            }.use {
+                Mockito.mockStatic(android.util.Log::class.java).use {
+                    val sender = SenderSession(context, settings,
+                        ReceiverTarget("127.0.0.1", server.localPort), statuses::add, {}, {})
+                    senderRef.set(sender)
+                    sender.projectionOwner = Mockito.mock(ProjectionOwner::class.java)
+                    sender.run()
+                }
+            }
+            peer.get(3, TimeUnit.SECONDS)
+            assertEquals(statuses.toString(), "Idle", statuses.last())
+            assertEquals("Saved selection must not be overwritten", saved.toString(), settings.saved().toString())
+        }
+    }
+
+    @Test(timeout = 20_000) fun freshAudioSelectionUsesAcceptedRawConfigReadyAndCapturedPcmOrigin() {
+        ServerSocket(0).use { server ->
+            val origin = AtomicLong()
+            val requestedCodec = AtomicReference<String>()
+            val statuses = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val streaming = CountDownLatch(1)
+            val senderRef = AtomicReference<SenderSession>()
+            val peer = CompletableFuture.runAsync {
+                server.accept().use { control ->
+                    control.soTimeout = 5000
+                    assertEquals(Wire.HELLO, Wire.read(control.inputStream).type)
+                    Wire.write(control.outputStream, Wire.control(Wire.HELLO, 0,
+                        org.screencopy.receiver.protocol.V4Fixtures.hello("receiver", "Fixture")
+                            .put("audioOnlyVersion", 1)))
+                    val request = Wire.read(control.inputStream)
+                    assertEquals(Wire.SESSION_REQUEST, request.type)
+                    val audio = request.json().getJSONObject("audio")
+                    requestedCodec.set(audio.getString("codec"))
+                    assertTrue(audio.getBoolean("enabled"))
+                    assertEquals("raw", audio.getString("codec"))
+                    assertEquals("", audio.getString("encoder"))
+                    assertEquals("", audio.getString("codecOptions"))
+                    assertFalse(audio.has("audioOrigin"))
+                    Wire.write(control.outputStream, Wire.control(Wire.SESSION_ACCEPT, request.session,
+                        Wire.obj("tracks" to JSONArray().put(2), "mediaToken" to "a".repeat(64),
+                            "receiverOptions" to request.json().getJSONObject("receiverOptions"))))
+                    server.accept().use { media ->
+                        media.soTimeout = 5000
+                        val hello = Wire.read(media.inputStream)
+                        assertEquals("audio", hello.json().getString("channel"))
+                        val incarnation = hello.json().getInt("incarnation")
+                        Wire.write(media.outputStream, Wire.control(Wire.HELLO, request.session,
+                            Wire.obj("channel" to "audio", "incarnation" to incarnation)))
+                        val config = Wire.read(media.inputStream)
+                        assertEquals(Wire.STREAM_CONFIG, config.type)
+                        assertEquals("raw", config.json().getString("codec"))
+                        assertEquals(48000, config.json().getInt("sampleRate"))
+                        assertEquals(2, config.json().getInt("channels"))
+                        assertEquals("s16le", config.json().getString("sampleFormat"))
+                        assertEquals(0, config.json().getJSONArray("csd").length())
+                        assertFalse(config.json().has("audioOrigin"))
+                        assertFalse(config.json().has("audioOriginEpoch"))
+                        Wire.write(control.outputStream, Wire.Message(Wire.STREAM_READY, 0, request.session,
+                            2, config.generation, -1,
+                            Wire.obj("ok" to true, "incarnation" to incarnation).toString().toByteArray()))
+                        val packet = Wire.read(media.inputStream)
+                        assertEquals(Wire.AUDIO_PACKET, packet.type)
+                        assertEquals(origin.get(), packet.pts)
+                        assertArrayEquals(ByteArray(3840) { 1 }, packet.payload)
+                        // This is a test peer's legacy progress proof, not qualified native PLAYED evidence.
+                        Wire.write(control.outputStream, Wire.control(Wire.STATUS, request.session,
+                            Wire.obj("state" to org.screencopy.receiver.protocol.StreamRecoveryProtocol.COMPLETE,
+                                "message" to "Fixture confirms initial RAW lifecycle",
+                                "track" to 2, "incarnation" to incarnation, "generation" to config.generation,
+                                "audioPtsUs" to packet.pts.toString())))
+                        assertTrue("Matching COMPLETE must establish the accepted audio track",
+                            streaming.await(3, TimeUnit.SECONDS))
+                        checkNotNull(senderRef.get()).stop()
+                        assertEquals(Wire.STOP, terminal(control, request.session).type)
+                        Wire.write(control.outputStream, Wire.control(Wire.SESSION_END, request.session,
+                            Wire.obj("reason" to "user")))
+                        assertEquals(-1, control.inputStream.read())
+                    }
+                }
+            }
+            val context = Mockito.mock(Context::class.java)
+            Mockito.`when`(context.getString(Mockito.anyInt())).thenReturn("Raw PCM: 1.536 Mbps payload")
+            val unusedSink = object : ScrcpyAdapter.Sink {
+                override fun config(track: Int, generation: Int, config: JSONObject) = Unit
+                override fun packet(packet: Wire.Message) = Unit
+            }
+            Mockito.mockConstruction(ProjectionCapture::class.java) { capture, _ ->
+                Mockito.`when`(capture.validate(Mockito.any(Settings::class.java) ?: Settings()))
+                    .thenAnswer { it.arguments[0] }
+                Mockito.doAnswer { invocation ->
+                    val settings = invocation.arguments[0] as Settings
+                    val session = invocation.arguments[1] as Long
+                    val sink = invocation.arguments[2] as ScrcpyAdapter.Sink
+                    sink.config(2, 1, CodecConfig.audio(settings.audioCodec, byteArrayOf()))
+                    // Synthetic captured source is ahead of the real transport's admission floor.
+                    origin.set(System.nanoTime() / 1000 + 1_000_000)
+                    RawPcmPackets(origin.get()) { bytes, pts ->
+                        sink.packet(Wire.Message(Wire.AUDIO_PACKET, 0, session, 2, 1, pts, bytes))
+                    }.append(ByteArray(3840) { 1 }, 3840)
+                    null
+                }.`when`(capture).start(Mockito.any(Settings::class.java) ?: Settings(), Mockito.anyLong(),
+                    Mockito.any(ScrcpyAdapter.Sink::class.java) ?: unusedSink)
+            }.use {
+                Mockito.mockStatic(android.util.Log::class.java).use {
+                    val sender = SenderSession(context, Settings().apply { video = false },
+                        ReceiverTarget("127.0.0.1", server.localPort), {
+                            statuses.add(it)
+                            if (it == "Streaming") streaming.countDown()
+                        }, {}, {})
+                    senderRef.set(sender)
+                    sender.projectionOwner = Mockito.mock(ProjectionOwner::class.java)
+                    sender.run()
+                }
+            }
+            assertEquals(statuses.toString(), "raw", requestedCodec.get())
+            assertEquals(statuses.toString(), "Idle", statuses.last())
+            peer.get(3, TimeUnit.SECONDS)
+            assertTrue(statuses.toString(), statuses.any { it.contains("1.536 Mbps") })
+        }
+    }
+
+    @Test(timeout = 15_000) fun peerRejectionOfFreshRawRequestNeverStartsCaptureOrSubstitutesCodec() {
+        ServerSocket(0).use { server ->
+            val peer = CompletableFuture.runAsync {
+                server.accept().use { control ->
+                    control.soTimeout = 5000
+                    Wire.read(control.inputStream)
+                    Wire.write(control.outputStream, Wire.control(Wire.HELLO, 0,
+                        org.screencopy.receiver.protocol.V4Fixtures.hello("receiver", "Fixture")
+                            .put("audioOnlyVersion", 1)))
+                    val request = Wire.read(control.inputStream)
+                    assertEquals(Wire.SESSION_REQUEST, request.type)
+                    assertEquals("raw", request.json().getJSONObject("audio").getString("codec"))
+                    Wire.write(control.outputStream, Wire.control(Wire.REJECT, request.session,
+                        Wire.obj("code" to "UNSUPPORTED_CONFIG", "message" to "Fixture refuses PCM")))
+                    val terminal = terminal(control, request.session)
+                    assertEquals(Wire.ERROR, terminal.type)
+                    assertEquals(request.session, terminal.session)
+                    assertEquals("UNSUPPORTED_CONFIG", terminal.json().getString("code"))
+                    assertEquals("UNSUPPORTED_CONFIG: Fixture refuses PCM", terminal.json().getString("message"))
+                    assertTrue(terminal.json().getBoolean("fatal"))
+                    assertEquals(-1, control.inputStream.read())
+                }
+                server.soTimeout = 100
+                assertThrows(java.net.SocketTimeoutException::class.java) { server.accept() }
+            }
+            val context = Mockito.mock(Context::class.java)
+            Mockito.`when`(context.getString(Mockito.anyInt())).thenReturn("Raw PCM: 1.536 Mbps payload")
+            val statuses = mutableListOf<String>()
+            Mockito.mockConstruction(ProjectionCapture::class.java) { capture, _ ->
+                Mockito.`when`(capture.validate(Mockito.any(Settings::class.java) ?: Settings()))
+                    .thenAnswer { it.arguments[0] }
+            }.use { captures ->
+                Mockito.mockStatic(android.util.Log::class.java).use {
+                    val sender = SenderSession(context, Settings().apply { video = false },
+                        ReceiverTarget("127.0.0.1", server.localPort), statuses::add, {}, {})
+                    sender.projectionOwner = Mockito.mock(ProjectionOwner::class.java)
+                    sender.run()
+                    Mockito.verify(captures.constructed().single(), Mockito.never())
+                        .start(Mockito.any(Settings::class.java) ?: Settings(), Mockito.anyLong(),
+                            Mockito.any(ScrcpyAdapter.Sink::class.java) ?: sender)
+                }
+            }
+            peer.get(3, TimeUnit.SECONDS)
+            assertTrue(statuses.toString(), statuses.last().contains("UNSUPPORTED_CONFIG: Fixture refuses PCM"))
+        }
+    }
+
+    @Test(timeout = 10_000) fun committedStopPreventsEofFromEmittingRetryHello() {
+        val features = setOf("diagnostic.video.receiveDrop.v1")
+        runSession { server, session, link ->
+            val stopped = CountDownLatch(1)
+            val inspected = CountDownLatch(1)
+            val peer = CompletableFuture.runAsync {
+                attachPeer(server, session, v2 = true, optionalFeatures = features) { control, video, _ ->
+                    assertEquals(Wire.STREAM_CONFIG, Wire.read(video.inputStream).type)
+                    Wire.write(control.outputStream, Wire.Message(Wire.STREAM_READY, 0, ID, 1, 1, -1,
+                        Wire.obj("ok" to true, "incarnation" to 1).toString().toByteArray()))
+                    check(stopped.await(3, TimeUnit.SECONDS))
+                    video.close()
+                    server.soTimeout = 700
+                    try {
+                        server.accept().use { retry ->
+                            val hello = Wire.read(retry.inputStream)
+                            fail("Post-stop retry emitted HELLO incarnation ${hello.json().getInt("incarnation")}")
+                        }
+                    } catch (_: java.net.SocketTimeoutException) {
+                        // No new connection is allowed after committed Stop.
+                    } finally { inspected.countDown() }
+                    assertEquals(Wire.STOP, terminal(control).type)
+                    Wire.write(control.outputStream, Wire.control(Wire.SESSION_END, ID, Wire.obj("reason" to "user")))
+                    assertEquals(-1, control.inputStream.read())
+                }
+            }
+            try {
+                negotiate(link, session)
+                assertTrue(session.sender.receiverOptionalFeatures.isEmpty())
+                session.prepare(link)
+                assertEquals(features, session.sender.receiverOptionalFeatures)
+                session.readyVideo(link)
+                session.startWorkers()
+                session.sender.stop()
+                assertTrue(session.sender.receiverOptionalFeatures.isEmpty())
+                stopped.countDown()
+                assertTrue(inspected.await(3, TimeUnit.SECONDS))
+                session.sender.retireTransport()
+                peer.get(3, TimeUnit.SECONDS)
+                assertNull(session.outcome.failure)
+            } finally {
+                stopped.countDown()
+                session.closeTransport()
+            }
+        }
+    }
+
+    @Test(timeout = 10_000) fun committedStopCancelsPendingHelloAckBeforeTerminalDrain() {
+        runSession { server, session, link ->
+            val helloRead = CountDownLatch(1)
+            val stopped = CountDownLatch(1)
+            val inspected = CountDownLatch(1)
+            val peer = CompletableFuture.runAsync {
+                server.accept().use { control ->
+                    controlHandshake(control, v2 = true)
+                    server.accept().use { video ->
+                        assertEquals(Wire.HELLO, Wire.read(video.inputStream).type)
+                        helloRead.countDown()
+                        check(stopped.await(3, TimeUnit.SECONDS))
+                        video.soTimeout = 700
+                        try {
+                            assertEquals("Pending ACK must be cancelled before terminal drain", -1, video.inputStream.read())
+                        } finally { inspected.countDown() }
+                        server.soTimeout = 300
+                        assertThrows(java.net.SocketTimeoutException::class.java) { server.accept() }
+                        assertEquals(Wire.STOP, terminal(control).type)
+                        Wire.write(control.outputStream, Wire.control(Wire.SESSION_END, ID, Wire.obj("reason" to "user")))
+                        assertEquals(-1, control.inputStream.read())
+                    }
+                }
+            }
+            try {
+                link.connect()
+                link.send(Wire.control(Wire.SESSION_REQUEST, ID, videoOnlyRequest(link)))
+                val acceptance = link.receive()
+                session.prepare(link)
+                installV4Media(link, session, acceptance)
+                assertTrue(helloRead.await(3, TimeUnit.SECONDS))
+                session.startWorkers()
+                session.sender.stop()
+                stopped.countDown()
+                assertTrue(inspected.await(3, TimeUnit.SECONDS))
+                assertNull(session.outcome.failure)
+                session.sender.retireTransport()
+                peer.get(3, TimeUnit.SECONDS)
+                assertNull(session.outcome.failure)
+            } finally {
+                stopped.countDown()
+                session.closeTransport()
+            }
+        }
+    }
+
+    @Test(timeout = 15000) fun actualPeerAdmissionMutationThenFalseOrThrowIsNeverObservedAsSuccess() {
+        for (throwsAfterMutation in listOf(false, true)) runSession { server, harness, link ->
+            val mutated = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val owner = Mockito.spy(dev.redrain.cast.diagnostics.SenderTelemetrySession(true, {}))
+            val observation = SenderIntakeObservation()
+            Mockito.doAnswer { invocation ->
+                assertTrue(invocation.callRealMethod() as Boolean)
+                mutated.countDown()
+                check(release.await(3, TimeUnit.SECONDS))
+                if (throwsAfterMutation) throw IllegalStateException("modeled mutation then throw")
+                false
+            }.`when`(owner).acceptPeer(Mockito.any(ByteArray::class.java) ?: byteArrayOf())
+            val peer = CompletableFuture.runAsync {
+                attachPeer(server, harness, telemetry = true) { control, _, _ ->
+                    Wire.write(control.outputStream, SenderIntakeObservationTest.status().copy(session = ID))
+                    check(mutated.await(3, TimeUnit.SECONDS))
+                    check(release.await(3, TimeUnit.SECONDS))
+                }
+            }
+            try {
+                negotiate(link, harness, telemetry = true)
+                harness.prepare(link)
+                harness.useTelemetry(owner)
+                harness.observeIntake(observation, link, owner)
+                assertTrue(mutated.await(3, TimeUnit.SECONDS))
+                assertNull(observation.poll())
+                release.countDown()
+                peer.get(3, TimeUnit.SECONDS)
+                observation.readerSettlement.get(3, TimeUnit.SECONDS)
+                assertTrue(observation.failed)
+                assertNull(observation.poll())
+            } finally {
+                release.countDown()
+                peer.get(3, TimeUnit.SECONDS)
+                dev.redrain.cast.diagnostics.TelemetryRegistry.end("sender", owner)
+                owner.finish()
+                observation.endProducer(false)
+            }
+        }
+    }
+
     @Test(timeout = 15_000) fun blockedLiveResponseConsentDoesNotBlockHeartbeatOrRecovery() {
         runSession { server, session, link ->
             val entered = CountDownLatch(1)
@@ -41,7 +408,12 @@ class SenderSessionTeardownTest {
                 true
             }
             val peer = CompletableFuture.runAsync {
-                attachPeer(server, v2 = true) { control, _, _ ->
+                attachPeer(server, session, v2 = true) { control, video, _ ->
+                    val config = Wire.read(video.inputStream)
+                    assertEquals(Wire.STREAM_CONFIG, config.type)
+                    assertEquals(1, config.json().getInt("incarnation"))
+                    Wire.write(control.outputStream, Wire.Message(Wire.STREAM_READY, 0, ID, 1, 1, -1,
+                        Wire.obj("ok" to true, "incarnation" to 1).toString().toByteArray()))
                     check(start.await(3, TimeUnit.SECONDS))
                     Wire.write(control.outputStream, Wire.control(Wire.STATUS, ID,
                         Wire.obj("state" to "session-live-diagnostic", "message" to "metadata")))
@@ -53,7 +425,7 @@ class SenderSessionTeardownTest {
                     Wire.write(control.outputStream, Wire.control(Wire.PING, ID, Wire.obj("nonce" to 123)))
                     Wire.write(control.outputStream, Wire.control(Wire.STATUS, ID,
                         Wire.obj("state" to "stream-recovery-request", "message" to "test",
-                            "track" to 1, "generation" to 1)))
+                            "track" to 1, "generation" to 1, "incarnation" to 1)))
                     while (true) {
                         val message = Wire.read(control.inputStream)
                         if (message.type == Wire.PONG && message.json().getInt("nonce") == 123) {
@@ -61,14 +433,15 @@ class SenderSessionTeardownTest {
                             break
                         }
                     }
-                    check(recovery.await(3, TimeUnit.SECONDS))
+                    assertEquals(-1, video.inputStream.read())
+                    recovery.countDown()
                 }
             }
             try {
-                negotiate(link)
+                negotiate(link, session)
                 session.prepare(link)
                 session.useTelemetry(telemetry)
-                session.prepareRecovery(recovery)
+                session.configureV4Video()
                 session.startWorkers()
                 block.set(true)
                 start.countDown()
@@ -361,8 +734,8 @@ class SenderSessionTeardownTest {
         val secret = "private-control-detail-192.0.2.1"
         try {
             org.screencopy.receiver.net.ReceiverServer.forProtocolTests("Receiver",
-                proxyRecorder = dev.redrain.cast.diagnostics.DiagnosticRecorder(), controlWrite = { socket, message ->
-                    org.screencopy.receiver.protocol.Wire.write(socket.outputStream, message)
+                proxyRecorder = dev.redrain.cast.diagnostics.DiagnosticRecorder(), v4ControlWriteForTests = { socket, message ->
+                    org.screencopy.receiver.protocol.WireV4.write(socket.outputStream, message)
                     if (message.type == org.screencopy.receiver.protocol.Type.SESSION_ACCEPT) {
                         acceptedSession.set(message.session)
                         control.set(socket)
@@ -490,28 +863,33 @@ class SenderSessionTeardownTest {
         }
     }
 
-    @Test(timeout = 15_000) fun receiverFirstRecoveryDeadlineRetainsTimeoutInSenderReport() {
-        val receiverTime = AtomicLong(1_000)
-        val receiverRequest = CountDownLatch(1)
+    @Test(timeout = 15_000) fun recoveredReceiverLaneRetainsLaterTimeoutInSenderReport() {
+        val retired = CountDownLatch(1)
+        val reconstructed = CountDownLatch(1)
+        val constructions = AtomicInteger()
         val frames = java.util.concurrent.CopyOnWriteArrayList<org.screencopy.receiver.protocol.Message>()
         val reports = java.util.concurrent.CopyOnWriteArrayList<ByteArray>()
         val finished = CountDownLatch(1)
-        val player = Mockito.mock(org.screencopy.receiver.media.VideoPlayer::class.java)
-        Mockito.doReturn(org.screencopy.receiver.media.QueuePressure(1,
-            org.screencopy.receiver.media.QueueLimit.BYTES, 0, 0, 1, 8_388_609, 0, 64, 8_388_608, 0))
-            .`when`(player).tryOffer(Mockito.any(org.screencopy.receiver.media.AccessUnit::class.java)
-                ?: org.screencopy.receiver.media.AccessUnit(0, byteArrayOf()), Mockito.anyLong())
-        Mockito.doAnswer {
-            dev.redrain.cast.diagnostics.TelemetryRegistry.event("receiver", ID,
-                dev.redrain.cast.diagnostics.DiagnosticKind.SESSION.ordinal + 1,
-                dev.redrain.cast.diagnostics.DiagnosticStage.COMPLETE.ordinal, 1, 1, 992)
-            null
-        }.`when`(player).close()
+        val errorWritten = CountDownLatch(1)
         org.screencopy.receiver.net.ReceiverServer.forProtocolTests("Receiver",
-            timeMilliseconds = receiverTime::get, videoFactory = { _, _, _, _ -> player },
-            controlWrite = { socket, message ->
+            videoFactory = { _, _, _, _ ->
+                val player = Mockito.mock(org.screencopy.receiver.media.VideoPlayer::class.java)
+                Mockito.`when`(player.supportsRenderedProof()).thenReturn(true)
+                Mockito.doAnswer {
+                    dev.redrain.cast.diagnostics.TelemetryRegistry.event("receiver", ID,
+                        dev.redrain.cast.diagnostics.DiagnosticKind.SESSION.ordinal + 1,
+                        dev.redrain.cast.diagnostics.DiagnosticStage.COMPLETE.ordinal, 1, 1, 992)
+                    null
+                }.`when`(player).close()
+                if (constructions.incrementAndGet() == 2) reconstructed.countDown()
+                player
+            }, v4RetiredForTests = { track, incarnation ->
+                if (track == 1 && incarnation == 1) retired.countDown()
+            },
+            v4ControlWriteForTests = { socket, message ->
                 frames.add(message)
-                org.screencopy.receiver.protocol.Wire.write(socket.outputStream, message)
+                org.screencopy.receiver.protocol.WireV4.write(socket.outputStream, message)
+                if (message.type == org.screencopy.receiver.protocol.Type.ERROR) errorWritten.countDown()
             }).use { receiver ->
             receiver.start()
             ReceiverLink(ReceiverTarget("127.0.0.1", receiver.listeningPort)).use { link ->
@@ -525,30 +903,21 @@ class SenderSessionTeardownTest {
                         link.send(Wire.control(Wire.SESSION_REQUEST, ID, request))
                         val acceptance = link.receive()
                         assertTrue(link.acceptedSessionTelemetry(acceptance.json()))
-                        link.attach(ID, acceptance, false)
-                        link.send(Wire.config(ID, 1, 1, Wire.obj("codec" to "h264", "width" to 640,
-                            "height" to 360, "csd" to JSONArray().put("AAAAAWdkACg="))))
-                        assertEquals(Wire.STREAM_READY, link.receive().type)
+                        installReadyV4Video(link, session, acceptance)
                         session.prepare(link)
                         session.useTelemetry(telemetry)
-                        session.prepareRecovery(receiverRequest)
-                        session.startWorkers(watchMedia = true)
-                        val connection = checkNotNull((receiver.javaClass.getDeclaredField("active")
-                            .apply { isAccessible = true }.get(receiver) as AtomicReference<*>).get())
-                        val receive = connection.javaClass.getDeclaredMethod("receiveMedia",
-                            org.screencopy.receiver.protocol.Message::class.java, connection.javaClass).apply { isAccessible = true }
-                        val oversized = ByteArray(8 * 1024 * 1024 + 1).apply { this[3] = 1; this[4] = 0x65 }
-                        receive.invoke(connection, org.screencopy.receiver.protocol.Message(
-                            org.screencopy.receiver.protocol.Type.VIDEO_FRAME, ID, 1, 1, 0, 1, oversized), null)
-                        assertTrue(receiverRequest.await(3, TimeUnit.SECONDS))
-                        receiverTime.set(11_200)
-                        connection.javaClass.getDeclaredMethod("tick").apply { isAccessible = true }.invoke(connection)
-                        assertTrue(session.receiverReleased.await(3, TimeUnit.SECONDS))
+                        session.startWorkers()
+                        session.videoTransport().retire(1, EOFException("modeled media EOF"))
+                        assertTrue(retired.await(3, TimeUnit.SECONDS))
+                        assertTrue(reconstructed.await(3, TimeUnit.SECONDS))
+                        assertNull(session.outcome.failure)
+                        session.sender.captureFailed(java.io.IOException("TIMEOUT: session control failure"))
                         session.sender.retireTransport()
+                        assertTrue(session.receiverReleased.await(3, TimeUnit.SECONDS))
                         assertEquals("TIMEOUT", SessionOutcome.errorCode(checkNotNull(session.outcome.failure)))
-                        assertTrue(session.outcome.failure is ReceiverReportedFailure)
                         assertTrue(telemetry.finish(session.cleanupSucceeded()))
                         assertTrue(finished.await(3, TimeUnit.SECONDS))
+                        assertTrue("receiver terminal ERROR must be written", errorWritten.await(3, TimeUnit.SECONDS))
                         val terminal = frames.single { it.type == org.screencopy.receiver.protocol.Type.ERROR }
                         assertEquals("TIMEOUT", terminal.json().getString("code"))
                         val final = dev.redrain.cast.diagnostics.SessionTelemetryProtocol.parse(
@@ -569,12 +938,13 @@ class SenderSessionTeardownTest {
         }
     }
 
-    @Test(timeout = 15_000) fun acceptedFatalPathsSealAfterCleanupAndPreserveTerminalMetadataInSenderReport() {
-        for ((peerFatal, cleanupMode) in listOf(true to 0, false to 0, false to 1))
-            acceptedFatalRetirement(peerFatal, cleanupMode)
-    }
+    @Test(timeout = 15_000) fun zAcceptedFatalPathsSealAfterCleanupAndPreserveTerminalMetadataInSenderReport() =
+        withIsolatedNativeAttempts {
+            for ((peerFatal, cleanupMode) in listOf(true to 0, false to 0, false to 1))
+                acceptedFatalRetirement(peerFatal, cleanupMode)
+        }
 
-    @Test(timeout = 20_000) fun negotiatedFatalRetirementWaitsForDelayedReceiverCleanupPastTwoSeconds() {
+    @Test(timeout = 20_000) fun negotiatedFatalRetirementReportsPendingReceiverCleanup() {
         acceptedFatalRetirement(peerFatal = true, cleanupMode = 3)
         acceptedFatalRetirement(peerFatal = false, cleanupMode = 3)
     }
@@ -583,11 +953,11 @@ class SenderSessionTeardownTest {
         acceptedFatalRetirement(peerFatal = true, cleanupMode = 2, delayTerminal = true)
     }
 
-    @Test(timeout = 15_000) fun negotiatedRecoveryDeadlineKeepsControlOpenUntilFatalRetirement() {
+    @Test(timeout = 15_000) fun negotiatedControlTimeoutReportsPendingFatalRetirement() {
         acceptedFatalRetirement(peerFatal = true, cleanupMode = 3, recoveryDeadline = true)
     }
 
-    @Test(timeout = 20_000) fun scheduledRecoveryWatchdogClosesSilentFatalControlWhileCaptureCleanupBlocks() {
+    @Test(timeout = 20_000) fun scheduledWatchdogClosesSilentFatalControlWhileCaptureCleanupBlocks() {
         runSession { server, session, link ->
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
@@ -615,7 +985,7 @@ class SenderSessionTeardownTest {
             }.`when`(owner).detach()
             val peer = CompletableFuture.supplyAsync {
                 var elapsed = -1L
-                attachPeer(server, v2 = true) { control, _, _ ->
+                attachPeer(server, session, v2 = true) { control, _, _ ->
                     control.soTimeout = 12_000
                     assertEquals(Wire.ERROR, terminal(control).type)
                     val started = System.nanoTime()
@@ -626,17 +996,17 @@ class SenderSessionTeardownTest {
                 elapsed
             }
             try {
-                negotiate(link)
+                negotiate(link, session)
                 session.prepare(link)
                 SenderSession::class.java.getDeclaredField("telemetryNegotiated").apply { isAccessible = true }
                     .setBoolean(session.sender, true)
                 session.startWorkers()
-                session.expireRecovery()
+                session.sender.captureFailed(java.io.IOException("TIMEOUT: session control failure"))
                 session.sender.startWatchdog()
-                assertTrue("Scheduled watchdog did not begin capture cleanup", entered.await(3, TimeUnit.SECONDS))
                 val retiring = CompletableFuture.runAsync {
                     try { session.sender.retireTransport() } finally { retired.countDown() }
                 }
+                assertTrue("Capture cleanup did not begin", entered.await(3, TimeUnit.SECONDS))
                 assertTrue("Fatal ERROR was not written", errorReceived.await(3, TimeUnit.SECONDS))
                 val elapsed = peer.get(9500, TimeUnit.MILLISECONDS)
                 assertTrue("Response budget closed too early: $elapsed ms", elapsed >= 7000)
@@ -690,7 +1060,7 @@ class SenderSessionTeardownTest {
             Mockito.doThrow(IllegalStateException("controlled platform failure")).`when`(codec).stop()
             Mockito.doAnswer { codecReleased.countDown(); null }.`when`(codec).release()
             val peer = CompletableFuture.runAsync {
-                attachPeer(server) { control, _, _ ->
+                attachPeer(server, session) { control, _, _ ->
                     try {
                         while (true) {
                             val message = Wire.read(control.inputStream)
@@ -701,7 +1071,7 @@ class SenderSessionTeardownTest {
                 }
             }
             try {
-                negotiate(link)
+                negotiate(link, session)
                 session.prepare(link)
                 session.startWorkers()
                 SenderSession::class.java.getDeclaredField("phaseDeadline").apply { isAccessible = true }
@@ -733,7 +1103,7 @@ class SenderSessionTeardownTest {
 
     private fun acceptedFatalRetirement(peerFatal: Boolean, cleanupMode: Int, delayTerminal: Boolean = false,
                                         recoveryDeadline: Boolean = false) {
-            val expectedCode = if (recoveryDeadline) "TIMEOUT" else if (peerFatal) "AUDIO_FAILED" else "UNSUPPORTED_CONFIG"
+            val expectedCode = if (recoveryDeadline) "TIMEOUT" else if (peerFatal) "AUDIO_FAILED" else "PROTOCOL"
             val frames = java.util.concurrent.CopyOnWriteArrayList<org.screencopy.receiver.protocol.Message>()
             val receiverStatus = java.util.concurrent.CopyOnWriteArrayList<String>()
             val release = CountDownLatch(1)
@@ -743,6 +1113,7 @@ class SenderSessionTeardownTest {
             val terminalRelease = CountDownLatch(1)
             val retirementDone = CountDownLatch(1)
             val player = Mockito.mock(org.screencopy.receiver.media.VideoPlayer::class.java)
+            Mockito.`when`(player.supportsRenderedProof()).thenReturn(true)
             Mockito.doAnswer {
                 cleanupEntered.countDown()
                 if (cleanupMode in 2..3) check(release.await(12, TimeUnit.SECONDS))
@@ -756,11 +1127,11 @@ class SenderSessionTeardownTest {
             org.screencopy.receiver.net.ReceiverServer.forProtocolTests("Receiver",
                 onStatus = { state, detail -> receiverStatus.add("$state: $detail") },
                 videoFactory = { _, _, _, _ -> player },
-                controlWrite = { socket, message ->
+                v4ControlWriteForTests = { socket, message ->
                     if (message.type == org.screencopy.receiver.protocol.Type.ERROR)
                         receiverStatus.add("ERROR ${message.json()}")
                     frames.add(message)
-                    org.screencopy.receiver.protocol.Wire.write(socket.outputStream, message)
+                    org.screencopy.receiver.protocol.WireV4.write(socket.outputStream, message)
                 }).use { receiver ->
                 try {
                     receiver.start()
@@ -787,29 +1158,24 @@ class SenderSessionTeardownTest {
                                 link.send(Wire.control(Wire.SESSION_REQUEST, ID, request))
                                 val acceptance = link.receive()
                                 assertTrue(link.acceptedSessionTelemetry(acceptance.json()))
-                                link.attach(ID, acceptance, false)
-                                link.send(Wire.config(ID, 1, 1,
-                                    Wire.obj("codec" to "h264", "width" to 640, "height" to 360,
-                                        "csd" to JSONArray().put("AAAAAWdkACg="))))
-                                assertEquals(Wire.STREAM_READY, link.receive().type)
+                                installReadyV4Video(link, session, acceptance)
                                 session.prepare(link)
                                 session.useTelemetry(telemetry)
-                                val mediaFinished = CountDownLatch(2)
-                                session.startWorkers(watchMedia = !peerFatal, mediaFinished = mediaFinished)
+                                session.startWorkers()
                                 if (recoveryDeadline) {
-                                    session.expireRecovery()
-                                    session.tickWatchdog()
-                                    assertFalse("Recovery timeout must leave healthy negotiated control available",
-                                        session.linkClosed())
+                                    session.sender.captureFailed(java.io.IOException("TIMEOUT: session control failure"))
                                 } else if (peerFatal) session.sender.captureFailed(
                                     java.io.IOException("AUDIO_FAILED: controlled sender failure"))
                                 else {
-                                    link.send(Wire.config(ID, 1, 2, Wire.obj("codec" to "invalid")))
+                                    session.sendInvalidV4Identity()
                                     assertTrue(cleanupEntered.await(2, TimeUnit.SECONDS))
-                                    assertTrue(mediaFinished.await(2, TimeUnit.SECONDS))
                                 }
                                 val retiring = CompletableFuture.runAsync {
-                                    try { session.sender.retireTransport() }
+                                    try {
+                                        if (!peerFatal && !recoveryDeadline)
+                                            check(session.receiverReleased.await(8, TimeUnit.SECONDS))
+                                        session.sender.retireTransport()
+                                    }
                                     finally { retirementDone.countDown() }
                                 }
                                 if (delayTerminal) {
@@ -823,15 +1189,12 @@ class SenderSessionTeardownTest {
                                 assertTrue(cleanupEntered.await(2, TimeUnit.SECONDS))
                                 if (cleanupMode == 3) {
                                     if (retiring.isCompletedExceptionally) retiring.get(1, TimeUnit.SECONDS)
-                                    assertFalse("Actual retirement must survive receiver cleanup beyond two seconds; " +
+                                    assertFalse("Actual retirement must wait for receiver cleanup within its bound; " +
                                         "receiver=$receiverStatus; sender=${session.diagnostics}",
-                                        retirementDone.await(2200, TimeUnit.MILLISECONDS))
-                                    session.tickWatchdog()
-                                    assertFalse(session.linkClosed())
-                                    release.countDown()
+                                        retirementDone.await(1, TimeUnit.SECONDS))
                                 }
                                 retiring.get(9, TimeUnit.SECONDS)
-                                assertEquals(0L, session.receiverReleased.count)
+                                assertTrue(session.receiverReleased.await(3, TimeUnit.SECONDS))
                                 assertEquals(expectedCode,
                                     SessionOutcome.errorCode(checkNotNull(session.outcome.failure)))
                                 assertTrue("A fatal cast must not invent sender cleanup failure", session.cleanupSucceeded())
@@ -842,14 +1205,19 @@ class SenderSessionTeardownTest {
                                     terminal.json().getString("code"))
                                 val report = org.screencopy.receiver.protocol.StrictJson.decode(reports.last())
                                 val remote = report.getJSONObject("receiver")
-                                assertEquals(receiverStatus.toString(), cleanupMode == 0 || cleanupMode == 3,
+                                assertEquals(receiverStatus.toString(), cleanupMode == 0,
                                     remote.getBoolean("cleanupSucceeded"))
-                                assertEquals(cleanupMode == 0 || cleanupMode == 3, report.getBoolean("receiverComplete"))
+                                assertEquals(cleanupMode == 0, report.getBoolean("receiverComplete"))
                                 assertTrue(report.getJSONObject("sender").getBoolean("cleanupSucceeded"))
-                                if (cleanupMode == 2) {
-                                    assertEquals("UNAVAILABLE", remote.getString("finalSkipReason"))
-                                    assertTrue(remote.isNull("terminalSequence"))
+                                if (cleanupMode in 2..3) {
                                     assertEquals(1L, retired.count)
+                                    val final = dev.redrain.cast.diagnostics.SessionTelemetryProtocol.parse(
+                                        frames[frames.indexOf(terminal) - 1].payload)
+                                    assertTrue(final.final)
+                                    assertFalse(final.events.any { it.value == 991L })
+                                    release.countDown()
+                                    assertTrue("The retained owner must eventually complete cleanup",
+                                        retired.await(3, TimeUnit.SECONDS))
                                 } else {
                                     assertEquals(0L, retired.count)
                                     val index = frames.indexOf(terminal)
@@ -869,6 +1237,37 @@ class SenderSessionTeardownTest {
                     }
                 } finally { terminalRelease.countDown(); release.countDown() }
             }
+    }
+
+    private fun withIsolatedNativeAttempts(block: () -> Unit) {
+        val process = ReceiverV4NativeAttempts.process
+        @Suppress("UNCHECKED_CAST")
+        val slots = ReceiverV4NativeAttempts::class.java.getDeclaredField("slots")
+            .apply { isAccessible = true }.get(process) as
+            Array<AtomicReference<ReceiverV4NativeAttempts.Attempt?>>
+        val previous = slots.copyOf()
+        previous.forEach { slot ->
+            slot.get()?.let { attempt ->
+                attempt.await(TimeUnit.SECONDS.toNanos(2))
+                assertTrue("Previous native attempt did not settle: track=${attempt.track} " +
+                    "failure=${attempt.cleanupFailure()}", attempt.settled())
+                assertNull(slot.get())
+            }
+        }
+        slots.indices.forEach { slots[it] = AtomicReference() }
+        try {
+            block()
+        } finally {
+            slots.forEach { slot ->
+                slot.get()?.let { attempt ->
+                    attempt.await(TimeUnit.SECONDS.toNanos(2))
+                    assertTrue("Native test attempt did not settle: track=${attempt.track} " +
+                        "failure=${attempt.cleanupFailure()}", attempt.settled())
+                }
+            }
+            if (slots.all { it.get()?.settled() != false })
+                slots.indices.forEach { slots[it] = previous[it] }
+        }
     }
 
     @Test(timeout = 15_000) fun receiverFinalPreparationTimeoutReachesSavedSenderReport() {
@@ -908,7 +1307,7 @@ class SenderSessionTeardownTest {
                         link.send(Wire.control(Wire.SESSION_REQUEST, ID, request))
                         val acceptance = link.receive()
                         assertTrue(link.acceptedSessionTelemetry(acceptance.json()))
-                        link.attach(ID, acceptance, false)
+                        installV4Media(link, session, acceptance)
                         val activeField = receiver.javaClass.getDeclaredField("active").apply { isAccessible = true }
                         val connection = (activeField.get(receiver) as AtomicReference<*>).get()
                         val ownerField = checkNotNull(connection).javaClass.getDeclaredField("telemetry").apply { isAccessible = true }
@@ -978,7 +1377,7 @@ class SenderSessionTeardownTest {
             session.prepare(link, playing = false)
             session.sender.stop()
             session.closeTransport()
-            assertThrows(java.io.IOException::class.java) { session.sender.attachReceiver(link, acceptance) }
+            assertThrows(IllegalStateException::class.java) { session.sender.attachReceiver(link, acceptance) }
             session.sender.retireTransport()
             assertNull(session.outcome.failure)
             peer.get(3, TimeUnit.SECONDS)
@@ -992,15 +1391,15 @@ class SenderSessionTeardownTest {
             val owner = dev.redrain.cast.diagnostics.SenderTelemetrySession(false, { reports.add(it) },
                 storageExecutor = java.util.concurrent.Executor { it.run() }, onFinished = finished::countDown)
             val peer = CompletableFuture.runAsync {
-                attachPeer(server) { control, video, audio ->
+                attachPeer(server, session) { control, video, audio ->
                     assertEquals(Wire.ERROR, terminal(control).type)
                     assertEquals(-1, video.inputStream.read())
-                    assertEquals(-1, audio.inputStream.read())
+                    assertFalse(audio)
                     assertEquals(-1, control.inputStream.read())
                 }
             }
             try {
-                negotiate(link)
+                negotiate(link, session)
                 session.prepare(link)
                 session.useTelemetry(owner, negotiated = false)
                 session.startWorkers()
@@ -1034,7 +1433,10 @@ class SenderSessionTeardownTest {
 
     @Test(timeout = 20000) fun actualReceiverAndSenderReaderCompleteTelemetryOnStop() {
         for (pressure in listOf(false, true)) for (receiverStops in listOf(false, true)) {
-            org.screencopy.receiver.net.ReceiverServer.forProtocolTests("Receiver").use { receiver ->
+            val player = Mockito.mock(org.screencopy.receiver.media.VideoPlayer::class.java)
+            Mockito.`when`(player.supportsRenderedProof()).thenReturn(true)
+            org.screencopy.receiver.net.ReceiverServer.forProtocolTests("Receiver",
+                videoFactory = { _, _, _, _ -> player }).use { receiver ->
                 receiver.start()
                 ReceiverLink(ReceiverTarget("127.0.0.1", receiver.listeningPort)).use { link ->
                     Harness(receiver.listeningPort).use { session ->
@@ -1050,7 +1452,7 @@ class SenderSessionTeardownTest {
                             link.send(Wire.control(Wire.SESSION_REQUEST, ID, request))
                             val acceptance = link.receive()
                             assertTrue(link.acceptedSessionTelemetry(acceptance.json()))
-                            link.attach(ID, acceptance, false)
+                            installReadyV4Video(link, session, acceptance)
                             session.prepare(link)
                             session.useTelemetry(owner)
                             if (pressure) dev.redrain.cast.diagnostics.TelemetryRegistry.event("receiver", ID,
@@ -1098,25 +1500,32 @@ class SenderSessionTeardownTest {
             runSession { server, session, link ->
                 val reports = java.util.concurrent.CopyOnWriteArrayList<ByteArray>()
                 val finished = CountDownLatch(1)
+                val start = CountDownLatch(1)
                 val owner = dev.redrain.cast.diagnostics.SenderTelemetrySession(true, { reports.add(it) },
                     storageExecutor = java.util.concurrent.Executor { it.run() }, onFinished = finished::countDown)
                 val peer = CompletableFuture.runAsync {
-                    attachPeer(server, telemetry = true) { control, _, _ ->
+                    attachPeer(server, session, telemetry = true) { control, _, _ ->
+                        check(start.await(3, TimeUnit.SECONDS))
+                        acknowledgeInitialPing(control)
                         Wire.write(control.outputStream, Wire.Message(type, 0, ID, 0, 0, -1, payload.toByteArray()))
-                        val terminal = terminal(control)
-                        assertEquals(Wire.ERROR, terminal.type)
-                        assertEquals("PROTOCOL", terminal.json().getString("code"))
+                        if (payload != "{") {
+                            val terminal = terminal(control)
+                            assertEquals(Wire.ERROR, terminal.type)
+                            assertEquals("PROTOCOL", terminal.json().getString("code"))
+                        }
                         assertEquals(-1, control.inputStream.read())
                     }
                 }
                 try {
-                    negotiate(link, telemetry = true)
+                    negotiate(link, session, telemetry = true)
                     session.prepare(link)
                     session.useTelemetry(owner)
                     session.startWorkers()
+                    start.countDown()
                     assertTrue(session.receiverReleased.await(3, TimeUnit.SECONDS))
                     val failure = checkNotNull(session.outcome.failure)
-                    assertEquals("PROTOCOL", SessionOutcome.errorCode(failure))
+                    assertEquals("case=$type payload=$payload failure=$failure cause=${failure.cause} diagnostics=${session.diagnostics}",
+                        "PROTOCOL", SessionOutcome.errorCode(failure))
                     if (causeMessage != null) {
                         assertTrue(failure.cause is org.screencopy.receiver.protocol.ProtocolException)
                         assertEquals("PROTOCOL",
@@ -1143,6 +1552,7 @@ class SenderSessionTeardownTest {
                     assertTrue(dev.redrain.cast.diagnostics.IncidentSummary.text(report).contains("PROTOCOL"))
                     peer.get(3, TimeUnit.SECONDS)
                 } finally {
+                    start.countDown()
                     dev.redrain.cast.diagnostics.TelemetryRegistry.end("sender", owner)
                     owner.finish()
                 }
@@ -1157,7 +1567,7 @@ class SenderSessionTeardownTest {
             val owner = dev.redrain.cast.diagnostics.SenderTelemetrySession(true, { reports.add(it) },
                 storageExecutor = java.util.concurrent.Executor { it.run() }, onFinished = finished::countDown)
             val peer = CompletableFuture.runAsync {
-                attachPeer(server, v2 = true) { control, _, _ ->
+                attachPeer(server, session, v2 = true) { control, _, _ ->
                     assertEquals(Wire.STOP, terminal(control).type)
                     val collector = dev.redrain.cast.diagnostics.SessionTelemetryCollector()
                     if (pressure) collector.event(dev.redrain.cast.diagnostics.TelemetryRow(
@@ -1173,7 +1583,7 @@ class SenderSessionTeardownTest {
                 }
             }
             try {
-                negotiate(link)
+                negotiate(link, session)
                 session.prepare(link)
                 session.useTelemetry(owner)
                 session.startWorkers()
@@ -1216,110 +1626,83 @@ class SenderSessionTeardownTest {
     private fun attachmentFailure(controlFailure: Boolean?, deadlineTimeout: Boolean = false) {
         runSession { server, session, link ->
             server.soTimeout = 3000
-            val readerStarted = CountDownLatch(1)
-            val readerFinished = session.receiverReleased
             val deadline = AtomicReference<Runnable?>()
-            val peerFailure = AtomicReference<Throwable?>()
+            val mediaClosed = CountDownLatch(1)
+            val reported = CountDownLatch(1)
             val peer = CompletableFuture.runAsync {
                 server.accept().use { control ->
                     controlHandshake(control, v2 = true)
                     server.accept().use { video ->
                         video.soTimeout = 4000
-                        assertEquals("video", Wire.read(video.inputStream).json().getString("channel"))
-                        assertTrue("Control reads must start before media attachment completes",
-                            readerStarted.await(2, TimeUnit.SECONDS))
+                        val hello = Wire.read(video.inputStream).json()
+                        assertEquals("video", hello.getString("channel"))
                         if (controlFailure != null) {
                             if (controlFailure) Wire.write(control.outputStream, Wire.control(Wire.ERROR, ID,
                                 Wire.obj("code" to "DECODER_FAILED", "message" to "Output failed", "fatal" to true)))
                             else control.shutdownOutput()
-                            assertTrue(readerFinished.await(2, TimeUnit.SECONDS))
+                            assertTrue(session.receiverReleased.await(2, TimeUnit.SECONDS))
                         }
-                        if (deadlineTimeout) checkNotNull(deadline.get()).run()
-                        else Wire.write(video.outputStream, Wire.control(Wire.HELLO, ID, Wire.obj("channel" to "audio")))
-                        assertEquals(-1, video.inputStream.read())
-                        assertEquals(-1, control.inputStream.read())
+                        try {
+                            if (deadlineTimeout) checkNotNull(deadline.get()).run()
+                            else Wire.write(video.outputStream, Wire.control(Wire.HELLO, ID,
+                                Wire.obj("channel" to "audio", "incarnation" to hello.getInt("incarnation"))))
+                            assertEquals(-1, video.inputStream.read())
+                        } catch (error: java.net.SocketException) {
+                            if (controlFailure == null) throw error
+                        }
+                        mediaClosed.countDown()
+                        if (controlFailure == null) {
+                            val terminal = terminal(control)
+                            assertEquals(if (deadlineTimeout) Wire.STOP else Wire.ERROR, terminal.type)
+                            if (deadlineTimeout) Wire.write(control.outputStream,
+                                Wire.control(Wire.SESSION_END, ID, Wire.obj("reason" to "user")))
+                        }
                     }
-                }
-            }.whenComplete { _, error ->
-                if (error != null) {
-                    peerFailure.set(error)
-                    link.close()
                 }
             }
             link.connect()
             link.send(Wire.control(Wire.SESSION_REQUEST, ID, videoOnlyRequest(link)))
             val acceptance = link.receive()
-            val sockets = ReceiverLink::class.java.getDeclaredField("sockets").apply { isAccessible = true }
-                .get(link) as Array<*>
-            val controlSocket = sockets[0] as Socket
-            controlSocket.soTimeout = 3000
-            val observedInput = object : FilterInputStream(controlSocket.inputStream) {
-                override fun read(): Int {
-                    readerStarted.countDown()
-                    return super.read()
-                }
+            session.prepare(link)
+            val tracks = installV4Media(link, session, acceptance, start = false) {
+                session.failV4(it)
+                reported.countDown()
             }
-            val observedControl = object : Socket() {
-                override fun getInputStream() = observedInput
-                override fun getOutputStream() = controlSocket.outputStream
-                override fun close() {
-                    controlSocket.close()
-                    // Force cleanup's read failure to be processed before attach can rethrow.
-                    assertTrue(readerFinished.await(2, TimeUnit.SECONDS))
-                }
+            if (deadlineTimeout) captureAttachmentDeadline(session.videoTransport(), deadline, skipImmediate = true)
+            session.startWorkers()
+            tracks.start()
+            if (!mediaClosed.await(3, TimeUnit.SECONDS)) {
+                if (peer.isDone) peer.get()
+                fail("Media attachment did not retire")
             }
-            java.lang.reflect.Array.set(sockets, 0, observedControl)
-            ReceiverLink::class.java.getDeclaredField("controlSocket").apply { isAccessible = true }
-                .set(link, observedControl)
-            for (track in 1..2) java.lang.reflect.Array.set(sockets, track, object : Socket() {
-                override fun setSoTimeout(timeout: Int) = super.setSoTimeout(timeout.coerceIn(1, 3000))
-                override fun getInputStream() = object : FilterInputStream(super.getInputStream()) {
-                    override fun read(): Int = try { super.read() } catch (error: java.io.IOException) {
-                        if (deadlineTimeout)
-                            assertTrue("Control cleanup must finish before attachment resumes",
-                                readerFinished.await(2, TimeUnit.SECONDS))
-                        throw error
+            if (!deadlineTimeout && controlFailure == null) assertTrue(reported.await(3, TimeUnit.SECONDS))
+            if (controlFailure == null && deadlineTimeout) {
+                assertNull("A media attachment timeout must remain lane-local", session.outcome.failure)
+                assertFalse(session.linkClosed())
+                session.sender.stop()
+            } else {
+                val retained = checkNotNull(session.outcome.failure)
+                when (controlFailure) {
+                    null -> assertEquals("PROTOCOL", SessionOutcome.errorCode(retained))
+                    true -> {
+                        assertTrue(retained is ReceiverReportedFailure)
+                        assertEquals("DECODER_FAILED", SessionOutcome.errorCode(retained))
                     }
+                    false -> assertTrue("An earlier peer EOF must remain a real failure", retained is EOFException)
                 }
-            })
-            if (deadlineTimeout) captureAttachmentDeadline(link, deadline)
-            session.prepare(link, playing = false)
-            val error = try {
-                assertThrows(java.io.IOException::class.java) {
-                    session.sender.attachReceiver(link, acceptance)
-                }
-            } finally {
-                peerFailure.get()?.let { throw AssertionError("Attachment peer failed", it) }
+                val origin = if (controlFailure == null) SessionOutcome.Origin.RECEIVER_WRITE else SessionOutcome.Origin.RECEIVER_READ
+                assertTrue(session.diagnostics.toString(),
+                    session.diagnostics.any { it.contains("stop_origin=$origin") && it.contains("retained=true") })
             }
-            if (deadlineTimeout) {
-                assertTrue(error is java.net.SocketTimeoutException)
-                assertEquals("TIMEOUT: receiver operation exceeded its deadline", error.message)
-            } else assertEquals("PROTOCOL: receiver did not attach video connection", error.message)
-            val retained = checkNotNull(session.outcome.failure)
-            val origin = if (controlFailure == null) SessionOutcome.Origin.STARTUP else SessionOutcome.Origin.RECEIVER_READ
-            when (controlFailure) {
-                null -> assertSame(error, retained)
-                true -> {
-                    assertTrue(retained is ReceiverReportedFailure)
-                    assertEquals("DECODER_FAILED", SessionOutcome.errorCode(retained))
-                }
-                false -> assertTrue("An earlier peer EOF must remain a real failure", retained is EOFException)
-            }
-            assertTrue(session.diagnostics.toString(),
-                session.diagnostics.any { it.contains("stop_origin=$origin") && it.contains("retained=true") })
-            assertFalse(session.diagnostics.toString(),
-                session.diagnostics.any { it.contains("stop_origin=${if (controlFailure == null) "RECEIVER_READ" else "STARTUP"}") &&
-                    it.contains("retained=true") })
-            if (controlFailure == null) assertFalse("Attachment failure must only be published once",
-                session.diagnostics.any { it.contains("stop_origin=STARTUP") && it.contains("retained=false") })
+            session.sender.retireTransport()
             peer.get(3, TimeUnit.SECONDS)
         }
     }
 
     @Test(timeout = 10_000) fun completedMediaAttachmentIgnoresAlreadyDispatchedDeadline() {
-        runSession { server, _, link ->
+        runSession { server, session, link ->
             val peer = CompletableFuture.runAsync {
-                attachPeer(server, v2 = true) { control, _, _ ->
+                attachPeer(server, session, v2 = true) { control, _, _ ->
                     assertEquals(Wire.PING, Wire.read(control.inputStream).type)
                 }
             }
@@ -1327,20 +1710,23 @@ class SenderSessionTeardownTest {
             link.send(Wire.control(Wire.SESSION_REQUEST, ID, videoOnlyRequest(link)))
             val acceptance = link.receive()
             val deadline = AtomicReference<Runnable?>()
-            captureAttachmentDeadline(link, deadline)
-            val failures = AtomicInteger()
-            link.attach(ID, acceptance, false, onFailure = { failures.incrementAndGet() })
-            checkNotNull(deadline.get()).run()
-            assertEquals(0, failures.get())
-            link.send(Wire.control(Wire.PING, ID, Wire.obj("nonce" to 1)))
-            peer.get(3, TimeUnit.SECONDS)
+            SenderV4Lane(ReceiverTarget("127.0.0.1", server.localPort), ID, 1,
+                acceptance.json().getString("mediaToken")).use { lane ->
+                captureAttachmentDeadline(lane, deadline)
+                val identity = lane.attach()
+                checkNotNull(deadline.get()).run()
+                assertEquals(identity.incarnation, lane.activeIncarnation)
+                link.send(Wire.control(Wire.PING, ID, Wire.obj("nonce" to 1)))
+                peer.get(3, TimeUnit.SECONDS)
+            }
         }
     }
 
-    @Test(timeout = 10_000) fun mediaAttachmentDeadlineClosesTransportWhenFailureCallbackThrows() {
+    @Test(timeout = 10_000) fun mediaAttachmentDeadlineClosesOnlyLaneWhenFailureCallbackThrows() {
         runSession { server, _, link ->
             server.soTimeout = 3000
             val deadline = AtomicReference<Runnable?>()
+            val callbackEntered = CountDownLatch(1)
             val callbackError = IllegalStateException("Failure callback failed")
             val peer = CompletableFuture.runAsync {
                 server.accept().use { control ->
@@ -1348,37 +1734,40 @@ class SenderSessionTeardownTest {
                     server.accept().use { video ->
                         video.soTimeout = 3000
                         assertEquals("video", Wire.read(video.inputStream).json().getString("channel"))
-                        assertSame(callbackError, assertThrows(IllegalStateException::class.java) {
-                            checkNotNull(deadline.get()).run()
-                        })
+                        checkNotNull(deadline.get()).run()
                         assertEquals(-1, video.inputStream.read())
-                        assertEquals(-1, control.inputStream.read())
+                        assertEquals(Wire.PING, Wire.read(control.inputStream).type)
                     }
                 }
             }
             link.connect()
             link.send(Wire.control(Wire.SESSION_REQUEST, ID, videoOnlyRequest(link)))
             val acceptance = link.receive()
-            captureAttachmentDeadline(link, deadline)
-            val failures = AtomicInteger()
-            assertThrows(java.net.SocketTimeoutException::class.java) {
-                link.attach(ID, acceptance, false, onFailure = {
-                    failures.incrementAndGet()
+            SenderV4Lane(ReceiverTarget("127.0.0.1", server.localPort), ID, 1,
+                acceptance.json().getString("mediaToken")).use { lane ->
+                captureAttachmentDeadline(lane, deadline, skipImmediate = true)
+                lane.start(onAttached = { fail("Expired attachment must not succeed") }, onRetired = { _, error ->
+                    assertTrue(error is java.net.SocketTimeoutException)
+                    callbackEntered.countDown()
                     throw callbackError
                 })
+                assertTrue(callbackEntered.await(3, TimeUnit.SECONDS))
+                assertNull(lane.activeIncarnation)
+                link.send(Wire.control(Wire.PING, ID, Wire.obj("nonce" to 1)))
+                peer.get(3, TimeUnit.SECONDS)
             }
-            peer.get(3, TimeUnit.SECONDS)
-            assertEquals(1, failures.get())
         }
     }
 
-    private fun captureAttachmentDeadline(link: ReceiverLink, deadline: AtomicReference<Runnable?>) {
-        val field = ReceiverLink::class.java.getDeclaredField("timer").apply { isAccessible = true }
-        val previous = field.get(link) as java.util.concurrent.ScheduledExecutorService
+    private fun captureAttachmentDeadline(owner: Any, deadline: AtomicReference<Runnable?>,
+                                          skipImmediate: Boolean = false) {
+        val field = owner.javaClass.getDeclaredField("timer").apply { isAccessible = true }
+        val previous = field.get(owner) as java.util.concurrent.ScheduledExecutorService
         val captured = Mockito.mock(ScheduledFuture::class.java)
-        field.set(link, object : ScheduledThreadPoolExecutor(1) {
+        field.set(owner, object : ScheduledThreadPoolExecutor(1) {
             override fun schedule(command: Runnable, delay: Long, unit: TimeUnit): ScheduledFuture<*> =
-                if (deadline.compareAndSet(null, command)) captured else super.schedule(command, delay, unit)
+                if ((!skipImmediate || delay > 0) && deadline.compareAndSet(null, command))
+                    captured else super.schedule(command, delay, unit)
         })
         previous.shutdownNow()
     }
@@ -1390,7 +1779,7 @@ class SenderSessionTeardownTest {
             val telemetry = dev.redrain.cast.diagnostics.SenderTelemetrySession(false, { saved.add(it) },
                 storageExecutor = java.util.concurrent.Executor { it.run() }, onFinished = finished::countDown)
             val peer = CompletableFuture.runAsync {
-                attachPeer(server) { control, video, audio ->
+                attachPeer(server, session) { control, video, audio ->
                     val terminal = terminal(control)
                     assertEquals(Wire.ERROR, terminal.type)
                     assertEquals("CAPTURE_FAILED", terminal.json().getString("code"))
@@ -1398,12 +1787,12 @@ class SenderSessionTeardownTest {
                         Wire.obj("code" to "CAPTURE_FAILED", "message" to "Sender: fixture encoder failure",
                             "fatal" to true)))
                     assertEquals(-1, video.inputStream.read())
-                    assertEquals(-1, audio.inputStream.read())
+                    assertFalse(audio)
                     assertEquals(-1, control.inputStream.read())
                 }
             }
             try {
-                negotiate(link)
+                negotiate(link, session)
                 session.prepare(link)
                 session.useTelemetry(telemetry)
                 session.startWorkers()
@@ -1480,23 +1869,24 @@ class SenderSessionTeardownTest {
             runSession { server, session, link ->
                 val flushed = CountDownLatch(1)
                 val resume = CountDownLatch(1)
-                val mediaClosed = CountDownLatch(1)
-                val readersCaughtEof = CountDownLatch(2)
-                val readersFinished = CountDownLatch(2)
+                val mediaRetired = CountDownLatch(1)
                 val peer = CompletableFuture.runAsync {
-                    attachPeer(server, v2 = true) { control, video, audio ->
+                    attachPeer(server, session, v2 = true) { control, video, audio ->
                         if (remoteStop)
                             Wire.write(control.outputStream, Wire.control(Wire.STOP, ID, Wire.obj("reason" to "user")))
                         assertEquals(if (remoteStop) Wire.SESSION_END else Wire.STOP, terminal(control).type)
                         video.shutdownOutput()
-                        audio.shutdownOutput()
-                        mediaClosed.countDown()
+                        assertFalse(audio)
+                        assertEquals(-1, video.inputStream.read())
+                        server.soTimeout = 200
+                        assertThrows(java.net.SocketTimeoutException::class.java) { server.accept() }
+                        mediaRetired.countDown()
                         if (!remoteStop)
                             Wire.write(control.outputStream, Wire.control(Wire.SESSION_END, ID, Wire.obj("reason" to "user")))
                         assertEquals(-1, control.inputStream.read())
                     }
                 }
-                negotiate(link)
+                negotiate(link, session)
                 val connected = Mockito.mock(ReceiverLink::class.java,
                     Mockito.withSettings().spiedInstance(link).defaultAnswer { invocation ->
                         val result = invocation.callRealMethod()
@@ -1511,16 +1901,16 @@ class SenderSessionTeardownTest {
                 try {
                     session.prepare(connected)
                     if (!remoteStop) session.sender.stop()
-                    session.startWorkers(watchMedia = true, mediaEof = readersCaughtEof, mediaFinished = readersFinished)
+                    session.startWorkers()
                     assertTrue(flushed.await(2, TimeUnit.SECONDS))
-                    assertTrue(mediaClosed.await(2, TimeUnit.SECONDS))
-                    assertTrue(readersCaughtEof.await(2, TimeUnit.SECONDS))
-                    assertFalse("EOF classification must wait for the in-flight terminal write",
-                        readersFinished.await(100, TimeUnit.MILLISECONDS))
+                    assertTrue("Lane EOF must retire without a post-Stop retry", mediaRetired.await(3, TimeUnit.SECONDS))
                     assertNull(session.outcome.failure)
+                    val retiring = CompletableFuture.runAsync { session.sender.retireTransport() }
+                    assertThrows(java.util.concurrent.TimeoutException::class.java) {
+                        retiring.get(100, TimeUnit.MILLISECONDS)
+                    }
                     resume.countDown()
-                    assertTrue(readersFinished.await(2, TimeUnit.SECONDS))
-                    session.sender.retireTransport()
+                    retiring.get(3, TimeUnit.SECONDS)
                     peer.get(3, TimeUnit.SECONDS)
                     if (failWrite)
                         assertEquals("TIMEOUT", SessionOutcome.errorCode(checkNotNull(session.outcome.failure)))
@@ -1531,56 +1921,62 @@ class SenderSessionTeardownTest {
     }
 
     @Test(timeout = 15_000) fun crossedStopsDrainStartedMediaAndAcknowledgeWithoutDuplicateTerminalWrites() {
-        val failures = java.util.concurrent.ConcurrentLinkedQueue<org.screencopy.receiver.ui.FailureDiagnostic>()
-        org.screencopy.receiver.net.ReceiverServer.forProtocolTests("Receiver", onFailure = failures::add).use { receiver ->
-            receiver.start()
-            ReceiverLink(ReceiverTarget("127.0.0.1", receiver.listeningPort)).use { link ->
-                Harness(receiver.listeningPort).use { session ->
-                    val entered = CountDownLatch(1)
-                    val resume = CountDownLatch(1)
-                    val blocked = Wire.Message(Wire.VIDEO_FRAME, 0, ID, 1, 1, 0, ByteArray(1024))
-                    val connected = Mockito.spy(link)
-                    Mockito.doAnswer { invocation ->
-                        entered.countDown()
-                        check(resume.await(5, TimeUnit.SECONDS))
-                        invocation.callRealMethod()
-                    }.`when`(connected).send(blocked)
-                    try {
-                        negotiate(connected)
-                        session.prepare(connected)
-                        session.mux.offer(Wire.config(ID, 1, 1, Wire.obj("codec" to "h264")))
-                        session.mux.endWrite(session.mux.pollLane(1, 1))
-                        session.mux.ready(1, 1)
-                        session.mux.offer(blocked)
-                        session.startWorkers(media = true)
-                        assertTrue(entered.await(2, TimeUnit.SECONDS))
-                        session.sender.stop()
-                        receiver.disconnect("simultaneous receiver Stop")
-                        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
-                        while (!session.receiverStopSeen() && System.nanoTime() < deadline) Thread.sleep(1)
-                        assertTrue(session.receiverStopSeen())
-                        val teardown = CompletableFuture.runAsync { session.sender.retireTransport() }
-                        try {
-                            assertThrows(java.util.concurrent.TimeoutException::class.java) {
-                                teardown.get(2200, TimeUnit.MILLISECONDS)
-                            }
-                            assertNull(session.outcome.failure)
-                            assertTrue(failures.toString(), failures.isEmpty())
-                        } finally { resume.countDown() }
-                        teardown.get(3, TimeUnit.SECONDS)
-                        val released = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-                        while (receiver.busyForUpdate && System.nanoTime() < released) Thread.sleep(1)
-                        assertFalse(receiver.busyForUpdate)
-                        assertNull(session.outcome.failure)
-                        assertTrue(failures.toString(), failures.isEmpty())
-                        val terminals = Mockito.mockingDetails(connected).invocations
-                            .filter { it.method.name == "send" }
-                            .mapNotNull { it.arguments.firstOrNull() as? Wire.Message }
-                            .filter { it.type == Wire.STOP || it.type == Wire.SESSION_END }
-                        assertEquals(listOf(Wire.STOP), terminals.map { it.type })
-                    } finally { resume.countDown() }
+        runSession { server, session, link ->
+            val entered = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            val cross = CountDownLatch(1)
+            lateinit var blocked: Wire.Message
+            val connected = Mockito.spy(link)
+            val peer = CompletableFuture.runAsync {
+                attachPeer(server, session) { control, video, _ ->
+                    assertEquals(Wire.STREAM_CONFIG, Wire.read(video.inputStream).type)
+                    Wire.write(control.outputStream, Wire.Message(Wire.STREAM_READY, 0, ID, 1, 1, -1,
+                        Wire.obj("ok" to true, "incarnation" to 1).toString().toByteArray()))
+                    check(cross.await(3, TimeUnit.SECONDS))
+                    Wire.write(control.outputStream, Wire.control(Wire.STOP, ID, Wire.obj("reason" to "user")))
+                    val frame = Wire.read(video.inputStream)
+                    assertEquals(blocked.type, frame.type)
+                    assertArrayEquals(blocked.payload, frame.payload)
+                    assertEquals(Wire.STOP, terminal(control).type)
+                    assertEquals(-1, video.inputStream.read())
+                    assertEquals(-1, control.inputStream.read())
                 }
             }
+            try {
+                negotiate(connected, session, beforeStart = {
+                    session.interceptVideoWrites { invocation ->
+                        if (invocation.getArgument<Wire.Message>(1).type == Wire.VIDEO_FRAME) {
+                            entered.countDown()
+                            check(resume.await(5, TimeUnit.SECONDS))
+                        }
+                        invocation.callRealMethod()
+                    }
+                })
+                session.prepare(connected)
+                session.readyVideo(connected)
+                blocked = session.sendVideo()
+                session.startWorkers()
+                assertTrue(entered.await(2, TimeUnit.SECONDS))
+                session.sender.stop()
+                cross.countDown()
+                assertTrue(session.receiverReleased.await(2, TimeUnit.SECONDS))
+                assertTrue(session.receiverStopSeen())
+                val teardown = CompletableFuture.runAsync { session.sender.retireTransport() }
+                try {
+                    assertThrows(java.util.concurrent.TimeoutException::class.java) {
+                        teardown.get(2200, TimeUnit.MILLISECONDS)
+                    }
+                    assertNull(session.outcome.failure)
+                } finally { resume.countDown() }
+                teardown.get(3, TimeUnit.SECONDS)
+                peer.get(3, TimeUnit.SECONDS)
+                assertNull(session.outcome.failure)
+                val terminals = Mockito.mockingDetails(connected).invocations
+                    .filter { it.method.name == "send" }
+                    .mapNotNull { it.arguments.firstOrNull() as? Wire.Message }
+                    .filter { it.type == Wire.STOP || it.type == Wire.SESSION_END }
+                assertEquals(listOf(Wire.STOP), terminals.map { it.type })
+            } finally { cross.countDown(); resume.countDown() }
         }
     }
 
@@ -1588,9 +1984,12 @@ class SenderSessionTeardownTest {
         val failures = java.util.concurrent.ConcurrentLinkedQueue<org.screencopy.receiver.ui.FailureDiagnostic>()
         val frames = java.util.concurrent.CopyOnWriteArrayList<org.screencopy.receiver.protocol.Message>()
         val stopWritten = CountDownLatch(1)
+        val player = Mockito.mock(org.screencopy.receiver.media.VideoPlayer::class.java)
+        Mockito.`when`(player.supportsRenderedProof()).thenReturn(true)
         org.screencopy.receiver.net.ReceiverServer.forProtocolTests("Receiver", onFailure = failures::add,
-            controlWrite = { socket, message ->
-                org.screencopy.receiver.protocol.Wire.write(socket.outputStream, message)
+            videoFactory = { _, _, _, _ -> player },
+            v4ControlWriteForTests = { socket, message ->
+                org.screencopy.receiver.protocol.WireV4.write(socket.outputStream, message)
                 frames.add(message)
                 if (message.type == org.screencopy.receiver.protocol.Type.STOP) stopWritten.countDown()
             }).use { receiver ->
@@ -1610,7 +2009,7 @@ class SenderSessionTeardownTest {
                         connected.send(Wire.control(Wire.SESSION_REQUEST, ID, request))
                         val acceptance = connected.receive()
                         assertTrue(connected.acceptedSessionTelemetry(acceptance.json()))
-                        connected.attach(ID, acceptance, false)
+                        installReadyV4Video(connected, session, acceptance)
                         session.prepare(connected)
                         session.useTelemetry(owner)
                         dev.redrain.cast.diagnostics.TelemetryRegistry.event("receiver", ID,
@@ -1687,16 +2086,10 @@ class SenderSessionTeardownTest {
             link.send(Wire.control(Wire.SESSION_REQUEST, ID, videoOnlyRequest(link)))
             val acceptance = link.receive()
             session.prepare(link, playing = false)
+            val tracks = installV4Media(link, session, acceptance, start = false)
             session.startWorkers()
-            val attaching = CompletableFuture.runAsync {
-                try {
-                    link.attach(ID, acceptance, false)
-                    fail("Stop must cancel the unfinished media attachment")
-                } catch (error: java.io.IOException) {
-                    session.outcome.record(error, SessionOutcome.Origin.STARTUP)
-                }
-            }
-            attaching.get(3, TimeUnit.SECONDS)
+            tracks.start()
+            assertTrue(session.receiverReleased.await(3, TimeUnit.SECONDS))
             session.sender.retireTransport()
             peer.get(3, TimeUnit.SECONDS)
             assertNull(session.outcome.failure)
@@ -1706,21 +2099,21 @@ class SenderSessionTeardownTest {
     @Test(timeout = 10_000) fun v2LocalStopIgnoresLateRecoveryAndReadyButRetainsFatalPeerError() {
         for (fatal in listOf(false, true)) runSession { server, session, link ->
             val peer = CompletableFuture.runAsync {
-                attachPeer(server, v2 = true) { control, video, audio ->
+                attachPeer(server, session, v2 = true) { control, video, audio ->
                     assertEquals(Wire.STOP, terminal(control).type)
                     Wire.write(control.outputStream, Wire.control(Wire.STATUS, ID,
-                        Wire.obj("state" to "stream-recovery-request", "message" to "late", "track" to 1, "generation" to 1)))
+                        Wire.obj("state" to "stream-recovery-request", "message" to "late", "track" to 1, "generation" to 1, "incarnation" to 1)))
                     Wire.write(control.outputStream, Wire.Message(Wire.STREAM_READY, 0, ID, 1, 2, -1,
-                        Wire.obj("ok" to true).toString().toByteArray()))
+                        Wire.obj("ok" to true, "incarnation" to 1).toString().toByteArray()))
                     Wire.write(control.outputStream, if (fatal) Wire.control(Wire.ERROR, ID,
                         Wire.obj("code" to "DECODER_FAILED", "message" to "Output failed", "fatal" to true))
                     else Wire.control(Wire.SESSION_END, ID, Wire.obj("reason" to "user")))
                     assertEquals(-1, video.inputStream.read())
-                    assertEquals(-1, audio.inputStream.read())
+                    assertFalse(audio)
                     assertEquals(-1, control.inputStream.read())
                 }
             }
-            negotiate(link)
+            negotiate(link, session)
             session.prepare(link)
             session.startWorkers()
             session.sender.stop()
@@ -1736,15 +2129,15 @@ class SenderSessionTeardownTest {
     @Test(timeout = 10_000) fun localStopDuringRecoveryUsesEstablishedOrderlyTeardown() {
         runSession { server, session, link ->
             val peer = CompletableFuture.runAsync {
-                attachPeer(server, v2 = true) { control, video, audio ->
+                attachPeer(server, session, v2 = true) { control, video, audio ->
                     assertEquals(Wire.STOP, terminal(control).type)
                     Wire.write(control.outputStream, Wire.control(Wire.SESSION_END, ID, Wire.obj("reason" to "user")))
                     assertEquals(-1, video.inputStream.read())
-                    assertEquals(-1, audio.inputStream.read())
+                    assertFalse(audio)
                     assertEquals(-1, control.inputStream.read())
                 }
             }
-            negotiate(link)
+            negotiate(link, session)
             session.prepare(link)
             session.setRecovering()
             session.startWorkers()
@@ -1756,46 +2149,58 @@ class SenderSessionTeardownTest {
         }
     }
 
-    @Test(timeout = 15_000) fun v2ReceiverStopFinishesStartedMediaBeforeSessionEndWithoutTwoSecondAbort() {
+    @Test(timeout = 15_000) fun v4ReceiverStopFinishesStartedMediaBeforeSessionEndWithoutTwoSecondAbort() {
         for (playing in listOf(false, true)) runSession { server, session, link ->
             val entered = CountDownLatch(1)
             val resume = CountDownLatch(1)
-            val blocked = if (playing) Wire.Message(Wire.VIDEO_FRAME, 0, ID, 1, 1, 0, ByteArray(1024))
-                else Wire.config(ID, 1, 1, Wire.obj("codec" to "h264"))
+            val writeResult = CompletableFuture<Unit>()
+            val blocked = java.util.concurrent.atomic.AtomicReference<Wire.Message>()
             val peer = CompletableFuture.runAsync {
-                attachPeer(server, v2 = true) { control, video, audio ->
+                attachPeer(server, session, v2 = true) { control, video, audio ->
+                    if (playing) {
+                        assertEquals(Wire.STREAM_CONFIG, Wire.read(video.inputStream).type)
+                        Wire.write(control.outputStream, Wire.Message(Wire.STREAM_READY, 0, ID, 1, 1, -1,
+                            Wire.obj("ok" to true, "incarnation" to 1).toString().toByteArray()))
+                    }
                     assertTrue(entered.await(2, TimeUnit.SECONDS))
                     acknowledgeInitialPing(control)
                     Wire.write(control.outputStream, Wire.control(Wire.STOP, ID, Wire.obj("reason" to "user")))
                     val frame = Wire.read(video.inputStream)
-                    assertEquals(blocked.type, frame.type)
-                    assertArrayEquals(blocked.payload, frame.payload)
+                    assertEquals(blocked.get().type, frame.type)
+                    assertArrayEquals(blocked.get().payload, frame.payload)
                     assertEquals(Wire.SESSION_END, terminal(control).type)
                     assertEquals(-1, video.inputStream.read())
-                    assertEquals(-1, audio.inputStream.read())
+                    assertFalse(audio)
                     assertEquals(-1, control.inputStream.read())
                 }
             }
-            val connected = Mockito.spy(link)
-            Mockito.doAnswer { invocation ->
-                entered.countDown()
-                check(resume.await(5, TimeUnit.SECONDS))
-                invocation.callRealMethod()
-            }.`when`(connected).send(blocked)
-            negotiate(connected)
-            session.prepare(connected, playing = playing)
+            negotiate(link, session, beforeStart = {
+                session.interceptVideoWrites { invocation ->
+                    val message = invocation.getArgument<Wire.Message>(1)
+                    if (message.type == if (playing) Wire.VIDEO_FRAME else Wire.STREAM_CONFIG) {
+                        blocked.set(message)
+                        entered.countDown()
+                        check(resume.await(5, TimeUnit.SECONDS))
+                        try {
+                            invocation.callRealMethod().also { writeResult.complete(Unit) }
+                        } catch (error: Throwable) {
+                            writeResult.completeExceptionally(error)
+                            throw error
+                        }
+                    } else {
+                        invocation.callRealMethod()
+                    }
+                }
+            })
+            session.prepare(link, playing = playing)
             val mux = session.mux
             if (playing) {
-                mux.offer(Wire.config(ID, 1, 1, Wire.obj("codec" to "h264")))
-                mux.endWrite(mux.pollLane(1, 1))
-                mux.ready(1, 1)
-            }
-            mux.offer(blocked)
-            mux.offer(Wire.Message(Wire.VIDEO_FRAME, 0, ID, 1, 1, 1, ByteArray(20)))
-            session.startWorkers(media = true)
+                session.readyVideo(link)
+                session.sendVideo()
+            } else session.configureV4Video()
+            session.startWorkers()
             assertTrue(entered.await(2, TimeUnit.SECONDS))
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
-            while (!session.outcome.stopping && System.nanoTime() < deadline) Thread.sleep(1)
+            assertTrue(session.receiverReleased.await(2, TimeUnit.SECONDS))
             assertTrue(session.outcome.stopping)
             val teardown = CompletableFuture.runAsync { session.sender.retireTransport() }
             try {
@@ -1803,54 +2208,59 @@ class SenderSessionTeardownTest {
                 assertNull("Stop must not manufacture a two-second transport failure", session.outcome.failure)
             } finally { resume.countDown() }
             teardown.get(3, TimeUnit.SECONDS)
+            writeResult.get(3, TimeUnit.SECONDS)
             peer.get(3, TimeUnit.SECONDS)
             assertNull(session.outcome.failure)
             assertEquals(0, mux.queuedBytes())
         }
     }
 
-    @Test(timeout = 10_000) fun v2ActualMediaWriteTimeoutDuringStopRemainsFatal() {
+    @Test(timeout = 10_000) fun v4MediaWriteTimeoutDuringStopReleasesTerminalFence() {
         runSession { server, session, link ->
             val entered = CountDownLatch(1)
             val resume = CountDownLatch(1)
-            val pendingAtClose = java.util.concurrent.atomic.AtomicReference<Boolean?>(null)
+            val pendingAtFailure = java.util.concurrent.atomic.AtomicReference<Boolean?>(null)
             val peer = CompletableFuture.runAsync {
-                attachPeer(server, v2 = true) { control, video, audio ->
+                attachPeer(server, session, v2 = true) { control, video, audio ->
+                    assertEquals(Wire.STREAM_CONFIG, Wire.read(video.inputStream).type)
+                    Wire.write(control.outputStream, Wire.Message(Wire.STREAM_READY, 0, ID, 1, 1, -1,
+                        Wire.obj("ok" to true, "incarnation" to 1).toString().toByteArray()))
                     assertTrue(entered.await(2, TimeUnit.SECONDS))
                     acknowledgeInitialPing(control)
                     Wire.write(control.outputStream, Wire.control(Wire.STOP, ID, Wire.obj("reason" to "user")))
+                    assertEquals(Wire.SESSION_END, terminal(control).type)
                     assertEquals(-1, video.inputStream.read())
-                    assertEquals(-1, audio.inputStream.read())
+                    assertFalse(audio)
                     assertEquals(-1, control.inputStream.read())
                 }
             }
-            val connected = Mockito.spy(link)
-            Mockito.doAnswer { invocation ->
-                pendingAtClose.compareAndSet(null, session.hasPendingMediaWrite())
-                invocation.callRealMethod()
-            }.`when`(connected).close()
-            val blocked = Wire.Message(Wire.VIDEO_FRAME, 0, ID, 1, 1, 0, ByteArray(1024))
-            Mockito.doAnswer {
-                entered.countDown()
-                check(resume.await(5, TimeUnit.SECONDS))
-                throw java.net.SocketTimeoutException("Original write deadline expired")
-            }.`when`(connected).send(blocked)
-            negotiate(connected)
-            session.prepare(connected)
-            session.mux.offer(Wire.config(ID, 1, 1, Wire.obj("codec" to "h264")))
-            session.mux.endWrite(session.mux.pollLane(1, 1)); session.mux.ready(1, 1)
-            session.mux.offer(blocked)
-            session.startWorkers(media = true)
+            negotiate(link, session, beforeStart = {
+                session.interceptVideoWrites { invocation ->
+                    if (invocation.getArgument<Wire.Message>(1).type == Wire.VIDEO_FRAME) {
+                        entered.countDown()
+                        check(resume.await(5, TimeUnit.SECONDS))
+                        pendingAtFailure.set(session.hasPendingMediaWrite())
+                        throw java.net.SocketTimeoutException("Original write deadline expired")
+                    }
+                    invocation.callRealMethod()
+                }
+            })
+            session.prepare(link)
+            session.readyVideo(link)
+            session.sendVideo()
+            session.startWorkers()
             assertTrue(entered.await(2, TimeUnit.SECONDS))
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
             while (!session.outcome.stopping && System.nanoTime() < deadline) Thread.sleep(1)
             assertTrue(session.outcome.stopping)
-            resume.countDown()
+            val retiring = CompletableFuture.runAsync { session.sender.retireTransport() }
+            try {
+                assertThrows(java.util.concurrent.TimeoutException::class.java) { retiring.get(100, TimeUnit.MILLISECONDS) }
+            } finally { resume.countDown() }
+            retiring.get(3, TimeUnit.SECONDS)
             peer.get(3, TimeUnit.SECONDS)
-            assertTrue("Fatal closure must precede releasing the terminal media fence", pendingAtClose.get() == true)
-            assertEquals("TIMEOUT", SessionOutcome.errorCode(checkNotNull(session.outcome.failure)))
-            session.sender.retireTransport()
-            assertEquals("TIMEOUT", SessionOutcome.errorCode(checkNotNull(session.outcome.failure)))
+            assertTrue("Write must own the media fence when it fails", pendingAtFailure.get() == true)
+            assertNull(session.outcome.failure)
         }
     }
 
@@ -1864,19 +2274,19 @@ class SenderSessionTeardownTest {
                 invocation.callRealMethod().also { localClosed.countDown() }
             }.`when`(connected).close()
             val peer = CompletableFuture.runAsync {
-                attachPeer(server) { control, video, audio ->
+                attachPeer(server, session) { control, video, audio ->
                     assertEquals(Wire.PING, Wire.read(control.inputStream).type)
                     pingRead.countDown()
                     assertTrue(localClosed.await(2, TimeUnit.SECONDS))
                     // This peer deliberately sends no response after the intentional local abort.
                     assertEquals(Wire.STOP, Wire.read(control.inputStream).type)
                     assertEquals(-1, video.inputStream.read())
-                    assertEquals(-1, audio.inputStream.read())
+                    assertFalse(audio)
                     assertEquals(-1, control.inputStream.read())
                     closed.countDown()
                 }
             }
-            negotiate(connected)
+            negotiate(connected, session)
             session.prepare(connected, playing = false)
             session.startWorkers()
             assertTrue(pingRead.await(2, TimeUnit.SECONDS))
@@ -1892,15 +2302,15 @@ class SenderSessionTeardownTest {
         runSession { server, session, link ->
             val stopped = CountDownLatch(1)
             val peer = CompletableFuture.runAsync {
-                attachPeer(server) { control, video, audio ->
+                attachPeer(server, session) { control, video, audio ->
                     assertEquals(Wire.STOP, terminal(control).type)
                     stopped.countDown()
                     assertEquals(-1, video.inputStream.read())
-                    assertEquals(-1, audio.inputStream.read())
+                    assertFalse(audio)
                     assertEquals(-1, control.inputStream.read())
                 }
             }
-            negotiate(link)
+            negotiate(link, session)
             session.prepare(link)
             session.startWorkers()
             session.sender.stop()
@@ -1915,17 +2325,17 @@ class SenderSessionTeardownTest {
     @Test(timeout = 10_000) fun normalStopKeepsReadingControlUntilDelayedEndAfterMediaClose() {
         runSession { server, session, link ->
             val peer = CompletableFuture.runAsync {
-                attachPeer(server) { control, video, audio ->
+                attachPeer(server, session) { control, video, audio ->
                     assertEquals(Wire.STOP, terminal(control).type)
                     assertEquals(-1, video.inputStream.read())
-                    assertEquals(-1, audio.inputStream.read())
+                    assertFalse(audio)
                     Wire.write(control.outputStream, Wire.control(Wire.PING, ID, Wire.obj("nonce" to 3)))
                     Thread.sleep(350)
                     Wire.write(control.outputStream, Wire.control(Wire.SESSION_END, ID, Wire.obj("reason" to "user")))
                     assertEquals(-1, control.inputStream.read())
                 }
             }
-            negotiate(link)
+            negotiate(link, session)
             session.prepare(link)
             session.startWorkers()
             session.sender.stop()
@@ -1939,32 +2349,36 @@ class SenderSessionTeardownTest {
         runSession { server, session, link ->
             val reports = java.util.concurrent.CopyOnWriteArrayList<ByteArray>()
             val finished = CountDownLatch(1)
+            val pingAnswered = CountDownLatch(1)
+            val allowError = CountDownLatch(1)
             val telemetry = dev.redrain.cast.diagnostics.SenderTelemetrySession(false, { reports.add(it) },
                 storageExecutor = java.util.concurrent.Executor { it.run() }, onFinished = finished::countDown)
             val peer = CompletableFuture.runAsync {
-                attachPeer(server) { control, video, audio ->
+                attachPeer(server, session) { control, video, audio ->
                     video.close()
-                    audio.close()
-                    assertEquals(Wire.ERROR, terminal(control).type)
+                    assertFalse(audio)
                     Wire.write(control.outputStream, Wire.control(Wire.PING, ID, Wire.obj("nonce" to 4)))
-                    Thread.sleep(350)
+                    assertEquals(Wire.PONG, terminal(control).type)
+                    pingAnswered.countDown()
+                    assertTrue(allowError.await(3, TimeUnit.SECONDS))
                     Wire.write(control.outputStream, Wire.control(Wire.ERROR, ID,
                         Wire.obj("code" to "DECODER_FAILED", "message" to "Receiver output failed", "fatal" to true)))
-                    assertEquals(-1, control.inputStream.read())
+                    assertEquals(Wire.ERROR, terminal(control).type)
                 }
             }
-            negotiate(link)
+            negotiate(link, session)
             session.prepare(link)
             session.useTelemetry(telemetry)
             session.startWorkers()
-            try { link.watchMedia(1); fail("Peer must close video") }
-            catch (e: EOFException) { session.sender.recordMediaFailure(e, SessionOutcome.Origin.RECEIVER_READ) }
-            assertTrue(session.outcome.failure is MediaConnectionFailure)
+            assertTrue(pingAnswered.await(3, TimeUnit.SECONDS))
+            assertNull("Lane EOF must not fail the session", session.outcome.failure)
             repeat(256) {
                 dev.redrain.cast.diagnostics.TelemetryRegistry.event("sender", ID,
                     dev.redrain.cast.diagnostics.DiagnosticKind.SESSION.ordinal + 1,
                     dev.redrain.cast.diagnostics.DiagnosticStage.CONFIG.ordinal, 0, 0)
             }
+            allowError.countDown()
+            assertTrue(session.receiverReleased.await(3, TimeUnit.SECONDS))
             session.sender.retireTransport()
             assertTrue(session.outcome.failure is ReceiverReportedFailure)
             assertEquals("DECODER_FAILED", SessionOutcome.errorCode(checkNotNull(session.outcome.failure)))
@@ -1976,7 +2390,7 @@ class SenderSessionTeardownTest {
             val blocks = report.getJSONObject("sender").getJSONArray("blocks")
             val batch = dev.redrain.cast.diagnostics.SessionTelemetryProtocol.parse(
                 blocks.getJSONArray(blocks.length() - 1).getJSONObject(1).toString().toByteArray())
-            assertEquals(IncidentEvidence.cause("PROTOCOL"), batch.firstFailure!!.value)
+            assertEquals(IncidentEvidence.cause("DECODER_FAILED"), batch.firstFailure!!.value)
             val settled = batch.state.single { it.stage == dev.redrain.cast.diagnostics.DiagnosticStage.SETTLED.ordinal }
             assertEquals(IncidentEvidence.cause("DECODER_FAILED"), settled.value)
             assertTrue(batch.dropped > 0)
@@ -1989,14 +2403,14 @@ class SenderSessionTeardownTest {
     @Test(timeout = 10_000) fun missingTerminalResponseTimesOutWithoutAnUnboundedControlWait() {
         for (v2 in listOf(false, true)) runSession { server, session, link ->
             val peer = CompletableFuture.runAsync {
-                attachPeer(server, v2 = v2) { control, video, audio ->
+                attachPeer(server, session, v2 = v2) { control, video, audio ->
                     terminal(control)
                     assertEquals(-1, video.inputStream.read())
-                    assertEquals(-1, audio.inputStream.read())
+                    assertFalse(audio)
                     assertEquals(-1, control.inputStream.read())
                 }
             }
-            negotiate(link)
+            negotiate(link, session)
             session.prepare(link)
             session.startWorkers()
             session.sender.stop()
@@ -2084,6 +2498,7 @@ class SenderSessionTeardownTest {
         val outcome = field("outcome").get(sender) as SessionOutcome
         val mux = field("mux").get(sender) as MediaBudget
         val receiverReleased = field("receiverReleased").get(sender) as CountDownLatch
+        val laneAttached = CountDownLatch(1)
         private val workers = mutableListOf<Thread>()
 
         fun prepare(link: ReceiverLink, playing: Boolean = true) {
@@ -2094,12 +2509,77 @@ class SenderSessionTeardownTest {
             field("established").setBoolean(sender, playing)
         }
 
+        fun installV4Tracks(tracks: SenderV4Tracks) {
+            field("v4Tracks").set(sender, tracks)
+        }
+
+        fun failV4(error: Exception) {
+            SenderSession::class.java.getDeclaredMethod("fail", Exception::class.java, SessionOutcome.Origin::class.java)
+                .apply { isAccessible = true }.invoke(sender, error, SessionOutcome.Origin.RECEIVER_WRITE)
+        }
+
+        fun configureV4Video() {
+            (field("v4Tracks").get(sender) as SenderV4Tracks).config(1, 1, Wire.obj("codec" to "h264"))
+        }
+
+        fun videoTransport(): SenderV4Lane {
+            val tracks = field("v4Tracks").get(sender)
+            val states = tracks.javaClass.getDeclaredField("tracks").apply { isAccessible = true }.get(tracks) as Map<*, *>
+            val state = checkNotNull(states[1])
+            return state.javaClass.getDeclaredField("transport").apply { isAccessible = true }.get(state) as SenderV4Lane
+        }
+
+        fun interceptVideoWrites(action: (org.mockito.invocation.InvocationOnMock) -> Any?) {
+            val tracks = field("v4Tracks").get(sender)
+            val states = tracks.javaClass.getDeclaredField("tracks").apply { isAccessible = true }.get(tracks) as Map<*, *>
+            val state = checkNotNull(states[1])
+            val transport = state.javaClass.getDeclaredField("transport").apply { isAccessible = true }
+            val spy = Mockito.spy(transport.get(state) as SenderV4Lane)
+            transport.set(state, spy)
+            Mockito.doAnswer { action(it) }.`when`(spy).send(Mockito.anyInt(),
+                Mockito.any(Wire.Message::class.java) ?: Wire.Message(Wire.VIDEO_FRAME, 1, ID, 1, 1, 0, byteArrayOf()))
+        }
+
+        fun readyVideo(link: ReceiverLink) {
+            val tracks = field("v4Tracks").get(sender) as SenderV4Tracks
+            tracks.config(1, 1, Wire.obj("codec" to "h264", "width" to 640, "height" to 360,
+                "csd" to JSONArray().put("AAAAAWdkACg=")))
+            val ready = link.receive()
+            assertEquals(Wire.STREAM_READY, ready.type)
+            assertTrue(tracks.ready(ready))
+        }
+
+        fun sendVideo(): Wire.Message {
+            val message = Wire.Message(Wire.VIDEO_FRAME, 1, ID, 1, 1, System.nanoTime() / 1000,
+                byteArrayOf(0, 0, 0, 1, 0x65, 1))
+            (field("v4Tracks").get(sender) as SenderV4Tracks).packet(message)
+            return message
+        }
+
+        fun sendInvalidV4Identity() {
+            val transport = videoTransport()
+            val current = transport.javaClass.getDeclaredField("current").apply { isAccessible = true }.get(transport) as AtomicReference<*>
+            val connection = checkNotNull(current.get())
+            val socket = connection.javaClass.getDeclaredField("socket").apply { isAccessible = true }.get(connection) as Socket
+            org.screencopy.receiver.protocol.WireV4.write(socket.outputStream,
+                org.screencopy.receiver.protocol.Message.json(org.screencopy.receiver.protocol.Type.STREAM_CONFIG,
+                    Wire.obj("codec" to "invalid", "incarnation" to 1), ID, 2, 1))
+        }
+
         fun setRecovering() = field("playing").setBoolean(sender, false)
 
         fun useTelemetry(owner: dev.redrain.cast.diagnostics.SenderTelemetrySession, negotiated: Boolean = true) {
             field("telemetry").set(sender, owner)
             field("telemetryNegotiated").setBoolean(sender, negotiated)
             dev.redrain.cast.diagnostics.TelemetryRegistry.beginSender(ID, owner)
+        }
+
+        fun observeIntake(observation: SenderIntakeObservation, link: ReceiverLink,
+                          owner: dev.redrain.cast.diagnostics.SenderTelemetrySession) {
+            field("intakeObservation").set(sender, observation)
+            observation.startProducer()
+            observation.bind(link.liveControlSocket, owner, true, ID, true)
+            SenderSession::class.java.getDeclaredMethod("startReceiverReader").apply { isAccessible = true }.invoke(sender)
         }
 
         fun closeTransport() {
@@ -2182,7 +2662,8 @@ class SenderSessionTeardownTest {
         }
     }
 
-    private fun negotiate(link: ReceiverLink, telemetry: Boolean = false) {
+    private fun negotiate(link: ReceiverLink, session: Harness, telemetry: Boolean = false,
+                          waitForPeer: Boolean = true, beforeStart: () -> Unit = {}) {
         link.connect()
         val settings = Settings().apply { audio = false }
         val request = settings.request()
@@ -2195,39 +2676,79 @@ class SenderSessionTeardownTest {
         link.send(Wire.control(Wire.SESSION_REQUEST, ID, request))
         val acceptance = link.receive()
         if (telemetry) assertTrue(link.acceptedSessionTelemetry(acceptance.json()))
-        link.attach(ID, acceptance, false)
+        val tracks = installV4Media(link, session, acceptance, start = false)
+        beforeStart()
+        tracks.start()
+        if (waitForPeer) assertTrue("V4 lane was not admitted", session.laneAttached.await(3, TimeUnit.SECONDS))
     }
 
-    private fun attachPeer(server: ServerSocket, v2: Boolean = false, telemetry: Boolean = false,
-                           use: (Socket, Socket, Socket) -> Unit) {
+    private fun installV4Media(link: ReceiverLink, session: Harness, acceptance: Wire.Message, start: Boolean = true,
+                               onFailure: (Exception) -> Unit = session::failV4): SenderV4Tracks {
+        val settings = Settings().apply { audio = false }
+        val tracks = link.prepareV4Media(ID, acceptance, settings, session.mux,
+            onFailure = onFailure,
+            requestKeyFrame = {})
+        session.installV4Tracks(tracks)
+        if (start) tracks.start()
+        return tracks
+    }
+
+    private fun installReadyV4Video(link: ReceiverLink, session: Harness, acceptance: Wire.Message): SenderV4Tracks {
+        val tracks = installV4Media(link, session, acceptance)
+        tracks.config(1, 1, Wire.obj("codec" to "h264", "width" to 640, "height" to 360,
+            "csd" to JSONArray().put("AAAAAWdkACg=")))
+        val ready = link.receive()
+        assertEquals(Wire.STREAM_READY, ready.type)
+        assertTrue(tracks.ready(ready))
+        return tracks
+    }
+
+    private fun attachPeer(server: ServerSocket, session: Harness, v2: Boolean = false, telemetry: Boolean = false,
+                           optionalFeatures: Set<String> = emptySet(),
+                           use: (Socket, Socket, Boolean) -> Unit) {
         server.accept().use { control ->
-            controlHandshake(control, v2, telemetry)
+            val audioEnabled = controlHandshake(control, v2, telemetry, optionalFeatures)
             fun attach(channel: String): Socket = server.accept().apply {
                 soTimeout = 4000
-                assertEquals(channel, Wire.read(inputStream).json().getString("channel"))
-                Wire.write(outputStream, Wire.control(Wire.HELLO, ID, Wire.obj("channel" to channel)))
+                val hello = Wire.read(inputStream).json()
+                assertEquals("media", hello.getString("role"))
+                assertEquals(channel, hello.getString("channel"))
+                val incarnation = hello.getInt("incarnation")
+                assertTrue(incarnation > 0)
+                Wire.write(outputStream, Wire.control(Wire.HELLO, ID,
+                    Wire.obj("channel" to channel, "incarnation" to incarnation)))
+                session.laneAttached.countDown()
             }
-            attach("video").use { video -> attach("audio").use { audio -> use(control, video, audio) } }
+            attach("video").use { video -> use(control, video, audioEnabled) }
         }
     }
 
-    private fun controlHandshake(control: Socket, v2: Boolean, telemetry: Boolean = false) {
+    private fun controlHandshake(control: Socket, v2: Boolean, telemetry: Boolean = false,
+                                 optionalFeatures: Set<String> = emptySet()): Boolean {
         control.soTimeout = 4000
-        assertEquals(Wire.HELLO, Wire.read(control.inputStream).type)
+        val hello = Wire.read(control.inputStream)
+        assertEquals(Wire.HELLO, hello.type)
+        assertEquals("[4]", hello.json().getJSONArray("versions").toString())
         Wire.write(control.outputStream, Wire.control(Wire.HELLO, 0,
-            Wire.obj("role" to "receiver", "name" to "Fixture", "versions" to JSONArray().put(3),
-                "videoRotation" to true,
+            Wire.obj("role" to "receiver", "name" to "Fixture", "versions" to JSONArray().put(4),
+                "videoRotation" to true, "streamRecovery" to true, "streamRecoveryVersion" to 2,
+                "videoClockVersion" to 1,
+                "audioRecoveryCommitRevision" to org.screencopy.receiver.protocol.AudioRecoveryCommit.REVISION,
                 "receiverOptions" to org.screencopy.receiver.protocol.ReceiverOptionProtocol.IMPLEMENTED.wireValue()).apply {
-                if (v2) put("streamRecovery", true).put("streamRecoveryVersion", 2)
+                OptionalFeatureProtocol.apply(this, optionalFeatures)
                 if (telemetry) put("sessionTelemetry", dev.redrain.cast.diagnostics.SessionTelemetryProtocol.capability())
             }))
         val request = Wire.read(control.inputStream)
         assertEquals(Wire.SESSION_REQUEST, request.type)
+        val audioEnabled = request.json().getJSONObject("audio").getBoolean("enabled")
+        assertFalse("Fixture admits video only", audioEnabled)
         Wire.write(control.outputStream, Wire.control(Wire.SESSION_ACCEPT, ID,
             Wire.obj("tracks" to JSONArray().put(1), "mediaToken" to "a".repeat(64),
                 "receiverOptions" to request.json().getJSONObject("receiverOptions")).apply {
+                OptionalFeatureProtocol.apply(this, optionalFeatures)
                 if (telemetry) put("sessionTelemetry", dev.redrain.cast.diagnostics.SessionTelemetryProtocol.capability())
             }))
+        return audioEnabled
     }
 
     private fun acknowledgeInitialPing(control: Socket) {
@@ -2237,11 +2758,11 @@ class SenderSessionTeardownTest {
             Wire.obj("nonce" to ping.json().getInt("nonce"))))
     }
 
-    private fun terminal(control: Socket): Wire.Message {
+    private fun terminal(control: Socket, session: Long = ID): Wire.Message {
         while (true) {
             val message = Wire.read(control.inputStream)
             if (message.type != Wire.PING) return message
-            Wire.write(control.outputStream, Wire.control(Wire.PONG, ID,
+            Wire.write(control.outputStream, Wire.control(Wire.PONG, session,
                 Wire.obj("nonce" to message.json().getInt("nonce"))))
         }
     }

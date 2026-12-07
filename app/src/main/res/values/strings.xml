@@ -109,6 +109,7 @@
     <string name="rc_audio_heading">Audio</string>
     <string name="rc_audio_codec">Audio codec</string>
     <string name="rc_audio_raw">Raw PCM</string>
+    <string name="rc_audio_raw_summary">PCM (1.536 Mbps payload)</string>
     <string name="rc_audio_opus">Opus</string>
     <string name="rc_audio_aac">AAC</string>
     <string name="rc_audio_source">Audio source</string>
@@ -116,7 +117,8 @@
     <string name="rc_audio_mic">Microphone</string>
     <string name="rc_audio_output">Device output (legacy)</string>
     <string name="rc_audio_bitrate">Encoded audio bitrate (kbps)</string>
-    <string name="rc_raw_hint">Raw PCM is fixed at 48 kHz, stereo, 16-bit. No encoded bitrate setting applies.</string>
+    <string name="rc_raw_hint">New audio settings use Raw PCM: 48 kHz, stereo, 16-bit, 1.536 Mbps payload plus transport overhead. No encoded bitrate setting applies. The receiver must accept this configuration.</string>
+    <string name="rc_compressed_recovery_hint">Opus and AAC can start normally, but recovery after an interruption requires verified captured-source and encoder-delay mapping. Generic encoders do not provide this mapping, so audio recovery may fail. Raw PCM supports recovery (1.536 Mbps payload plus transport overhead).</string>
     <string name="rc_notices">Third-party notices</string>
     <string name="rc_save">Save</string>
     <string name="rc_cancel">Cancel</string>

@@ -7,6 +7,18 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class LiveQueueSourceTest {
+    @Test fun delayedOlderSampleCannotReplaceNewerStateForSameRequest() {
+        val source = LiveQueueSource()
+        val request = checkNotNull(source.request())
+        val older = checkNotNull(source.beginSample())
+        val newer = checkNotNull(source.beginSample())
+        source.publish(newer, 73, 3, 200, 0, 0, null, 48, 1000, sequence = 2)
+        source.publish(older, 73, 3, 100, 1, 10, null, 48, 1000, sequence = 1)
+        assertEquals(request, source.latest()?.requestId)
+        assertEquals(0, source.latest()?.entries)
+        assertEquals(200L, source.latest()?.observedAtNs)
+    }
+
     @Test fun concurrentRequestAfterSampleStartIsNotAcknowledgedByOldData() {
         val source = LiveQueueSource()
         val first = checkNotNull(source.request())

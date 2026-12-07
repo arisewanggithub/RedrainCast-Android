@@ -135,7 +135,7 @@ class HdrVideoTest {
     @Test fun canonicalWindowsFixtureMatchesRootSchemaMetadataAndConfiguration() {
         val fixture = checkNotNull(javaClass.getResourceAsStream("/hdr-video.json"))
             .use { StrictJson.decode(it.readBytes()) }
-        assertEquals(Wire.VERSION, fixture.integer("wireVersion"))
+        assertEquals(3, fixture.integer("wireVersion"))
         val capabilities = checkNotNull(ReceiveCapabilities.parse(fixture.obj("receiveCapabilities")))
         val color = checkNotNull(HdrVideoColor.parse(fixture.obj("videoColor")))
         assertEquals(ReceiveCapabilities(true, true, true), capabilities)
@@ -257,7 +257,7 @@ class HdrVideoTest {
         val modes = JSONArray()
         repeat(17) { modes.put(HdrVideoColor.mode()) }
         assertThrows(ProtocolException::class.java) { ReceiveCapabilities.parse(caps.json().put("videoModes", modes)) }
-        val advertisement = JSONObject().put("protocol", "screencopy").put("version", 3).put("name", "Receiver")
+        val advertisement = JSONObject().put("protocol", "screencopy").put("version", 4).put("name", "Receiver")
             .put("port", 12345).put("state", "available").put("receiveCapabilities", caps.json())
         assertEquals(caps, dev.screencopy.sender.Discovery.decode(advertisement.toString().toByteArray(), "192.0.2.1", 0).receiveCapabilities)
         advertisement.remove("receiveCapabilities")

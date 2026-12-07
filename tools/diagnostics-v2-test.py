@@ -577,6 +577,125 @@ class CollectorConnectionTests(unittest.IsolatedAsyncioTestCase):
             path.unlink(missing_ok=True)
 
 
+class PassiveIsolationInspectionTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def response(features=None):
+        track = dict(revision="1", mode="UNKNOWN", targetMode="NORMAL", transition="idle",
+                     experimentSequence=None, experimentCut=None, leaseDeadlineNs=None, leaseRemainingMs=None,
+                     coverage="unknown", coverageEpoch=None, coverageRevision="1", track=1, owner=None,
+                     normalProof="none", normalProofIdentity=None,
+                     currentProof="none", currentProofIdentity=None, normalRecoveryConfirmed=False,
+                     eligibility=dict(receiveDrop="unavailable", queueDrop="unavailable", decodeDrop="unavailable"))
+        audio = dict(track, track=2, codec=None, normalRecoveryConfirmed=False,
+                     eligibility=dict(receiveDrop="unavailable", queueDrop="unavailable", outputDrop="unavailable"))
+        return dict(status="available", version=1, revision="1", session="93",
+                    acceptedFeatures=features if features is not None else ["diagnostic.isolation.inspect.v1"],
+                    sequence="0", experiment=None, tracks=[track, audio])
+
+    async def test_inspection_is_passive_and_reports_current_session(self):
+        client = mock.Mock()
+        client.request = mock.AsyncMock(side_effect=[{"status": "pending"}, self.response()])
+        output = io.StringIO()
+        with mock.patch.object(collector.Client, "connect_lan", new=mock.AsyncMock(return_value=(client, {}))):
+            await collector.inspect_live_isolation(("127.0.0.1", 1), output)
+        self.assertEqual(["LIVE_ISOLATION_INSPECT", "LIVE_ISOLATION_INSPECT"],
+                         [call.args[0] for call in client.request.await_args_list])
+        self.assertEqual("93", json.loads(output.getvalue())["session"])
+        client.close.assert_called_once()
+
+    async def test_inspection_rejects_duplicate_features(self):
+        client = mock.Mock()
+        client.request = mock.AsyncMock(return_value=self.response(["duplicate", "duplicate"]))
+        with mock.patch.object(collector.Client, "connect_lan", new=mock.AsyncMock(return_value=(client, {}))):
+            with self.assertRaises(collector.DiagnosticError):
+                await collector.inspect_live_isolation(("127.0.0.1", 1), io.StringIO())
+        client.close.assert_called_once()
+
+    async def test_inspection_does_not_retry_permanent_unavailable(self):
+        client = mock.Mock()
+        client.request = mock.AsyncMock(return_value={"status": "error", "code": "STATE_UNAVAILABLE"})
+        with mock.patch.object(collector.Client, "connect_lan", new=mock.AsyncMock(return_value=(client, {}))):
+            with self.assertRaises(collector.DiagnosticError) as error:
+                await collector.inspect_live_isolation(("127.0.0.1", 1), io.StringIO())
+        self.assertEqual("STATE_UNAVAILABLE", error.exception.code)
+        self.assertEqual(1, client.request.await_count)
+        client.close.assert_called_once()
+
+    async def test_inspection_deadline_bounds_stalled_request(self):
+        client = mock.Mock()
+        async def stalled(*_):
+            await asyncio.Event().wait()
+        client.request = mock.AsyncMock(side_effect=stalled)
+        with mock.patch.object(collector.Client, "connect_lan", new=mock.AsyncMock(return_value=(client, {}))):
+            start = asyncio.get_running_loop().time()
+            with self.assertRaises(collector.DiagnosticError) as error:
+                await collector.inspect_live_isolation(("127.0.0.1", 1), io.StringIO())
+            self.assertEqual("STATE_UNAVAILABLE", error.exception.code)
+            self.assertLess(asyncio.get_running_loop().time() - start, 5)
+        client.close.assert_called_once()
+
+    def test_inspection_rejects_incoherent_proof_and_experiment(self):
+        response = self.response()
+        response["tracks"][1]["normalProof"] = "complete-written"
+        with self.assertRaises(collector.DiagnosticError):
+            collector.validate_isolation_inspection(response)
+        response = self.response()
+        response["tracks"][1]["experimentSequence"] = "1"
+        with self.assertRaises(collector.DiagnosticError):
+            collector.validate_isolation_inspection(response)
+        response = self.response()
+        response["tracks"][0]["eligibility"]["queueDrop"] = "eligible"
+        with self.assertRaises(collector.DiagnosticError):
+            collector.validate_isolation_inspection(response)
+        response = self.response()
+        track = response["tracks"][1]
+        track.update(mode="NORMAL", transition="idle", codec="pcm",
+                     owner=dict(generation=1, incarnation=1, epoch="1"),
+                     currentProof="complete-written",
+                     currentProofIdentity=dict(session="93", generation=1, incarnation=1, epoch="1",
+                                               audioPtsUs="42", readyNonce=None, audioOrigin=None,
+                                               audioOriginEpoch=None))
+        collector.validate_isolation_inspection(response)
+        track.update(normalRecoveryConfirmed=True, normalProof="complete-written",
+                     normalProofIdentity=dict(track["currentProofIdentity"], incarnation=2))
+        with self.assertRaises(collector.DiagnosticError):
+            collector.validate_isolation_inspection(response)
+
+    def test_compressed_lifecycle_nonce_does_not_require_source_origin(self):
+        response = self.response()
+        track = response["tracks"][1]
+        track.update(mode="NORMAL", transition="idle", codec="opus",
+                     owner=dict(generation=1, incarnation=1, epoch="1"), currentProof="complete-written",
+                     currentProofIdentity=dict(session="93", generation=1, incarnation=1, epoch="1",
+                                               audioPtsUs="42", readyNonce="a" * 32,
+                                               audioOrigin=None, audioOriginEpoch=None))
+        collector.validate_isolation_inspection(response)
+        track["currentProofIdentity"]["readyNonce"] = None
+        with self.assertRaises(collector.DiagnosticError):
+            collector.validate_isolation_inspection(response)
+
+    async def test_inspection_rejects_oversized_wire_envelope(self):
+        reader = asyncio.StreamReader()
+        frame = dict(v=2, id="r1", op="LIVE_ISOLATION_INSPECT", ok=True,
+                     result=dict(status="pending"), padding="x" * 8192)
+        reader.feed_data(json.dumps(frame).encode("utf-8") + b"\n")
+        writer = mock.Mock()
+        writer.drain = mock.AsyncMock()
+        client = collector.Client(reader, writer)
+        with self.assertRaisesRegex(collector.DiagnosticError, "envelope exceeds"):
+            await client.request("LIVE_ISOLATION_INSPECT")
+
+    async def test_inspection_rejects_oversized_result(self):
+        response = self.response()
+        response["padding"] = "é" * 4096
+        client = mock.Mock()
+        client.request = mock.AsyncMock(return_value=response)
+        with mock.patch.object(collector.Client, "connect_lan", new=mock.AsyncMock(return_value=(client, {}))):
+            with self.assertRaisesRegex(collector.DiagnosticError, "result exceeds"):
+                await collector.inspect_live_isolation(("127.0.0.1", 1), io.StringIO())
+        client.close.assert_called_once()
+
+
 class LiveTelemetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_collector_fetches_both_roles_and_discloses_incomplete_coverage(self):
         requests = []
@@ -587,7 +706,8 @@ class LiveTelemetryTests(unittest.IsolatedAsyncioTestCase):
                     requests.append(request)
                     op, args = request["op"], request["args"]
                     if op == "HELLO":
-                        result = dict(pairedNextCast=1, clockId="clock", liveTelemetry=1)
+                        result = dict(access="lan", clockId="1" * 32,
+                                      connectionId="2" * 32, liveTelemetry=1)
                     elif op == "LIVE_INSPECT":
                         result = dict(session="93", delivery="latest", receiver="available",
                                       coverage=dict(telemetry=True, liveSummaryV1=False, cumulativeAudio=False,
@@ -613,6 +733,10 @@ class LiveTelemetryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("1", lines[2]["stagingDropped"])
             self.assertEqual(["HELLO", "LIVE_INSPECT", "LIVE_FETCH", "LIVE_FETCH"],
                              [request["op"] for request in requests])
+            self.assertEqual([{}, {},
+                              dict(session="93", role="sender", afterSeq="0"),
+                              dict(session="93", role="receiver", afterSeq="0")],
+                             [request["args"] for request in requests])
         finally:
             server.close()
             await server.wait_closed()
@@ -630,6 +754,85 @@ class LiveTelemetryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LiveRecordTests(unittest.IsolatedAsyncioTestCase):
+    async def test_video_baseline_and_restoration_require_distinct_proofs(self):
+        for unsupported in (False, True):
+            with self.subTest(unsupported=unsupported):
+                class Clock:
+                    now = 0.0
+                    def time(clock):
+                        return clock.now
+                    async def sleep(clock, seconds):
+                        clock.now += seconds
+                clock = Clock()
+                calls = []
+                watermark = ["live1", "0", "0", "0", "0", [["0", None, None] for _ in range(5)],
+                             [["0", None, None, False] for _ in range(3)]]
+
+                class FakeClient:
+                    cut_seen = False
+                    restore_polls = 0
+                    async def request(client, op, args=None):
+                        if op == "LIVE_ARM":
+                            return dict(status="armed")
+                        if op == "LIVE_INSPECT":
+                            return dict(session="93")
+                        if op == "LIVE_SET_MODE":
+                            calls.append((args["sequence"], args["cut"]))
+                            if args["cut"] != "NORMAL":
+                                client.cut_seen = True
+                                return dict(status="unsupported" if unsupported else "accepted",
+                                            pending=False,
+                                            effectiveMode="NORMAL" if unsupported else args["cut"],
+                                            metrics=dict(normalOutputReady=unsupported,
+                                                         normalRecoveryConfirmed=unsupported))
+                            if client.cut_seen:
+                                client.restore_polls += 1
+                            restored = unsupported or client.restore_polls >= 2
+                            return dict(status="accepted", pending=False, effectiveMode="NORMAL",
+                                        metrics=dict(normalOutputReady=True,
+                                                     normalRecoveryConfirmed=restored))
+                        role = args["role"]
+                        result = dict(status="pending", session="93", captureId=role + "-capture",
+                                      clockId=role + "-clock", watermarks=watermark)
+                        if role == "receiver":
+                            result["startCoverage"] = "prearmed"
+                        return result
+                    def close(client):
+                        pass
+
+                output = io.StringIO()
+                with mock.patch.object(collector.Client, "connect_lan",
+                                       new=mock.AsyncMock(return_value=(FakeClient(), dict(liveRecordProxy=1)))), \
+                     mock.patch.object(collector.asyncio, "get_running_loop", return_value=clock), \
+                     mock.patch.object(collector.asyncio, "sleep", new=clock.sleep):
+                    await collector.collect_live_records(("localhost", 1), 6, output, video_cut="QUEUE_DROP")
+                events = list(map(json.loads, output.getvalue().splitlines()))
+                self.assertIn(("2", "QUEUE_DROP"), calls)
+                self.assertTrue(any(event.get("phase") == "A1" and event.get("effective") is True
+                                    for event in events))
+                a2 = [event for event in events if event["type"] == "live-isolation-phase" and
+                      event.get("phase") == "A2" and event.get("effective") is True]
+                if unsupported:
+                    self.assertFalse(a2, "stale proof after an unsupported cut is not restoration")
+                else:
+                    results = [event["result"] for event in events if event["type"] == "live-isolation"
+                               and event.get("phase") == "A2"]
+                    self.assertFalse(results[0]["metrics"]["normalRecoveryConfirmed"])
+                    self.assertTrue(results[1]["metrics"]["normalRecoveryConfirmed"])
+                    self.assertEqual(1, len(a2))
+
+    async def test_live_arm_error_stops_before_inspection(self):
+        client = mock.Mock()
+        client.request = mock.AsyncMock(side_effect=collector.DiagnosticError(
+            "LIVE_ARM rejected: UNSUPPORTED", code="UNSUPPORTED"))
+        with mock.patch.object(collector.Client, "connect_lan",
+                               new=mock.AsyncMock(return_value=(client, {}))) as connect:
+            with self.assertRaisesRegex(collector.DiagnosticError, "LIVE_ARM rejected: UNSUPPORTED"):
+                await collector.collect_live_records(("localhost", 1), 1, io.StringIO())
+        connect.assert_awaited_once_with(("localhost", 1), required_capability="liveRecordProxy")
+        client.request.assert_awaited_once_with("LIVE_ARM", {"waitMs": 180000})
+        client.close.assert_called_once_with()
+
     async def test_admission_busy_retries_same_mode_and_fetch_cursor_without_extending_deadlines(self):
         for sustained in (False, True):
             with self.subTest(sustained=sustained):
@@ -715,6 +918,7 @@ class LiveRecordTests(unittest.IsolatedAsyncioTestCase):
         watermark = ["live1", "0", "0", "0", "0", [["0", None, None] for _ in range(5)],
                      [["0", None, None, False] for _ in range(3)]]
         class FakeClient:
+            cut_started = False
             async def request(client, op, args=None):
                 if op == "LIVE_ARM":
                     return dict(status="armed")
@@ -722,8 +926,12 @@ class LiveRecordTests(unittest.IsolatedAsyncioTestCase):
                     return dict(session="93")
                 if op == "LIVE_SET_MODE":
                     calls.append((args["track"], args["cut"]))
+                    if args["cut"] != "NORMAL":
+                        client.cut_started = True
                     return dict(status="accepted", pending=False, effectiveMode=args["cut"],
-                                metrics=dict(normalRecoveryConfirmed=args["cut"] == "NORMAL"))
+                                metrics=dict(normalOutputReady=args["cut"] == "NORMAL",
+                                             normalRecoveryConfirmed=client.cut_started and
+                                             args["cut"] == "NORMAL"))
                 role = args["role"]
                 result = dict(status="pending", session="93", captureId=role + "-capture",
                               clockId=role + "-clock", watermarks=watermark)
@@ -1546,7 +1754,8 @@ class LiveRecordTests(unittest.IsolatedAsyncioTestCase):
                     requests.append(request)
                     op, args = request["op"], request["args"]
                     if op == "HELLO":
-                        result = dict(pairedNextCast=1, clockId="clock", liveRecordProxy=1)
+                        result = dict(access="lan", clockId="1" * 32,
+                                      connectionId="2" * 32, liveRecordProxy=1)
                     elif op == "LIVE_ARM":
                         result = dict(status="armed")
                     elif op == "LIVE_INSPECT":
@@ -1587,6 +1796,10 @@ class LiveRecordTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(10000, len(receiver[0]["data"]["padding"]))
             self.assertEqual("5", receiver[1]["data"]["audio"]["silenceFrames"])
             self.assertTrue(lines[-1]["tailUnknown"])
+            self.assertEqual(["HELLO", "LIVE_ARM", "LIVE_INSPECT"],
+                             [request["op"] for request in requests[:3]])
+            self.assertEqual([{}, {"waitMs": 180000}, {}],
+                             [request["args"] for request in requests[:3]])
         finally:
             server.close()
             await server.wait_closed()

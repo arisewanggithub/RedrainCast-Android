@@ -64,14 +64,13 @@ object SharingSettings {
     fun summary(settings: Settings): String {
         val context = appContext ?: return if (settings.video) settings.videoCodec.uppercase(Locale.ROOT)
             else "Video off · ${if (settings.audio) settings.audioCodec.uppercase(Locale.ROOT) else "Audio off"}"
+        val audio = if (!settings.audio) context.getString(R.string.rc_summary_audio_off)
+            else if (settings.audioCodec == "raw") context.getString(R.string.rc_audio_raw_summary)
+            else settings.audioCodec.uppercase(Locale.ROOT)
         if (!settings.video) return context.getString(R.string.rc_summary_audio_only,
-            context.getString(R.string.rc_summary_video_off),
-            if (settings.audio) settings.audioCodec.uppercase(Locale.ROOT)
-            else context.getString(R.string.rc_summary_audio_off))
+            context.getString(R.string.rc_summary_video_off), audio)
         val size = if (settings.maxSize == 0) context.getString(R.string.rc_original_size)
             else context.getString(R.string.rc_summary_size, settings.maxSize)
-        val audio = if (settings.audio) settings.audioCodec.uppercase(Locale.ROOT)
-            else context.getString(R.string.rc_summary_audio_off)
         return context.getString(
             R.string.rc_summary, settings.videoCodec.uppercase(Locale.ROOT), size,
             if (settings.maxFps == 0) context.getString(R.string.rc_fps_uncapped_summary)
@@ -502,12 +501,14 @@ object SharingSettings {
         val audioBitrate = edit(audioControls, R.string.rc_audio_bitrate, decimal(current.audioBitrate, 1_000), "audioBitrate")
         val audioBitrateLabel = checkNotNull(audioControls.findViewWithTag<TextView>("audioBitrateLabel"))
         val rawHint = label(audioControls, R.string.rc_raw_hint)
+        val compressedRecoveryHint = label(audioControls, R.string.rc_compressed_recovery_hint)
         fun updateAudioBitrate() {
             val raw = audioCodec.value == "raw"
             audioBitrate.isEnabled = !raw
             audioBitrate.visibility = if (raw) View.GONE else View.VISIBLE
             audioBitrateLabel.visibility = audioBitrate.visibility
             rawHint.visibility = if (raw) View.VISIBLE else View.GONE
+            compressedRecoveryHint.visibility = if (raw) View.GONE else View.VISIBLE
         }
         audioCodec.changed = ::updateAudioBitrate
         updateAudioBitrate()

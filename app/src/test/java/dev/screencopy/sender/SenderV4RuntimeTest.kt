@@ -26,6 +26,13 @@ import java.util.concurrent.atomic.AtomicReference
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30], manifest = Config.NONE, application = android.app.Application::class)
 class SenderV4RuntimeTest {
+    @Test fun internalSessionCannotSelectV3Runtime() {
+        assertThrows(IllegalArgumentException::class.java) {
+            SenderSession(RuntimeEnvironment.getApplication(), Settings(), ReceiverTarget("127.0.0.1", 1),
+                status = {}, finished = {}, diagnostic = {}, mandatoryV4 = false)
+        }
+    }
+
     @Test fun rawNativeAudioPublishesConfigurationOnlyAfterSourceStarted() {
         org.robolectric.Shadows.shadowOf(RuntimeEnvironment.getApplication())
             .grantPermissions(android.Manifest.permission.RECORD_AUDIO)
@@ -79,6 +86,7 @@ class SenderV4RuntimeTest {
                         Wire.obj("role" to "receiver", "name" to "Fixture", "versions" to JSONArray().put(4),
                             "videoRotation" to true, "uncappedFps" to true,
                             "streamRecovery" to true, "streamRecoveryVersion" to 2,
+                            "audioRecoveryCommitRevision" to 1,
                             "videoClockVersion" to 1,
                             "receiverOptions" to ReceiverOptionProtocol.IMPLEMENTED.wireValue())))
                     val request = WireV4.read(control.inputStream)
@@ -160,6 +168,7 @@ class SenderV4RuntimeTest {
             }.`when`(backend).requestKeyFrame()
             val streaming = CountDownLatch(1)
             val finished = CountDownLatch(1)
+            val observation = SenderIntakeObservation()
             val statuses = ConcurrentLinkedQueue<String>()
             val diagnostics = ConcurrentLinkedQueue<String>()
             val sender = SenderSession(RuntimeEnvironment.getApplication(),
@@ -167,7 +176,8 @@ class SenderV4RuntimeTest {
                 ReceiverTarget("127.0.0.1", server.localPort),
                 status = { statuses.add(it); if (it == "Streaming") streaming.countDown() },
                 finished = { finished.countDown() }, diagnostic = { diagnostics.add(it) },
-                mandatoryV4 = true, captureFactory = { _, _, _, _ -> backend })
+                mandatoryV4 = true, captureFactory = { _, _, _, _ -> backend },
+                intakeObservation = observation)
             sender.projectionOwner = Mockito.mock(ProjectionOwner::class.java)
             val worker = Thread(sender, "sender-v4-runtime-test").apply { start() }
             try {
@@ -186,6 +196,9 @@ class SenderV4RuntimeTest {
                 worker.join(5000)
             }
             assertFalse(worker.isAlive)
+            assertTrue(observation.readerSettlementSucceeded)
+            assertTrue(observation.producerCompleted)
+            assertFalse(observation.failed)
         }
     }
 }

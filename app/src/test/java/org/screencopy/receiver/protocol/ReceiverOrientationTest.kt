@@ -74,7 +74,9 @@ class ReceiverOrientationTest {
 
     @Test fun failedPlatformOrientationRequestIsAnExplicitPresentationErrorNotACodecClaim() {
         val diagnostics = java.util.concurrent.ConcurrentLinkedQueue<org.screencopy.receiver.ui.FailureDiagnostic>()
+        val events = java.util.concurrent.ConcurrentLinkedQueue<String>()
         ReceiverServer.forProtocolTests("Receiver", onFailure = diagnostics::add,
+            onDiscoveryDiagnostic = events::add,
             onPresentationStart = { throw org.screencopy.receiver.ui.ReceiverOrientationException(SecurityException("private platform text")) },
             videoFactory = { format, clock, failure, generation -> VideoPlayer(format, clock, failure, IdleDecoder(), generation) })
             .use { server ->
@@ -82,14 +84,14 @@ class ReceiverOrientationTest {
                 connect(server).use { peer ->
                     hello(peer)
                     send(peer, Type.SESSION_REQUEST, request().put("receiverOrientation", "landscape"))
-                    MediaSockets.attach(server, Wire.read(peer.inputStream)).use { media ->
-                    configure(peer, media.video, 1, awaitReady = false)
-                    var error = Wire.read(peer.inputStream)
+                    MediaSockets.attach(server, V4Fixtures.readControl(peer)).use { media ->
+                    configure(peer, media, 1, awaitReady = false)
+                    var error = V4Fixtures.readControl(peer)
                     if (error.type == Type.STREAM_READY) {
                         assertTrue(error.json().boolean("ok"))
-                        error = Wire.read(peer.inputStream)
+                        error = V4Fixtures.readControl(peer)
                     }
-                    assertEquals(Type.ERROR, error.type)
+                    assertEquals("events=$events", Type.ERROR, error.type)
                     assertEquals("UNSUPPORTED_CONFIG", error.json().string("code"))
                     await { diagnostics.isNotEmpty() }
                     assertEquals(org.screencopy.receiver.ui.FailureOrigin.PRESENTATION, diagnostics.single().origin)
@@ -107,11 +109,14 @@ class ReceiverOrientationTest {
             val policy = SessionOrientation(orientation::get) { orientation.set(it); writes.incrementAndGet() }
             val starts = AtomicInteger()
             val closes = AtomicInteger()
+            val firstRetired = java.util.concurrent.CountDownLatch(1)
             ReceiverServer.forProtocolTests("Receiver", onPresentationStart = { mode ->
                 val token = Any()
                 policy.begin(token, mode)
                 starts.incrementAndGet()
                 AutoCloseable { policy.restore(token); closes.incrementAndGet() }
+            }, v4RetiredForTests = { track, incarnation ->
+                if (track == 1 && incarnation == 1) firstRetired.countDown()
             }, videoFactory = { format, clock, failure, generation ->
                 VideoPlayer(format, clock, failure, IdleDecoder(), generation)
             }).use { server ->
@@ -119,20 +124,20 @@ class ReceiverOrientationTest {
                 connect(server).use { peer ->
                     hello(peer)
                     send(peer, Type.SESSION_REQUEST, request().put("receiverOrientation", "portrait"))
-                    MediaSockets.attach(server, Wire.read(peer.inputStream)).use { media ->
+                    MediaSockets.attach(server, V4Fixtures.readControl(peer)).use { media ->
                     assertEquals(-1, orientation.get())
-                    configure(peer, media.video, 1)
+                    configure(peer, media, 1)
                     await { starts.get() == 1 }
                     assertEquals(1, orientation.get())
-                    configure(peer, media.video, 2)
+                    configure(peer, media, 2, beforeWrite = { assertTrue(firstRetired.await(2, TimeUnit.SECONDS)) })
                     assertEquals(1, starts.get())
                     assertEquals(1, writes.get())
                     if (fail) {
                         send(peer, Type.ERROR, JSONObject().put("code", "CAPTURE_FAILED").put("message", "test").put("fatal", true))
-                        assertEquals(Type.ERROR, Wire.read(peer.inputStream).type)
+                        assertEquals(Type.ERROR, V4Fixtures.readControl(peer).type)
                     } else {
                         send(peer, Type.STOP, JSONObject().put("reason", "test"))
-                        assertEquals(Type.SESSION_END, Wire.read(peer.inputStream).type)
+                        assertEquals(Type.SESSION_END, V4Fixtures.readControl(peer).type)
                     }
                     await { closes.get() == 1 }
                     assertEquals(-1, orientation.get())
@@ -152,16 +157,15 @@ class ReceiverOrientationTest {
     private fun send(peer: Socket, type: Type, json: JSONObject) =
         Wire.write(peer.outputStream, Message.json(type, json, 47))
     private fun hello(peer: Socket) {
-        Wire.write(peer.outputStream, Message.json(Type.HELLO,
-            JSONObject().put("role", "sender").put("versions", org.json.JSONArray().put(3)).put("name", "Test")
-                .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())))
-        assertEquals(Type.HELLO, Wire.read(peer.inputStream).type)
+        Wire.write(peer.outputStream, Message.json(Type.HELLO, V4Fixtures.hello("sender", "Test")))
+        assertEquals(Type.HELLO, V4Fixtures.readControl(peer).type)
     }
-    private fun configure(peer: Socket, video: Socket, generation: Long, awaitReady: Boolean = true) {
-        Wire.write(video.outputStream, Message.json(Type.STREAM_CONFIG,
+    private fun configure(peer: Socket, media: MediaSockets, generation: Long, awaitReady: Boolean = true,
+                          beforeWrite: () -> Unit = {}) {
+        media.configure(Message.json(Type.STREAM_CONFIG,
             JSONObject().put("codec", "h264").put("width", 640).put("height", 360)
-                .put("csd", org.json.JSONArray().put("AAAAAWdkACg=")), 47, 1, generation))
-        if (awaitReady) assertEquals(Type.STREAM_READY, Wire.read(peer.inputStream).type)
+                .put("csd", org.json.JSONArray().put("AAAAAWdkACg=")), 47, 1, generation), beforeWrite)
+        if (awaitReady) assertEquals(Type.STREAM_READY, V4Fixtures.readControl(peer).type)
     }
     private fun await(condition: () -> Boolean) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
@@ -170,6 +174,7 @@ class ReceiverOrientationTest {
     }
     private class IdleDecoder : VideoDecoder {
         override val description = "Orientation lifecycle decoder"
+        override val supportsRenderedStatistics = true
         override fun dequeueInput() = 0
         override fun input(index: Int) = ByteBuffer.allocate(16)
         override fun queueInput(index: Int, size: Int, ptsUs: Long, keyFrame: Boolean) = Unit

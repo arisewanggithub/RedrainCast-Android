@@ -7,7 +7,9 @@ import java.util.concurrent.atomic.AtomicInteger
 internal class TrackControlPublication(
     val message: Message,
     val current: () -> Boolean,
-    val admitted: () -> Unit
+    val admitted: () -> Unit,
+    val written: () -> Unit = {},
+    val writeCompleted: ((Long) -> Unit)? = null
 ) {
     private val ownership = AtomicInteger()
     private val writeUncertainty = AtomicBoolean()
