@@ -93,6 +93,29 @@ class MediaBudgetTest {
         assertThrows(SessionCancelledException::class.java) { mux.readyV4(1, 2, 1) }
     }
 
+    @Test fun v4RetiredStartedWritesRetainTerminalFenceUntilTheirExactCompletion() {
+        val mux = MediaBudget(true, { 1_000_000_000L }, 1)
+        mux.enableV4()
+        val started = (1..2).map { track ->
+            mux.registerV4Source(track, 1)
+            mux.attachV4(track, 1, Wire.config(1, track, 1,
+                Wire.obj("codec" to if (track == 1) "h264" else "raw", "incarnation" to 1)))
+            checkNotNull(mux.takeV4(track, 1)).also {
+                assertTrue(mux.beginWriteV4(track, 1, it))
+                assertTrue(mux.retireV4(track, 1))
+            }
+        }
+        val stop = Wire.control(Wire.STOP, 1, Wire.obj("reason" to "user"))
+        mux.finish(stop, drainStartedMedia = true)
+        assertNull(mux.pollLane(0, 1))
+        assertFalse(mux.endWriteV4(1, 1, started[0].copy()))
+        assertNull(mux.pollLane(0, 1))
+        assertFalse(mux.endWriteV4(1, 1, started[0]))
+        assertNull(mux.pollLane(0, 1))
+        assertFalse(mux.endWriteV4(2, 1, started[1]))
+        assertSame(stop, mux.pollLane(0, 1))
+    }
+
     @Test fun v4AudioRetirementPreservesBoundedPrerollAheadOfReplay() {
         val mux = MediaBudget(true, { 1_000_000_000L }, 1)
         mux.enableV4()

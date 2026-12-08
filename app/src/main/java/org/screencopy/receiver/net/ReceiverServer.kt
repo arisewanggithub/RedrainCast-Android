@@ -255,10 +255,13 @@ class ReceiverServer private constructor(
     private var udp: DatagramSocket? = null
     @Volatile private var networkSignature = ""
     private var ticks = 0
+    private var lastNativeAdmissionBlocked = false
     private val advertisementPackets = AtomicLong()
     private val connectionIds = AtomicLong()
     private var lastMaintenanceWarning = 0L
     val listeningPort: Int get() = checkNotNull(listener).localPort
+    val nativeAdmissionBlocked: Boolean get() =
+        active.get() == null && ReceiverV4NativeAttempts.process.occupied()
 
     fun start() {
         require(port in 0..65535) { "TCP port must be between 0 and 65535" }
@@ -274,6 +277,7 @@ class ReceiverServer private constructor(
             }
             if (discoveryEnabled) udp = DatagramSocket().apply { broadcast = true }
             networkSignature = addresses().joinToString()
+            lastNativeAdmissionBlocked = nativeAdmissionBlocked
             val observationProducer = controlObservation?.producer()
             acceptThread = Thread({
                 try { acceptConnections() }
@@ -346,6 +350,13 @@ class ReceiverServer private constructor(
                     publishListener()
                     if (active.get() == null) available()
                 }
+                stage = "ADMISSION"
+                val blocked = nativeAdmissionBlocked
+                if (blocked != lastNativeAdmissionBlocked) {
+                    if (blocked) onScreenEvent(ReceiverScreenEvent.AdmissionBlocked)
+                    else if (active.get() == null) available()
+                    lastNativeAdmissionBlocked = blocked
+                }
                 stage = "ADVERTISEMENT"
                 if (discoveryEnabled) advertise()
             }
@@ -366,7 +377,7 @@ class ReceiverServer private constructor(
             .map { InetSocketAddress(it, DISCOVERY_PORT) }
         targets.forEach(::sendAdvertisement)
         if (ticks % 10 == 1)
-            onDiscoveryDiagnostic("event=DISCOVERY_ADVERTISE targets=${targets.size} destinations=${targets.map { it.address.hostAddress }.sorted().joinToString(",")} udpPort=$DISCOVERY_PORT packets=${advertisementPackets.get()} busy=${active.get() != null}")
+            onDiscoveryDiagnostic("event=DISCOVERY_ADVERTISE targets=${targets.size} destinations=${targets.map { it.address.hostAddress }.sorted().joinToString(",")} udpPort=$DISCOVERY_PORT packets=${advertisementPackets.get()} busy=${active.get() != null || ReceiverV4NativeAttempts.process.occupied()}")
     }
 
     internal fun sendAdvertisement(target: InetSocketAddress) {
@@ -393,7 +404,7 @@ class ReceiverServer private constructor(
             .put("name", name).put("port", listeningPort)
             .put("instanceId", instanceId)
             .put("receiveCapabilities", receiveCapabilities().json())
-            .put("state", if (active.get() == null) "available" else "busy")
+            .put("state", if (active.get() == null && !ReceiverV4NativeAttempts.process.occupied()) "available" else "busy")
             .toString().toByteArray(Charsets.UTF_8)
         check(bytes.size <= 1024) { "Discovery advertisement exceeds 1024 bytes" }
         return bytes
@@ -410,6 +421,10 @@ class ReceiverServer private constructor(
 
     private fun available() {
         if (running.get()) {
+            if (nativeAdmissionBlocked) {
+                onScreenEvent(ReceiverScreenEvent.AdmissionBlocked)
+                return
+            }
             onStatus("Available", "Select this screen's IP address on the sender. Surface ready; audio starts only when requested.")
             onScreenEvent(ReceiverScreenEvent.CleanupFinished)
         }
@@ -2801,7 +2816,7 @@ class ReceiverServer private constructor(
                 session = negotiation.session
                 protocolRequire(session > 0, "Session ID must be positive")
                 DiagnosticProxyNegotiation.requestMatches(negotiation.json(), session, proxyOffer)
-                if (!active.compareAndSet(null, this)) {
+                if (ReceiverV4NativeAttempts.process.occupied() || !active.compareAndSet(null, this)) {
                     send(Type.REJECT, JSONObject().put("code", "BUSY").put("message", "Receiver already has an active sender"))
                     return
                 }

@@ -2227,6 +2227,73 @@ class SenderSessionTeardownTest {
         }
     }
 
+    @Test(timeout = 15_000) fun v4RetiredStartedFrameStillDrainsBeforeStopAndOwnerJoin() {
+        runSession { server, session, link ->
+            val entered = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            val terminalSeen = CountDownLatch(1)
+            val peer = CompletableFuture.runAsync {
+                attachPeer(server, session, v2 = true) { control, video, _ ->
+                    assertEquals(Wire.STREAM_CONFIG, Wire.read(video.inputStream).type)
+                    Wire.write(control.outputStream, Wire.Message(Wire.STREAM_READY, 0, ID, 1, 1, -1,
+                        Wire.obj("ok" to true, "incarnation" to 1).toString().toByteArray()))
+                    assertEquals(Wire.STOP, terminal(control).type)
+                    terminalSeen.countDown()
+                    Wire.write(control.outputStream, Wire.control(Wire.SESSION_END, ID, Wire.obj("reason" to "user")))
+                    assertEquals(Wire.VIDEO_FRAME, Wire.read(video.inputStream).type)
+                    assertEquals(-1, video.inputStream.read())
+                    assertEquals(-1, control.inputStream.read())
+                }
+            }
+            negotiate(link, session, beforeStart = {
+                val lane = session.videoTransport()
+                val write = SenderV4Lane::class.java.getDeclaredField("writeFrame").apply { isAccessible = true }
+                @Suppress("UNCHECKED_CAST")
+                val original = write.get(lane) as (java.io.OutputStream, org.screencopy.receiver.protocol.Message) -> Unit
+                val intercepted: (java.io.OutputStream, org.screencopy.receiver.protocol.Message) -> Unit = { output, message ->
+                    if (message.type == org.screencopy.receiver.protocol.Type.VIDEO_FRAME) {
+                        val bytes = java.io.ByteArrayOutputStream().also { original(it, message) }.toByteArray()
+                        output.write(bytes, 0, 1)
+                        output.flush()
+                        entered.countDown()
+                        check(resume.await(8, TimeUnit.SECONDS))
+                        output.write(bytes, 1, bytes.size - 1)
+                        output.flush()
+                    } else original(output, message)
+                }
+                write.set(lane, intercepted)
+            })
+            session.prepare(link)
+            session.readyVideo(link)
+            val tracks = SenderSession::class.java.getDeclaredField("v4Tracks").apply { isAccessible = true }
+                .get(session.sender) as SenderV4Tracks
+            assertTrue(tracks.sourceStarting(1, 1))
+            assertTrue(tracks.sourceStarted(1, 1))
+            session.sendVideo()
+            session.startWorkers()
+            try {
+                assertTrue(entered.await(2, TimeUnit.SECONDS))
+                assertTrue(tracks.sourceStarting(1, 2))
+                session.sender.stop()
+                val retiring = CompletableFuture.runAsync { session.sender.retireTransport() }
+                try {
+                    val completed = try {
+                        retiring.get(2200, TimeUnit.MILLISECONDS)
+                        true
+                    } catch (_: java.util.concurrent.TimeoutException) { false }
+                    assertNull("A retired frame must not manufacture an attachment owner cleanup failure",
+                        session.outcome.failure)
+                    assertFalse("Retirement must not erase the started frame's terminal fence", completed)
+                    assertEquals(1L, terminalSeen.count)
+                } finally { resume.countDown() }
+                retiring.get(3, TimeUnit.SECONDS)
+                peer.get(3, TimeUnit.SECONDS)
+                assertNull(session.outcome.failure)
+                assertTrue(session.cleanupSucceeded())
+            } finally { resume.countDown() }
+        }
+    }
+
     @Test(timeout = 10_000) fun v4MediaWriteTimeoutDuringStopReleasesTerminalFence() {
         runSession { server, session, link ->
             val entered = CountDownLatch(1)

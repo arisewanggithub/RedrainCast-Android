@@ -6,6 +6,7 @@ import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -464,8 +465,10 @@ class VideoPipelineTest {
         })
         val errors = ConcurrentLinkedQueue<String>()
         val events = ConcurrentLinkedQueue<VideoDiagnostic>()
+        val reported = CountDownLatch(1)
         val player = VideoPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, decoder,
-            onPresentation = events::add, videoTimeline = timeline)
+            onPresentation = { events.add(it); if (it.decodedSkipped == 1L) reported.countDown() },
+            videoTimeline = timeline)
         try {
             player.start()
             player.offer(AccessUnit(8_000_000_000, byteArrayOf(1), true))
@@ -477,9 +480,94 @@ class VideoPipelineTest {
             assertEquals(listOf(101), decoder.rendered.toList())
             assertEquals(listOf(1), decoder.skipped.toList())
             assertEquals(listOf(8_000_000_000L), decoder.inputs.toList())
+            assertTrue(reported.await(2, TimeUnit.SECONDS))
             assertTrue(events.toString(), events.any { it.decodedSkipped == 1L })
             assertTrue(decoder.maximumOutstanding.get() <= 2)
         } finally { decoder.resume.countDown(); player.close() }
+    }
+
+    @Test fun blockedPresentationLoggerDoesNotStopVideoServicingOrRetirement() {
+        val now = AtomicLong(1_000_000_000)
+        val clock = PlaybackClock(now::get)
+        val timeline = VideoSchedulingTimeline(now::get).apply { anchorVideo(8_000_000_000) }
+        val decoder = FakeDecoder()
+        val errors = ConcurrentLinkedQueue<String>()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val decodedNext = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val events = ConcurrentLinkedQueue<VideoDiagnostic>()
+        val executor = Executors.newSingleThreadExecutor()
+        val player = VideoPlayer(format, clock, { code, detail -> errors.add("$code: $detail") }, decoder,
+            onPresentation = {
+                if (it.lateRendered > 0) {
+                    entered.countDown()
+                    check(release.await(10, TimeUnit.SECONDS))
+                    events.add(it)
+                    finished.countDown()
+                }
+            }, videoTimeline = timeline)
+        player.onDecoded = { if (it == 8_000_500_000L) decodedNext.countDown() }
+        try {
+            player.start()
+            player.offer(AccessUnit(8_000_000_000, byteArrayOf(1), true))
+            assertTrue(decoder.outputReady.await(2, TimeUnit.SECONDS))
+            now.addAndGet(500_000_000)
+            decoder.resume.countDown()
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            player.offer(AccessUnit(8_000_500_000, byteArrayOf(1)))
+            assertTrue("Blocked logger stalled video decoding", decodedNext.await(2, TimeUnit.SECONDS))
+            executor.submit { player.close() }.get(2, TimeUnit.SECONDS)
+            assertTrue(decoder.closed)
+            assertTrue(errors.toString(), errors.isEmpty())
+            release.countDown()
+            assertTrue(finished.await(2, TimeUnit.SECONDS))
+            assertEquals(1L, events.first().decodedFrames)
+            assertEquals(1L, events.first().renderSubmitted)
+            assertEquals(VideoStage.OUTPUT_RELEASE, events.first().stage)
+        } finally {
+            release.countDown()
+            decoder.resume.countDown()
+            executor.shutdownNow()
+            player.close()
+        }
+    }
+
+    @Test fun presentationReportsAreBoundedAcrossRetiredPlayersWhenLoggerIsBlocked() {
+        val dispatcher = AudioDiagnosticReports.dispatcher
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val delivered = CountDownLatch(16)
+        val events = ConcurrentLinkedQueue<VideoDiagnostic>()
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            assertTrue(dispatcher.publishAction {
+                entered.countDown()
+                check(release.await(10, TimeUnit.SECONDS))
+            })
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            val droppedBefore = dispatcher.dropped()
+            executor.submit {
+                repeat(20) { index ->
+                    val decoder = FakeDecoder(block = false)
+                    VideoPlayer(format, PlaybackClock(), { _, detail -> fail(detail) }, decoder,
+                        generation = index + 1L, onPresentation = {
+                            events.add(it)
+                            delivered.countDown()
+                        }).close()
+                    assertTrue(decoder.closed)
+                }
+            }.get(2, TimeUnit.SECONDS)
+            assertTrue("Logger ran on the player construction/retirement thread", events.isEmpty())
+            assertEquals(4L, dispatcher.dropped() - droppedBefore)
+            release.countDown()
+            assertTrue(delivered.await(2, TimeUnit.SECONDS))
+            assertEquals((1L..16L).toList(), events.map { it.generation })
+            assertTrue(events.all { it.stage == VideoStage.START && it.renderSubmitted == 0L })
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+        }
     }
 
     @Test fun missingKeyframeAndCapacityFailuresKeepExactProductionStageAndNumbers() {
@@ -629,15 +717,22 @@ class VideoPipelineTest {
         } finally { player.close() }
     }
 
-    @Test fun startupObservationFailureStillReleasesTheOwnedDecoder() {
+    @Test fun presentationLoggerFailureIsReportedWithoutFailingThePlayer() {
         val decoder = FakeDecoder(block = false)
-        val failure = assertThrows(VideoPlaybackException::class.java) {
-            VideoPlayer(format, PlaybackClock(), { _, _ -> }, decoder,
-                onPresentation = { throw IllegalStateException("private observer detail") })
+        val dispatcher = AudioDiagnosticReports.dispatcher
+        val failedBefore = dispatcher.failed()
+        val finished = CountDownLatch(1)
+        val player = VideoPlayer(format, PlaybackClock(), { _, detail -> fail(detail) }, decoder,
+            onPresentation = { throw IllegalStateException("private observer detail") })
+        try {
+            assertTrue(dispatcher.publishAction { finished.countDown() })
+            assertTrue(finished.await(2, TimeUnit.SECONDS))
+            assertEquals(failedBefore + 1, dispatcher.failed())
+            assertFalse(decoder.closed)
+        } finally {
+            player.close()
         }
         assertTrue(decoder.closed)
-        assertEquals(VideoStage.START, failure.diagnostic.stage)
-        assertFalse(failure.message.orEmpty().contains("private"))
     }
 
     @Test fun outputDequeueAndReleaseFailuresKeepTheirActualApiStage() {

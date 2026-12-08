@@ -16,6 +16,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
 
+/** Presentation diagnostics may be dropped or outlive this player; callbacks must use process-lifetime resources. */
 class VideoPlayer private constructor(
     internal val format: VideoFormat,
     private val clock: PlaybackClock,
@@ -569,7 +570,7 @@ class VideoPlayer private constructor(
         stage = VideoStage.START
         try {
             report(decoder.description)
-            onPresentation(snapshot())
+            publishPresentation()
         } catch (e: Exception) {
             try { decoder.close() } catch (cleanup: Exception) { e.addSuppressed(cleanup) }
             throw failure(e)
@@ -901,10 +902,16 @@ class VideoPlayer private constructor(
         if (decodedSkipped == lastReportedSkipped && lateRendered == lastReportedLate) return
         val now = clock.monotonicNs()
         if (lastPresentationEventNs?.let { now - it < 1_000_000_000L } == true) return
-        onPresentation(snapshot())
+        publishPresentation()
         lastPresentationEventNs = now
         lastReportedSkipped = decodedSkipped
         lastReportedLate = lateRendered
+    }
+
+    private fun publishPresentation() {
+        val diagnostic = snapshot()
+        val callback = onPresentation
+        AudioDiagnosticReports.dispatcher.publishAction { callback(diagnostic) }
     }
 
     private fun snapshot(fault: VideoFault = VideoFault.NONE, exception: String = "None", codec: VideoCodecFailure? = null) =

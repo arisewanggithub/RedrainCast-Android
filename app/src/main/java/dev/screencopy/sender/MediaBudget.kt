@@ -126,6 +126,8 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
     private var evictedRecoveryCutoffUs: Long? = null
     private var initialAudioPrefixRetired = false
     private val pendingWrites = AtomicReferenceArray<Entry?>(3)
+    // Transport retirement may clear lane bookkeeping before its single writer returns.
+    private val v4StartedWrites = AtomicReferenceArray<Wire.Message?>(3)
     private val writing = BooleanArray(3)
     private val writeIdentity = arrayOfNulls<Wire.Message>(3)
     private val writerBytes = IntArray(3)
@@ -273,6 +275,7 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
             if (ending.get() || incarnation <= 0 || v4Incarnation.get(track) != incarnation ||
                 pendingWrites.get(track)?.message !== message) return@withLane false
             beginWriteInternal(message)
+            v4StartedWrites.set(track, message)
             true
         }
 
@@ -280,6 +283,7 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
         withLane(track.coerceIn(0, 2)) {
             check(v4Mode)
             require(track in 1..2 && message.track == track)
+            if (v4StartedWrites.compareAndSet(track, message, null)) wake(0)
             if (incarnation <= 0 || v4Incarnation.get(track) != incarnation ||
                 pendingWrites.get(track)?.message !== message) return@withLane false
             endWriteInternal(message)
@@ -869,6 +873,7 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
         if (lane == 0) {
             if (ending.get() && !terminalPublished) return@withLane null
             if (drainStartedMedia && (pendingWrites.get(1) != null || pendingWrites.get(2) != null)) return@withLane null
+            if (drainStartedMedia && (v4StartedWrites.get(1) != null || v4StartedWrites.get(2) != null)) return@withLane null
             val entry = controls.poll() ?: return@withLane null
             controlBytes[0] -= entry.message.payload.size; controlCount[0]--
             pendingWrites.set(0, entry); signal(0)

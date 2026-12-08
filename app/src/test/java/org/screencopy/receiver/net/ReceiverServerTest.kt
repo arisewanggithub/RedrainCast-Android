@@ -1018,6 +1018,31 @@ class ReceiverServerTest {
         }
     }
 
+    @Test fun availabilityCallbackCanArriveAfterNewSessionAdmission() {
+        val events = ConcurrentLinkedQueue<ReceiverScreenEvent>()
+        val beforeCleanup = AtomicReference<(() -> Unit)?>()
+        ReceiverServer.forProtocolTests("Receiver", onStatus = { state, _ ->
+            if (state == "Available") beforeCleanup.getAndSet(null)?.invoke()
+        }, onScreenEvent = events::add).use { server ->
+            server.start()
+            connect(server).use { peer ->
+                hello(peer)
+                beforeCleanup.set {
+                    assertFalse(server.busyForUpdate)
+                    send(peer, Type.SESSION_REQUEST, settings(), 92)
+                    assertEquals(Type.SESSION_ACCEPT, read(peer).type)
+                    assertTrue(server.busyForUpdate)
+                }
+                events.clear()
+                server.javaClass.getDeclaredMethod("available").apply { isAccessible = true }.invoke(server)
+                assertTrue(server.busyForUpdate)
+                assertFalse(server.nativeAdmissionBlocked)
+                val delivered = events.toList()
+                assertEquals(listOf(ReceiverScreenEvent.Connecting, ReceiverScreenEvent.CleanupFinished), delivered)
+            }
+        }
+    }
+
     @Test fun positiveInternalSessionAndReadinessChecksStillApplyToMedia() {
         ReceiverServer.forProtocolTests("Receiver").use { server ->
             server.start()

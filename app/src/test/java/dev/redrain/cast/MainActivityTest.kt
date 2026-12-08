@@ -20,6 +20,7 @@ import android.widget.FrameLayout
 import dev.screencopy.sender.ReceiverTarget
 import dev.screencopy.sender.Settings
 import org.screencopy.receiver.ui.VideoPresentation
+import org.screencopy.receiver.protocol.Type
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.Before
@@ -1485,8 +1486,21 @@ class MainActivityTest {
             val slot = org.robolectric.util.ReflectionHelpers
                 .getField<org.screencopy.receiver.lifecycle.ResourceSlot<org.screencopy.receiver.media.VideoPlayer>>(run, "output")
             await { activity.currentListeningPort != null }
+            org.robolectric.util.ReflectionHelpers.callInstanceMethod<Unit>(activity, "screenEvent",
+                org.robolectric.util.ReflectionHelpers.ClassParameter.from(
+                    org.screencopy.receiver.ui.ReceiverScreenEvent::class.java,
+                    org.screencopy.receiver.ui.ReceiverScreenEvent.Listener(listOf("receiver.example:1234"))))
+            assertEquals("READY", org.robolectric.util.ReflectionHelpers.getField<String>(activity, "readiness"))
             activity.surfaceDestroyed(first)
             await { activity.currentListeningPort == null }
+            assertNotEquals("READY", org.robolectric.util.ReflectionHelpers.getField<String>(activity, "readiness"))
+            assertNotEquals("READY", org.robolectric.util.ReflectionHelpers.getField<HomeView.State>(
+                org.robolectric.util.ReflectionHelpers.getField<HomeView>(activity, "home"), "state").readiness)
+            val home = org.robolectric.util.ReflectionHelpers.getField<HomeView>(activity, "home")
+            assertEquals(activity.getString(R.string.rc_starting),
+                org.robolectric.util.ReflectionHelpers.getField<android.widget.TextView>(home, "readiness").text.toString())
+            assertEquals(activity.getString(R.string.flow_surface_waiting),
+                org.robolectric.util.ReflectionHelpers.getField<android.widget.TextView>(home, "detail").text.toString())
             assertTrue("The Activity must not release the holder's Surface", first.surface.isValid)
             assertTrue(slot.isClosed)
             assertTrue("SDR TextureView surface survives an HDR holder recreation", sdr.isValid)
@@ -1495,8 +1509,156 @@ class MainActivityTest {
             assertNotSame(first.surface, second.surface)
             assertSame(sdr, org.robolectric.util.ReflectionHelpers.getField<Surface>(activity, "decoderSurface"))
             assertNull(CastState.roles.role())
+            org.robolectric.util.ReflectionHelpers.callInstanceMethod<Unit>(activity, "screenEvent",
+                org.robolectric.util.ReflectionHelpers.ClassParameter.from(
+                    org.screencopy.receiver.ui.ReceiverScreenEvent::class.java,
+                    org.screencopy.receiver.ui.ReceiverScreenEvent.Listener(listOf("receiver.example:1234"))))
+            val texture = org.robolectric.util.ReflectionHelpers.getField<SurfaceTexture>(activity, "decoderTexture")
+            activity.onSurfaceTextureDestroyed(texture)
+            assertNull(activity.currentListeningPort)
+            assertNotEquals("READY", org.robolectric.util.ReflectionHelpers.getField<HomeView.State>(
+                org.robolectric.util.ReflectionHelpers.getField<HomeView>(activity, "home"), "state").readiness)
         } finally { controller.pause().stop().destroy() }
         await { activity.resourcesRetired }
+    }
+
+    @Test fun replacementListenerShowsBusyUntilRetiredNativeAttemptFinishes() {
+        val lease = checkNotNull(CastState.roles.tryAcquire(RoleOwner.Role.RECEIVE))
+        val attempt = checkNotNull(org.screencopy.receiver.net.ReceiverV4NativeAttempts.process.tryAcquire(1,
+            AutoCloseable { CastState.roles.release(lease) }))
+        attempt.retire()
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        var finished = false
+        try {
+            surfaceReady(activity)
+            await { activity.currentListeningPort != null }
+            fun listenerRefresh() {
+                org.robolectric.util.ReflectionHelpers.callInstanceMethod<Unit>(activity, "screenEvent",
+                    org.robolectric.util.ReflectionHelpers.ClassParameter.from(
+                        org.screencopy.receiver.ui.ReceiverScreenEvent::class.java,
+                        org.screencopy.receiver.ui.ReceiverScreenEvent.Listener(listOf("receiver.example:1234"))))
+            }
+            listenerRefresh()
+            val home = org.robolectric.util.ReflectionHelpers.getField<HomeView>(activity, "home")
+            assertEquals("BUSY", org.robolectric.util.ReflectionHelpers.getField<HomeView.State>(home, "state").readiness)
+            assertEquals(activity.getString(R.string.rc_busy),
+                org.robolectric.util.ReflectionHelpers.getField<android.widget.TextView>(home, "readiness").text.toString())
+            assertEquals(RoleOwner.Role.RECEIVE, CastState.roles.role())
+            attempt.finish {}
+            finished = true
+            await { org.robolectric.util.ReflectionHelpers.getField<String>(activity, "readiness") == "READY" }
+        } finally {
+            if (!finished) attempt.finish {}
+            controller.pause().stop().destroy()
+        }
+        await { activity.resourcesRetired }
+    }
+
+    @Test fun activeCastIgnoresStaleAdmissionAndListenerRefresh() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        try {
+            surfaceReady(activity)
+            await { activity.currentListeningPort != null }
+            Socket(InetAddress.getLoopbackAddress(), checkNotNull(activity.currentListeningPort)).use { peer ->
+                peer.soTimeout = 5000
+                val wire = org.screencopy.receiver.protocol.WireV4
+                wire.write(peer.outputStream, org.screencopy.receiver.protocol.Message.json(Type.HELLO,
+                    org.screencopy.receiver.protocol.V4Fixtures.hello("sender", "Test").put("audioOnlyVersion", 1)))
+                assertEquals(Type.HELLO, wire.read(peer.inputStream).type)
+                val request = Settings().apply { video = false; audio = true }.request()
+                org.screencopy.receiver.protocol.ReceiverOptionProtocol.apply(request,
+                    org.screencopy.receiver.protocol.ReceiverOptions(audioQueueLimitMs = 250),
+                    videoEnabled = false, audioEnabled = true)
+                wire.write(peer.outputStream, org.screencopy.receiver.protocol.Message.json(Type.SESSION_REQUEST,
+                    request, 777))
+                val response = wire.read(peer.inputStream)
+                assertEquals(response.json().toString(), Type.SESSION_ACCEPT, response.type)
+                await { org.robolectric.util.ReflectionHelpers.getField<String>(activity, "readiness") == "CONNECTING" }
+                fun event(value: org.screencopy.receiver.ui.ReceiverScreenEvent) {
+                    org.robolectric.util.ReflectionHelpers.callInstanceMethod<Unit>(activity, "screenEvent",
+                        org.robolectric.util.ReflectionHelpers.ClassParameter.from(
+                            org.screencopy.receiver.ui.ReceiverScreenEvent::class.java, value))
+                }
+                event(org.screencopy.receiver.ui.ReceiverScreenEvent.AdmissionBlocked)
+                event(org.screencopy.receiver.ui.ReceiverScreenEvent.Listener(listOf("receiver.example:1234")))
+                assertEquals("CONNECTING", org.robolectric.util.ReflectionHelpers.getField<HomeView.State>(
+                    org.robolectric.util.ReflectionHelpers.getField<HomeView>(activity, "home"), "state").readiness)
+            }
+        } finally {
+            controller.pause().stop().destroy()
+            await { activity.resourcesRetired }
+        }
+    }
+
+    @Test fun queuedCleanupCannotHideActiveVideoOrAudioPresentation() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        try {
+            surfaceReady(activity)
+            await { activity.currentListeningPort != null }
+            val run = org.robolectric.util.ReflectionHelpers.getField<Any>(activity, "listenerRun")
+            val server = org.robolectric.util.ReflectionHelpers
+                .getField<org.screencopy.receiver.net.ReceiverServer>(run, "server")
+            val screenCallback = org.robolectric.util.ReflectionHelpers
+                .getField<(org.screencopy.receiver.ui.ReceiverScreenEvent) -> Unit>(server, "onScreenEvent")
+            val presented = org.robolectric.util.ReflectionHelpers
+                .getField<(() -> Boolean) -> Unit>(server, "onFramePresented")
+            val audioPanel = org.robolectric.util.ReflectionHelpers.getField<View>(activity, "audioOnlyPanel")
+            val home = org.robolectric.util.ReflectionHelpers.getField<HomeView>(activity, "home")
+            Socket(InetAddress.getLoopbackAddress(), checkNotNull(activity.currentListeningPort)).use { peer ->
+                peer.soTimeout = 5000
+                val wire = org.screencopy.receiver.protocol.WireV4
+                wire.write(peer.outputStream, org.screencopy.receiver.protocol.Message.json(Type.HELLO,
+                    org.screencopy.receiver.protocol.V4Fixtures.hello("sender", "Test").put("audioOnlyVersion", 1)))
+                assertEquals(Type.HELLO, wire.read(peer.inputStream).type)
+                val request = Settings().apply { video = false; audio = true }.request()
+                org.screencopy.receiver.protocol.ReceiverOptionProtocol.apply(request,
+                    org.screencopy.receiver.protocol.ReceiverOptions(audioQueueLimitMs = 250),
+                    videoEnabled = false, audioEnabled = true)
+                wire.write(peer.outputStream, org.screencopy.receiver.protocol.Message.json(Type.SESSION_REQUEST,
+                    request, 778))
+                assertEquals(Type.SESSION_ACCEPT, wire.read(peer.inputStream).type)
+                await { org.robolectric.util.ReflectionHelpers.getField<String>(activity, "readiness") == "CONNECTING" }
+                for (audioOnly in listOf(false, true)) {
+                    org.robolectric.util.ReflectionHelpers.callInstanceMethod<Unit>(activity, "hidePlayer")
+                    if (audioOnly) {
+                        audioPanel.visibility = View.VISIBLE
+                        org.robolectric.util.ReflectionHelpers.callInstanceMethod<Unit>(activity, "showPlayer")
+                    } else {
+                        presented { server.busyForUpdate }
+                        shadowOf(Looper.getMainLooper()).idle()
+                    }
+                    assertEquals(View.GONE, home.visibility)
+                    assertTrue(server.busyForUpdate)
+                    screenCallback(org.screencopy.receiver.ui.ReceiverScreenEvent.CleanupFinished)
+                    assertEquals("Cleanup must be queued, not delivered inline", View.GONE, home.visibility)
+                    shadowOf(Looper.getMainLooper()).idle()
+                    assertEquals("Late cleanup must not cover an active presentation", View.GONE, home.visibility)
+                    assertEquals("CONNECTING", org.robolectric.util.ReflectionHelpers.getField<HomeView.State>(home, "state").readiness)
+                    assertEquals(if (audioOnly) View.VISIBLE else View.GONE, audioPanel.visibility)
+                    assertEquals(!audioOnly, org.robolectric.util.ReflectionHelpers.getField<Boolean>(activity, "hasPresentation"))
+                }
+                wire.write(peer.outputStream, org.screencopy.receiver.protocol.Message.json(Type.STOP,
+                    org.json.JSONObject().put("reason", "done"), 778))
+                assertEquals(Type.SESSION_END, wire.read(peer.inputStream).type)
+                await { !server.busyForUpdate &&
+                    org.robolectric.util.ReflectionHelpers.getField<String>(activity, "readiness") != "CONNECTING" }
+                assertEquals(View.VISIBLE, home.visibility)
+                assertEquals(View.GONE, audioPanel.visibility)
+                assertFalse(org.robolectric.util.ReflectionHelpers.getField<Boolean>(activity, "hasPresentation"))
+                val readiness = org.robolectric.util.ReflectionHelpers.getField<String>(activity, "readiness")
+                assertEquals(if (server.addresses().isEmpty()) "NO NETWORK" else "READY", readiness)
+                screenCallback(org.screencopy.receiver.ui.ReceiverScreenEvent.CleanupFinished)
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals("A late cleanup is harmless once the newer session has ended",
+                    readiness, org.robolectric.util.ReflectionHelpers.getField<String>(activity, "readiness"))
+            }
+        } finally {
+            controller.pause().stop().destroy()
+            await { activity.resourcesRetired }
+        }
     }
 
     @Test fun destructionClosesDetachedDecoderSlotBeforeReleasingTextureEvenWhenRetirementIsQueued() {
@@ -1704,7 +1866,7 @@ class MainActivityTest {
             context.applicationInfo.loadLabel(context.packageManager).toString())
         val info = context.packageManager.getPackageInfo(packageName, 0)
         assertEquals(BuildConfig.VERSION_NAME, info.versionName)
-        assertEquals(45L, info.longVersionCode)
+        assertEquals(46L, info.longVersionCode)
         val activity = context.packageManager.getActivityInfo(
             android.content.ComponentName(context, MainActivity::class.java), 0)
         assertEquals("dev.redrain.cast.MainActivity", activity.name)

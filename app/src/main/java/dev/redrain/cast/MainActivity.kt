@@ -572,8 +572,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
                 endpoints = event.addresses
                 val run = listenerRun
                 run?.server?.let { self.remember(it.addresses(), it.listeningPort) }
-                readiness = if (event.addresses.isEmpty()) "NO NETWORK" else "READY"
-                detail = getString(if (event.addresses.isEmpty()) R.string.flow_no_network else R.string.flow_ready)
+                if (run?.server?.busyForUpdate != true) updateReceiveReadiness()
             }
             ReceiverScreenEvent.Connecting -> {
                 audioOnlyPanel.visibility = View.GONE
@@ -592,10 +591,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
                 main.post(statisticsRefresh)
             }
             ReceiverScreenEvent.CleanupFinished -> {
+                // Availability can be queued before another sender acquires this listener.
+                if (listenerRun?.server?.busyForUpdate == true) return
                 audioOnlyPanel.visibility = View.GONE
                 hidePlayer()
-                readiness = if (endpoints.isEmpty()) "NO NETWORK" else "READY"
-                detail = getString(if (endpoints.isEmpty()) R.string.flow_no_network else R.string.flow_ready)
+                updateReceiveReadiness()
+            }
+            ReceiverScreenEvent.AdmissionBlocked -> {
+                if (listenerRun?.server?.nativeAdmissionBlocked == true) updateReceiveReadiness()
             }
             is ReceiverScreenEvent.Problem -> {
                 showError(IllegalStateException(getString(R.string.flow_receive_problem, event.code)))
@@ -612,6 +615,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
         render()
     }
 
+    private fun updateReceiveReadiness() {
+        val blocked = listenerRun?.server?.nativeAdmissionBlocked == true
+        readiness = if (blocked) "BUSY" else if (endpoints.isEmpty()) "NO NETWORK" else "READY"
+        detail = getString(if (blocked) R.string.flow_receive_cleanup_busy
+            else if (endpoints.isEmpty()) R.string.flow_no_network else R.string.flow_ready)
+    }
+
     private fun retireListener(after: (Boolean) -> Unit = {}) {
         videoRotationUpdates.clear()
         val run = listenerRun
@@ -619,7 +629,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
         run?.let { dev.redrain.cast.diagnostics.LiveSummaryRuntime.receiverStopped(it) }
         if (run != null) retiringRuns.add(run)
         endpoints = emptyList()
+        if (!listenerFault) {
+            readiness = "STARTING"
+            detail = getString(R.string.flow_surface_waiting)
+        }
         hidePlayer()
+        render()
         worker.execute {
             var failure: Exception? = null
             fun cleanup(action: () -> Unit) {
@@ -632,7 +647,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
             main.post {
                 if (run != null) retiringRuns.remove(run)
                 if (!isDestroyed) {
-                    failure?.let { listenerFault = true; showError(it) }
+                    failure?.let {
+                        listenerFault = true
+                        readiness = "UNAVAILABLE"
+                        detail = getString(R.string.flow_listener_failed)
+                        showError(it)
+                    }
                     after(failure == null)
                 }
             }

@@ -58,6 +58,22 @@ class ReceiverScreenTest {
         assertFalse(stopped.reduce(ReceiverScreenEvent.FramePresented).ready)
     }
 
+    @Test fun blockedAdmissionSurvivesInterfaceRefreshUntilCleanupFinishes() {
+        val blocked = ready().reduce(ReceiverScreenEvent.AdmissionBlocked)
+            .reduce(ReceiverScreenEvent.Listener(listOf("receiver.example:54321")))
+        assertFalse(blocked.ready)
+        assertEquals(ScreenPhase.NOT_READY, blocked.phase)
+        assertEquals(ScreenPhase.NOT_READY, blocked.reduce(ReceiverScreenEvent.Connecting).phase)
+        assertTrue(blocked.reduce(ReceiverScreenEvent.CleanupFinished).ready)
+    }
+
+    @Test fun staleAdmissionBlockedCannotInterruptAnActiveCast() {
+        val connecting = ready().reduce(ReceiverScreenEvent.Connecting)
+        val playing = connecting.reduce(ReceiverScreenEvent.FramePresented)
+        assertEquals(connecting, connecting.reduce(ReceiverScreenEvent.AdmissionBlocked))
+        assertEquals(playing, playing.reduce(ReceiverScreenEvent.AdmissionBlocked))
+    }
+
     @Test fun exitIsTerminalForLateListenerFrameAndCleanupCallbacks() {
         val exiting = ready().reduce(ReceiverScreenEvent.Exit)
         assertEquals(ScreenPhase.EXITING, exiting.phase)
