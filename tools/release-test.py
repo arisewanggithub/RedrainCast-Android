@@ -187,7 +187,7 @@ class ReleaseTests(unittest.TestCase):
         kit.privacy_check(b"Android clang https://android.googlesource.com/toolchain/llvm-project")
 
     def test_all_public_assets_are_strongly_pinned(self):
-        self.assertEqual(4, len(kit.ASSETS))
+        self.assertEqual(6, len(kit.ASSETS))
         for value in kit.ASSETS.values():
             self.assertRegex(value, r"^[0-9a-f]{64}$")
 
@@ -210,11 +210,14 @@ class ReleaseTests(unittest.TestCase):
         materials = f"redraincast-ffmpeg-{version}-build-materials.tar.gz"
         compliance = f"redraincast-ffmpeg-{version}-compliance.tar.gz"
         self.assertEqual(receipt("AAR"), checksum)
+        self.assertIn('"--contract", "release-candidate", "--verify-only"', dependency)
         self.assertEqual({
             f"ffmpeg-pcm-android-{version}.aar": checksum,
             source: receipt(source),
             materials: receipt(materials),
             compliance: receipt(compliance),
+            "provenance.json": receipt("provenance.json"),
+            "consumer-validation.json": receipt("consumer-validation.json"),
         }, kit.ASSETS)
         release = f"https://github.com/arisewanggithub/RedrainCast-Native/releases/tag/redraincast-ffmpeg-{version}"
         self.assertIn(release, notice)

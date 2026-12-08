@@ -1,6 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <application android:label="@string/rc_app_name" tools:replace="android:label">
+        <provider android:name="org.screencopy.receiver.net.SetupTraceProvider"
+            android:authorities="${applicationId}.setup-trace"
+            android:exported="true" android:permission="android.permission.DUMP"
+            android:grantUriPermissions="false" />
         <receiver android:name="dev.redrain.cast.capture.CaptureControlReceiver"
             android:exported="true" android:permission="android.permission.DUMP" />
         <receiver android:name="dev.redrain.cast.capture.ProjectionControlReceiver"

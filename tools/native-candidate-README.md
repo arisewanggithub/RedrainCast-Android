@@ -1,9 +1,9 @@
 # Native package verification
 
 `verify-native-candidate.py` checks the standard FFmpeg Prefab AAR contract
-offline. It is not a production dependency override, release-publication
-verifier, or approval to publish. The shipping application remains pinned to
-the published three-ABI r3 AAR and its checked-in SHA-256.
+offline. It is not a dependency override, release-publication verifier, or
+approval to publish. The application is pinned to the published three-ABI r5
+AAR and its checked-in SHA-256.
 
 Run the focused checks without Gradle, native compilation, or network access:
 
@@ -17,33 +17,33 @@ encryption/symlink rejection, case aliases and file/directory collisions,
 fresh-only extraction, static archive structure, and every object's ELF class,
 endianness, relocatable type and ABI machine.
 
-## Published r3 package
+## Published r5 package
 
 The normal application dependency is
-`dev.redraincast.native:ffmpeg-pcm-android:7.1.3-r3@aar`, pinned in
-`third_party/ffmpeg-pcm-android-7.1.3-r3.sha256`. The historical-standard
-contract binds the exact published AAR checksum, three ABI inventories,
-Prefab/static-library metadata, embedded per-ABI archive counts and whole-archive
-smoke receipts, source/build configuration records, and exact LGPL notices.
-It does not claim to reconstruct producer tool identities that the historical
-receipt does not contain.
+`dev.redraincast.native:ffmpeg-pcm-android:7.1.3-r5@aar`, pinned in
+`third_party/ffmpeg-pcm-android-7.1.3-r5.sha256`. The `release-candidate`
+contract checks its three ABIs, Prefab/source configuration, per-ABI source
+and toolchain identities, AAR file hashes, archive object counts, and
+whole-archive/no-undefined smoke receipts with 16 KiB alignment. The producer
+retained the `release-candidate` label in the published package metadata;
+the label is a contract identity, not a publication-status assertion.
 
 ```powershell
-python -B tools\verify-native-candidate.py --contract historical-standard --verify-only --aar <published-r3-aar> --sha256 <reviewed-r3-sha256> --ndk <installed-consumer-ndk>
+python -B tools\verify-native-candidate.py --contract release-candidate --verify-only --aar <published-r5-aar> --sha256 <reviewed-r5-sha256> --provenance <published-sidecar> --provenance-sha256 <reviewed-sidecar-sha256> --ndk <installed-consumer-ndk>
 ```
 
-The application build independently runs this verifier against the unchanged
-r3 pin before native configuration. Do not edit the shipping pin or substitute
-a local repository, file dependency, or checksum override for ordinary builds.
+The application build independently runs this verifier against the checked-in
+r5 pin and embedded provenance before native configuration. The optional
+sidecar check above additionally compares the published sidecar to the embedded
+receipt. Do not substitute a local repository, file dependency, or checksum
+override for ordinary builds.
 
 ## Optional private candidate route
 
-The verifier also supports the producer's strict `release-candidate` r5
-contract: three ABIs, exact Prefab/source configuration, per-ABI source and
-toolchain identities, complete AAR file hashes, actual archive object counts,
-and whole-archive/no-undefined smoke receipts with 16 KiB alignment. It accepts
-only the reviewed producer provenance shape and does not invent local-source
-or build-commit evidence.
+The verifier also retains the `historical-standard` contract for the published
+r3 package. It does not invent producer tool identities absent from that
+historical receipt. Private candidate preparation is separate from the
+ordinary pinned production dependency.
 
 ```powershell
 python -B tools\verify-native-candidate.py --contract release-candidate --verify-only --aar <reviewed-r5-aar> --sha256 <reviewed-r5-sha256> --provenance <reviewed-sidecar> --provenance-sha256 <reviewed-sidecar-sha256> --ndk <installed-consumer-ndk>
@@ -51,8 +51,9 @@ python -B tools\verify-native-candidate.py --contract release-candidate --verify
 
 For private consumer checks, first produce the verifier's checked extraction
 and report with `--output <fresh-verification-root>`. The preparation tool
-accepts only exact three-ABI verifier reports: published r3 reports remain
-marked published, while unpublished r5 reports must remain marked unpublished.
+accepts only exact three-ABI verifier reports: its legacy `published` field
+distinguishes the historical r3 contract from the r5 contract and does not
+establish whether an r5 package has been published.
 The report's verifier hash, archive checksum, payload hashes, ABI set and
 metadata identity are all carried into the preparation record.
 
@@ -82,7 +83,7 @@ rejected. Its CMake wrapper includes the frozen
 production CMake file unchanged: Gradle Prefab supplies the selected candidate
 package while the app continues to build only its JNI wrapper and bundled
 Opus. The private init script substitutes the candidate only in the snapshot's
-`implementation` configuration; the normal pinned r3 verification
+`implementation` configuration; the normal pinned r5 verification
 configuration remains intact. It keeps all three ABI filters, requires the
 exact snapshot and inputs, disables test variants/test-source lint, and refuses
 test tasks or FFmpeg source-build tasks. Actual compiler input collections and

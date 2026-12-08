@@ -9,7 +9,8 @@ internal class TrackControlPublication(
     val current: () -> Boolean,
     val admitted: () -> Unit,
     val written: () -> Unit = {},
-    val writeCompleted: ((Long) -> Unit)? = null
+    val writeCompleted: ((Long) -> Unit)? = null,
+    val traceFrame: Long = 0
 ) {
     private val ownership = AtomicInteger()
     private val writeUncertainty = AtomicBoolean()

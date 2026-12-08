@@ -5,6 +5,7 @@ import org.screencopy.receiver.protocol.Message
 import org.screencopy.receiver.protocol.Type
 import java.net.Socket
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executor
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -17,7 +18,8 @@ internal class ReceiverDiagnosticTail(
     private val currentOwner: () -> Boolean,
     private val read: () -> Message,
     private val closed: () -> Unit,
-    private val timeoutMs: Long = 10_000
+    private val timeoutMs: Long = 10_000,
+    private val worker: Executor = workers
 ) {
     companion object {
         private val workers = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(1),
@@ -36,7 +38,7 @@ internal class ReceiverDiagnosticTail(
         if (!current() || !bridge.beginTail()) return false
         deadline = deadlines.schedule({ close() }, timeoutMs, TimeUnit.MILLISECONDS)
         return try {
-            workers.execute {
+            worker.execute {
                 try {
                     while (current()) {
                         val message = read()
