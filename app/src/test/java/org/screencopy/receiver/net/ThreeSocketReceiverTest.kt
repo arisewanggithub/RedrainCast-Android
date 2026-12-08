@@ -2372,6 +2372,23 @@ class ThreeSocketReceiverTest {
                 val quarantined = checkNotNull(nativeAttemptSlots()[0].get())
                 assertTrue(quarantined.settled())
                 assertNotNull(quarantined.cleanupFailure())
+                val events = java.util.concurrent.CopyOnWriteArrayList<org.screencopy.receiver.ui.ReceiverScreenEvent>()
+                val roleAttempts = AtomicInteger()
+                ReceiverServer.forProtocolTests("Replacement", acquireSession = {
+                    roleAttempts.incrementAndGet()
+                    null
+                },
+                    onScreenEvent = { events.add(it) }).use { replacement ->
+                    replacement.start()
+                    assertEquals("busy", StrictJson.decode(replacement.advertisement()).string("state"))
+                    assertTrue(events.contains(org.screencopy.receiver.ui.ReceiverScreenEvent.AdmissionBlocked))
+                    replacement.javaClass.getDeclaredMethod("publishListener").apply { isAccessible = true }.invoke(replacement)
+                    assertFalse(events.contains(org.screencopy.receiver.ui.ReceiverScreenEvent.CleanupFinished))
+                    control(replacement).use { peer ->
+                        assertEquals("BUSY", negotiate(peer, 205, expected = Type.REJECT).json().getString("code"))
+                    }
+                    assertEquals(0, roleAttempts.get())
+                }
             } else {
                 assertTrue(leaseClosed.await(2, TimeUnit.SECONDS))
                 assertNull(nativeAttemptSlots()[0].get())
@@ -2790,6 +2807,27 @@ class ThreeSocketReceiverTest {
         }
     }
 
+    @Test(timeout = 15_000) fun failedAdmissionNotificationIsRetriedWithCorrectStage() {
+        val notifications = AtomicInteger()
+        val retried = CountDownLatch(1)
+        val failureReported = CountDownLatch(1)
+        ReceiverServer.forProtocolTests("Receiver", onScreenEvent = {
+            if (it == org.screencopy.receiver.ui.ReceiverScreenEvent.AdmissionBlocked) {
+                if (notifications.incrementAndGet() == 1) throw IllegalStateException("fixture callback failure")
+                retried.countDown()
+            }
+        }, onDiscoveryDiagnostic = {
+            if (it.contains("event=DISCOVERY_MAINTENANCE_FAILED stage=ADMISSION")) failureReported.countDown()
+        }).use { server ->
+            server.start()
+            val attempt = checkNotNull(ReceiverV4NativeAttempts.process.tryAcquire(1, AutoCloseable {}))
+            try {
+                assertTrue(retried.await(7, TimeUnit.SECONDS))
+                assertTrue(failureReported.await(3, TimeUnit.SECONDS))
+            } finally { attempt.finish {} }
+        }
+    }
+
     @Test(timeout = 40_000) fun blockedRecoveryRetirementAndConstructionPublishAndClearBegins() {
         for (track in 1..2) for (blockedPoint in listOf(DiagnosticPoint.RECOVERY_RETIRE, DiagnosticPoint.RECOVERY_CONSTRUCT)) {
             val entered = CountDownLatch(1)
@@ -2797,8 +2835,16 @@ class ThreeSocketReceiverTest {
             val enteredAt = java.util.concurrent.atomic.AtomicLong()
             val session = 70L + track * 2 + blockedPoint.ordinal
             val audioCreations = AtomicInteger()
+            val screenEvents = java.util.concurrent.CopyOnWriteArrayList<org.screencopy.receiver.ui.ReceiverScreenEvent>()
+            val maintenanceArmed = java.util.concurrent.atomic.AtomicBoolean()
+            val maintenanceCompleted = CountDownLatch(1)
             try {
-                ReceiverServer.forProtocolTests("Receiver", videoFactory = { _, _, _, generation ->
+                ReceiverServer.forProtocolTests("Receiver", onScreenEvent = { screenEvents.add(it) },
+                    discoveryTargetsForTests = {
+                        if (maintenanceArmed.get()) maintenanceCompleted.countDown()
+                        emptyList()
+                    },
+                    videoFactory = { _, _, _, generation ->
                     if (track == 1 && generation == 2L && blockedPoint == DiagnosticPoint.RECOVERY_CONSTRUCT) {
                         enteredAt.set(System.nanoTime())
                         entered.countDown()
@@ -2845,6 +2891,14 @@ class ThreeSocketReceiverTest {
                             }
                             fun observeBlockedOperation(): dev.redrain.cast.diagnostics.TelemetryRow {
                                 assertTrue(entered.await(3, TimeUnit.SECONDS))
+                                if (blockedPoint == DiagnosticPoint.RECOVERY_RETIRE) {
+                                    assertFalse("Active track recovery must not block screen admission state",
+                                        server.nativeAdmissionBlocked)
+                                    maintenanceArmed.set(true)
+                                    assertTrue(maintenanceCompleted.await(4, TimeUnit.SECONDS))
+                                    assertFalse(screenEvents.contains(
+                                        org.screencopy.receiver.ui.ReceiverScreenEvent.AdmissionBlocked))
+                                }
                                 var batch: SessionTelemetryProtocol.Batch
                                 do {
                                     val status = Wire.read(owner.inputStream)

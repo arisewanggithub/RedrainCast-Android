@@ -172,6 +172,7 @@ class HomeView(
             "READY" -> R.string.rc_ready
             "PAUSED" -> R.string.rc_paused
             "CONNECTING" -> R.string.rc_connecting
+            "BUSY" -> R.string.rc_busy
             "UNAVAILABLE" -> R.string.rc_unavailable
             "NO NETWORK" -> R.string.rc_no_network
             "PERMISSION REQUIRED" -> R.string.flow_network_permission_title

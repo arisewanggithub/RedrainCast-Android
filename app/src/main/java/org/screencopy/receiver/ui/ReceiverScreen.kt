@@ -11,6 +11,7 @@ sealed interface ReceiverScreenEvent {
     data class Problem(val code: String, val reason: FailureReason? = null, val pressure: QueuePressure? = null) : ReceiverScreenEvent
     data class Notice(val code: String) : ReceiverScreenEvent
     data object CleanupFinished : ReceiverScreenEvent
+    data object AdmissionBlocked : ReceiverScreenEvent
     data object ListenerStopped : ReceiverScreenEvent
     data object Exit : ReceiverScreenEvent
 }
@@ -19,12 +20,13 @@ data class ReceiverScreen(
     val phase: ScreenPhase = ScreenPhase.STARTING,
     val addresses: List<String> = emptyList(),
     val listenerOpen: Boolean = false,
+    val admissionBlocked: Boolean = false,
     val problem: String? = null,
     val failureReason: FailureReason? = null,
     val pressure: QueuePressure? = null
 ) {
     val showWaiting: Boolean get() = phase != ScreenPhase.PLAYING
-    val ready: Boolean get() = listenerOpen && addresses.isNotEmpty()
+    val ready: Boolean get() = listenerOpen && addresses.isNotEmpty() && !admissionBlocked
     val addressText: String get() = addresses.joinToString("\n") { it.replace(":", " : ") }
     val canExit: Boolean get() = phase != ScreenPhase.EXITING
 
@@ -36,6 +38,7 @@ data class ReceiverScreen(
                 copy(addresses = endpoints, listenerOpen = true,
                     phase = when {
                         endpoints.isEmpty() -> ScreenPhase.NOT_READY
+                        admissionBlocked -> ScreenPhase.NOT_READY
                         phase == ScreenPhase.PLAYING || phase == ScreenPhase.CONNECTING -> phase
                         else -> ScreenPhase.READY
                     })
@@ -46,7 +49,11 @@ data class ReceiverScreen(
             is ReceiverScreenEvent.Problem -> if (event.code == "CLEANUP" && problem != null) this else
                 copy(phase = ScreenPhase.ERROR, problem = event.code, failureReason = event.reason, pressure = event.pressure)
             is ReceiverScreenEvent.Notice -> if (phase == ScreenPhase.PLAYING || problem != null) this else copy(problem = event.code)
-            ReceiverScreenEvent.CleanupFinished -> copy(phase = if (ready) ScreenPhase.READY else ScreenPhase.NOT_READY)
+            ReceiverScreenEvent.CleanupFinished -> copy(admissionBlocked = false,
+                phase = if (listenerOpen && addresses.isNotEmpty()) ScreenPhase.READY else ScreenPhase.NOT_READY)
+            ReceiverScreenEvent.AdmissionBlocked ->
+                if (phase == ScreenPhase.CONNECTING || phase == ScreenPhase.PLAYING) this
+                else copy(admissionBlocked = true, phase = ScreenPhase.NOT_READY)
             ReceiverScreenEvent.ListenerStopped -> copy(phase = ScreenPhase.NOT_READY, listenerOpen = false)
             ReceiverScreenEvent.Exit -> copy(phase = ScreenPhase.EXITING, listenerOpen = false)
         }

@@ -5,6 +5,8 @@
     <string name="flow_network_permission_action">Allow local network</string>
     <string name="flow_network_permission_denied">Local network access was denied. Allow it to use Send and Receive. If Android no longer shows a prompt, use this app’s permissions in Android Settings.</string>
     <string name="flow_starting">Opening the listener…</string>
+    <string name="flow_surface_waiting">Waiting for the display to become available…</string>
+    <string name="flow_receive_cleanup_busy">An earlier cast is still finishing or its cleanup failed. Wait, or force stop and reopen RedrainCast if it does not recover.</string>
     <string name="flow_ready">Listening for connections on your trusted local network.</string>
     <string name="flow_no_network">Connect to Wi-Fi or Ethernet to receive.</string>
     <string name="flow_connecting">Preparing the incoming video…</string>

@@ -483,6 +483,15 @@ start-time filter after the first flush, and device clock changes can further
 affect the window. It is not a session filter. Review and sanitize the file
 before sharing, store it privately, and delete it when no longer needed.
 
+`VIDEO_PRESENTATION` captures immutable values before dispatching formatting and
+logging off the video worker. After the startup report, changed skipped/late
+counters are reported at most once per second. It shares audio's process-wide
+diagnostic daemon and 16-entry non-waiting queue: overload drops routine reports,
+and a slow logger can delay or drop both audio and video diagnostics, never
+playback. Accepted reports may arrive after player retirement; retirement does
+not wait for the logger. Callback exceptions use the dispatcher's failure counter
+and sanitized error reporting, not playback failure handling.
+
 `AUDIO_SERVICE_WINDOW` appears every five seconds of active audio servicing and
 on clean worker release, independent of the statistics panel. It reports
 `window_us`, native underrun delta/total, inserted silence, discarded PCM,
@@ -613,6 +622,12 @@ closes the link on timeout. A video encoder restart may wait up to 10 seconds
 for its previous generation to drain. GPU cleanup stays on its owning thread
 and may outlive the caller's bounded cleanup wait; resources remain fenced
 until release is confirmed.
+
+Orderly V4 Stop also drains a started write whose lane has already been retired:
+logical lane retirement must not erase the transport's in-flight terminal fence.
+The original write deadline and teardown budgets still apply; an attachment-owner
+timeout is not permission to release live native resources, nor proof that the
+worker remains alive after the timeout.
 
 The small sender failure record is persisted asynchronously in order. It may
 not be visible immediately, and process termination can interrupt a pending

@@ -258,6 +258,11 @@ statistics.
   The receiver card shows READY and its OS-assigned TCP endpoints, with copy
   buttons; availability is advertised on UDP 27183. Readiness is not an active
   receiving session and never requests capture or microphone permission.
+  When display surfaces are unavailable, the receiver is not ready. If a prior
+  cast's native cleanup is still pending or failed, the receiver shows Busy and
+  advertises busy until cleanup completes; persistent failure may require force
+  stopping and reopening the app. Delayed cleanup notifications cannot hide a
+  newer active video or audio-only presentation.
   On Android 17/API 37 and later, Android additionally requires **local network
   access** (in the Nearby devices permission group) for LAN discovery, sending
   and receiving. The app asks before opening LAN sockets. Denial keeps networking

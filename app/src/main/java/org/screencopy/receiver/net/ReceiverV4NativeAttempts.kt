@@ -16,6 +16,7 @@ internal class ReceiverV4NativeAttempts {
 
     private val slots = Array(2) { AtomicReference<Attempt?>() }
 
+    fun occupied(): Boolean = slots.any { it.get() != null }
     fun tryAcquire(track: Int, owner: AutoCloseable): Attempt? {
         require(track in 1..2)
         val slot = slots[track - 1]
