@@ -118,6 +118,28 @@ class HomeViewTest {
         }
     }
 
+    @Test fun endpointRowsFollowRefreshedAddressOrder() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val home = HomeView(activity, {}, {}, {}, {}, {}, {})
+        activity.setContentView(home)
+        try {
+            val ipv6 = "[fe80::1%wlan0]:45678"
+            val ipv4 = "192.168.1.3:45678"
+            home.render(HomeView.State(endpoints = listOf(ipv6)))
+            val ipv6Row = text(home, ipv6).parent as View
+            home.render(HomeView.State(endpoints = listOf(ipv4, ipv6)))
+            val rows = ipv6Row.parent as ViewGroup
+            assertEquals(0, rows.indexOfChild(text(home, ipv4).parent as View))
+            assertEquals(1, rows.indexOfChild(ipv6Row))
+            home.render(HomeView.State(endpoints = listOf(ipv6, ipv4)))
+            assertEquals(0, rows.indexOfChild(ipv6Row))
+            assertEquals(1, rows.indexOfChild(text(home, ipv4).parent as View))
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
     @Test fun cardsUseLandscapePhoneAndWideTabletColumnsWithoutSqueezingNarrowWindows() {
         val controller = Robolectric.buildActivity(Activity::class.java).setup()
         val activity = controller.get()

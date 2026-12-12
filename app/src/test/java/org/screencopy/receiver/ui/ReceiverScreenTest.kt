@@ -91,6 +91,12 @@ class ReceiverScreenTest {
         assertEquals("192.168.1.21 : 54321", state.addressText)
     }
 
+    @Test fun ipv6EndpointFormattingKeepsAddressColonsAndScope() {
+        val state = ReceiverScreen().reduce(ReceiverScreenEvent.Listener(listOf("[fe80::1%wlan0]:54321")))
+        assertTrue(state.ready)
+        assertEquals("[fe80::1%wlan0] : 54321", state.addressText)
+    }
+
     @Test fun safeMarginsScaleForPortraitLandscapeTabletAndProjector() {
         assertEquals(ScreenMargins(24, 40), ReceiverLayout.margins(360, 800))
         assertEquals(ScreenMargins(40, 20), ReceiverLayout.margins(800, 360))

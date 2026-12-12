@@ -41,6 +41,7 @@ import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
@@ -56,6 +57,30 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+
+internal fun orderedReceiverAddresses(addresses: List<InetAddress>): List<String> =
+    addresses.filterIsInstance<Inet4Address>().mapNotNull { it.hostAddress }.sorted() +
+        addresses.filterIsInstance<Inet6Address>().mapNotNull { it.hostAddress }.sorted()
+
+internal fun receiverEndpoint(address: String, port: Int): String =
+    if (':' in address) "[$address]:$port" else "$address:$port"
+
+internal data class ReceiverDisplayInterface(
+    val name: String, val isVirtual: Boolean, val addresses: List<InetAddress>
+)
+
+private val softwareInterfaceName = Regex(
+    "^(?:(?:tun|tap|ifb|dummy|veth|virbr|vnet|vboxnet|docker|br-|wg|tailscale|ovnet|ip6tnl|ip6gre|gretap|gre|sit|ip_vti|ip6_vti|clat|v4-).*|br[0-9]+)$",
+    RegexOption.IGNORE_CASE
+)
+private val cellularInterfaceName = Regex("^(?:r_)?rmnet.*|^ccmni.*|^pdp.*|^wwan.*", RegexOption.IGNORE_CASE)
+
+internal fun receiverDisplayAddresses(
+    interfaces: List<ReceiverDisplayInterface>, vpnInterfaces: Set<String>
+): List<String> = orderedReceiverAddresses(interfaces.filter {
+    it.name !in vpnInterfaces && !softwareInterfaceName.matches(it.name) &&
+        (!it.isVirtual || cellularInterfaceName.matches(it.name))
+}.flatMap { it.addresses }.filterNot { it is Inet6Address && it.isLinkLocalAddress })
 
 private data class AudioWrittenProof(
     val lease: ReceiverV4Lanes.Lease, val generation: Long, val owner: AudioPlayer,
@@ -141,7 +166,9 @@ class ReceiverServer private constructor(
     private val livePrearmPreparingForTests: () -> Unit = {},
     private val controlObservation: ReceiverControlObservation? = null,
     private val controlRequestReadForTests: () -> Unit = {},
-    private val configurationBoundaryForTests: (String, Long, Boolean) -> Unit = { _, _, _ -> }
+    private val configurationBoundaryForTests: (String, Long, Boolean) -> Unit = { _, _, _ -> },
+    private val vpnInterfaceNames: () -> Set<String> = { emptySet() },
+    private val listenerFactory: () -> ServerSocket = ::ServerSocket
 ) : AutoCloseable {
     init {
         require(protocolVersion == WireV4.VERSION) { "Only protocol V4 is supported" }
@@ -181,7 +208,8 @@ class ReceiverServer private constructor(
         videoSurface: ((VideoFormat) -> Surface)? = null,
         incidentSave: () -> ((String, JSONObject) -> Unit) = { { _, _ -> } },
         onAudioSubmitted: (Long, Long, Long) -> Unit = { _, _, _ -> },
-        @Suppress("UNUSED_PARAMETER") liveCastAccess: LiveReceiverCastAccess? = null
+        @Suppress("UNUSED_PARAMETER") liveCastAccess: LiveReceiverCastAccess? = null,
+        vpnInterfaceNames: () -> Set<String> = { emptySet() }
     ) : this(name, surface, onStatus, onVideoSize, onListener, port, videoOutput, ::validateCapabilities, onScreenEvent,
         { android.util.Log.e("ScreenCopyReceiver", it.logMessage()) }, onPresentationStart, null,
         discoveryDiagnosticSubscriber = { android.util.Log.i("ScreenCopyReceiver", it) }, onVideoRotation = onVideoRotation,
@@ -190,7 +218,7 @@ class ReceiverServer private constructor(
         videoSurface = videoSurface,
         // The legacy UDP v1 hook needs a synchronous pre-HELLO negotiation fence. Keep it
         // test-only rather than allowing diagnostic work to delay accept, control or Stop.
-        incidentSave = incidentSave, onAudioSubmitted = onAudioSubmitted)
+        incidentSave = incidentSave, onAudioSubmitted = onAudioSubmitted, vpnInterfaceNames = vpnInterfaceNames)
 
     private val name = name.take(80)
     private val running = AtomicBoolean(false)
@@ -254,6 +282,8 @@ class ReceiverServer private constructor(
     private var acceptThread: Thread? = null
     private var udp: DatagramSocket? = null
     @Volatile private var networkSignature = ""
+    private var displaySignature = ""
+    private var visibleSignature = ""
     private var ticks = 0
     private var lastNativeAdmissionBlocked = false
     private val advertisementPackets = AtomicLong()
@@ -270,13 +300,29 @@ class ReceiverServer private constructor(
         check(started.compareAndSet(false, true)) { "Create a new receiver for each listener startup" }
         running.set(true)
         try {
-            listener = ServerSocket()
+            listener = listenerFactory()
             checkNotNull(listener).apply {
                 reuseAddress = true
-                bind(InetSocketAddress(bindAddress, port), 32)
+                try {
+                    bind(InetSocketAddress(bindAddress, port), 32)
+                } catch (e: IOException) {
+                    if (port != PORT) throw e
+                    ReceiverDiagnosticReports.dispatcher.publishStartup(
+                        "event=RECEIVER_PREFERRED_PORT_BIND_FAILED tcpPort=$port exception=${e.javaClass.simpleName}",
+                        discoveryDiagnosticSubscriber)
+                    close()
+                    listener = listenerFactory()
+                    checkNotNull(listener).apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(bindAddress, 0), 32)
+                    }
+                }
             }
             if (discoveryEnabled) udp = DatagramSocket().apply { broadcast = true }
-            networkSignature = addresses().joinToString()
+            val addresses = addresses()
+            networkSignature = addresses.filterNot { ':' in it }.joinToString()
+            displaySignature = addresses.joinToString()
+            visibleSignature = displayAddresses().joinToString()
             lastNativeAdmissionBlocked = nativeAdmissionBlocked
             val observationProducer = controlObservation?.producer()
             acceptThread = Thread({
@@ -287,17 +333,24 @@ class ReceiverServer private constructor(
             timer.scheduleWithFixedDelay({ maintenance() }, 0, 1, TimeUnit.SECONDS)
             publishListener()
             available()
-            onDiscoveryDiagnostic("event=RECEIVER_LISTENER_STARTED tcpPort=$listeningPort")
+            val boundAddress = checkNotNull(listener).inetAddress
+            ReceiverDiagnosticReports.dispatcher.publishStartup("event=RECEIVER_LISTENER_STARTED tcpPort=$listeningPort " +
+                "bindAddress=${boundAddress.hostAddress} wildcard=${boundAddress.isAnyLocalAddress} " +
+                "localCandidates=${addresses.joinToString(",") { receiverEndpoint(it, listeningPort) }} " +
+                "displayCandidates=${displayAddresses().joinToString(",") { receiverEndpoint(it, listeningPort) }}",
+                discoveryDiagnosticSubscriber)
         } catch (e: Exception) {
             onDiscoveryDiagnostic("event=RECEIVER_LISTENER_START_FAILED exception=${e.javaClass.simpleName}")
-            close()
+            try { close() } catch (cleanup: Exception) { e.addSuppressed(cleanup) }
             throw e
         }
     }
 
-    fun addresses(): List<String> = interfaces().flatMap { item ->
-        item.inetAddresses.toList().filterIsInstance<Inet4Address>().mapNotNull { it.hostAddress }
-    }.sorted()
+    fun addresses(): List<String> = orderedReceiverAddresses(interfaces().flatMap { it.inetAddresses.toList() })
+
+    internal fun displayAddresses(): List<String> = receiverDisplayAddresses(interfaces().map {
+        ReceiverDisplayInterface(it.name, it.isVirtual, it.inetAddresses.toList())
+    }, vpnInterfaceNames())
 
     fun disconnect(reason: String) { active.get()?.requestStop(reason) }
 
@@ -343,10 +396,17 @@ class ReceiverServer private constructor(
             clients.snapshot().forEach { it.tick() }
             if (ticks++ % 2 == 0) {
                 stage = "INTERFACES"
-                val signature = addresses().joinToString()
+                val addresses = addresses()
+                val signature = addresses.filterNot { ':' in it }.joinToString()
+                val currentDisplaySignature = addresses.joinToString()
+                val currentVisibleSignature = displayAddresses().joinToString()
                 if (signature != networkSignature) {
                     networkSignature = signature
                     disconnect("Receiver network changed; reconnect using its current address")
+                }
+                if (currentDisplaySignature != displaySignature || currentVisibleSignature != visibleSignature) {
+                    displaySignature = currentDisplaySignature
+                    visibleSignature = currentVisibleSignature
                     publishListener()
                     if (active.get() == null) available()
                 }
@@ -412,10 +472,11 @@ class ReceiverServer private constructor(
 
     private fun publishListener() {
         if (!running.get()) return
-        val endpoints = addresses().map { "$it:$listeningPort" }
-        if (running.get()) onScreenEvent(ReceiverScreenEvent.Listener(endpoints))
+        val endpoints = addresses().map { receiverEndpoint(it, listeningPort) }
+        val visibleEndpoints = displayAddresses().map { receiverEndpoint(it, listeningPort) }
+        if (running.get()) onScreenEvent(ReceiverScreenEvent.Listener(visibleEndpoints))
         if (running.get()) onListener("$name\n" +
-            endpoints.joinToString("\n").ifEmpty { "No local IPv4 network; connect Wi-Fi or Ethernet (TCP $listeningPort)" } +
+            endpoints.joinToString("\n").ifEmpty { "No local network; connect Wi-Fi or Ethernet (TCP $listeningPort)" } +
             "\nUnencrypted trusted-LAN TCP.")
     }
 
@@ -4851,7 +4912,7 @@ class ReceiverServer private constructor(
             java.util.concurrent.TimeUnit.MILLISECONDS, java.util.concurrent.ArrayBlockingQueue<Runnable>(1),
             { action -> Thread(action, "live-receiver-prearm").apply { isDaemon = true } },
             java.util.concurrent.ThreadPoolExecutor.AbortPolicy())
-        const val PORT = 0
+        const val PORT = 54321
         const val DISCOVERY_PORT = 27183
         const val DEFAULT_NAME = "RedrainCast"
         private val ERROR_CODES = setOf("VERSION", "BUSY", "UNSUPPORTED_CONFIG", "PROTOCOL",
@@ -4914,7 +4975,8 @@ class ReceiverServer private constructor(
             livePrearmPreparingForTests: () -> Unit = {},
             controlObservation: ReceiverControlObservation? = null,
             controlRequestReadForTests: () -> Unit = {},
-            configurationBoundaryForTests: (String, Long, Boolean) -> Unit = { _, _, _ -> }) =
+            configurationBoundaryForTests: (String, Long, Boolean) -> Unit = { _, _, _ -> },
+            listenerFactoryForTests: () -> ServerSocket = ::ServerSocket) =
             ReceiverServer(name, null, onStatus, onVideoSize, onListener, port, videoOutput, validateRequest, onScreenEvent,
                 onFailure, onPresentationStart, videoFactory, audioFactory,
                 videoFactoryWithQueueLimit, audioFactoryWithQueueLimit, clockFactory, onVideoRotation = onVideoRotation,
@@ -4954,7 +5016,8 @@ class ReceiverServer private constructor(
                 livePrearmPreparingForTests = livePrearmPreparingForTests,
                 controlObservation = controlObservation,
                 controlRequestReadForTests = controlRequestReadForTests,
-                configurationBoundaryForTests = configurationBoundaryForTests)
+                configurationBoundaryForTests = configurationBoundaryForTests,
+                listenerFactory = listenerFactoryForTests)
 
         private fun validateCapabilities(settings: Request) {
             val types = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { !it.isEncoder }.flatMap { it.supportedTypes.toList() }

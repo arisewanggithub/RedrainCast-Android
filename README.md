@@ -7,6 +7,21 @@ policy; there is no migration from the retired applications.
 
 ## Use
 
+The receiver first listens on TCP port 54321. If that bind fails, it requests
+an available port from the OS; the displayed and discovered endpoints use the
+port actually assigned.
+
+The receiver lists IPv4 addresses first, followed by IPv6 addresses. IPv6
+endpoints are bracketed, including any interface scope, when copied with a port.
+The list hides IPv6 link-local addresses, known software interfaces and
+Android-reported VPN interfaces; other cellular and physical network addresses
+remain visible. This best-effort filter
+does not guarantee reachability or identify every vendor-specific virtual interface.
+Receiver startup logs distinguish the actual socket bind from enumerated local
+address candidates and the filtered display list; candidates are not reachability
+proofs. These logs contain IP addresses.
+Startup logs use a bounded diagnostic queue and may be truncated.
+
 **Troubleshooting:** For symptoms, automatic sender reports, consented live v2
 collection, and interpreting logs and metrics, see the
 [troubleshooting runbook](TROUBLESHOOTING.md). Automatic telemetry and live
