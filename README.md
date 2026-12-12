@@ -651,6 +651,17 @@ fallback to another package or source build. See
 .\gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleRelease --console=plain
 ```
 
+Android validation and public release workflows cache Robolectric's instrumented
+SDKs separately from Gradle:
+Robolectric downloads them to `~/.m2/repository/org/robolectric/android-all-instrumented`,
+which `setup-gradle` does not cache. The cache key covers the test build configuration
+and test sources so SDK selection changes can populate a new cache, while a prefix
+restore reuses existing SDKs. Cache misses still use the configured canonical Maven
+Central endpoint and Robolectric's POM/JAR SHA-512 verification; a cold cache can
+still fail if Central returns HTTP 429. Only successful jobs save a cache, so a failed
+cold run does not seed it. Only public SDK artifacts are cached, not Maven settings
+or credentials. No tests are skipped on cache hits.
+
 Ordinary release builds are optimized and **unsigned**. The manually triggered
 [public prerelease workflow](tools/RELEASING.md) signs and publishes only after
 production signing and reviewed LGPL relink materials are configured; a separate
