@@ -18,9 +18,12 @@ import java.net.Socket
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 class ReceiverV4RuntimeTest {
     @Test(timeout = 20000) fun pendingAudioCommitDoesNotBlockQueuedPongBeforeReadyWriteSettlement() {
@@ -682,6 +685,63 @@ class ReceiverV4RuntimeTest {
         exerciseSameLaneVideoAdvance(false, timeoutCleanup = true)
     }
 
+    @Test(timeout = 10000) fun nativeSlotIsolationWaitsForEarlierOwnerCleanup() {
+        val attempts = ReceiverV4NativeAttempts()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val attempt = checkNotNull(attempts.tryAcquire(2, AutoCloseable {
+            entered.countDown()
+            check(release.await(3, TimeUnit.SECONDS))
+        }))
+        val cleanup = CompletableFuture.runAsync { attempt.finish {} }
+        try {
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            val isolation = CompletableFuture.supplyAsync { nativeAttemptSlots(attempts) }
+            assertThrows(TimeoutException::class.java) { isolation.get(100, TimeUnit.MILLISECONDS) }
+            assertTrue(attempts.occupied())
+            assertFalse(attempt.settled())
+            release.countDown()
+            cleanup.get(2, TimeUnit.SECONDS)
+            assertTrue(isolation.get(2, TimeUnit.SECONDS).all { it.get() == null })
+            assertTrue(attempt.succeeded())
+        } finally {
+            release.countDown()
+            cleanup.get(2, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test fun nativeSlotIsolationRejectsEarlierFailedCleanup() {
+        val attempts = ReceiverV4NativeAttempts()
+        val attempt = checkNotNull(attempts.tryAcquire(1, AutoCloseable {}))
+        assertThrows(IllegalStateException::class.java) {
+            attempt.finish { throw IllegalStateException("synthetic earlier cleanup failure") }
+        }
+        assertThrows(AssertionError::class.java) { nativeAttemptSlots(attempts) }
+        assertTrue(attempt.settled())
+        assertFalse(attempt.succeeded())
+        assertNull(attempts.tryAcquire(1, AutoCloseable {}))
+    }
+
+    private fun nativeAttemptSlots(
+        attempts: ReceiverV4NativeAttempts = ReceiverV4NativeAttempts.process
+    ): Array<AtomicReference<ReceiverV4NativeAttempts.Attempt?>> {
+        val slotsField = ReceiverV4NativeAttempts::class.java.getDeclaredField("slots").also {
+            it.isAccessible = true
+        }
+        @Suppress("UNCHECKED_CAST")
+        val slots = slotsField.get(attempts) as Array<AtomicReference<ReceiverV4NativeAttempts.Attempt?>>
+        slots.forEach { slot ->
+            // Server close can finish before its native retirement executors.
+            slot.get()?.let { attempt ->
+                val retired = attempt.await(TimeUnit.SECONDS.toNanos(3))
+                assertTrue("Earlier native owner did not retire: track=${attempt.track} " +
+                    "failure=${attempt.cleanupFailure()}", retired)
+            }
+            assertNull("test must not replace an active native owner", slot.get())
+        }
+        return slots
+    }
+
     private fun exerciseSameLaneVideoAdvance(failCleanup: Boolean, timeoutCleanup: Boolean = false) {
         val session = 492L
         val cleanupEntered = CountDownLatch(1)
@@ -698,14 +758,8 @@ class ReceiverV4RuntimeTest {
         val sessionClosed = CountDownLatch(1)
         val configurationBoundaries = ConcurrentLinkedQueue<Triple<String, Long, Boolean>>()
         val replacementTracePublished = CountDownLatch(1)
-        val slotsField = ReceiverV4NativeAttempts::class.java.getDeclaredField("slots").also {
-            it.isAccessible = true
-        }
-        @Suppress("UNCHECKED_CAST")
-        val slots = slotsField.get(ReceiverV4NativeAttempts.process) as
-            Array<java.util.concurrent.atomic.AtomicReference<ReceiverV4NativeAttempts.Attempt?>>
+        val slots = nativeAttemptSlots()
         val originalSlots = slots.toList()
-        originalSlots.forEach { assertNull("test must not replace an active native owner", it.get()) }
         slots.indices.forEach { slots[it] = java.util.concurrent.atomic.AtomicReference() }
         try {
             ReceiverServer.forProtocolTests("Receiver", protocolVersionForTests = 4,
