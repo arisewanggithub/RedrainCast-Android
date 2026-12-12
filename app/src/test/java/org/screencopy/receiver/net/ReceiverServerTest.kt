@@ -677,7 +677,7 @@ class ReceiverServerTest {
     @Test fun resumedDynamicListenerAdvertisesTheSameApplicationIdentityAndActualNewPort() {
         val identity = "c".repeat(32)
         repeat(2) {
-            ReceiverServer.forProtocolTests("Receiver", instanceId = identity).use { server ->
+            ReceiverServer.forProtocolTests("Receiver", port = 0, instanceId = identity).use { server ->
                 server.start()
                 val advertisement = StrictJson.decode(server.advertisement())
                 assertEquals(identity, advertisement.string("instanceId"))
@@ -686,7 +686,6 @@ class ReceiverServerTest {
                 connect(server).use { peer -> hello(peer) }
             }
         }
-        assertEquals(0, ReceiverServer.PORT)
     }
 
     @Test fun nonzeroRotationBitsAreRejectedWithoutNegotiationBeforeTrackAdmission() {
