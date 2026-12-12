@@ -69,6 +69,18 @@ internal data class ReceiverDisplayInterface(
     val name: String, val isVirtual: Boolean, val addresses: List<InetAddress>
 )
 
+data class ReceiverDisplayNetworks(
+    val vpnInterfaces: Set<String> = emptySet(),
+    val imsOnlyInterfaces: Set<String> = emptySet(),
+    val internetCellularInterfaces: Set<String> = emptySet(),
+    val ipv6Addresses: Map<String, List<ReceiverIpv6Address>> = emptyMap()
+)
+
+data class ReceiverIpv6Address(
+    val address: Inet6Address, val prefixLength: Int, val scope: Int,
+    val temporary: Boolean, val usable: Boolean
+)
+
 private val softwareInterfaceName = Regex(
     "^(?:(?:tun|tap|ifb|dummy|veth|virbr|vnet|vboxnet|docker|br-|wg|tailscale|ovnet|ip6tnl|ip6gre|gretap|gre|sit|ip_vti|ip6_vti|clat|v4-).*|br[0-9]+)$",
     RegexOption.IGNORE_CASE
@@ -76,11 +88,50 @@ private val softwareInterfaceName = Regex(
 private val cellularInterfaceName = Regex("^(?:r_)?rmnet.*|^ccmni.*|^pdp.*|^wwan.*", RegexOption.IGNORE_CASE)
 
 internal fun receiverDisplayAddresses(
-    interfaces: List<ReceiverDisplayInterface>, vpnInterfaces: Set<String>
+    interfaces: List<ReceiverDisplayInterface>, networks: ReceiverDisplayNetworks
 ): List<String> = orderedReceiverAddresses(interfaces.filter {
-    it.name !in vpnInterfaces && !softwareInterfaceName.matches(it.name) &&
-        (!it.isVirtual || cellularInterfaceName.matches(it.name))
-}.flatMap { it.addresses }.filterNot { it is Inet6Address && it.isLinkLocalAddress })
+    it.name !in networks.vpnInterfaces && it.name !in networks.imsOnlyInterfaces &&
+        !softwareInterfaceName.matches(it.name) &&
+        (!it.isVirtual || it.name in networks.internetCellularInterfaces || cellularInterfaceName.matches(it.name))
+}.flatMap { iface ->
+    val metadata = networks.ipv6Addresses[iface.name].orEmpty()
+        .groupBy { it.address }.mapValues { (_, entries) -> entries.distinct().singleOrNull() }
+    val stable = iface.addresses.mapNotNull { metadata[it] }.filter {
+        !it.temporary && it.usable && !it.address.isLinkLocalAddress &&
+            !it.address.isLoopbackAddress && !it.address.isAnyLocalAddress && !it.address.isMulticastAddress
+    }
+    iface.addresses.filterNot { address ->
+        val info = metadata[address]
+        (address is Inet6Address && address.isLinkLocalAddress) ||
+            (address is Inet4Address && unusableDisplayIpv4(address)) ||
+            (info != null && info.temporary && stable.any { equivalentIpv6Prefix(info, it) })
+    }
+})
+
+private fun equivalentIpv6Prefix(a: ReceiverIpv6Address, b: ReceiverIpv6Address): Boolean {
+    if (a.scope != b.scope || a.prefixLength != b.prefixLength || a.prefixLength !in 1..128) return false
+    val first = a.address.address
+    val second = b.address.address
+    val firstUla = (first[0].toInt() and 0xfe) == 0xfc
+    val secondUla = (second[0].toInt() and 0xfe) == 0xfc
+    if (firstUla != secondUla) return false
+    val bytes = a.prefixLength / 8
+    if ((0 until bytes).any { first[it] != second[it] }) return false
+    val bits = a.prefixLength % 8
+    return bits == 0 || ((first[bytes].toInt() xor second[bytes].toInt()) and (0xff shl (8 - bits))) == 0
+}
+
+private fun unusableDisplayIpv4(address: Inet4Address): Boolean {
+    val bytes = address.address.map { it.toInt() and 0xff }
+    val (a, b, c, d) = bytes
+    // RFC 7335 reserves 192.0.0.0/29 for non-routed IPv4 continuity interfaces.
+    // The remaining IETF protocol assignments are not usable destinations, except .9 and .10.
+    return a == 0 || a == 127 || a >= 224 ||
+        (a == 192 && b == 0 && c == 0 && d != 9 && d != 10) ||
+        (a == 192 && b == 0 && c == 2) ||
+        (a == 198 && b == 51 && c == 100) ||
+        (a == 203 && b == 0 && c == 113)
+}
 
 private data class AudioWrittenProof(
     val lease: ReceiverV4Lanes.Lease, val generation: Long, val owner: AudioPlayer,
@@ -167,7 +218,7 @@ class ReceiverServer private constructor(
     private val controlObservation: ReceiverControlObservation? = null,
     private val controlRequestReadForTests: () -> Unit = {},
     private val configurationBoundaryForTests: (String, Long, Boolean) -> Unit = { _, _, _ -> },
-    private val vpnInterfaceNames: () -> Set<String> = { emptySet() },
+    private val displayNetworks: () -> ReceiverDisplayNetworks = { ReceiverDisplayNetworks() },
     private val listenerFactory: () -> ServerSocket = ::ServerSocket
 ) : AutoCloseable {
     init {
@@ -209,7 +260,7 @@ class ReceiverServer private constructor(
         incidentSave: () -> ((String, JSONObject) -> Unit) = { { _, _ -> } },
         onAudioSubmitted: (Long, Long, Long) -> Unit = { _, _, _ -> },
         @Suppress("UNUSED_PARAMETER") liveCastAccess: LiveReceiverCastAccess? = null,
-        vpnInterfaceNames: () -> Set<String> = { emptySet() }
+        displayNetworks: () -> ReceiverDisplayNetworks = { ReceiverDisplayNetworks() }
     ) : this(name, surface, onStatus, onVideoSize, onListener, port, videoOutput, ::validateCapabilities, onScreenEvent,
         { android.util.Log.e("ScreenCopyReceiver", it.logMessage()) }, onPresentationStart, null,
         discoveryDiagnosticSubscriber = { android.util.Log.i("ScreenCopyReceiver", it) }, onVideoRotation = onVideoRotation,
@@ -218,7 +269,7 @@ class ReceiverServer private constructor(
         videoSurface = videoSurface,
         // The legacy UDP v1 hook needs a synchronous pre-HELLO negotiation fence. Keep it
         // test-only rather than allowing diagnostic work to delay accept, control or Stop.
-        incidentSave = incidentSave, onAudioSubmitted = onAudioSubmitted, vpnInterfaceNames = vpnInterfaceNames)
+        incidentSave = incidentSave, onAudioSubmitted = onAudioSubmitted, displayNetworks = displayNetworks)
 
     private val name = name.take(80)
     private val running = AtomicBoolean(false)
@@ -350,7 +401,7 @@ class ReceiverServer private constructor(
 
     internal fun displayAddresses(): List<String> = receiverDisplayAddresses(interfaces().map {
         ReceiverDisplayInterface(it.name, it.isVirtual, it.inetAddresses.toList())
-    }, vpnInterfaceNames())
+    }, displayNetworks())
 
     fun disconnect(reason: String) { active.get()?.requestStop(reason) }
 

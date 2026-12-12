@@ -11,7 +11,6 @@ import android.graphics.SurfaceTexture
 import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjectionManager
 import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -473,19 +472,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
         }
     }
 
-    private fun vpnInterfaceNames(): Set<String> {
-        val connectivity = getSystemService(ConnectivityManager::class.java)
-        return try {
-            connectivity.allNetworks.mapNotNull { network ->
-                if (connectivity.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true)
-                    connectivity.getLinkProperties(network)?.interfaceName
-                else null
-            }.toSet()
-        } catch (_: SecurityException) {
-            emptySet()
-        }
-    }
-
     private fun startListener() {
         statisticsWindowProtection.secureForReceiving()
         val surface = decoderSurface ?: return
@@ -495,6 +481,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
         readiness = "STARTING"
         detail = getString(R.string.flow_starting)
         endpoints = emptyList()
+        val displayNetworkInfo = ReceiverDisplayNetworkInfo(getSystemService(ConnectivityManager::class.java))
         worker.execute {
             if (!current(run)) return@execute
             try {
@@ -517,7 +504,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
                         }
                     } },
                     onListener = {}, videoOutput = run.output,
-                    vpnInterfaceNames = ::vpnInterfaceNames,
+                    displayNetworks = displayNetworkInfo::snapshot,
                     onScreenEvent = { event -> main.post { if (current(run)) screenEvent(event) } },
                     onPresentationStart = { mode -> beginPresentation(mode, run) },
                     onAudioSubmitted = { connectionId, session, audioEpoch -> main.post {

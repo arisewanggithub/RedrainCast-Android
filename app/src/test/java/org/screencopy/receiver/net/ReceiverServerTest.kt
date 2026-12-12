@@ -14,6 +14,7 @@ import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.Inet6Address
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -158,18 +159,79 @@ class ReceiverServerTest {
         )
         val expected = orderedReceiverAddresses(listOf("192.168.1.3", "10.1.0.1", "2001:db8::1")
             .map { InetAddress.getByName(it) })
-        assertEquals(expected, receiverDisplayAddresses(interfaces, setOf("vendor-vpn")))
+        assertEquals(expected, receiverDisplayAddresses(interfaces, ReceiverDisplayNetworks(vpnInterfaces = setOf("vendor-vpn"))))
     }
 
     @Test fun receiverDisplayOmitsIpv6LinkLocalWithoutFallback() {
         val linkLocal = listOf("fe80::1%3", "febf::1").map { InetAddress.getByName(it) }
         val onlyLinkLocal = ReceiverDisplayInterface("wlan0", false, linkLocal)
-        assertTrue(receiverDisplayAddresses(listOf(onlyLinkLocal), emptySet()).isEmpty())
+        assertTrue(receiverDisplayAddresses(listOf(onlyLinkLocal), ReceiverDisplayNetworks()).isEmpty())
 
         val retained = listOf("169.254.1.2", "192.168.1.2", "fd12:3456::1", "2001:db8::2")
             .map { InetAddress.getByName(it) }
         val mixed = ReceiverDisplayInterface("wlan0", false, linkLocal + retained)
-        assertEquals(orderedReceiverAddresses(retained), receiverDisplayAddresses(listOf(mixed), emptySet()))
+        assertEquals(orderedReceiverAddresses(retained), receiverDisplayAddresses(listOf(mixed), ReceiverDisplayNetworks()))
+    }
+
+    @Test fun receiverDisplayFiltersUnusableSpecialIpv4WithoutExcludingReachableExceptions() {
+        val hidden = listOf("0.1.2.3", "127.1.2.3", "192.0.0.2", "192.0.0.7", "192.0.0.8",
+            "192.0.0.170", "192.0.2.1", "198.51.100.1", "203.0.113.1", "224.1.2.3", "255.255.255.255")
+        val retained = listOf("10.0.0.1", "100.64.1.2", "169.254.1.2", "192.0.0.9", "192.0.0.10",
+            "192.168.1.1", "198.18.0.1", "8.8.8.8", "2001:4860::1")
+        val iface = ReceiverDisplayInterface("cellular", false, (hidden + retained).map { InetAddress.getByName(it) })
+        assertEquals(orderedReceiverAddresses(retained.map { InetAddress.getByName(it) }),
+            receiverDisplayAddresses(listOf(iface), ReceiverDisplayNetworks()))
+    }
+
+    @Test fun receiverDisplayUsesNetworkClassificationWithoutDroppingUnknownInterfaces() {
+        fun iface(name: String, address: String, virtual: Boolean = false) =
+            ReceiverDisplayInterface(name, virtual, listOf(InetAddress.getByName(address)))
+        val interfaces = listOf(iface("ims", "10.0.0.1"), iface("shared", "10.0.0.2"),
+            iface("unmatched", "10.0.0.3"), iface("vendor-cell", "10.0.0.4", true))
+        val networks = ReceiverDisplayNetworks(imsOnlyInterfaces = setOf("ims"),
+            internetCellularInterfaces = setOf("vendor-cell"))
+        assertEquals(listOf("10.0.0.2", "10.0.0.3", "10.0.0.4"), receiverDisplayAddresses(interfaces, networks))
+    }
+
+    @Test fun temporaryIpv6IsHiddenOnlyWhenStableSameInterfaceScopeAndPrefixExist() {
+        fun ip(value: String) = InetAddress.getByName(value) as Inet6Address
+        val stable = ip("2001:4860:1234:5678::1")
+        val temporary = ip("2001:4860:1234:5678::2")
+        val otherPrefix = ip("2001:4860:1234:9999::2")
+        val ula = ip("fd12:3456:789a:5678::1")
+        val same = listOf(stable, temporary, otherPrefix, ula)
+        val iface = ReceiverDisplayInterface("wlan0", false, same)
+        fun metadata(ip: Inet6Address, temporary: Boolean, prefix: Int = 64, scope: Int = 0, usable: Boolean = true) =
+            ReceiverIpv6Address(ip, prefix, scope, temporary, usable)
+        val records = listOf(metadata(stable, false), metadata(temporary, true),
+            metadata(otherPrefix, true), metadata(ula, false))
+        fun display(addresses: List<ReceiverDisplayInterface>, entries: List<ReceiverIpv6Address>) =
+            receiverDisplayAddresses(addresses, ReceiverDisplayNetworks(ipv6Addresses = mapOf("wlan0" to entries)))
+        assertEquals(orderedReceiverAddresses(listOf(stable, otherPrefix, ula)), display(listOf(iface), records))
+        assertEquals(orderedReceiverAddresses(listOf(temporary)),
+            display(listOf(ReceiverDisplayInterface("wlan0", false, listOf(temporary))), records))
+        assertEquals(orderedReceiverAddresses(same), display(listOf(iface), emptyList()))
+        assertEquals(orderedReceiverAddresses(same),
+            display(listOf(iface), records.map { if (it.address == stable) it.copy(scope = 1) else it }))
+        assertEquals(orderedReceiverAddresses(same),
+            display(listOf(iface), records.map { if (it.address == stable) it.copy(prefixLength = 56) else it }))
+        assertEquals(orderedReceiverAddresses(same),
+            display(listOf(iface), records.map { if (it.address == stable) it.copy(usable = false) else it }))
+        assertEquals(orderedReceiverAddresses(same),
+            display(listOf(iface), records + metadata(stable, true)))
+        val separate = listOf(ReceiverDisplayInterface("wlan0", false, listOf(temporary)),
+            ReceiverDisplayInterface("eth0", false, listOf(stable)))
+        assertEquals(orderedReceiverAddresses(listOf(temporary, stable)), display(separate, records))
+    }
+
+    @Test fun temporaryIpv6GlobalIsNotHiddenByUlaEvenForBroadPrefix() {
+        val global = InetAddress.getByName("2001:4860::2") as Inet6Address
+        val ula = InetAddress.getByName("fd12::1") as Inet6Address
+        val iface = ReceiverDisplayInterface("wlan0", false, listOf(global, ula))
+        val info = listOf(ReceiverIpv6Address(global, 1, 0, true, true),
+            ReceiverIpv6Address(ula, 1, 0, false, true))
+        assertEquals(orderedReceiverAddresses(iface.addresses),
+            receiverDisplayAddresses(listOf(iface), ReceiverDisplayNetworks(ipv6Addresses = mapOf("wlan0" to info))))
     }
 
     @Test fun telemetryNegotiationSelectsOnlySupportedOfferAndRequest() {

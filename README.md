@@ -13,10 +13,23 @@ port actually assigned.
 
 The receiver lists IPv4 addresses first, followed by IPv6 addresses. IPv6
 endpoints are bracketed, including any interface scope, when copied with a port.
-The list hides IPv6 link-local addresses, known software interfaces and
-Android-reported VPN interfaces; other cellular and physical network addresses
-remain visible. This best-effort filter
-does not guarantee reachability or identify every vendor-specific virtual interface.
+The list hides IPv6 link-local addresses, known software interfaces,
+Android-reported VPN and IMS-only interfaces, and unusable special-purpose IPv4
+addresses (including the non-routed 192.0.0.0/29 IPv4 continuity prefix).
+It retains usable special-purpose addresses and Wi-Fi, Ethernet and cellular
+INTERNET candidates. Interface capabilities are refreshed while listening;
+unmatched interfaces or incomplete Android network information fall back to
+the previous interface filter, and incomplete information is logged. This
+best-effort filter does not guarantee reachability, detect carrier NAT or identify
+every vendor-specific virtual interface. It does not change listener binding.
+IPv6 temporary addresses are hidden only when Android reports a usable
+non-temporary address on the same interface with the same scope and network
+prefix; otherwise they remain visible. Missing or conflicting address metadata
+is not guessed. Android's public link information may omit stacked interfaces.
+Deprecated IPv6 addresses remain valid destinations; optimistic DAD addresses
+can also receive. Neither is rejected merely because it is not a preferred
+source address. Failed DAD and non-optimistic tentative addresses are never
+used to replace temporary candidates.
 Receiver startup logs distinguish the actual socket bind from enumerated local
 address candidates and the filtered display list; candidates are not reachability
 proofs. These logs contain IP addresses.
