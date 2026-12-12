@@ -266,8 +266,15 @@ class HomeView(
         for (endpoint in endpointRows.keys.filter { it !in endpoints }) {
             addresses.removeView(endpointRows.remove(endpoint))
         }
-        for (endpoint in endpoints) {
-            if (endpoint in endpointRows) continue
+        for ((index, endpoint) in endpoints.withIndex()) {
+            val existing = endpointRows[endpoint]
+            if (existing != null) {
+                if (addresses.indexOfChild(existing) != index) {
+                    addresses.removeView(existing)
+                    addresses.addView(existing, index)
+                }
+                continue
+            }
             val row = LinearLayout(activity).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 setBackgroundResource(R.drawable.rc_row)
@@ -289,7 +296,7 @@ class HomeView(
                 contentDescription = activity.getString(R.string.rc_copy_endpoint, endpoint)
             }, LinearLayout.LayoutParams(-2, -2))
             endpointRows[endpoint] = row
-            addresses.addView(row, spaced(top = 8))
+            addresses.addView(row, index, spaced(top = 8))
         }
         noAddresses.visibility = if (endpoints.isEmpty()) VISIBLE else GONE
     }

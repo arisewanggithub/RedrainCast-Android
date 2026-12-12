@@ -27,7 +27,10 @@ data class ReceiverScreen(
 ) {
     val showWaiting: Boolean get() = phase != ScreenPhase.PLAYING
     val ready: Boolean get() = listenerOpen && addresses.isNotEmpty() && !admissionBlocked
-    val addressText: String get() = addresses.joinToString("\n") { it.replace(":", " : ") }
+    val addressText: String get() = addresses.joinToString("\n") {
+        val separator = it.lastIndexOf(':')
+        if (separator < 0) it else it.substring(0, separator) + " : " + it.substring(separator + 1)
+    }
     val canExit: Boolean get() = phase != ScreenPhase.EXITING
 
     fun reduce(event: ReceiverScreenEvent): ReceiverScreen {

@@ -225,6 +225,48 @@ class SenderV4LaneTest {
         }
     }
 
+    @Test fun readyAfterPeerReadsConfigIsDeferredUntilLocalWriteCompletes() {
+        server().use { server ->
+            val configuration = CompletableFuture<Message>()
+            val finishWrite = CountDownLatch(1)
+            val peer = CompletableFuture.runAsync {
+                server.accept().use { socket ->
+                    val hello = WireV4.read(socket.inputStream)
+                    WireV4.write(socket.outputStream, ack(hello))
+                    configuration.complete(WireV4.read(socket.inputStream))
+                    assertEquals(-1, socket.inputStream.read())
+                }
+            }
+            SenderV4Lane(ReceiverTarget("127.0.0.1", server.localPort), session, 1, token,
+                writeFrame = { output, message ->
+                    WireV4.write(output, message)
+                    if (message.type == Type.STREAM_CONFIG)
+                        check(finishWrite.await(3, TimeUnit.SECONDS))
+                }).use { lane ->
+                lane.attach()
+                val writing = CompletableFuture.runAsync { lane.configure(7, Wire.obj("codec" to "h264")) }
+                val message = ready(1, 1, 7)
+                try {
+                    assertEquals(Type.STREAM_CONFIG, configuration.get(3, TimeUnit.SECONDS).type)
+                    assertFalse(lane.ready(message))
+                    assertFalse(lane.isReady(7))
+                    assertNull(lane.pendingReady())
+                } finally {
+                    finishWrite.countDown()
+                }
+                writing.get(3, TimeUnit.SECONDS)
+                assertFalse(lane.isReady(7))
+                val pending = checkNotNull(lane.pendingReady())
+                assertArrayEquals(message.payload, pending.payload)
+                assertTrue(lane.ready(pending))
+                assertTrue(lane.isReady(7))
+                assertNull(lane.pendingReady())
+                assertFalse(lane.ready(message))
+            }
+            peer.get(3, TimeUnit.SECONDS)
+        }
+    }
+
     @Test fun lostAcknowledgementRetiresSocketAndRetryUsesHigherIncarnationWithStaleReadyFenced() {
         server().use { server ->
             val peer = CompletableFuture.runAsync {

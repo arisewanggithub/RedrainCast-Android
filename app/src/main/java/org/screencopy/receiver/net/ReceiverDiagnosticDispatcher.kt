@@ -22,6 +22,17 @@ internal class ReceiverDiagnosticDispatcher(private val capacity: Int = 64) {
         return true
     }
 
+    fun publishStartup(line: String, subscriber: (String) -> Unit): Boolean {
+        lock.lock()
+        try {
+            if (stopped) return false
+            if (queue.size == capacity) queue.removeFirst()
+            queue.addLast(Item(line.take(4096), subscriber))
+        } finally { lock.unlock() }
+        LockSupport.unpark(worker)
+        return true
+    }
+
     private fun consume() {
         while (!stopped) {
             val item = lock.run {

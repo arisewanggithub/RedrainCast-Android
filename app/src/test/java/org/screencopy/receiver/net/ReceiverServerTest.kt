@@ -3,17 +3,21 @@ package org.screencopy.receiver.net
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
+import org.junit.Assume.assumeNoException
 import org.junit.Test
 import org.screencopy.receiver.protocol.*
 import org.screencopy.receiver.ui.ReceiverScreen
 import org.screencopy.receiver.ui.ReceiverScreenEvent
 import org.screencopy.receiver.ui.ScreenPhase
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketAddress
 import java.net.SocketException
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
@@ -24,6 +28,150 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class ReceiverServerTest {
+    @Test fun preferredPortIsUsedWhenAvailable() {
+        val loopback = InetAddress.getByName("127.0.0.1")
+        try {
+            ServerSocket().use { it.bind(InetSocketAddress(loopback, ReceiverServer.PORT)) }
+        } catch (e: IOException) {
+            assumeNoException("Preferred port is already in use", e)
+        }
+        val events = ConcurrentLinkedQueue<ReceiverScreenEvent>()
+        ReceiverServer.forProtocolTests("Receiver", port = ReceiverServer.PORT, bindAddress = loopback,
+            discoveryEnabled = false, onScreenEvent = { events.add(it) }).use { server ->
+            server.start()
+            assertEquals(54321, server.listeningPort)
+            assertEquals(server.listeningPort, StrictJson.decode(server.advertisement()).getInt("port"))
+            assertTrue(events.filterIsInstance<ReceiverScreenEvent.Listener>().first().addresses
+                .all { it.endsWith(":${server.listeningPort}") })
+        }
+    }
+
+    @Test fun occupiedPreferredPortFallsBackAndReportsActualPort() {
+        val loopback = InetAddress.getByName("127.0.0.1")
+        val occupied = ServerSocket()
+        try {
+            occupied.bind(InetSocketAddress(loopback, ReceiverServer.PORT))
+        } catch (e: IOException) {
+            occupied.close()
+            assumeNoException("Preferred port is already in use", e)
+        }
+        occupied.use {
+            val events = ConcurrentLinkedQueue<ReceiverScreenEvent>()
+            val diagnostic = AtomicReference<String>()
+            val logged = CountDownLatch(1)
+            ReceiverServer.forProtocolTests("Receiver", port = ReceiverServer.PORT, bindAddress = loopback,
+                discoveryEnabled = false, onScreenEvent = { event -> events.add(event) },
+                onDiscoveryDiagnostic = { line ->
+                    if (line.startsWith("event=RECEIVER_PREFERRED_PORT_BIND_FAILED ")) {
+                        diagnostic.set(line)
+                        logged.countDown()
+                    }
+                }).use { server ->
+                server.start()
+                assertTrue(logged.await(5, TimeUnit.SECONDS))
+                assertTrue(diagnostic.get().contains("tcpPort=54321"))
+                assertTrue(server.listeningPort in 1..65535)
+                assertNotEquals(ReceiverServer.PORT, server.listeningPort)
+                assertEquals(server.listeningPort, StrictJson.decode(server.advertisement()).getInt("port"))
+                assertTrue(events.filterIsInstance<ReceiverScreenEvent.Listener>().first().addresses
+                    .all { it.endsWith(":${server.listeningPort}") })
+                Socket(loopback, server.listeningPort).use { assertTrue(it.isConnected) }
+            }
+        }
+    }
+
+    @Test fun fallbackBindFailurePropagatesAndClosesBothSockets() {
+        val failure = IOException("fallback failed")
+        val sockets = mutableListOf<ServerSocket>()
+        val ports = mutableListOf<Int>()
+        ReceiverServer.forProtocolTests("Receiver", port = ReceiverServer.PORT, discoveryEnabled = false,
+            listenerFactoryForTests = {
+                val socket = object : ServerSocket() {
+                    override fun bind(endpoint: SocketAddress, backlog: Int) {
+                        ports.add((endpoint as InetSocketAddress).port)
+                        if (ports.size == 1) throw IOException("preferred failed")
+                        throw failure
+                    }
+                }
+                sockets.add(socket)
+                socket
+            }).use { server ->
+            try {
+                server.start()
+                fail("Expected fallback bind failure")
+            } catch (e: IOException) {
+                assertSame(failure, e)
+            }
+            assertEquals(listOf(ReceiverServer.PORT, 0), ports)
+            assertTrue(sockets.all { it.isClosed })
+        }
+    }
+
+    @Test fun unrelatedBindFailureDoesNotTriggerFallback() {
+        val failure = IllegalStateException("unexpected failure")
+        val sockets = mutableListOf<ServerSocket>()
+        ReceiverServer.forProtocolTests("Receiver", port = ReceiverServer.PORT, discoveryEnabled = false,
+            listenerFactoryForTests = {
+                object : ServerSocket() {
+                    override fun bind(endpoint: SocketAddress, backlog: Int) { throw failure }
+                }.also { sockets.add(it) }
+            }).use { server ->
+            try {
+                server.start()
+                fail("Expected bind failure")
+            } catch (e: IllegalStateException) {
+                assertSame(failure, e)
+            }
+            assertEquals(1, sockets.size)
+            assertTrue(sockets.single().isClosed)
+        }
+    }
+
+    @Test fun receiverAddressesKeepIpv4OrderingAndAppendSortedIpv6Endpoints() {
+        val v4a = InetAddress.getByName("192.168.1.3")
+        val v4b = InetAddress.getByName("10.0.0.5")
+        val v6a = InetAddress.getByName("fe80::1%3")
+        val v6b = InetAddress.getByName("2001:db8::1")
+        assertTrue(v6a.hostAddress!!.endsWith("%3"))
+        val ordered = orderedReceiverAddresses(listOf(v6a, v4a, v6b, v4b, v4a))
+        assertEquals(listOf(v4b.hostAddress, v4a.hostAddress, v4a.hostAddress) +
+            listOf(v6a.hostAddress, v6b.hostAddress).sorted(), ordered)
+        assertEquals("10.0.0.5:1234", receiverEndpoint(v4b.hostAddress!!, 1234))
+        assertEquals("[${v6a.hostAddress}]:1234", receiverEndpoint(v6a.hostAddress!!, 1234))
+        assertTrue(receiverEndpoint(v6a.hostAddress!!, 1234).endsWith("%3]:1234"))
+        assertEquals(listOf(v6a.hostAddress), orderedReceiverAddresses(listOf(v6a)))
+        assertTrue(orderedReceiverAddresses(emptyList()).isEmpty())
+    }
+
+    @Test fun receiverDisplayExcludesSoftwareAndVpnButKeepsPhysicalAndCellular() {
+        fun item(name: String, address: String, virtual: Boolean = false) =
+            ReceiverDisplayInterface(name, virtual, listOf(InetAddress.getByName(address)))
+        val interfaces = listOf(
+            item("tun3", "10.0.0.1"), item("ifb12", "10.0.0.2"),
+            item("dummy9", "10.0.0.3"), item("wg1", "10.0.0.4"),
+            item("veth123", "10.0.0.5"), item("vendor-vpn", "10.0.0.6"),
+            item("br0", "10.0.0.8"), item("ovnet3", "10.0.0.9"),
+            item("unknown-subinterface", "10.0.0.7", virtual = true),
+            item("wlan0", "fe80::10%3"), item("wlan0", "192.168.1.3"),
+            item("eth0", "10.1.0.1"), item("rmnet_data2", "2001:db8::1", virtual = true),
+            item("r_rmnet_data0", "fe80::1%4", virtual = true)
+        )
+        val expected = orderedReceiverAddresses(listOf("192.168.1.3", "10.1.0.1", "2001:db8::1")
+            .map { InetAddress.getByName(it) })
+        assertEquals(expected, receiverDisplayAddresses(interfaces, setOf("vendor-vpn")))
+    }
+
+    @Test fun receiverDisplayOmitsIpv6LinkLocalWithoutFallback() {
+        val linkLocal = listOf("fe80::1%3", "febf::1").map { InetAddress.getByName(it) }
+        val onlyLinkLocal = ReceiverDisplayInterface("wlan0", false, linkLocal)
+        assertTrue(receiverDisplayAddresses(listOf(onlyLinkLocal), emptySet()).isEmpty())
+
+        val retained = listOf("169.254.1.2", "192.168.1.2", "fd12:3456::1", "2001:db8::2")
+            .map { InetAddress.getByName(it) }
+        val mixed = ReceiverDisplayInterface("wlan0", false, linkLocal + retained)
+        assertEquals(orderedReceiverAddresses(retained), receiverDisplayAddresses(listOf(mixed), emptySet()))
+    }
+
     @Test fun telemetryNegotiationSelectsOnlySupportedOfferAndRequest() {
         val capability = dev.redrain.cast.diagnostics.SessionTelemetryProtocol.capability()
         val scenarios = listOf(
@@ -529,7 +677,7 @@ class ReceiverServerTest {
     @Test fun resumedDynamicListenerAdvertisesTheSameApplicationIdentityAndActualNewPort() {
         val identity = "c".repeat(32)
         repeat(2) {
-            ReceiverServer.forProtocolTests("Receiver", instanceId = identity).use { server ->
+            ReceiverServer.forProtocolTests("Receiver", port = 0, instanceId = identity).use { server ->
                 server.start()
                 val advertisement = StrictJson.decode(server.advertisement())
                 assertEquals(identity, advertisement.string("instanceId"))
@@ -538,7 +686,6 @@ class ReceiverServerTest {
                 connect(server).use { peer -> hello(peer) }
             }
         }
-        assertEquals(0, ReceiverServer.PORT)
     }
 
     @Test fun nonzeroRotationBitsAreRejectedWithoutNegotiationBeforeTrackAdmission() {
@@ -627,16 +774,31 @@ class ReceiverServerTest {
     @Test fun listenerScreenShowsActualBoundPortAndRenamedDiscoveryLabel() {
         val events = ConcurrentLinkedQueue<ReceiverScreenEvent>()
         val descriptions = ConcurrentLinkedQueue<String>()
+        val diagnostics = ConcurrentLinkedQueue<String>()
+        val startupLogged = CountDownLatch(1)
         ReceiverServer.forProtocolTests(ReceiverServer.DEFAULT_NAME,
-            onListener = { descriptions.add(it) }, onScreenEvent = { events.add(it) }).use { server ->
+            onListener = { descriptions.add(it) }, onScreenEvent = { events.add(it) },
+            onDiscoveryDiagnostic = {
+                if (it.startsWith("event=RECEIVER_LISTENER_STARTED ")) {
+                    diagnostics.add(it)
+                    startupLogged.countDown()
+                }
+            }).use { server ->
             server.start()
+            assertTrue(startupLogged.await(5, TimeUnit.SECONDS))
             val listener = events.filterIsInstance<ReceiverScreenEvent.Listener>().first()
-            val expected = server.addresses().map { "$it:${server.listeningPort}" }
+            val expected = server.displayAddresses().map { receiverEndpoint(it, server.listeningPort) }
             assertEquals(expected, listener.addresses)
-            assertEquals(server.addresses().joinToString("\n") { "$it : ${server.listeningPort}" },
+            assertEquals(expected.joinToString("\n") { it.substringBeforeLast(':') + " : " + it.substringAfterLast(':') },
                 ReceiverScreen().reduce(listener).addressText)
             assertTrue(server.listeningPort in 1..65535)
             assertTrue(expected.all { descriptions.first().contains(it) })
+            assertTrue(diagnostics.any {
+                it.startsWith("event=RECEIVER_LISTENER_STARTED tcpPort=${server.listeningPort} ") &&
+                    it.contains("bindAddress=") && it.contains("wildcard=true") &&
+                    it.contains("localCandidates=") &&
+                    it.contains("displayCandidates=${expected.joinToString(",")}")
+            })
             assertEquals("RedrainCast", StrictJson.decode(server.advertisement()).string("name"))
         }
     }
@@ -1005,7 +1167,7 @@ class ReceiverServerTest {
                 await { events.count { it == ReceiverScreenEvent.CleanupFinished } >= 2 }
                 var state = ReceiverScreen()
                 events.forEach { state = state.reduce(it) }
-                assertEquals(server.addresses().map { "$it:${server.listeningPort}" }, state.addresses)
+                assertEquals(server.displayAddresses().map { receiverEndpoint(it, server.listeningPort) }, state.addresses)
                 assertEquals(if (state.addresses.isEmpty()) ScreenPhase.NOT_READY else ScreenPhase.READY, state.phase)
                 assertTrue(state.showWaiting)
                 if (!orderly) assertEquals("PROTOCOL", state.problem)
