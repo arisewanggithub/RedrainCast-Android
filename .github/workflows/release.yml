@@ -6,20 +6,10 @@ on:
         description: "Exact APK tag, such as v0.5.1 or v0.5.1-rc.1"
         required: true
         type: string
-      source_validated:
-        description: "I reviewed this exact source revision and authorize its signed release build"
-        required: true
-        type: boolean
-        default: false
       reviewed_commit:
         description: "Full 40-character SHA of the reviewed current main commit"
         required: true
         type: string
-      publish:
-        description: "Create a DRAFT in this repository; prerelease status follows the version suffix"
-        required: true
-        type: boolean
-        default: false
 permissions:
   contents: read
 concurrency:
@@ -32,7 +22,6 @@ jobs:
     timeout-minutes: 45
     env:
       RELEASE_TAG: ${{ inputs.tag }}
-      SOURCE_VALIDATED: ${{ inputs.source_validated }}
       REVIEWED_COMMIT: ${{ inputs.reviewed_commit }}
       RELEASE_CERT_SHA256: 79f906220de117d61c2d15bdfcef179a4e3e48cfa0c76b637c7af986c037fad3
       PYTHONDONTWRITEBYTECODE: '1'
@@ -49,7 +38,6 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B tools/release-guard.py --release-tag "$RELEASE_TAG"
-          [[ "$SOURCE_VALIDATED" = true ]] || { echo "::error::Exact source revision must be reviewed before signing"; exit 1; }
           for name in KEYSTORE STORE_PASSWORD KEY_PASSWORD KEY_ALIAS; do
             [[ -n "${!name}" ]] || { echo "::error::Missing required release configuration: $name"; exit 1; }
           done
@@ -138,7 +126,7 @@ jobs:
           sha256sum ./*.apk ./*.tar.gz signing-certificate.txt > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: signed-testing-candidate
+          name: release-assets
           path: ${{ env.RELEASE_WORK }}/public-assets/
           retention-days: 3
           if-no-files-found: error
@@ -153,7 +141,6 @@ jobs:
           }
           rm -rf -- "$RELEASE_WORK"
   publish:
-    if: inputs.publish
     needs: release
     runs-on: ubuntu-latest
     permissions:
@@ -168,29 +155,29 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: signed-testing-candidate
-          path: candidate
-      - name: Upload same-repository draft release
+          name: release-assets
+          path: release-assets
+      - name: Publish same-repository release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 -B tools/release-guard.py
-          cd candidate
+          cd release-assets
           sha256sum --check SHA256SUMS
           cd ..
           notes="tools/release-notes-${RELEASE_TAG}.md"
           [[ -s "$notes" ]] || { echo "::error::Missing versioned release notes: $notes"; exit 1; }
           kind="$(python3 -B tools/release-guard.py --release-tag "$RELEASE_TAG")"
-          options=(--draft)
+          options=()
           if [[ "$kind" = prerelease ]]; then
             options+=(--prerelease)
           fi
           python3 -B tools/release-guard.py --release-tag "$RELEASE_TAG" --create-tag
           gh release create "$RELEASE_TAG" \
-            "candidate/RedrainCast-${RELEASE_TAG#v}.apk" \
-            candidate/SHA256SUMS candidate/signing-certificate.txt \
-            candidate/licenses.tar.gz candidate/android-lgpl-relink.tar.gz \
+            "release-assets/RedrainCast-${RELEASE_TAG#v}.apk" \
+            release-assets/SHA256SUMS release-assets/signing-certificate.txt \
+            release-assets/licenses.tar.gz release-assets/android-lgpl-relink.tar.gz \
             --repo "$GITHUB_REPOSITORY" --verify-tag "${options[@]}" \
             --title "RedrainCast $RELEASE_TAG" --notes-file "$notes"
           python3 -B tools/release-guard.py --release-tag "$RELEASE_TAG" --verify-tag

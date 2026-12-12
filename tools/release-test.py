@@ -328,7 +328,7 @@ class ReleaseTagTests(unittest.TestCase):
                 self.assertRaises(subprocess.CalledProcessError):
             guard.create_release_tag(self.repository, self.tag, self.reviewed)
 
-    def test_tag_changed_after_creation_or_draft_upload_is_rejected(self):
+    def test_tag_changed_after_creation_or_release_upload_is_rejected(self):
         with patch.object(guard, "github_api", side_effect=[self.ref(), self.ref("b" * 40)]), \
                 self.assertRaisesRegex(ValueError, "reviewed commit"):
             guard.create_release_tag(self.repository, self.tag, self.reviewed)
@@ -382,7 +382,8 @@ class PublicationContractTests(unittest.TestCase):
         self.assertIn("permissions:\n  contents: read\n", self.signing)
         self.assertNotIn("contents: write", self.signing)
         self.assertIn("    needs: release\n", self.publishing)
-        self.assertIn("    if: inputs.publish\n", self.publishing)
+        self.assertNotIn("inputs.publish", self.workflow)
+        self.assertNotIn("source_validated", self.workflow)
         self.assertIn("    permissions:\n      contents: write\n", self.publishing)
         self.assertIn("GH_TOKEN: ${{ github.token }}", self.publishing)
         self.assertIn("persist-credentials: false", self.publishing)
@@ -390,9 +391,10 @@ class PublicationContractTests(unittest.TestCase):
         self.assertNotIn("RELEASE_PUBLISH_TOKEN", self.workflow)
         self.assertNotIn("RedrainCast-Releases", self.workflow)
 
-    def test_publisher_rechecks_revision_and_checksum_before_explicit_draft_upload(self):
+    def test_publisher_rechecks_revision_and_checksum_before_direct_release(self):
         self.assertIn("uses: actions/download-artifact@v4", self.publishing)
-        self.assertIn("name: signed-testing-candidate", self.publishing)
+        self.assertIn("name: release-assets", self.signing)
+        self.assertIn("name: release-assets", self.publishing)
         guard_at = self.publishing.index("python3 -B tools/release-guard.py\n")
         sums_at = self.publishing.index("sha256sum --check SHA256SUMS")
         notes_at = self.publishing.index('[[ -s "$notes" ]]')
@@ -402,8 +404,9 @@ class PublicationContractTests(unittest.TestCase):
         self.assertIn('notes="tools/release-notes-${RELEASE_TAG}.md"', self.publishing)
         self.assertIn('--notes-file "$notes"', self.publishing)
         self.assertLess(sums_at, notes_at)
-        self.assertIn("options=(--draft)", self.publishing)
+        self.assertIn("options=()", self.publishing)
         self.assertIn("options+=(--prerelease)", self.publishing)
+        self.assertNotIn("--draft", self.publishing)
         reserve_at = self.publishing.index(
             'python3 -B tools/release-guard.py --release-tag "$RELEASE_TAG" --create-tag')
         verify_at = self.publishing.index(
@@ -415,9 +418,9 @@ class PublicationContractTests(unittest.TestCase):
         self.assertIn('--repo "$GITHUB_REPOSITORY" --verify-tag', self.publishing)
         self.assertNotIn("--target", self.publishing)
         upload = self.publishing[upload_at:]
-        for asset in ('"candidate/RedrainCast-${RELEASE_TAG#v}.apk"',
-                      "candidate/SHA256SUMS", "candidate/signing-certificate.txt",
-                      "candidate/licenses.tar.gz", "candidate/android-lgpl-relink.tar.gz"):
+        for asset in ('"release-assets/RedrainCast-${RELEASE_TAG#v}.apk"',
+                      "release-assets/SHA256SUMS", "release-assets/signing-certificate.txt",
+                      "release-assets/licenses.tar.gz", "release-assets/android-lgpl-relink.tar.gz"):
             self.assertEqual(1, upload.count(asset))
         self.assertNotIn("*", upload)
 
