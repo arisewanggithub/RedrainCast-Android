@@ -22,12 +22,15 @@ Python 3 and Bash. Signing requires four existing Actions secrets:
   `ANDROID_RELEASE_KEY_ALIAS`: credentials. Never put them in Git or logs.
 
 The signing/build job keeps `contents: read`. Only the separate `publish` job,
-enabled by `publish=true` after signing succeeds, receives `contents: write`.
+which runs automatically after signing succeeds, receives `contents: write`.
 It uses the ephemeral same-repository `GITHUB_TOKEN`, downloads the same signed
-candidate, verifies checksums and rechecks exact current main. It atomically
+assets, verifies checksums and rechecks exact current main. It atomically
 creates a new tag at `reviewed_commit` (GitHub's create-ref operation, never an
-update/force), verifies the remote tag's peeled commit, then creates a **draft**
-using `gh release create --verify-tag`. It verifies the tag again after upload.
+update/force), verifies the remote tag's peeled commit, and creates a temporary
+draft with the five assets. In the same run it downloads all draft assets and
+compares their exact names and SHA-256 hashes with the verified build, then
+rechecks current main and the tag before automatically publishing the draft.
+It rechecks both again afterward. No second run or manual approval is required.
 It has no signing-secret inputs.
 No cross-repository PAT or `RELEASE_PUBLISH_TOKEN` is needed. Never copy a
 personal login token into Actions. Forks, PRs and non-main dispatches cannot
@@ -98,82 +101,48 @@ Use three canonical numeric components and optional `-alpha.N`, `-beta.N` or
 `-rc.N` (positive N, no leading zeroes). No underscores, build metadata or bare
 `-rc`. Commit the embedded version before review; the workflow never rewrites it.
 Increase `versionCode` for every distributed build, including RC-to-stable.
-The workflow derives prerelease status from the suffix and always creates a
-draft. Stable publication requires separate explicit owner approval, including
-known limitations. Do not alter the historical plain-version v0.4.6 preview.
+The workflow derives prerelease status from the suffix and publishes automatically.
+Review known limitations before dispatch. Do not alter the historical
+plain-version v0.4.6 preview.
 
 ## Build, review and publish
 
-1. Validate changes and select exact committed current Android `main`.
-   Only manual dispatch on `refs/heads/main` in this repository can sign.
-2. Dispatch with matching `tag`, `source_validated=true`, full 40-character
-   `reviewed_commit` and **`publish=false`**. Checkout, dispatch and live main must
-   equal that SHA, rechecked before signing and draft upload. If main moves,
-   review the new revision and restart; never approve stale artifacts.
-3. Review the `signed-testing-candidate` artifact (3-day retention): production
-   APK, checksums, certificate, licenses and exact-build relink kit. On this public
-   repository, artifacts and workflow logs must not be treated as confidential.
-4. Repeat on the same reviewed revision with `publish=true`. The publication job
-   creates a draft in **RedrainCast-Android**, using `GITHUB_TOKEN`. Review the
-   newly built candidate too. Nothing automatically makes the release live.
-5. After explicit publication approval, publish the reviewed draft. Preserve
+1. Validate and review the exact committed current Android `main`, versioned
+   release notes, and licensing/privacy contents before dispatch. Preserve
    rendering, shutdown, signing-migration and native/runtime acceptance limits
    in notes; automation is not Windows interoperability or physical-device proof.
+   Only manual dispatch on `refs/heads/main` in this repository can sign.
+2. Dispatch once with the matching `tag` and full 40-character `reviewed_commit`.
+   Dispatch authorizes the signed build and automatic publication. Checkout, dispatch
+   and live main must equal that SHA, rechecked before signing and publication.
+   If main moves, review the new revision and restart.
+3. The workflow runs unit tests, lint, release-tool tests, APK signing and
+   verification, and the exact-build relink kit checks before publication.
+   The `release-assets` artifact (3-day retention) contains the same five assets
+   used by the publisher. The temporary draft is checked and published in the
+   same run without additional approval. On this public repository, artifacts
+   and workflow logs must not be treated as confidential.
+4. After publication, anonymously download all five assets (for example
+   `curl.exe -q`, without authentication), compare hashes and verify APK
+   signing/version/ABIs and licensing/relink binding. On mismatch, immediately
+   report and remediate the public release.
 
 Missing signing prerequisites, write permission or tag conflicts fail explicitly.
 Never replace or reuse an existing release or tag, even one at the correct SHA
 without a release. Atomic ref creation rejects a concurrent creator too.
 Lookup/network errors fail closed. A failure after tag creation may leave that
-new tag or a draft behind; stop and report it, never automatically delete,
-overwrite or retry publication with that tag. A post-upload mismatch fails the
-job and leaves the release a draft, not an approved/public release.
-Before manually publishing any draft, recheck its tag binding as well.
+new tag, a draft, or a public release behind; stop and report it, never
+automatically delete, overwrite or retry publication with that tag. If a
+pre-publication check fails, the workflow does not publish the draft. Post-publication
+verification failures do not undo a public release and require immediate
+investigation and remediation. The checks narrow but cannot eliminate races:
+an external writer can change main, the tag or draft assets after their checks
+and before publication. Restrict write access and coordinate concurrent changes;
+the workflow cannot make these operations atomic.
 Updated apps check only this repository's stable metadata; until then a 404 is
 logged without affecting casting. Already-installed v0.4.18 and older apps still
 check the historical repository until manually updated; old binaries/links are
 not rewritten by this configuration change.
 
-## Manual publication fallback
-
-An explicitly authorized maintainer may use existing local `gh` authorization;
-never export that login token into Actions. First require a successful
-`publish=false` candidate run at reviewed current main, including tests/lint,
-signing, certificate/alignment and all three ABI relink checks.
-Verify all checksums, APK identity/certificate/ABIs and the manifest's exact
-source/APK/object binding. Never mix builds, objects or source revisions.
-
-Use these five explicit asset names, not a wildcard over local files:
-
-```powershell
-$tag = "v0.5.0-rc.1"
-$version = $tag.Substring(1)
-$kind = python3 -B .\tools\release-guard.py --release-tag $tag --apk-version $version
-if ($LASTEXITCODE -ne 0) { throw "Invalid release version identity" }
-$options = @("--draft")
-if ($kind -eq "prerelease") { $options += "--prerelease" }
-$env:GITHUB_REPOSITORY = "arisewanggithub/RedrainCast-Android"
-$env:REVIEWED_COMMIT = $reviewedCommit
-python3 -B .\tools\release-guard.py --release-tag $tag --create-tag
-if ($LASTEXITCODE -ne 0) { throw "Tag reservation or source binding failed" }
-$assets = @(
-    "$candidate\RedrainCast-$version.apk",
-    "$candidate\SHA256SUMS",
-    "$candidate\signing-certificate.txt",
-    "$candidate\licenses.tar.gz",
-    "$candidate\android-lgpl-relink.tar.gz"
-)
-gh release create $tag @assets --repo arisewanggithub/RedrainCast-Android `
-    --verify-tag @options --title "RedrainCast $tag" --notes-file $reviewedNotes
-if ($LASTEXITCODE -ne 0) { throw "Draft creation failed; do not reuse the reserved tag" }
-python3 -B .\tools\release-guard.py --release-tag $tag --verify-tag
-if ($LASTEXITCODE -ne 0) { throw "Draft tag source binding failed; do not publish" }
-```
-
-`$reviewedCommit` must be the exact full SHA used by the successful candidate run.
-Stop if the tag/release exists. Download draft assets with authorized `gh` access
-and recheck every hash against the candidate before publishing.
-After publication, anonymously download all five assets (for example `curl.exe
--q`, without authentication), compare hashes and verify APK signing/version/ABIs
-and licensing/relink binding again. On mismatch, return the release to draft and
-report failure. Do not upload secrets, keys, credential exports, build logs or
-debug/test APKs. Signing exports stay outside Git and asset directories.
+Do not upload secrets, keys, credential exports, build logs or debug/test APKs.
+Signing exports stay outside Git and asset directories.
