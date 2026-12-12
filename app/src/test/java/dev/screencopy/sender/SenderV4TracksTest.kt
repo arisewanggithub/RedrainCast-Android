@@ -612,19 +612,20 @@ class SenderV4TracksTest {
                     assertEquals(-1, socket.inputStream.read())
                 }
             }
-            val keyRequests = AtomicInteger()
+            val keyRequested = CountDownLatch(1)
             SenderV4Tracks(session, ReceiverTarget("127.0.0.1", server.localPort), "a".repeat(64),
                 MediaBudget(withVideo = true, withAudio = false), withVideo = true, withAudio = false,
-                requestKeyFrame = { keyRequests.incrementAndGet() }).use { tracks ->
+                requestKeyFrame = { keyRequested.countDown() }).use { tracks ->
                 tracks.config(1, 1, Wire.obj("codec" to "h264"))
                 tracks.start()
                 val config = configuration.get(3, TimeUnit.SECONDS)
                 assertEquals(Type.STREAM_CONFIG, config.type)
                 assertEquals(1L, config.generation)
                 val incarnation = config.json().getInt("incarnation")
-                assertTrue(tracks.ready(Wire.Message(Wire.STREAM_READY, 0, session, 1, 1, -1,
-                    Wire.obj("ok" to true, "incarnation" to incarnation).toString().toByteArray())))
-                assertTrue(keyRequests.get() >= 1)
+                tracks.ready(Wire.Message(Wire.STREAM_READY, 0, session, 1, 1, -1,
+                    Wire.obj("ok" to true, "incarnation" to incarnation).toString().toByteArray()))
+                assertTrue("READY must request a key even when deferred until config write completion",
+                    keyRequested.await(3, TimeUnit.SECONDS))
                 assertFalse(tracks.isActive(1))
                 val pts = System.nanoTime() / 1000
                 tracks.packet(Wire.Message(Wire.VIDEO_FRAME, 1, session, 1, 1, pts,
