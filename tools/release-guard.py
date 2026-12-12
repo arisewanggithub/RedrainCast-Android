@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Require the exact approved source revision and signing certificate."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -75,6 +76,31 @@ def validate_release_tag(tag, apk_version=None):
     return prerelease
 
 
+def verify_release_assets(tag, reference, downloaded):
+    validate_release_tag(tag)
+    names = {
+        f"RedrainCast-{tag[1:]}.apk", "SHA256SUMS", "signing-certificate.txt",
+        "licenses.tar.gz", "android-lgpl-relink.tar.gz",
+    }
+    for directory in (reference, downloaded):
+        if {path.name for path in directory.iterdir()} != names:
+            raise ValueError("Release asset set is incomplete or contains unexpected files")
+        if any((directory / name).is_symlink() or not (directory / name).is_file()
+               for name in names):
+            raise ValueError("Release assets must be regular files")
+
+    def digest(path):
+        result = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                result.update(block)
+        return result.digest()
+
+    for name in names:
+        if digest(reference / name) != digest(downloaded / name):
+            raise ValueError("Uploaded release asset differs from the verified build: " + name)
+
+
 def validate_revision(environment, checkout, main):
     if (environment.get("GITHUB_EVENT_NAME") != "workflow_dispatch" or
             environment.get("GITHUB_REPOSITORY") != "arisewanggithub/RedrainCast-Android" or
@@ -105,10 +131,20 @@ if __name__ == "__main__":
     parser.add_argument("--certificate-report", type=Path)
     parser.add_argument("--release-tag")
     parser.add_argument("--apk-version")
+    parser.add_argument("--asset-reference", type=Path)
+    parser.add_argument("--asset-download", type=Path)
     tag_action = parser.add_mutually_exclusive_group()
     tag_action.add_argument("--create-tag", action="store_true")
     tag_action.add_argument("--verify-tag", action="store_true")
     args = parser.parse_args()
+    if args.asset_reference is not None or args.asset_download is not None:
+        if (args.asset_reference is None or args.asset_download is None or
+                args.release_tag is None or args.apk_version is not None or
+                args.certificate_report is not None or args.create_tag or args.verify_tag):
+            parser.error("Asset verification requires --release-tag and both asset directories only")
+        verify_release_assets(args.release_tag, args.asset_reference, args.asset_download)
+        print("Uploaded release assets match the verified build")
+        raise SystemExit(0)
     if (args.create_tag or args.verify_tag) and (
             args.release_tag is None or args.certificate_report or args.apk_version):
         parser.error("Tag operations require --release-tag only")

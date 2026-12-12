@@ -26,8 +26,11 @@ which runs automatically after signing succeeds, receives `contents: write`.
 It uses the ephemeral same-repository `GITHUB_TOKEN`, downloads the same signed
 assets, verifies checksums and rechecks exact current main. It atomically
 creates a new tag at `reviewed_commit` (GitHub's create-ref operation, never an
-update/force), verifies the remote tag's peeled commit, then publishes the release
-using `gh release create --verify-tag`. It verifies the tag again after upload.
+update/force), verifies the remote tag's peeled commit, and creates a temporary
+draft with the five assets. In the same run it downloads all draft assets and
+compares their exact names and SHA-256 hashes with the verified build, then
+rechecks current main and the tag before automatically publishing the draft.
+It rechecks both again afterward. No second run or manual approval is required.
 It has no signing-secret inputs.
 No cross-repository PAT or `RELEASE_PUBLISH_TOKEN` is needed. Never copy a
 personal login token into Actions. Forks, PRs and non-main dispatches cannot
@@ -98,7 +101,7 @@ Use three canonical numeric components and optional `-alpha.N`, `-beta.N` or
 `-rc.N` (positive N, no leading zeroes). No underscores, build metadata or bare
 `-rc`. Commit the embedded version before review; the workflow never rewrites it.
 Increase `versionCode` for every distributed build, including RC-to-stable.
-The workflow derives prerelease status from the suffix and publishes directly.
+The workflow derives prerelease status from the suffix and publishes automatically.
 Review known limitations before dispatch. Do not alter the historical
 plain-version v0.4.6 preview.
 
@@ -110,14 +113,15 @@ plain-version v0.4.6 preview.
    in notes; automation is not Windows interoperability or physical-device proof.
    Only manual dispatch on `refs/heads/main` in this repository can sign.
 2. Dispatch once with the matching `tag` and full 40-character `reviewed_commit`.
-   Dispatch authorizes the signed build and direct publication. Checkout, dispatch
+   Dispatch authorizes the signed build and automatic publication. Checkout, dispatch
    and live main must equal that SHA, rechecked before signing and publication.
    If main moves, review the new revision and restart.
 3. The workflow runs unit tests, lint, release-tool tests, APK signing and
    verification, and the exact-build relink kit checks before publication.
    The `release-assets` artifact (3-day retention) contains the same five assets
-   used by the publisher. On this public repository, artifacts and workflow logs
-   must not be treated as confidential.
+   used by the publisher. The temporary draft is checked and published in the
+   same run without additional approval. On this public repository, artifacts
+   and workflow logs must not be treated as confidential.
 4. After publication, anonymously download all five assets (for example
    `curl.exe -q`, without authentication), compare hashes and verify APK
    signing/version/ABIs and licensing/relink binding. On mismatch, immediately
@@ -128,11 +132,13 @@ Never replace or reuse an existing release or tag, even one at the correct SHA
 without a release. Atomic ref creation rejects a concurrent creator too.
 Lookup/network errors fail closed. A failure after tag creation may leave that
 new tag, a draft, or a public release behind; stop and report it, never
-automatically delete, overwrite or retry publication with that tag. In
-particular, post-upload tag verification happens after publication: a failure
-does not undo a public release and requires immediate investigation and
-remediation. Tag verification cannot prevent a privileged actor changing a tag
-between checks; restrict tag modification permissions.
+automatically delete, overwrite or retry publication with that tag. If a
+pre-publication check fails, the workflow does not publish the draft. Post-publication
+verification failures do not undo a public release and require immediate
+investigation and remediation. The checks narrow but cannot eliminate races:
+an external writer can change main, the tag or draft assets after their checks
+and before publication. Restrict write access and coordinate concurrent changes;
+the workflow cannot make these operations atomic.
 Updated apps check only this repository's stable metadata; until then a 404 is
 logged without affecting casting. Already-installed v0.4.18 and older apps still
 check the historical repository until manually updated; old binaries/links are

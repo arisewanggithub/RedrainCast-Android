@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Focused release tooling tests; no Gradle, device or private credentials."""
 import importlib.util
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -391,7 +394,7 @@ class PublicationContractTests(unittest.TestCase):
         self.assertNotIn("RELEASE_PUBLISH_TOKEN", self.workflow)
         self.assertNotIn("RedrainCast-Releases", self.workflow)
 
-    def test_publisher_rechecks_revision_and_checksum_before_direct_release(self):
+    def test_publisher_rechecks_assets_and_source_before_automatic_publication(self):
         self.assertIn("uses: actions/download-artifact@v4", self.publishing)
         self.assertIn("name: release-assets", self.signing)
         self.assertIn("name: release-assets", self.publishing)
@@ -404,17 +407,25 @@ class PublicationContractTests(unittest.TestCase):
         self.assertIn('notes="tools/release-notes-${RELEASE_TAG}.md"', self.publishing)
         self.assertIn('--notes-file "$notes"', self.publishing)
         self.assertLess(sums_at, notes_at)
-        self.assertIn("options=()", self.publishing)
+        self.assertIn("options=(--draft)", self.publishing)
         self.assertIn("options+=(--prerelease)", self.publishing)
-        self.assertNotIn("--draft", self.publishing)
         reserve_at = self.publishing.index(
             'python3 -B tools/release-guard.py --release-tag "$RELEASE_TAG" --create-tag')
+        download_at = self.publishing.index('gh release download "$RELEASE_TAG"')
+        assets_at = self.publishing.index('--asset-reference release-assets --asset-download "$download"')
+        main_at = self.publishing.index("python3 -B tools/release-guard.py\n", assets_at)
         verify_at = self.publishing.index(
             'python3 -B tools/release-guard.py --release-tag "$RELEASE_TAG" --verify-tag')
+        publish_at = self.publishing.index('gh release edit "$RELEASE_TAG"')
         self.assertLess(sums_at, reserve_at)
         self.assertLess(notes_at, reserve_at)
         self.assertLess(reserve_at, upload_at)
-        self.assertLess(upload_at, verify_at)
+        self.assertLess(upload_at, download_at)
+        self.assertLess(download_at, assets_at)
+        self.assertLess(assets_at, main_at)
+        self.assertLess(main_at, verify_at)
+        self.assertLess(verify_at, publish_at)
+        self.assertIn("--draft=false", self.publishing[publish_at:])
         self.assertIn('--repo "$GITHUB_REPOSITORY" --verify-tag', self.publishing)
         self.assertNotIn("--target", self.publishing)
         upload = self.publishing[upload_at:]
@@ -423,6 +434,95 @@ class PublicationContractTests(unittest.TestCase):
                       "release-assets/licenses.tar.gz", "release-assets/android-lgpl-relink.tar.gz"):
             self.assertEqual(1, upload.count(asset))
         self.assertNotIn("*", upload)
+
+    def test_downloaded_asset_set_and_contents_must_match(self):
+        names = ("RedrainCast-1.2.3.apk", "SHA256SUMS", "signing-certificate.txt",
+                 "licenses.tar.gz", "android-lgpl-relink.tar.gz")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            reference, downloaded = root / "reference", root / "downloaded"
+            reference.mkdir()
+            downloaded.mkdir()
+            for name in names:
+                (reference / name).write_bytes(name.encode())
+                (downloaded / name).write_bytes(name.encode())
+            guard.verify_release_assets("v1.2.3", reference, downloaded)
+            command = [sys.executable, "-B", str(self.root / "tools" / "release-guard.py"),
+                       "--release-tag", "v1.2.3", "--asset-reference", str(reference),
+                       "--asset-download", str(downloaded)]
+            self.assertEqual(0, subprocess.run(command, capture_output=True).returncode)
+            for name in names:
+                target = downloaded / name
+                target.write_bytes(b"modified")
+                with self.subTest(asset=name), self.assertRaisesRegex(ValueError, "differs"):
+                    guard.verify_release_assets("v1.2.3", reference, downloaded)
+                if name == "SHA256SUMS":
+                    self.assertNotEqual(0, subprocess.run(command, capture_output=True).returncode)
+                target.write_bytes(name.encode())
+            target = downloaded / names[0]
+            target.unlink()
+            with self.assertRaisesRegex(ValueError, "asset set"):
+                guard.verify_release_assets("v1.2.3", reference, downloaded)
+            target.mkdir()
+            with self.assertRaisesRegex(ValueError, "regular files"):
+                guard.verify_release_assets("v1.2.3", reference, downloaded)
+            target.rmdir()
+            target.write_bytes(names[0].encode())
+            (downloaded / "unexpected").write_bytes(b"extra")
+            with self.assertRaisesRegex(ValueError, "asset set"):
+                guard.verify_release_assets("v1.2.3", reference, downloaded)
+
+    def test_publication_stops_if_source_changes_during_upload(self):
+        if os.name == "nt":
+            git = shutil.which("git")
+            bash = Path(git).resolve().parent.parent / "bin" / "bash.exe" if git else None
+        else:
+            bash = shutil.which("bash")
+        if not bash or not Path(bash).is_file():
+            self.skipTest("Bash is required to exercise the publication shell")
+        script = self.publishing.split("        run: |\n", 1)[1]
+        script = "\n".join(line[10:] for line in script.splitlines() if line.startswith("          "))
+        mocks = r'''
+python3() {
+  case "$*" in
+    *--asset-reference*) echo CHECK_ASSETS; [[ "$RACE" != assets ]] ;;
+    *--create-tag*) echo CREATE_TAG ;;
+    *--verify-tag*) echo CHECK_TAG; [[ ! -e tag-moved ]] ;;
+    *--release-tag*) echo stable ;;
+    *) echo CHECK_MAIN; [[ ! -e main-moved ]] ;;
+  esac
+}
+sha256sum() { :; }
+gh() {
+  case "$1 $2" in
+    "release create")
+      case "$RACE" in tag) touch tag-moved ;; main) touch main-moved ;; esac
+      echo UPLOADED ;;
+    "release download") echo DOWNLOADED ;;
+    "release edit") echo PUBLISHED ;;
+    *) return 1 ;;
+  esac
+}
+'''
+        for race in ("none", "tag", "main", "assets"):
+            with self.subTest(race=race), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "release-assets").mkdir()
+                (root / "tools").mkdir()
+                (root / "tools" / "release-notes-v1.2.3.md").write_text("notes", encoding="utf-8")
+                environment = dict(os.environ, RELEASE_TAG="v1.2.3", RACE=race,
+                    GITHUB_REPOSITORY="example/repo", RUNNER_TEMP=".",
+                    GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1")
+                result = subprocess.run([str(bash), "-c", mocks + "\n" + script],
+                    cwd=root, env=environment, text=True, capture_output=True)
+                self.assertIn("DOWNLOADED", result.stdout)
+                self.assertIn("CHECK_ASSETS", result.stdout)
+                if race == "none":
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    self.assertIn("PUBLISHED", result.stdout)
+                else:
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertNotIn("PUBLISHED", result.stdout)
 
 
 if __name__ == "__main__":

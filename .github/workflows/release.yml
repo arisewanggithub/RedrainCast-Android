@@ -169,7 +169,7 @@ jobs:
           notes="tools/release-notes-${RELEASE_TAG}.md"
           [[ -s "$notes" ]] || { echo "::error::Missing versioned release notes: $notes"; exit 1; }
           kind="$(python3 -B tools/release-guard.py --release-tag "$RELEASE_TAG")"
-          options=()
+          options=(--draft)
           if [[ "$kind" = prerelease ]]; then
             options+=(--prerelease)
           fi
@@ -180,4 +180,13 @@ jobs:
             release-assets/licenses.tar.gz release-assets/android-lgpl-relink.tar.gz \
             --repo "$GITHUB_REPOSITORY" --verify-tag "${options[@]}" \
             --title "RedrainCast $RELEASE_TAG" --notes-file "$notes"
+          download="$RUNNER_TEMP/redraincast-release-download-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir "$download"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir "$download"
+          python3 -B tools/release-guard.py --release-tag "$RELEASE_TAG" \
+            --asset-reference release-assets --asset-download "$download"
+          python3 -B tools/release-guard.py
           python3 -B tools/release-guard.py --release-tag "$RELEASE_TAG" --verify-tag
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft=false
+          python3 -B tools/release-guard.py --release-tag "$RELEASE_TAG" --verify-tag
+          python3 -B tools/release-guard.py
