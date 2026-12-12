@@ -531,10 +531,20 @@ class SenderV4TracksTest {
     }
 
     @Test fun exhaustedLaneLeavesSiblingAliveAndAllExhaustedReportsFailure() {
+        assertExhaustedLaneLeavesSiblingAlive(deferAudioConfigWrite = false)
+    }
+
+    @Test fun exhaustedLaneLeavesSiblingAliveWithReadyBeforeLocalConfigWriteCompletes() {
+        assertExhaustedLaneLeavesSiblingAlive(deferAudioConfigWrite = true)
+    }
+
+    private fun assertExhaustedLaneLeavesSiblingAlive(deferAudioConfigWrite: Boolean) {
         val session = 19L
         ServerSocket(0, 50, InetAddress.getLoopbackAddress()).use { server ->
             server.soTimeout = 2000
             val audioConfigured = CompletableFuture<Message>()
+            val audioPacket = CompletableFuture<Message>()
+            val finishAudioConfigWrite = CountDownLatch(1)
             val releaseAudio = CountDownLatch(1)
             val peer = CompletableFuture.runAsync {
                 val sockets = (1..2).map { server.accept() }
@@ -549,6 +559,7 @@ class SenderV4TracksTest {
                                 Wire.obj("channel" to channel, "incarnation" to incarnation), session))
                             if (channel == "audio") {
                                 audioConfigured.complete(WireV4.read(socket.inputStream))
+                                audioPacket.complete(WireV4.read(socket.inputStream))
                                 assertTrue(releaseAudio.await(3, TimeUnit.SECONDS))
                             }
                         }
@@ -558,11 +569,29 @@ class SenderV4TracksTest {
             }
             val videoExhausted = CountDownLatch(1)
             val failures = java.util.concurrent.LinkedBlockingQueue<Exception>()
-            SenderV4Tracks(session, ReceiverTarget("127.0.0.1", server.localPort), "a".repeat(64),
-                MediaBudget(withVideo = true, withAudio = true), withVideo = true, withAudio = true,
+            val target = ReceiverTarget("127.0.0.1", server.localPort)
+            val token = "a".repeat(64)
+            SenderV4Tracks(session, target, token,
+                MediaBudget(withVideo = true, withAudio = true, clock = { 1_000_000_000L }),
+                withVideo = true, withAudio = true,
                 requestKeyFrame = {}, onFailure = { failures.add(it) },
                 initialIncarnations = mapOf(1 to Int.MAX_VALUE - 1, 2 to Int.MAX_VALUE - 1),
+                now = { 1_000_000_000L },
                 onLaneExhausted = { if (it == 1) videoExhausted.countDown() }).use { tracks ->
+                if (deferAudioConfigWrite) {
+                    val states = SenderV4Tracks::class.java.getDeclaredField("tracks")
+                        .apply { isAccessible = true }.get(tracks) as Map<*, *>
+                    val audio = checkNotNull(states[2])
+                    val transport = audio.javaClass.getDeclaredField("transport")
+                        .apply { isAccessible = true }.get(audio) as SenderV4Lane
+                    val writeFrame: (java.io.OutputStream, Message) -> Unit = { output, message ->
+                        WireV4.write(output, message)
+                        if (message.type == Type.STREAM_CONFIG)
+                            check(finishAudioConfigWrite.await(3, TimeUnit.SECONDS))
+                    }
+                    SenderV4Lane::class.java.getDeclaredField("writeFrame")
+                        .apply { isAccessible = true }.set(transport, writeFrame)
+                }
                 tracks.config(1, 1, Wire.obj("codec" to "h264"))
                 tracks.config(2, 1, Wire.obj("codec" to "raw", "sampleRate" to 48000, "channels" to 2))
                 tracks.start()
@@ -570,8 +599,24 @@ class SenderV4TracksTest {
                 assertNull(failures.poll())
                 val config = audioConfigured.get(3, TimeUnit.SECONDS)
                 assertEquals(Int.MAX_VALUE, config.json().getInt("incarnation"))
-                assertTrue(tracks.ready(Wire.Message(Wire.STREAM_READY, 0, session, 2, 1, -1,
-                    Wire.obj("ok" to true, "incarnation" to Int.MAX_VALUE).toString().toByteArray())))
+                val ready = Wire.Message(Wire.STREAM_READY, 0, session, 2, 1, -1,
+                    Wire.obj("ok" to true, "incarnation" to Int.MAX_VALUE).toString().toByteArray())
+                try {
+                    // The peer can read CONFIG before the sender finishes writing it; early READY is replayed.
+                    val accepted = tracks.ready(ready)
+                    if (deferAudioConfigWrite) assertFalse("READY must wait for local CONFIG completion", accepted)
+                    tracks.packet(Wire.Message(Wire.AUDIO_PACKET, 0, session, 2, 1, 1_000_000L,
+                        byteArrayOf(1, 2, 3, 4)))
+                    if (deferAudioConfigWrite) assertFalse(audioPacket.isDone)
+                } finally {
+                    finishAudioConfigWrite.countDown()
+                }
+                val packet = audioPacket.get(3, TimeUnit.SECONDS)
+                assertEquals(Type.AUDIO_PACKET, packet.type)
+                assertEquals(1_000_000L, packet.ptsUs)
+                assertArrayEquals(byteArrayOf(1, 2, 3, 4), packet.payload)
+                assertFalse("The exact READY was already applied or replayed", tracks.ready(ready))
+                assertNull(failures.poll())
                 releaseAudio.countDown()
                 val error = failures.poll(3, TimeUnit.SECONDS)
                 assertNotNull(error)
