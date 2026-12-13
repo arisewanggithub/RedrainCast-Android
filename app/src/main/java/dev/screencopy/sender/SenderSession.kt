@@ -489,16 +489,25 @@ class SenderSession internal constructor(
     private val liveHelloGateFactory: ((ReceiverTarget, Any) -> LiveCastHelloGate?)? = null,
     private val mandatoryV4: Boolean = true,
     private val captureFactory: ((Context, ProjectionOwner, (Exception) -> Unit, VideoFrameTrace?) -> ProjectionCapture)? = null,
-    private val intakeObservation: SenderIntakeObservation? = null
+    private val intakeObservation: SenderIntakeObservation? = null,
+    private val onConnected: (ReceiverTarget) -> Unit = {},
+    private val connectionCandidates: List<ReceiverTarget> = listOf(receiver)
 ) : Runnable, ScrcpyAdapter.Sink {
-    init { require(mandatoryV4) { "Only protocol V4 is supported" } }
+    init {
+        require(mandatoryV4) { "Only protocol V4 is supported" }
+        require(connectionCandidates.isNotEmpty() && connectionCandidates.size <= 16) {
+            "Receiver connection candidates are unavailable or exceed the supported limit."
+        }
+    }
     constructor(context: Context, settings: Settings, receiver: ReceiverTarget,
-                status: (String) -> Unit, finished: () -> Unit) :
+                status: (String) -> Unit, finished: () -> Unit,
+                onConnected: (ReceiverTarget) -> Unit = {},
+                connectionCandidates: List<ReceiverTarget> = listOf(receiver)) :
         this(context, settings, receiver, status, finished, {
             android.util.Log.i("ScreenCopySender", it)
             try { SenderFailureStore.enqueue(context, it) }
             catch (e: Exception) { android.util.Log.w("ScreenCopySender", "diagnostic_store=${e.javaClass.simpleName}") }
-        }, mandatoryV4 = true)
+        }, mandatoryV4 = true, onConnected = onConnected, connectionCandidates = connectionCandidates)
     private var settings = Settings.from(settings.saved(), validate = false)
     private val requestedStatistics = settings.showPlaybackStatistics
     private var statisticsUnavailable = false
@@ -855,11 +864,16 @@ class SenderSession internal constructor(
                     throw java.net.SocketTimeoutException("TIMEOUT: diagnostic arm expired")
             }
             val connected = if (mandatoryV4)
-                ReceiverLink.v4Control(receiver, settings.video, liveHelloGate, liveSessions != null, beforeHello)
+                ReceiverLink.v4Control(receiver, settings.video, liveHelloGate, liveSessions != null, beforeHello,
+                    startupStopped = { stopping })
             else if (liveHelloGate == null && liveSessions == null)
-                ReceiverLink(receiver, settings.video, null, checkCastBeforeHelloWrite = {})
+                ReceiverLink(receiver, settings.video, null, checkCastBeforeHelloWrite = {},
+                    startupStopped = { stopping })
             else ReceiverLink(receiver, settings.video, liveHelloGate,
-                recordLiveAdmission = liveSessions != null, checkCastBeforeHelloWrite = beforeHello)
+                recordLiveAdmission = liveSessions != null, checkCastBeforeHelloWrite = beforeHello,
+                startupStopped = { stopping })
+            connected.setConnectionCandidates(connectionCandidates)
+            connected.watchCandidateNetworks(context)
             connected.diagnosticPrearm = RemoteDiagnostics.recorder.senderPrearm(session)
             link = connected
             if (armed != null) timer.scheduleWithFixedDelay({
@@ -871,6 +885,8 @@ class SenderSession internal constructor(
             check()
             if (armed == null) connected.connect()
             else connected.connectArmed(10_000, armed) { DiagnosticAccess.arms.remainingMs(armed) }
+            check()
+            onConnected(connected.connectedTarget.copy(host = connected.connectedHost))
             lastIncoming = now()
             trace.phase(SessionStopTrace.Phase.CAPABILITIES)
             connected.requireVideoClock(settings)
@@ -1007,7 +1023,7 @@ class SenderSession internal constructor(
                 setupStage = "lane"
                 val selection = connected.acceptedDiagnosticProxy(acceptedJson, armed)
                 check()
-                val client = DiagnosticProxyClient(receiver, DiagnosticAccess.arms, armed, timer,
+                val client = DiagnosticProxyClient(connected.connectedTarget, DiagnosticAccess.arms, armed, timer,
                     beforeReadyCommit = diagnosticBeforeReadyCommit, startupStopped = { outcome.stopping },
                     v4Control = connected.usesV4)
                 proxyClient = client

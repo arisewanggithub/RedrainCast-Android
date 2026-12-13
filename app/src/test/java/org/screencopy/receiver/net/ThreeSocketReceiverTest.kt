@@ -2840,9 +2840,8 @@ class ThreeSocketReceiverTest {
             val maintenanceCompleted = CountDownLatch(1)
             try {
                 ReceiverServer.forProtocolTests("Receiver", onScreenEvent = { screenEvents.add(it) },
-                    discoveryTargetsForTests = {
+                    discoveryMaintenanceForTests = {
                         if (maintenanceArmed.get()) maintenanceCompleted.countDown()
-                        emptyList()
                     },
                     videoFactory = { _, _, _, generation ->
                     if (track == 1 && generation == 2L && blockedPoint == DiagnosticPoint.RECOVERY_CONSTRUCT) {

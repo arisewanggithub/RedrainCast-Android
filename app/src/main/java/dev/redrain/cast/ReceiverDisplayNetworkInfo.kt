@@ -6,6 +6,7 @@ import android.system.OsConstants
 import android.util.Log
 import org.screencopy.receiver.net.ReceiverDisplayNetworks
 import org.screencopy.receiver.net.ReceiverIpv6Address
+import org.screencopy.receiver.net.receiverAddressNetworkKey
 import java.net.Inet6Address
 import java.util.concurrent.atomic.AtomicReference
 
@@ -16,6 +17,7 @@ internal class ReceiverDisplayNetworkInfo(private val manager: ConnectivityManag
         val issues = sortedSetOf<String>()
         val byInterface = mutableMapOf<String, MutableList<NetworkCapabilities?>>()
         val addresses = mutableMapOf<String, MutableList<ReceiverIpv6Address>>()
+        val addressNetworks = mutableMapOf<String, android.net.Network>()
         var incompleteLinks = false
         val networks = try {
             manager?.allNetworks ?: run {
@@ -52,6 +54,7 @@ internal class ReceiverDisplayNetworkInfo(private val manager: ConnectivityManag
             } else {
                 byInterface.getOrPut(name) { mutableListOf() }.add(capabilities)
                 for (entry in link.linkAddresses) {
+                    addressNetworks[receiverAddressNetworkKey(name, entry.address)] = network
                     val address = entry.address as? Inet6Address ?: continue
                     val flags = entry.flags
                     // Deprecated addresses remain valid destinations. Optimistic DAD permits use;
@@ -82,7 +85,8 @@ internal class ReceiverDisplayNetworkInfo(private val manager: ConnectivityManag
             internetCellularInterfaces = byInterface.filterValues { entries ->
                 entries.any { it != null && it.internet() && it.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) }
             }.keys,
-            ipv6Addresses = addresses
+            ipv6Addresses = addresses,
+            addressNetworks = addressNetworks
         )
     }
 }

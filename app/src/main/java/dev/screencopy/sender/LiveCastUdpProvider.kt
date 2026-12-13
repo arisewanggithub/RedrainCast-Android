@@ -79,8 +79,8 @@ internal fun createLiveCastUdpGate(
 /**
  * prepareHello runs on the sender worker BEFORE writer acquisition. admitHello/finishHello read
  * cached tuple/network/host state only. No cast TCP socket is rebound, reopened or closed here.
- * Only explicit selected-network CONTROL construction changes routing; ordinary media remains
- * on its original route. Cross-network reachability/DNS/media can fail; parity is not promised.
+ * Managed control uses the explicit selected network only when compatible with the captured
+ * candidate. Manual targets may still override ordinary media routing.
  */
 private class LiveCastUdpProvider(
     private val owner: Any,
@@ -97,10 +97,16 @@ private class LiveCastUdpProvider(
     @Volatile private var boundProbe: LiveNioUdpIo? = null
     @Volatile private var plan: HelloPlan? = null
     @Volatile private var managedControl: LiveCreatedControl? = null
+    private var incompatibleCandidate = false
 
-    override fun createControlConnection(deadlineNs: Long): Socket? {
+    override fun createControlConnection(deadlineNs: Long, candidate: ReceiverTarget): Socket? {
         val state = host.construction() ?: return null
         if (state.owner !== owner || !state.castViable || !state.probeOptIn || !state.permitted) return null
+        if (candidate.network != null && candidate.network.networkHandle != selectedNetwork.networkHandle) {
+            incompatibleCandidate = true
+            report(LiveUnavailableReason.TCP_NETWORK_ASSOCIATION_UNPROVEN)
+            return null
+        }
         val effectiveDeadline = minOf(deadlineNs, state.deadlineNs ?: deadlineNs)
         val origin = stamp(state)
         return when (val created = LiveNativeIo.createControlConnection(selectedNetwork, origin, effectiveDeadline,
@@ -140,7 +146,9 @@ private class LiveCastUdpProvider(
                 val managed = managedControl?.takeIf {
                     it.socket === connection && it.proof.current(connection, owner, entry)
                 }
-                if (managed == null) report(LiveUnavailableReason.TCP_NETWORK_ASSOCIATION_UNPROVEN)
+                if (managed == null) {
+                    if (!incompatibleCandidate) report(LiveUnavailableReason.TCP_NETWORK_ASSOCIATION_UNPROVEN)
+                }
                 else {
                         val network = managed.proof.selection.network
                         association = network

@@ -562,6 +562,37 @@ class MainActivityTest {
         holderSurfaces.forEach { (surface, image) -> surface.release(); image.release() }
     }
 
+    @Test fun explicitReceiverPortChangeBeforeSendRequiresAnotherChoice() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val network = org.mockito.Mockito.mock(android.net.Network::class.java)
+        val oldEndpoint = dev.screencopy.sender.Discovery.Endpoint(
+            "192.0.2.1", 41000, network, "wlan0",
+            dev.screencopy.sender.Discovery.AddressFamily.IPV4, 1)
+        val newEndpoint = dev.screencopy.sender.Discovery.Endpoint(
+            oldEndpoint.host, 42000, network, oldEndpoint.interfaceName, oldEndpoint.family, 2)
+        val group = dev.screencopy.sender.Discovery.ReceiverGroup(
+            "0123456789abcdef0123456789abcdef", "Receiver", "available", null, null, listOf(oldEndpoint))
+        val staleTarget = group.target(oldEndpoint)
+        try {
+            assertNull(CastState.roles.role())
+            org.robolectric.util.ReflectionHelpers.setField(
+                activity, "receivers", listOf(group.copy(endpoints = listOf(newEndpoint))))
+            org.robolectric.util.ReflectionHelpers.callInstanceMethod<Unit>(
+                activity, "prepareSend",
+                org.robolectric.util.ReflectionHelpers.ClassParameter.from(ReceiverTarget::class.java, staleTarget))
+
+            assertEquals("Selected receiver endpoint changed; choose it again.",
+                org.robolectric.util.ReflectionHelpers.getField<String?>(activity, "problem"))
+            assertNull(CastState.requests.snapshot())
+            assertNull(CastState.roles.role())
+        } finally {
+            CastState.requests.snapshot()?.let { CastState.requests.finish(it.id) }
+            controller.pause().stop().destroy()
+        }
+        await { activity.resourcesRetired }
+    }
+
     @Test fun sendingKeepsAStatisticsWindowSecureAndExplainsTheCaptureRestriction() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = controller.get()
@@ -1592,6 +1623,33 @@ class MainActivityTest {
         }
     }
 
+    @Test fun discoveryUnavailableStatusIsVisibleWhileManualListenerRemainsOpen() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        try {
+            surfaceReady(activity)
+            await { activity.currentListeningPort != null }
+            val run = org.robolectric.util.ReflectionHelpers.getField<Any>(activity, "listenerRun")
+            val server = org.robolectric.util.ReflectionHelpers
+                .getField<org.screencopy.receiver.net.ReceiverServer>(run, "server")
+            val status = org.robolectric.util.ReflectionHelpers
+                .getField<(String, String) -> Unit>(server, "onStatus")
+            val message = "Discovery address list exceeds 16 entries; automatic offers disabled."
+
+            status("Discovery unavailable", message)
+            shadowOf(Looper.getMainLooper()).idle()
+
+            val home = org.robolectric.util.ReflectionHelpers.getField<HomeView>(activity, "home")
+            assertEquals("Discovery unavailable: $message", org.robolectric.util.ReflectionHelpers
+                .getField<android.widget.TextView>(home, "errorMessage").text.toString())
+            Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use {
+                assertTrue(it.isConnected)
+            }
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
     @Test fun queuedCleanupCannotHideActiveVideoOrAudioPresentation() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = controller.get()
@@ -1735,6 +1793,86 @@ class MainActivityTest {
             controller.pause().stop().destroy()
         }
         await { activity.resourcesRetired }
+    }
+
+    @Test fun confirmedEndpointSnapshotSurvivesActivityRecreationWithoutChangingAutoMode() {
+        val first = ReceiverTarget("192.0.2.1", 41000,
+            selection = dev.screencopy.sender.ReceiverSelection.Auto("0123456789abcdef0123456789abcdef"))
+        val winner = ReceiverTarget("192.0.2.2", 42000)
+        val request = CastState.requests.reserve(Settings().request().toString(), first, listOf(first, winner))
+        CastState.requests.adopt(request.id)
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            fun outgoingAddress(): String {
+                val home = org.robolectric.util.ReflectionHelpers.getField<HomeView>(controller.get(), "home")
+                val stop = buttons(home).single { it.text == "Stop" }
+                assertTrue(stop.isEnabled)
+                val row = stop.parent as ViewGroup
+                assertEquals(View.GONE, row.getChildAt(1).visibility)
+                return (row.getChildAt(0) as android.widget.TextView).text.toString()
+            }
+            assertEquals(controller.get().getString(R.string.rc_connection_connecting), outgoingAddress())
+            assertTrue(CastState.requests.connected(request.id, winner))
+            org.robolectric.util.ReflectionHelpers.callInstanceMethod<Unit>(controller.get(), "render")
+            assertEquals("192.0.2.2:42000", outgoingAddress())
+            controller.recreate()
+            assertEquals("192.0.2.2:42000", outgoingAddress())
+            assertEquals(first, CastState.requests.snapshot()?.target)
+            assertEquals(listOf(first, winner), CastState.requests.snapshot()?.connectionCandidates)
+            val home = org.robolectric.util.ReflectionHelpers.getField<HomeView>(controller.get(), "home")
+            buttons(home).single { it.text == "Stop" }.performClick()
+            val stopIntent = shadowOf(controller.get()).nextStartedService
+            assertEquals("stop", stopIntent.action)
+            assertEquals(request.id, stopIntent.getLongExtra("request", -1))
+        } finally {
+            CastState.requests.finish(request.id)
+            controller.pause().stop().destroy()
+        }
+        await { controller.get().resourcesRetired }
+    }
+
+    @Test fun serviceConnectedPublicationChecksSessionAndRequestWhenMainCallbackRuns() {
+        val serviceController = Robolectric.buildService(CastService::class.java).create()
+        val service = serviceController.get()
+        val target = ReceiverTarget("192.0.2.1", 41000)
+        val winner = target.copy(host = "192.0.2.2")
+        val owner = org.mockito.Mockito.mock(dev.screencopy.sender.SenderSession::class.java)
+        val replacement = org.mockito.Mockito.mock(dev.screencopy.sender.SenderSession::class.java)
+        val request = CastState.requests.reserve("settings", target)
+        CastState.requests.adopt(request.id)
+        fun publish(id: Long) {
+            org.robolectric.util.ReflectionHelpers.callInstanceMethod<Unit>(service, "connected",
+                org.robolectric.util.ReflectionHelpers.ClassParameter.from(
+                    dev.screencopy.sender.SenderSession::class.java, owner),
+                org.robolectric.util.ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, id),
+                org.robolectric.util.ReflectionHelpers.ClassParameter.from(ReceiverTarget::class.java, winner))
+        }
+        try {
+            org.robolectric.util.ReflectionHelpers.setField(service, "session", owner)
+            org.robolectric.util.ReflectionHelpers.setField(service, "requestId", request.id)
+            publish(request.id)
+            org.robolectric.util.ReflectionHelpers.setField(service, "session", replacement)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNull("A queued old-session callback must be rejected", CastState.requests.snapshot()?.connectedTarget)
+            org.robolectric.util.ReflectionHelpers.setField(service, "session", owner)
+            org.robolectric.util.ReflectionHelpers.setField(service, "requestId", request.id + 1)
+            publish(request.id)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNull(CastState.requests.snapshot()?.connectedTarget)
+            org.robolectric.util.ReflectionHelpers.setField(service, "requestId", request.id)
+            publish(request.id)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(winner, CastState.requests.snapshot()?.connectedTarget)
+            CastState.requests.finish(request.id)
+            publish(request.id)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNull(CastState.requests.snapshot())
+        } finally {
+            CastState.requests.finish(request.id)
+            org.robolectric.util.ReflectionHelpers.setField(service, "session", null)
+            org.robolectric.util.ReflectionHelpers.setField(service, "requestId", null)
+            serviceController.destroy()
+        }
     }
 
     @Test fun outgoingServiceOwnsPausedReceiverUntilCleanupThenForegroundAutomaticallyResumes() {

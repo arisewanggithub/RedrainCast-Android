@@ -1,9 +1,12 @@
 package org.screencopy.receiver.protocol
 
+import android.net.Network
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import org.mockito.Mockito
+import java.net.InetAddress
 import org.screencopy.receiver.media.HdrBitstream
 import org.screencopy.receiver.media.VideoFormat
 import java.util.Base64
@@ -258,10 +261,17 @@ class HdrVideoTest {
         repeat(17) { modes.put(HdrVideoColor.mode()) }
         assertThrows(ProtocolException::class.java) { ReceiveCapabilities.parse(caps.json().put("videoModes", modes)) }
         val advertisement = JSONObject().put("protocol", "screencopy").put("version", 4).put("name", "Receiver")
-            .put("port", 12345).put("state", "available").put("receiveCapabilities", caps.json())
-        assertEquals(caps, dev.screencopy.sender.Discovery.decode(advertisement.toString().toByteArray(), "192.0.2.1", 0).receiveCapabilities)
+            .put("port", 12345).put("state", "available")
+            .put("instanceId", "0123456789abcdef0123456789abcdef")
+            .put("addresses", JSONArray().put("192.0.2.1"))
+            .put("receiveCapabilities", caps.json())
+        val source = InetAddress.getByName("192.0.2.1")
+        val network = Mockito.mock(Network::class.java)
+        assertEquals(caps, dev.screencopy.sender.Discovery.decode(advertisement.toString().toByteArray(),
+            source, network, "wlan0", 0).first.receiveCapabilities)
         advertisement.remove("receiveCapabilities")
-        assertNull(dev.screencopy.sender.Discovery.decode(advertisement.toString().toByteArray(), "192.0.2.1", 0).receiveCapabilities)
+        assertNull(dev.screencopy.sender.Discovery.decode(advertisement.toString().toByteArray(),
+            source, network, "wlan0", 0).first.receiveCapabilities)
     }
 
     @Test fun preparationExtensionAppliesOnlyToExplicitVersionOne() {

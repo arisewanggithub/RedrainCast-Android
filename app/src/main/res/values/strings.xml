@@ -37,6 +37,14 @@
     <string name="rc_available">Available</string>
     <string name="rc_busy">Busy</string>
     <string name="rc_selected">Selected receiver</string>
+    <string name="rc_connection">Address: %1$s</string>
+    <string name="rc_connection_auto">Auto</string>
+    <string name="rc_connection_connecting">Connecting</string>
+    <string name="rc_connection_unavailable">%1$s (unavailable)</string>
+    <string name="rc_connection_network">%1$s · %2$s</string>
+    <string name="rc_receiver_identity">Receiver %1$s</string>
+    <string name="rc_show_more_addresses">Show %1$d more addresses</string>
+    <string name="rc_show_fewer_addresses">Show fewer addresses</string>
     <string name="rc_receiver_description">%1$s · %2$s</string>
     <string name="rc_receive_heading">Receive screen</string>
     <string name="rc_receive_description">Incoming casts open automatically and fill this screen.</string>

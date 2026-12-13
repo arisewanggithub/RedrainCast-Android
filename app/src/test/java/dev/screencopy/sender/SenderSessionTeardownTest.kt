@@ -26,6 +26,157 @@ import kotlin.concurrent.thread
 
 @org.junit.FixMethodOrder(org.junit.runners.MethodSorters.NAME_ASCENDING)
 class SenderSessionTeardownTest {
+    @Test(timeout = 15_000) fun confirmedAutoEndpointPublishesOnlyAfterHelloAndUsesNumericFallbackPeer() =
+        assertConnectedPublication(rejectHello = false)
+
+    @Test(timeout = 15_000) fun rejectedHelloDoesNotPublishAConnectedEndpoint() =
+        assertConnectedPublication(rejectHello = true)
+
+    private fun assertConnectedPublication(rejectHello: Boolean) {
+        val helloReceived = CountDownLatch(1)
+        val replyAllowed = CountDownLatch(1)
+        val callbacks = java.util.Collections.synchronizedList(mutableListOf<ReceiverTarget>())
+        val actualHost = AtomicReference<String>()
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            ServerSocket(0).use { server ->
+                val unavailablePort = ServerSocket(0).use { it.localPort }
+                val first = ReceiverTarget("127.0.0.1", unavailablePort,
+                    selection = ReceiverSelection.Auto("receiver"))
+                val winner = ReceiverTarget("localhost", server.localPort)
+                val peer = CompletableFuture.runAsync {
+                    server.accept().use { control ->
+                        control.soTimeout = 5000
+                        actualHost.set(control.localAddress.hostAddress)
+                        assertEquals(Wire.HELLO, Wire.read(control.inputStream).type)
+                        helloReceived.countDown()
+                        check(replyAllowed.await(5, TimeUnit.SECONDS))
+                        Wire.write(control.outputStream, if (rejectHello)
+                            Wire.control(Wire.REJECT, 0, Wire.obj("code" to "VERSION", "message" to "fixture"))
+                        else Wire.control(Wire.HELLO, 0,
+                            org.screencopy.receiver.protocol.V4Fixtures.hello("receiver", "Fixture")
+                                .put("audioOnlyVersion", 1)))
+                        assertEquals(-1, control.inputStream.read())
+                    }
+                }
+                val run = executor.submit {
+                    Mockito.mockStatic(android.util.Log::class.java).use {
+                        val sender = SenderSession(Mockito.mock(Context::class.java),
+                            Settings().apply { video = false }, first, status = {}, finished = {}, diagnostic = {},
+                            captureFactory = { _, _, _, _ -> throw java.io.IOException("Fixture ends after HELLO") },
+                            onConnected = { callbacks.add(it) }, connectionCandidates = listOf(first, winner))
+                        sender.projectionOwner = Mockito.mock(ProjectionOwner::class.java)
+                        sender.run()
+                    }
+                }
+                assertTrue("Sender never reached fallback HELLO", helloReceived.await(5, TimeUnit.SECONDS))
+                assertTrue("TCP success alone must not publish the peer", callbacks.isEmpty())
+                replyAllowed.countDown()
+                run.get(5, TimeUnit.SECONDS)
+                peer.get(5, TimeUnit.SECONDS)
+                if (rejectHello) assertTrue(callbacks.isEmpty())
+                else {
+                    assertEquals(listOf(winner.copy(host = actualHost.get())), callbacks)
+                    assertNotEquals("localhost", callbacks.single().host)
+                    assertNotEquals(first.port, callbacks.single().port)
+                }
+            }
+        } finally {
+            replyAllowed.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    private enum class AutoStopPoint { BEFORE_PUBLICATION, CONNECT_FAILURE, CONNECT_SUCCESS }
+
+    @Test(timeout = 30_000) fun stopDuringFirstAutoAttemptPreventsFallbackBeforeAsyncCleanup() =
+        assertAutoStop(AutoStopPoint.CONNECT_FAILURE)
+
+    @Test(timeout = 30_000) fun stopBeforeLinkPublicationPreventsAutoAttempts() =
+        assertAutoStop(AutoStopPoint.BEFORE_PUBLICATION)
+
+    @Test(timeout = 30_000) fun stopDuringSuccessfulAutoAttemptPreventsOrdinaryHello() =
+        assertAutoStop(AutoStopPoint.CONNECT_SUCCESS)
+
+    private fun assertAutoStop(point: AutoStopPoint) {
+        val firstConnecting = CountDownLatch(1)
+        val failFirst = CountDownLatch(1)
+        val beforePublication = CountDownLatch(1)
+        val abortEntered = CountDownLatch(1)
+        val releaseAbort = CountDownLatch(1)
+        val abortFinished = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val firstAttempts = AtomicInteger()
+        val fallbackAttempts = AtomicInteger()
+        val socketsCreated = AtomicInteger()
+        val helloBytes = java.io.ByteArrayOutputStream()
+        val senderRef = AtomicReference<SenderSession>()
+        val tasks = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val statuses = java.util.Collections.synchronizedList(mutableListOf<String>())
+        try {
+            val run = tasks.submit {
+                Mockito.mockStatic(android.util.Log::class.java).use {
+                    Mockito.mockConstruction(Socket::class.java) { socket, _ ->
+                        val number = socketsCreated.incrementAndGet()
+                        if (number == 1) {
+                            Mockito.`when`(socket.outputStream).thenReturn(helloBytes)
+                            Mockito.doAnswer {
+                                firstAttempts.incrementAndGet()
+                                firstConnecting.countDown()
+                                check(failFirst.await(8, TimeUnit.SECONDS))
+                                if (point == AutoStopPoint.CONNECT_FAILURE)
+                                    throw java.net.ConnectException("controlled first failure")
+                                null
+                            }.`when`(socket).connect(Mockito.any(java.net.SocketAddress::class.java), Mockito.anyInt())
+                        } else if (number > 3) {
+                            Mockito.doAnswer {
+                                fallbackAttempts.incrementAndGet()
+                                throw java.net.ConnectException("controlled fallback failure")
+                            }.`when`(socket).connect(Mockito.any(java.net.SocketAddress::class.java), Mockito.anyInt())
+                        }
+                    }.use {
+                        val first = ReceiverTarget("127.0.0.1", 41001)
+                        val second = ReceiverTarget("127.0.0.1", 41002)
+                        val sender = SenderSession(Mockito.mock(Context::class.java), Settings(), first,
+                            { value ->
+                                statuses.add(value)
+                                if (value == "ConnectingReceiver" && point == AutoStopPoint.BEFORE_PUBLICATION) {
+                                    beforePublication.countDown()
+                                    check(failFirst.await(8, TimeUnit.SECONDS))
+                                }
+                            }, { finished.countDown() }, diagnostic = { line ->
+                                if (line.contains("stop_stage=STARTUP_CANCEL")) {
+                                    abortEntered.countDown()
+                                    check(releaseAbort.await(8, TimeUnit.SECONDS))
+                                }
+                                if (line.contains("stop_stage=STARTUP_BRIDGE_CLOSE_END")) abortFinished.countDown()
+                            }, connectionCandidates = listOf(first, second))
+                        sender.projectionOwner = Mockito.mock(ProjectionOwner::class.java)
+                        senderRef.set(sender)
+                        sender.run()
+                    }
+                }
+            }
+            val entered = if (point == AutoStopPoint.BEFORE_PUBLICATION) beforePublication else firstConnecting
+            assertTrue("startup did not reach the selected boundary", entered.await(8, TimeUnit.SECONDS))
+            checkNotNull(senderRef.get()).stop()
+            assertTrue("asynchronous cleanup did not pause", abortEntered.await(8, TimeUnit.SECONDS))
+            failFirst.countDown()
+            assertTrue("session did not finish while cleanup was paused", finished.await(8, TimeUnit.SECONDS))
+            run.get(8, TimeUnit.SECONDS)
+            releaseAbort.countDown()
+            assertTrue("asynchronous cleanup did not finish", abortFinished.await(8, TimeUnit.SECONDS))
+            assertEquals(if (point == AutoStopPoint.BEFORE_PUBLICATION) 0 else 1, firstAttempts.get())
+            assertEquals("Stop must not admit a fallback candidate", 0, fallbackAttempts.get())
+            assertEquals("Stop must prevent ordinary HELLO", 0, helloBytes.size())
+            assertEquals(statuses.toString(), "Idle", statuses.last())
+        } finally {
+            failFirst.countDown()
+            releaseAbort.countDown()
+            tasks.shutdownNow()
+        }
+    }
+
     @Test(timeout = 20_000) fun savedCompressedSelectionReachesInitialSessionAndConfig() {
         for (codec in listOf("opus", "aac")) ServerSocket(0).use { server ->
             val senderRef = AtomicReference<SenderSession>()
@@ -90,7 +241,7 @@ class SenderSessionTeardownTest {
             }.use {
                 Mockito.mockStatic(android.util.Log::class.java).use {
                     val sender = SenderSession(context, settings,
-                        ReceiverTarget("127.0.0.1", server.localPort), statuses::add, {}, {})
+                        ReceiverTarget("127.0.0.1", server.localPort), statuses::add, {}, diagnostic = {})
                     senderRef.set(sender)
                     sender.projectionOwner = Mockito.mock(ProjectionOwner::class.java)
                     sender.run()
@@ -195,7 +346,7 @@ class SenderSessionTeardownTest {
                         ReceiverTarget("127.0.0.1", server.localPort), {
                             statuses.add(it)
                             if (it == "Streaming") streaming.countDown()
-                        }, {}, {})
+                        }, {}, diagnostic = {})
                     senderRef.set(sender)
                     sender.projectionOwner = Mockito.mock(ProjectionOwner::class.java)
                     sender.run()
@@ -242,7 +393,7 @@ class SenderSessionTeardownTest {
             }.use { captures ->
                 Mockito.mockStatic(android.util.Log::class.java).use {
                     val sender = SenderSession(context, Settings().apply { video = false },
-                        ReceiverTarget("127.0.0.1", server.localPort), statuses::add, {}, {})
+                        ReceiverTarget("127.0.0.1", server.localPort), statuses::add, {}, diagnostic = {})
                     sender.projectionOwner = Mockito.mock(ProjectionOwner::class.java)
                     sender.run()
                     Mockito.verify(captures.constructed().single(), Mockito.never())
@@ -475,7 +626,7 @@ class SenderSessionTeardownTest {
         }.`when`(trace).takeCompleted(false)
         Mockito.doAnswer { forced.countDown(); null }.`when`(trace).takeCompleted(true)
         val sender = SenderSession(Mockito.mock(Context::class.java), Settings(),
-            ReceiverTarget("127.0.0.1", 7007), {}, {}, {})
+            ReceiverTarget("127.0.0.1", 7007), {}, {}, diagnostic = {})
         SenderSession::class.java.getDeclaredField("frameTrace").apply { isAccessible = true }.set(sender, trace)
         val dump = SenderSession::class.java.getDeclaredMethod("dumpVideoTrace", Boolean::class.javaPrimitiveType)
             .apply { isAccessible = true }
@@ -498,7 +649,7 @@ class SenderSessionTeardownTest {
     @Test fun streamingStatusRequiresBothTracksAndIsPublishedOnlyOnTransitions() {
         val statuses = java.util.Collections.synchronizedList(mutableListOf<String>())
         val sender = SenderSession(Mockito.mock(Context::class.java), Settings(),
-            ReceiverTarget("127.0.0.1", 7007), statuses::add, {}, {})
+            ReceiverTarget("127.0.0.1", 7007), statuses::add, {}, diagnostic = {})
         fun field(name: String) = SenderSession::class.java.getDeclaredField(name).apply { isAccessible = true }
         val stateChanged = SenderSession::class.java.getDeclaredMethod("recoveryStateChanged", String::class.java)
             .apply { isAccessible = true }
@@ -586,7 +737,7 @@ class SenderSessionTeardownTest {
     @Test(timeout = 15_000) fun recoveryCompletionBetweenBeginCheckAndPlayingClearIsPublished() {
         val statuses = java.util.Collections.synchronizedList(mutableListOf<String>())
         val sender = SenderSession(Mockito.mock(Context::class.java), Settings().apply { audio = false },
-            ReceiverTarget("127.0.0.1", 7007), statuses::add, {}, {})
+            ReceiverTarget("127.0.0.1", 7007), statuses::add, {}, diagnostic = {})
         fun field(name: String) = SenderSession::class.java.getDeclaredField(name).apply { isAccessible = true }
         val stateChanged = SenderSession::class.java.getDeclaredMethod("recoveryStateChanged", String::class.java)
             .apply { isAccessible = true }

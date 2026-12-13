@@ -5,16 +5,18 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.screencopy.receiver.net.ReceiverServer
 import org.screencopy.receiver.protocol.DiagnosticDiscovery
-import java.net.DatagramPacket
-import java.net.DatagramSocket
+import android.net.Network
 import java.net.InetAddress
-import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicInteger
+import org.mockito.Mockito
 
 class DiagnosticDiscoveryTest {
+    private val source = InetAddress.getByName("192.168.1.3")
+    private val network = Mockito.mock(Network::class.java)
     private fun advertisement(extra: String = "") =
-        """{"protocol":"screencopy","version":4,"name":"Receiver","port":27183,"state":"available"$extra}"""
-    private fun decode(value: String) = Discovery.decode(value.toByteArray(), "192.168.1.3", 1)
+        """{"protocol":"screencopy","version":4,"name":"Receiver","port":27183,"state":"available","instanceId":"0123456789abcdef0123456789abcdef","addresses":["192.168.1.3"]$extra}"""
+    private fun decode(value: String) =
+        Discovery.decode(value.toByteArray(), source, network, "wlan0", 1).first
     private fun rejects(value: String) {
         try { decode(value); fail("Invalid diagnostic advertisement accepted") }
         catch (_: IllegalArgumentException) {}
@@ -25,9 +27,8 @@ class DiagnosticDiscoveryTest {
         assertNull(decode(advertisement()).diagnostic)
         val receiver = decode(advertisement(""","diagnostic":{"version":1,"port":43210,"access":"lan"}"""))
         assertEquals(43210, receiver.diagnostic?.port)
-        assertEquals(27183, receiver.port)
-        assertEquals("192.168.1.3", receiver.host)
-        assertEquals(27183, receiver.target().port)
+        assertEquals(27183, receiver.endpoints.single().port)
+        assertEquals("192.168.1.3", receiver.endpoints.single().host)
     }
 
     @Test fun malformedTypedValuesRangesMissingFieldsAndDuplicateKeysAreRejected() {
@@ -72,7 +73,6 @@ class DiagnosticDiscoveryTest {
         }).use { server ->
             server.start()
             assertFalse(JSONObject(String(server.advertisement())).has("diagnostic"))
-            assertNull(Discovery.decode(server.advertisement(), "127.0.0.1", 1).diagnostic)
             assertTrue(server.advertisement().size <= 1024)
             server.close()
             assertFalse(JSONObject(String(server.advertisement())).has("diagnostic"))
@@ -86,18 +86,19 @@ class DiagnosticDiscoveryTest {
         }
     }
 
-    @Test fun udpAdvertisementDoesNotExposeDiagnosticEndpoint() {
-        val first = InetAddress.getByName("127.0.0.1")
+    @Test fun observedIpv6SourceMatchesEquivalentAdvertisedLiteralByAddressBytes() {
+        val source = InetAddress.getByName("2001:0db8:0:0:0:0:0:1")
+        val json = advertisement().replace("192.168.1.3", "2001:db8::1")
+        val receiver = Discovery.decode(json.toByteArray(), source, network, "wlan0", 1).first
+
+        assertEquals(Discovery.AddressFamily.IPV6, receiver.endpoints.single().family)
+        assertTrue(receiver.endpoints.single().host.contains(":"))
+    }
+
+    @Test fun multicastAdvertisementDoesNotExposeDiagnosticEndpoint() {
         ReceiverServer.forProtocolTests("Receiver", diagnosticDiscovery = { DiagnosticDiscovery(43210) }).use { server ->
             server.start()
-            DatagramSocket(InetSocketAddress(first, 0)).use { receiver ->
-                receiver.soTimeout = 3000
-                server.sendAdvertisement(InetSocketAddress(first, receiver.localPort))
-                val packet = DatagramPacket(ByteArray(1024), 1024)
-                receiver.receive(packet)
-                assertEquals(first, packet.address)
-                assertFalse(JSONObject(String(packet.data, 0, packet.length, Charsets.UTF_8)).has("diagnostic"))
-            }
+            assertFalse(JSONObject(String(server.advertisement())).has("diagnostic"))
         }
     }
 }
