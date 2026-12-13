@@ -254,10 +254,7 @@ class HomeView(
         empty.visibility = if (receiverRows.isEmpty()) VISIBLE else GONE
     }
 
-    private fun focusControl(view: View): Boolean {
-        view.isFocusableInTouchMode = true
-        return view.requestFocus()
-    }
+    private fun focusControl(view: View): Boolean = view.requestFocusFromTouch()
 
     private inner class ReceiverRow(private val key: String) {
         val view = LinearLayout(activity).apply {

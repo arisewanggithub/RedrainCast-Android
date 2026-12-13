@@ -2,11 +2,13 @@ package dev.redrain.cast
 
 import android.app.Activity
 import android.os.Looper
+import android.os.SystemClock
 import android.content.ClipboardManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Rect
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -57,6 +59,114 @@ class HomeViewTest {
         val popup = ShadowListPopupWindow.getLatestListPopupWindow()
         val list = checkNotNull(popup.listView)
         list.performItemClick(list.getChildAt(position), position, position.toLong())
+    }
+
+    private fun tap(activity: Activity, target: View) {
+        shadowOf(Looper.getMainLooper()).idle()
+        target.requestRectangleOnScreen(Rect(0, 0, target.width, target.height), true)
+        val bounds = Rect()
+        assertTrue("Tap target must be visible", target.getGlobalVisibleRect(bounds))
+        val now = SystemClock.uptimeMillis()
+        val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN,
+            bounds.exactCenterX(), bounds.exactCenterY(), 0)
+        val up = MotionEvent.obtain(now, now + 10, MotionEvent.ACTION_UP,
+            bounds.exactCenterX(), bounds.exactCenterY(), 0)
+        try {
+            assertTrue(activity.dispatchTouchEvent(down))
+            assertTrue(activity.dispatchTouchEvent(up))
+            shadowOf(Looper.getMainLooper()).idle()
+        } finally {
+            down.recycle()
+            up.recycle()
+        }
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE) @Config(qualifiers = "w480dp-h1200dp-mdpi")
+    fun unfocusedAddressOpensOnFirstTouchAfterSelectionRestoresFocus() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val home = HomeView(activity, {}, {}, {}, {}, {}, {})
+        activity.setContentView(home)
+        try {
+            val group = receiver("TV", endpoint("192.168.1.8"), endpoint("2001:db8::8"))
+            home.setReceivers(listOf(group))
+            val connection = home.findViewWithTag<Button>("receiver_connection")
+            tap(activity, connection)
+            val popup = ShadowListPopupWindow.getLatestListPopupWindow()
+            assertTrue("An untouched Address control opens on its first tap", popup.isShowing)
+            val list = checkNotNull(popup.listView)
+            list.performItemClick(list.getChildAt(1), 1, 1)
+            assertFalse(popup.isShowing)
+            assertTrue(connection.hasFocus())
+            val send = button(home, activity.getString(R.string.rc_send_to, group.name))
+            assertTrue(send.requestFocusFromTouch())
+            assertFalse(connection.hasFocus())
+            tap(activity, connection)
+            assertTrue("Address must open, not merely regain focus", popup.isShowing)
+            popup.dismiss()
+        } finally { controller.pause().stop().destroy() }
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE) @Config(qualifiers = "w480dp-h1200dp-mdpi")
+    fun focusedAddressToSendActsOnceOnFirstTouchAfterFocusTransfer() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val sent = mutableListOf<ReceiverTarget>()
+        val home = HomeView(activity, {}, {}, { sent.add(it) }, {}, {}, {})
+        activity.setContentView(home)
+        try {
+            val first = endpoint("192.168.1.8")
+            val second = endpoint("2001:db8::8")
+            val group = receiver("TV", first, second)
+            home.setReceivers(listOf(group))
+            val connection = home.findViewWithTag<Button>("receiver_connection")
+            tap(activity, connection)
+            val popup = ShadowListPopupWindow.getLatestListPopupWindow()
+            home.setReceivers(listOf(group.copy(endpoints = listOf(first))))
+            val send = button(home, activity.getString(R.string.rc_send_to, group.name))
+            assertFalse(popup.isShowing)
+            assertTrue("Collapsing the chooser transfers focus to Send", send.hasFocus())
+            home.setReceivers(listOf(group))
+            assertTrue(connection.requestFocusFromTouch())
+            assertFalse(send.hasFocus())
+            tap(activity, send)
+            assertEquals("One tap must send exactly once", listOf(group.autoTarget()), sent)
+        } finally { controller.pause().stop().destroy() }
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE) @Config(qualifiers = "w480dp-h1200dp-mdpi")
+    fun restoredAddressFocusSupportsDpadChooserAndKeyboardSend() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val sent = mutableListOf<ReceiverTarget>()
+        val home = HomeView(activity, {}, {}, { sent.add(it) }, {}, {}, {})
+        activity.setContentView(home)
+        try {
+            val first = endpoint("192.168.1.8")
+            val group = receiver("TV", first, endpoint("2001:db8::8"))
+            home.setReceivers(listOf(group))
+            val connection = home.findViewWithTag<Button>("receiver_connection")
+            tap(activity, connection)
+            val popup = ShadowListPopupWindow.getLatestListPopupWindow()
+            val list = checkNotNull(popup.listView)
+            list.performItemClick(list.getChildAt(1), 1, 1)
+            assertTrue(connection.hasFocus())
+            fun key(code: Int) {
+                activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+                activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+                shadowOf(Looper.getMainLooper()).idle()
+            }
+            key(KeyEvent.KEYCODE_DPAD_CENTER)
+            assertTrue("D-pad activation must reopen the restored chooser", popup.isShowing)
+            popup.dismiss()
+            assertTrue(connection.requestFocusFromTouch())
+            val next = connection.focusSearch(View.FOCUS_RIGHT)
+            assertSame("Rightward focus navigation must reach Send",
+                button(home, activity.getString(R.string.rc_send_to, group.name)), next)
+            assertTrue(next.requestFocus())
+            key(KeyEvent.KEYCODE_ENTER)
+            assertEquals(listOf(group.target(first)), sent)
+        } finally { controller.pause().stop().destroy() }
     }
 
     @Test fun nearbyRowsAreStableBusyIsDisabledAndSelectedExpiredReceiverCanStop() {
