@@ -673,7 +673,7 @@ private class HarnessProcess(private val commands: HarnessCommands, output: java
             null
         }.`when`(backend).requestKeyFrame()
         val gate = object : LiveCastHelloGate {
-            override fun createControlConnection(deadlineNs: Long): Socket = ObservedSocket({ message ->
+            override fun createControlConnection(deadlineNs: Long, candidate: ReceiverTarget): Socket = ObservedSocket({ message ->
                 telemetryEvidence?.observe(message.type, message.payload, false)
                 if (message.type == Wire.SESSION_END) {
                     sessionEnd.set(true)

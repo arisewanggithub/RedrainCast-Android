@@ -1,6 +1,7 @@
 package org.screencopy.receiver.net
 
 import android.media.MediaCodecList
+import android.net.Network
 import dev.redrain.cast.diagnostics.*
 import android.view.Surface
 import org.json.JSONArray
@@ -38,13 +39,12 @@ import org.screencopy.receiver.ui.ReceiverOrientationException
 import org.screencopy.receiver.ui.VideoPresentation
 import java.io.EOFException
 import java.io.IOException
-import java.net.DatagramPacket
-import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.MulticastSocket
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
@@ -54,6 +54,8 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.ThreadLocalRandom
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -69,11 +71,16 @@ internal data class ReceiverDisplayInterface(
     val name: String, val isVirtual: Boolean, val addresses: List<InetAddress>
 )
 
+internal data class ReceiverDisplayAddress(
+    val address: InetAddress, val interfaceName: String, val network: Network?
+)
+
 data class ReceiverDisplayNetworks(
     val vpnInterfaces: Set<String> = emptySet(),
     val imsOnlyInterfaces: Set<String> = emptySet(),
     val internetCellularInterfaces: Set<String> = emptySet(),
-    val ipv6Addresses: Map<String, List<ReceiverIpv6Address>> = emptyMap()
+    val ipv6Addresses: Map<String, List<ReceiverIpv6Address>> = emptyMap(),
+    val addressNetworks: Map<String, Network> = emptyMap()
 )
 
 data class ReceiverIpv6Address(
@@ -89,24 +96,39 @@ private val cellularInterfaceName = Regex("^(?:r_)?rmnet.*|^ccmni.*|^pdp.*|^wwan
 
 internal fun receiverDisplayAddresses(
     interfaces: List<ReceiverDisplayInterface>, networks: ReceiverDisplayNetworks
-): List<String> = orderedReceiverAddresses(interfaces.filter {
-    it.name !in networks.vpnInterfaces && it.name !in networks.imsOnlyInterfaces &&
-        !softwareInterfaceName.matches(it.name) &&
-        (!it.isVirtual || it.name in networks.internetCellularInterfaces || cellularInterfaceName.matches(it.name))
-}.flatMap { iface ->
-    val metadata = networks.ipv6Addresses[iface.name].orEmpty()
-        .groupBy { it.address }.mapValues { (_, entries) -> entries.distinct().singleOrNull() }
-    val stable = iface.addresses.mapNotNull { metadata[it] }.filter {
-        !it.temporary && it.usable && !it.address.isLinkLocalAddress &&
-            !it.address.isLoopbackAddress && !it.address.isAnyLocalAddress && !it.address.isMulticastAddress
+): List<String> = receiverDisplayAddressSnapshot(interfaces, networks).map { it.address.hostAddress }
+
+internal fun receiverDisplayAddressSnapshot(
+    interfaces: List<ReceiverDisplayInterface>, networks: ReceiverDisplayNetworks
+): List<ReceiverDisplayAddress> {
+    val selected = interfaces.filter {
+        it.name !in networks.vpnInterfaces && it.name !in networks.imsOnlyInterfaces &&
+            !softwareInterfaceName.matches(it.name) &&
+            (!it.isVirtual || it.name in networks.internetCellularInterfaces || cellularInterfaceName.matches(it.name))
+    }.flatMap { iface ->
+        val metadata = networks.ipv6Addresses[iface.name].orEmpty()
+            .groupBy { it.address }.mapValues { (_, entries) -> entries.distinct().singleOrNull() }
+        val stable = iface.addresses.mapNotNull { metadata[it] }.filter {
+            !it.temporary && it.usable && !it.address.isLinkLocalAddress &&
+                !it.address.isLoopbackAddress && !it.address.isAnyLocalAddress && !it.address.isMulticastAddress
+        }
+        iface.addresses.filterNot { address ->
+            val info = metadata[address]
+            (address is Inet6Address && address.isLinkLocalAddress) ||
+                (address is Inet4Address && unusableDisplayIpv4(address)) ||
+                (info != null && info.temporary && stable.any { equivalentIpv6Prefix(info, it) })
+        }.map { address ->
+            ReceiverDisplayAddress(address, iface.name, networks.addressNetworks[
+                receiverAddressNetworkKey(iface.name, address)])
+        }
     }
-    iface.addresses.filterNot { address ->
-        val info = metadata[address]
-        (address is Inet6Address && address.isLinkLocalAddress) ||
-            (address is Inet4Address && unusableDisplayIpv4(address)) ||
-            (info != null && info.temporary && stable.any { equivalentIpv6Prefix(info, it) })
-    }
-})
+    return selected.sortedWith(compareBy<ReceiverDisplayAddress> {
+        if (it.address is Inet4Address) 0 else 1
+    }.thenBy { it.address.hostAddress })
+}
+
+internal fun receiverAddressNetworkKey(interfaceName: String, address: InetAddress): String =
+    interfaceName + ":" + address.address.joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
 private fun equivalentIpv6Prefix(a: ReceiverIpv6Address, b: ReceiverIpv6Address): Boolean {
     if (a.scope != b.scope || a.prefixLength != b.prefixLength || a.prefixLength !in 1..128) return false
@@ -204,7 +226,7 @@ class ReceiverServer private constructor(
     private val liveCastAccess: LiveReceiverCastAccess? = null,
     private val bindAddress: InetAddress? = null,
     private val discoveryEnabled: Boolean = true,
-    private val discoveryTargetsForTests: (() -> Collection<InetSocketAddress>)? = null,
+    private val discoveryMaintenanceForTests: () -> Unit = {},
     private val controlObservedForTests: (Message, String) -> Unit = { _, _ -> },
     private val controlQueuedForTests: ((Message) -> Unit)? = null,
     private val beforeTrackPollForTests: () -> Unit = {},
@@ -331,7 +353,7 @@ class ReceiverServer private constructor(
     private var statisticsTask: java.util.concurrent.ScheduledFuture<*>? = null
     private var listener: ServerSocket? = null
     private var acceptThread: Thread? = null
-    private var udp: DatagramSocket? = null
+    @Volatile private var advertisedAddressSnapshot: List<ReceiverDisplayAddress>? = null
     @Volatile private var networkSignature = ""
     private var displaySignature = ""
     private var visibleSignature = ""
@@ -369,11 +391,11 @@ class ReceiverServer private constructor(
                     }
                 }
             }
-            if (discoveryEnabled) udp = DatagramSocket().apply { broadcast = true }
+            val selectedAddresses = refreshDisplayAddressSnapshot()
             val addresses = addresses()
             networkSignature = addresses.filterNot { ':' in it }.joinToString()
             displaySignature = addresses.joinToString()
-            visibleSignature = displayAddresses().joinToString()
+            visibleSignature = displaySnapshotSignature(selectedAddresses)
             lastNativeAdmissionBlocked = nativeAdmissionBlocked
             val observationProducer = controlObservation?.producer()
             acceptThread = Thread({
@@ -399,9 +421,24 @@ class ReceiverServer private constructor(
 
     fun addresses(): List<String> = orderedReceiverAddresses(interfaces().flatMap { it.inetAddresses.toList() })
 
-    internal fun displayAddresses(): List<String> = receiverDisplayAddresses(interfaces().map {
-        ReceiverDisplayInterface(it.name, it.isVirtual, it.inetAddresses.toList())
-    }, displayNetworks())
+    private fun computeDisplayAddressSnapshot(): List<ReceiverDisplayAddress> =
+        receiverDisplayAddressSnapshot(interfaces().map {
+            ReceiverDisplayInterface(it.name, it.isVirtual, it.inetAddresses.toList())
+        }, displayNetworks())
+
+    internal fun displayAddressSnapshot(): List<ReceiverDisplayAddress> =
+        advertisedAddressSnapshot ?: computeDisplayAddressSnapshot()
+
+    private fun refreshDisplayAddressSnapshot(): List<ReceiverDisplayAddress> =
+        computeDisplayAddressSnapshot().toList().also { advertisedAddressSnapshot = it }
+
+    private fun displaySnapshotSignature(snapshot: List<ReceiverDisplayAddress>) =
+        snapshot.joinToString("|") {
+            "${it.interfaceName}:${it.address.hostAddress}:${it.network}"
+        }
+
+    internal fun displayAddresses(): List<String> =
+        displayAddressSnapshot().map { it.address.hostAddress }
 
     fun disconnect(reason: String) { active.get()?.requestStop(reason) }
 
@@ -450,7 +487,7 @@ class ReceiverServer private constructor(
                 val addresses = addresses()
                 val signature = addresses.filterNot { ':' in it }.joinToString()
                 val currentDisplaySignature = addresses.joinToString()
-                val currentVisibleSignature = displayAddresses().joinToString()
+                val currentVisibleSignature = displaySnapshotSignature(refreshDisplayAddressSnapshot())
                 if (signature != networkSignature) {
                     networkSignature = signature
                     disconnect("Receiver network changed; reconnect using its current address")
@@ -469,6 +506,7 @@ class ReceiverServer private constructor(
                     lastNativeAdmissionBlocked = blocked
                 }
                 stage = "ADVERTISEMENT"
+                discoveryMaintenanceForTests()
                 if (discoveryEnabled) advertise()
             }
         } catch (e: Exception) {
@@ -483,41 +521,104 @@ class ReceiverServer private constructor(
     }
 
     private fun advertise() {
-        val targets = discoveryTargetsForTests?.invoke() ?: interfaces()
-            .flatMap { it.interfaceAddresses }.mapNotNull { it.broadcast }.toSet()
-            .map { InetSocketAddress(it, DISCOVERY_PORT) }
-        targets.forEach(::sendAdvertisement)
+        val selected = displayAddressSnapshot()
+        if (selected.isEmpty()) {
+            if (ticks % 10 == 1)
+                onDiscoveryDiagnostic("event=DISCOVERY_ADVERTISE sources=0 scheduled=0 udpPort=$DISCOVERY_PORT packets=${advertisementPackets.get()}")
+            return
+        }
+        if (selected.size > MAX_ADVERTISEMENT_ADDRESSES) {
+            discoveryFailure("Discovery address list exceeds $MAX_ADVERTISEMENT_ADDRESSES entries; automatic offers disabled.")
+            return
+        }
+        val bytes = try { advertisement(selected) }
+        catch (error: Exception) {
+            discoveryFailure(error.message ?: "Discovery advertisement could not be encoded.")
+            return
+        }
+        var scheduled = 0
+        for (source in selected) {
+            val network = source.network
+            if (network == null) {
+                onDiscoveryDiagnostic("event=DISCOVERY_SOURCE_UNAVAILABLE address=${source.address.hostAddress.substringBefore('%')} " +
+                    "interface=${source.interfaceName} reason=network-metadata-missing")
+                continue
+            }
+            try {
+                timer.schedule({
+                    if (!running.get()) return@schedule
+                    try {
+                        if (!listenerServes(source.address))
+                            throw IOException("The TCP listener does not serve this address family")
+                        sendMulticastAdvertisement(source, network, bytes)
+                        advertisementPackets.incrementAndGet()
+                    } catch (error: Exception) {
+                        onDiscoveryDiagnostic("event=DISCOVERY_SOURCE_FAILED address=${source.address.hostAddress.substringBefore('%')} " +
+                            "interface=${source.interfaceName} exception=${error.javaClass.simpleName}")
+                    }
+                }, ThreadLocalRandom.current().nextLong(251), TimeUnit.MILLISECONDS)
+                scheduled++
+            } catch (error: RejectedExecutionException) {
+                if (running.get()) throw error
+            }
+        }
         if (ticks % 10 == 1)
-            onDiscoveryDiagnostic("event=DISCOVERY_ADVERTISE targets=${targets.size} destinations=${targets.map { it.address.hostAddress }.sorted().joinToString(",")} udpPort=$DISCOVERY_PORT packets=${advertisementPackets.get()} busy=${active.get() != null || ReceiverV4NativeAttempts.process.occupied()}")
+            onDiscoveryDiagnostic("event=DISCOVERY_ADVERTISE sources=${selected.size} scheduled=$scheduled udpPort=$DISCOVERY_PORT " +
+                "packets=${advertisementPackets.get()} busy=${active.get() != null || ReceiverV4NativeAttempts.process.occupied()}")
     }
 
-    internal fun sendAdvertisement(target: InetSocketAddress) {
-        val socket = checkNotNull(udp)
-        synchronized(socket) {
-            try {
-                socket.connect(target)
-            } catch (e: SocketException) {
-                socket.disconnect()
-                onDiscoveryDiagnostic("event=DISCOVERY_ROUTE_UNAVAILABLE exception=${e.javaClass.simpleName}")
+    private fun sendMulticastAdvertisement(source: ReceiverDisplayAddress, network: Network, bytes: ByteArray) {
+        val address = source.address
+        val group = if (address is Inet4Address) IPV4_DISCOVERY_GROUP else IPV6_DISCOVERY_GROUP
+        val networkInterface = NetworkInterface.getByName(source.interfaceName)
+            ?: throw IOException("Discovery interface is unavailable")
+        if (!networkInterface.supportsMulticast())
+            throw IOException("Discovery interface does not support multicast")
+        MulticastSocket(null).use { socket ->
+            socket.reuseAddress = true
+            network.bindSocket(socket)
+            socket.bind(InetSocketAddress(address, 0))
+            socket.networkInterface = networkInterface
+            socket.timeToLive = 1
+            socket.send(java.net.DatagramPacket(bytes, bytes.size, InetSocketAddress(group, DISCOVERY_PORT)))
+            if (dev.redrain.cast.BuildConfig.DEBUG) {
+                val family = if (address is Inet4Address) "IPV4" else "IPV6"
+                android.util.Log.d("ScreenCopyReceiver",
+                    "event=DISCOVERY_SOURCE_SENT actualLocal=${socket.localAddress.hostAddress.substringBefore('%')}:${socket.localPort} " +
+                        "network=$network interface=${source.interfaceName} group=${group.hostAddress} " +
+                        "family=$family instanceId=$instanceId port=$listeningPort")
             }
-            try {
-                val bytes = advertisement()
-                socket.send(DatagramPacket(bytes, bytes.size, target))
-            } finally {
-                socket.disconnect()
-            }
-            advertisementPackets.incrementAndGet()
         }
     }
 
-    internal fun advertisement(): ByteArray {
+    private fun listenerServes(address: InetAddress): Boolean {
+        val bound = checkNotNull(listener).inetAddress
+        return bound.isAnyLocalAddress || bound.address.size == address.address.size
+    }
+
+    private fun discoveryFailure(message: String) {
+        onDiscoveryDiagnostic("event=DISCOVERY_ADVERTISEMENT_UNAVAILABLE reason=${message.replace('\n', ' ')}")
+        onStatus("Discovery unavailable", message)
+    }
+
+    internal fun advertisement(): ByteArray = advertisement(displayAddressSnapshot())
+
+    private fun advertisement(selected: List<ReceiverDisplayAddress>): ByteArray {
+        check(selected.size <= MAX_ADVERTISEMENT_ADDRESSES) {
+            "Discovery address list exceeds $MAX_ADVERTISEMENT_ADDRESSES entries; automatic offers disabled."
+        }
+        val addresses = JSONArray()
+        selected.forEach { addresses.put(it.address.hostAddress.substringBefore('%')) }
         val bytes = JSONObject().put("protocol", "screencopy").put("version", protocolVersion)
             .put("name", name).put("port", listeningPort)
             .put("instanceId", instanceId)
+            .put("addresses", addresses)
             .put("receiveCapabilities", receiveCapabilities().json())
             .put("state", if (active.get() == null && !ReceiverV4NativeAttempts.process.occupied()) "available" else "busy")
             .toString().toByteArray(Charsets.UTF_8)
-        check(bytes.size <= 1024) { "Discovery advertisement exceeds 1024 bytes" }
+        check(bytes.size <= MAX_ADVERTISEMENT_BYTES) {
+            "Discovery advertisement exceeds $MAX_ADVERTISEMENT_BYTES bytes; automatic offers disabled."
+        }
         return bytes
     }
 
@@ -553,7 +654,6 @@ class ReceiverServer private constructor(
             try { action() } catch (e: Exception) { errors.add(e) }
         }
         cleanup { listener?.close() }
-        cleanup { udp?.close() }
         cleanup { clients.close() }
         timer.shutdownNow()
         proxyWriter.shutdown()
@@ -4966,6 +5066,10 @@ class ReceiverServer private constructor(
         const val PORT = 54321
         const val DISCOVERY_PORT = 27183
         const val DEFAULT_NAME = "RedrainCast"
+        private const val MAX_ADVERTISEMENT_BYTES = 1024
+        private const val MAX_ADVERTISEMENT_ADDRESSES = 16
+        private val IPV4_DISCOVERY_GROUP = InetAddress.getByName("239.255.83.67")
+        private val IPV6_DISCOVERY_GROUP = InetAddress.getByName("ff12::d343:5243")
         private val ERROR_CODES = setOf("VERSION", "BUSY", "UNSUPPORTED_CONFIG", "PROTOCOL",
             "CAPTURE_FAILED", "AUDIO_FAILED", "DECODER_FAILED", "TIMEOUT", "CONGESTION", "INTERNAL")
         internal fun forProtocolTests(name: String, onStatus: (String, String) -> Unit = { _, _ -> },
@@ -5013,7 +5117,7 @@ class ReceiverServer private constructor(
             liveCastAccess: LiveReceiverCastAccess? = null,
             bindAddress: InetAddress? = null,
             discoveryEnabled: Boolean = true,
-            discoveryTargetsForTests: () -> Collection<InetSocketAddress> = { emptyList() },
+            discoveryMaintenanceForTests: () -> Unit = {},
             controlObservedForTests: (Message, String) -> Unit = { _, _ -> },
             controlQueuedForTests: ((Message) -> Unit)? = null,
             beforeTrackPollForTests: () -> Unit = {},
@@ -5049,13 +5153,7 @@ class ReceiverServer private constructor(
                 videoClockImplemented = videoClockImplementedForTests,
                 liveCastAccess = liveCastAccess, bindAddress = bindAddress,
                 discoveryEnabled = discoveryEnabled,
-                discoveryTargetsForTests = {
-                    discoveryTargetsForTests().also { targets ->
-                        require(targets.all { it.address?.isLoopbackAddress == true }) {
-                            "Test discovery targets must be resolved loopback addresses"
-                        }
-                    }
-                },
+                discoveryMaintenanceForTests = discoveryMaintenanceForTests,
                 controlObservedForTests = controlObservedForTests,
                 controlQueuedForTests = controlQueuedForTests,
                 beforeTrackPollForTests = beforeTrackPollForTests,

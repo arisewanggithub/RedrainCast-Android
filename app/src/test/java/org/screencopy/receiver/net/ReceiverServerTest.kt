@@ -1,18 +1,18 @@
 package org.screencopy.receiver.net
 
+import android.net.Network
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Assume.assumeNoException
 import org.junit.Test
+import org.mockito.Mockito
 import org.screencopy.receiver.protocol.*
 import org.screencopy.receiver.ui.ReceiverScreen
 import org.screencopy.receiver.ui.ReceiverScreenEvent
 import org.screencopy.receiver.ui.ScreenPhase
 import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.net.DatagramPacket
-import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.Inet6Address
 import java.net.InetSocketAddress
@@ -29,6 +29,31 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class ReceiverServerTest {
+    @Test fun oversizedDiscoveryAddressListReportsUnavailableAndKeepsManualListenerOpen() {
+        val statuses = ConcurrentLinkedQueue<Pair<String, String>>()
+        ReceiverServer.forProtocolTests("Receiver", discoveryEnabled = false,
+            onStatus = { state, message -> statuses.add(state to message) }).use { server ->
+            server.start()
+            val addresses = (1..17).map {
+                ReceiverDisplayAddress(InetAddress.getByName("192.0.2.$it"), "wlan0", null)
+            }
+            server.javaClass.getDeclaredField("advertisedAddressSnapshot").apply {
+                isAccessible = true
+                set(server, addresses)
+            }
+            server.javaClass.getDeclaredMethod("advertise").apply {
+                isAccessible = true
+                invoke(server)
+            }
+
+            val failure = statuses.single { it.first == "Discovery unavailable" }
+            assertTrue(failure.second.contains("exceeds 16 entries"))
+            Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use {
+                assertTrue(it.isConnected)
+            }
+        }
+    }
+
     @Test fun preferredPortIsUsedWhenAvailable() {
         val loopback = InetAddress.getByName("127.0.0.1")
         try {
@@ -142,6 +167,20 @@ class ReceiverServerTest {
         assertTrue(receiverEndpoint(v6a.hostAddress!!, 1234).endsWith("%3]:1234"))
         assertEquals(listOf(v6a.hostAddress), orderedReceiverAddresses(listOf(v6a)))
         assertTrue(orderedReceiverAddresses(emptyList()).isEmpty())
+    }
+
+    @Test fun typedDisplaySnapshotUsesTheExactEligibleAddressesAndTheirNetwork() {
+        val addresses = listOf(InetAddress.getByName("192.168.1.3"),
+            InetAddress.getByName("2001:db8::1"))
+        val iface = ReceiverDisplayInterface("wlan0", false, addresses)
+        val network = Mockito.mock(Network::class.java)
+        val mappings = addresses.associate { receiverAddressNetworkKey("wlan0", it) to network }
+        val metadata = ReceiverDisplayNetworks(addressNetworks = mappings)
+
+        val snapshot = receiverDisplayAddressSnapshot(listOf(iface), metadata)
+        assertEquals(receiverDisplayAddresses(listOf(iface), metadata), snapshot.map { it.address.hostAddress })
+        assertEquals(addresses.map { it.address.toList() }, snapshot.map { it.address.address.toList() })
+        assertTrue(snapshot.all { it.network === network })
     }
 
     @Test fun receiverDisplayExcludesSoftwareAndVpnButKeepsPhysicalAndCellular() {
@@ -1032,62 +1071,31 @@ class ReceiverServerTest {
         }).use { server ->
             server.start()
             assertTrue("maintenance did not run", advertised.await(5, TimeUnit.SECONDS))
-            assertTrue(diagnostic.get(), diagnostic.get().contains("targets=0 destinations= udpPort=27183 packets=0"))
+            assertTrue(diagnostic.get(), diagnostic.get().contains("sources="))
+            assertTrue(diagnostic.get(), diagnostic.get().contains("scheduled="))
         }
     }
 
-    @Test fun protocolFixtureCanAdvertisePeriodicallyToLoopback() {
-        DatagramSocket(InetSocketAddress(InetAddress.getLoopbackAddress(), 0)).use { receiver ->
-            receiver.soTimeout = 5000
-            val target = InetSocketAddress(InetAddress.getLoopbackAddress(), receiver.localPort)
-            ReceiverServer.forProtocolTests("Loopback", discoveryTargetsForTests = { listOf(target) }).use { server ->
-                server.start()
-                repeat(2) {
-                    val packet = DatagramPacket(ByteArray(1024), 1024)
-                    receiver.receive(packet)
-                    assertTrue(packet.address.isLoopbackAddress)
-                    val advertisement = StrictJson.decode(packet.data.copyOfRange(packet.offset, packet.offset + packet.length))
-                    assertEquals("Loopback", advertisement.string("name"))
-                    assertEquals(server.listeningPort, advertisement.integer("port"))
-                }
-            }
-        }
-    }
-
-    @Test fun protocolFixtureRejectsNonLoopbackDiscoveryTargets() {
-        val rejected = CountDownLatch(1)
-        ReceiverServer.forProtocolTests("Receiver",
-            discoveryTargetsForTests = { listOf(InetSocketAddress(InetAddress.getByName("192.0.2.1"), 27183)) },
-            onDiscoveryDiagnostic = {
-                if (it.contains("event=DISCOVERY_MAINTENANCE_FAILED stage=ADVERTISEMENT exception=IllegalArgumentException"))
-                    rejected.countDown()
-            }).use { server ->
-            server.start()
-            assertTrue("non-loopback target was not rejected", rejected.await(5, TimeUnit.SECONDS))
-        }
-    }
-
-    @Test fun actualDiscoveryDatagramMatchesWindowsFieldsAndStableInstanceId() {
+    @Test fun multicastAdvertisementIncludesTheFullDisplayedAddressList() {
         ReceiverServer.forProtocolTests("Family screen").use { server ->
             server.start()
-            DatagramSocket(InetSocketAddress(InetAddress.getLoopbackAddress(), 0)).use { receiver ->
-                receiver.soTimeout = 1000
-                server.sendAdvertisement(InetSocketAddress(InetAddress.getLoopbackAddress(), receiver.localPort))
-                val packet = DatagramPacket(ByteArray(1024), 1024)
-                receiver.receive(packet)
-                val advertisement = StrictJson.decode(packet.data.copyOfRange(packet.offset, packet.offset + packet.length))
-                assertTrue(packet.address.isLoopbackAddress)
-                assertEquals(setOf("protocol", "version", "name", "port", "state", "instanceId", "receiveCapabilities"),
-                    advertisement.keys().asSequence().toSet())
-                assertFalse(checkNotNull(ReceiveCapabilities.parse(advertisement.obj("receiveCapabilities"))).acceptsHdr)
-                assertTrue(advertisement.getString("instanceId").matches(Regex("[0-9a-f]{32}")))
-                assertEquals(advertisement.getString("instanceId"), StrictJson.decode(server.advertisement()).getString("instanceId"))
-                assertEquals("screencopy", advertisement.string("protocol"))
-                assertEquals(4, advertisement.integer("version"))
-                assertEquals("Family screen", advertisement.string("name"))
-                assertEquals(server.listeningPort, advertisement.integer("port"))
-                assertEquals("available", advertisement.string("state"))
+            val advertisement = StrictJson.decode(server.advertisement())
+            assertEquals(setOf("protocol", "version", "name", "port", "state", "instanceId",
+                "addresses", "receiveCapabilities"), advertisement.keys().asSequence().toSet())
+            assertFalse(checkNotNull(ReceiveCapabilities.parse(advertisement.obj("receiveCapabilities"))).acceptsHdr)
+            assertTrue(advertisement.getString("instanceId").matches(Regex("[0-9a-f]{32}")))
+            assertEquals(advertisement.getString("instanceId"), StrictJson.decode(server.advertisement()).getString("instanceId"))
+            assertEquals("screencopy", advertisement.string("protocol"))
+            assertEquals(4, advertisement.integer("version"))
+            assertEquals("Family screen", advertisement.string("name"))
+            assertEquals(server.listeningPort, advertisement.integer("port"))
+            assertEquals("available", advertisement.string("state"))
+            val listed = advertisement.getJSONArray("addresses").let { values ->
+                (0 until values.length()).map { values.getString(it) }
             }
+            assertEquals(server.displayAddresses().map { it.substringBefore('%') }, listed)
+            assertTrue(listed.all { '%' !in it && !it.startsWith("[") && !it.endsWith("]") })
+            assertTrue(server.advertisement().size <= 1024)
         }
     }
 

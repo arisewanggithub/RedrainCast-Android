@@ -183,7 +183,7 @@ class SenderWriteCompletionTest {
             }
         }
         val sender = SenderSession(Mockito.mock(Context::class.java), Settings(),
-            ReceiverTarget("127.0.0.1", 1), {}, {}, { diagnostics.add(it) })
+            ReceiverTarget("127.0.0.1", 1), {}, {}, diagnostic = { diagnostics.add(it) })
         val outcome = field("outcome").get(sender) as SessionOutcome
         val authorization = field("sizeSwitch").get(sender) as SizeSwitchAuthorization
         private val mux = field("mux").get(sender) as MediaBudget

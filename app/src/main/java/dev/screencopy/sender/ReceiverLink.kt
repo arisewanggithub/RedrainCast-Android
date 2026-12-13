@@ -1,5 +1,10 @@
 package dev.screencopy.sender
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import org.json.JSONArray
 import java.io.Closeable
 import java.io.IOException
@@ -37,7 +42,7 @@ import dev.redrain.cast.diagnostics.LiveSummaryFeature
 import dev.redrain.cast.diagnostics.LiveRemoteCapability
 
 internal interface LiveCastHelloGate {
-    fun createControlConnection(deadlineNs: Long): Socket? = null
+    fun createControlConnection(deadlineNs: Long, candidate: ReceiverTarget): Socket? = null
     fun prepareHello(connection: Socket)
     fun admitHello(connection: Socket): LiveHelloAdmission
     fun finishHello(connection: Socket, payload: ByteArray, validatedHello: JSONObject): LiveRemoteCapability? = null
@@ -48,6 +53,54 @@ internal fun isV4ProtocolFailure(error: Exception): Boolean = when (error) {
     is ProtocolException -> true
     is IOException -> error.message?.let { it.startsWith("PROTOCOL:") || it.startsWith("VERSION:") } == true
     else -> false
+}
+
+internal class CandidateAttemptFence {
+    internal class Attempt(val target: ReceiverTarget, val socket: Socket)
+
+    private val lock = Any()
+    private val availableNetworks = mutableSetOf<Network>()
+    private var current: Attempt? = null
+
+    fun networkAvailable(network: Network) {
+        synchronized(lock) { availableNetworks.add(network) }
+    }
+
+    fun setAvailability(network: Network, available: Boolean) {
+        synchronized(lock) {
+            if (available) availableNetworks.add(network) else availableNetworks.remove(network)
+        }
+    }
+
+    fun begin(
+        target: ReceiverTarget,
+        socket: Socket,
+        checkAdmission: () -> Unit = {},
+        networkIsAvailable: (Network) -> Boolean
+    ): Attempt? = synchronized(lock) {
+        val network = target.network
+        if (network != null && (network !in availableNetworks || !networkIsAvailable(network))) {
+            availableNetworks.remove(network)
+            return@synchronized null
+        }
+        checkAdmission()
+        Attempt(target, socket).also { current = it }
+    }
+
+    fun networkLost(network: Network): Attempt? = synchronized(lock) {
+        availableNetworks.remove(network)
+        current?.takeIf { it.target.network == network }
+    }
+
+    fun isAvailable(network: Network): Boolean = synchronized(lock) {
+        network in availableNetworks
+    }
+
+    fun finish(attempt: Attempt) {
+        synchronized(lock) {
+            if (current === attempt) current = null
+        }
+    }
 }
 
 /**
@@ -213,6 +266,7 @@ internal class SenderV4Lane(
                 val socket = created.socket
                 socket.tcpNoDelay = true
                 socket.soTimeout = minOf(timeoutMillis, Int.MAX_VALUE.toLong()).toInt()
+                target.network?.bindSocket(socket)
                 socket.connect(InetSocketAddress(target.host, target.port), socket.soTimeout)
                 writeCurrentFrame(created, V4Message.json(V4Type.HELLO,
                     Wire.obj("role" to "media", "channel" to if (track == 1) "video" else "audio",
@@ -565,7 +619,8 @@ class ReceiverLink internal constructor(
     private val target: ReceiverTarget, private val senderVideoEnabled: Boolean,
     offeredHelloGate: LiveCastHelloGate?, recordLiveAdmission: Boolean = false,
     private val checkCastBeforeHelloWrite: () -> Unit,
-    private val timer: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
+    private val timer: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(),
+    private val startupStopped: () -> Boolean = { false }
 ) : Closeable {
     constructor(target: ReceiverTarget, senderVideoEnabled: Boolean = true) :
         this(target, senderVideoEnabled, null, checkCastBeforeHelloWrite = {})
@@ -576,14 +631,20 @@ class ReceiverLink internal constructor(
         /** Constructs the V4 endpoint with optional internal diagnostic hooks. */
         fun v4Control(target: ReceiverTarget, senderVideoEnabled: Boolean = true,
                       helloGate: LiveCastHelloGate? = null, recordLiveAdmission: Boolean = false,
-                      checkBeforeHello: () -> Unit = {}) =
-            ReceiverLink(target, senderVideoEnabled, helloGate, recordLiveAdmission, checkBeforeHello)
+                      checkBeforeHello: () -> Unit = {}, startupStopped: () -> Boolean = { false }) =
+            ReceiverLink(target, senderVideoEnabled, helloGate, recordLiveAdmission, checkBeforeHello,
+                startupStopped = startupStopped)
     }
 
     private val liveHelloGate = if (LiveSummaryFeature.available) offeredHelloGate else null
     private val cacheLiveAdmission = LiveSummaryFeature.available && (recordLiveAdmission || liveHelloGate != null)
     private val sockets = Array(3) { Socket() }
     @Volatile private var controlSocket = sockets[0]
+    @Volatile private var selectedTarget = target
+    @Volatile private var connectionCandidates: List<ReceiverTarget> = listOf(target)
+    private val candidateAttemptFence = CandidateAttemptFence()
+    @Volatile private var networkManager: ConnectivityManager? = null
+    @Volatile private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val controlLifecycle = Any()
     private val controlConnectionPrepared = AtomicBoolean()
     private val gates = Array(3) { Any() }
@@ -629,6 +690,7 @@ class ReceiverLink internal constructor(
     internal var requestedDiagnosticPrearm: dev.redrain.cast.diagnostics.LiveSenderPrearm? = null
         private set
     val connectedHost: String get() = checkNotNull(controlSocket.inetAddress?.hostAddress)
+    internal val connectedTarget: ReceiverTarget get() = selectedTarget
     internal val liveControlSocket: Socket
         get() = controlSocket
     internal val liveNoHelloBytes: Boolean get() = !controlHelloStarted
@@ -637,19 +699,146 @@ class ReceiverLink internal constructor(
             controlSocket === it.connection && !it.connection.isClosed
     }
 
-    private fun connectSocket(socket: Socket) {
+    internal fun setConnectionCandidates(candidates: List<ReceiverTarget>) {
+        check(!closed.get() && !controlSocket.isConnected && !controlHelloStarted)
+        require(candidates.isNotEmpty() && candidates.size <= 16)
+        connectionCandidates = candidates.toList()
+    }
+
+    internal fun watchCandidateNetworks(context: Context) {
+        val networks = connectionCandidates.mapNotNull { it.network }.distinct()
+        if (networks.isEmpty()) return
+        val manager = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
+        var callback: ConnectivityManager.NetworkCallback? = null
+        var registered = false
+        fun cleanup(error: Exception) {
+            if (registered) try { manager.unregisterNetworkCallback(checkNotNull(callback)) }
+            catch (cleanup: Exception) { error.addSuppressed(cleanup) }
+            if (networkCallback === callback) {
+                networkManager = null
+                networkCallback = null
+            }
+        }
+        try {
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            val newCallback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (network in networks) candidateAttemptFence.networkAvailable(network)
+                }
+
+                override fun onLost(network: Network) {
+                    val attempt = candidateAttemptFence.networkLost(network)
+                    if (attempt != null) {
+                        try { attempt.socket.close() }
+                        catch (error: IOException) {
+                            android.util.Log.w("ScreenCopySender", "event=CONNECT_NETWORK_RETIRE_CLOSE_FAILED", error)
+                        }
+                    }
+                }
+            }
+            callback = newCallback
+            manager.registerNetworkCallback(request, newCallback)
+            registered = true
+            networkManager = manager
+            networkCallback = newCallback
+            networks.forEach { network ->
+                candidateAttemptFence.setAvailability(network, manager.getNetworkCapabilities(network) != null)
+            }
+        } catch (error: SecurityException) {
+            cleanup(error)
+            throw IOException("Could not monitor the selected local network.", error)
+        } catch (error: IllegalArgumentException) {
+            cleanup(error)
+            throw IOException("Could not monitor the selected local network.", error)
+        }
+    }
+
+    private fun checkConnectionCancellation(cause: Throwable? = null) {
+        if (closed.get() || startupStopped()) throw SessionCancelledException(cause)
+    }
+
+    private fun connectSocket(socket: Socket, candidate: ReceiverTarget, timeoutMillis: Int,
+                              checkAdmission: () -> Unit = {}) {
         if (closed.get()) throw SessionCancelledException()
         socket.tcpNoDelay = true
-        socket.soTimeout = 10_000
+        socket.soTimeout = timeoutMillis
         socket.sendBufferSize = 64 * 1024
         socket.receiveBufferSize = 64 * 1024
-        socket.connect(InetSocketAddress(target.host, target.port), 10_000)
+        checkAdmission()
+        if (candidate.network != null && socket.localPort == -1)
+            candidate.network.bindSocket(socket)
+        checkAdmission()
+        socket.connect(InetSocketAddress(candidate.host, candidate.port), timeoutMillis)
+    }
+
+    private fun connectSocket(socket: Socket) =
+        connectSocket(socket, selectedTarget, 10_000)
+
+    private fun connectCandidates(deadlineNs: Long) {
+        var failure: IOException? = null
+        val candidates = connectionCandidates
+        for ((index, candidate) in candidates.withIndex()) {
+            checkConnectionCancellation()
+            val remainingNs = deadlineNs - System.nanoTime()
+            if (remainingNs <= 0) break
+            val remainingMs = (remainingNs / 1_000_000L).coerceAtLeast(1)
+            val remainingAttempts = candidates.size - index
+            val helloReserveMs = if (target.selection is ReceiverSelection.Auto || candidates.size > 1)
+                minOf(2_000L, remainingMs / 4) else 0L
+            val attemptMs = if (remainingAttempts > 1)
+                minOf(2_500L, (remainingMs - helloReserveMs).coerceAtLeast(1) / remainingAttempts)
+            else (remainingMs - helloReserveMs).coerceAtLeast(1)
+            val socket = if (index == 0 && !controlSocket.isClosed) controlSocket else Socket()
+            synchronized(controlLifecycle) {
+                if (closed.get()) {
+                    socket.close()
+                    throw SessionCancelledException()
+                }
+                sockets[0] = socket
+                controlSocket = socket
+            }
+            var attempt: CandidateAttemptFence.Attempt? = null
+            try {
+                attempt = candidateAttemptFence.begin(candidate, socket, { checkConnectionCancellation() }) { network ->
+                    networkManager?.getNetworkCapabilities(network) != null
+                }
+                if (attempt == null) {
+                    socket.close()
+                    failure = IOException("Selected receiver network is no longer available")
+                    continue
+                }
+                connectSocket(socket, candidate, attemptMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                    { checkConnectionCancellation() })
+                selectedTarget = candidate
+                return
+            } catch (error: IOException) {
+                socket.close()
+                if (error is SessionCancelledException) throw error
+                checkConnectionCancellation(error)
+                failure = if (candidate.network != null &&
+                    !candidateAttemptFence.isAvailable(candidate.network))
+                    IOException("Selected receiver network is no longer available", error)
+                else error
+            } catch (error: SecurityException) {
+                socket.close()
+                checkConnectionCancellation(error)
+                failure = IOException("Network access unavailable for ${candidate.host}", error)
+            } finally {
+                attempt?.let(candidateAttemptFence::finish)
+            }
+        }
+        checkConnectionCancellation(failure)
+        throw failure ?: SocketTimeoutException("TIMEOUT: no receiver connection attempt fit the setup deadline")
     }
 
     private fun prepareControlConnection(deadlineNs: Long) {
         val gate = liveHelloGate ?: return
         if (!controlConnectionPrepared.compareAndSet(false, true)) return
-        val created = gate.createControlConnection(deadlineNs) ?: return
+        val created = gate.createControlConnection(deadlineNs, connectionCandidates.first()) ?: return
         var previous: Socket? = null
         val transferred = synchronized(controlLifecycle) {
             if (closed.get()) false else {
@@ -662,6 +851,7 @@ class ReceiverLink internal constructor(
             try { gate.retireConnection(created) } finally { created.close() }
             throw SessionCancelledException()
         }
+        synchronized(controlLifecycle) { sockets[0] = created }
         if (previous !== created) previous?.close()
     }
 
@@ -736,6 +926,7 @@ class ReceiverLink internal constructor(
             val liveHelloDeadlineNs = liveHelloGate?.let {
                 Math.addExact(System.nanoTime(), Math.multiplyExact(timeoutMillis, 1_000_000L))
             }
+            val connectDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
             deadline(timeoutMillis) {
                 if (liveHelloGate != null) {
                     val helloDeadline = checkNotNull(liveHelloDeadlineNs)
@@ -744,7 +935,12 @@ class ReceiverLink internal constructor(
                     if (System.nanoTime() >= helloDeadline)
                         throw SocketTimeoutException("TIMEOUT: receiver operation exceeded its deadline")
                 }
-                connectSocket(controlSocket)
+                connectCandidates(connectDeadlineNs)
+                val helloRemainingNs = connectDeadlineNs - System.nanoTime()
+                if (helloRemainingNs <= 0)
+                    throw SocketTimeoutException("TIMEOUT: receiver operation exceeded its deadline")
+                controlSocket.soTimeout = ((helloRemainingNs + 999_999L) / 1_000_000L)
+                    .coerceIn(1, Int.MAX_VALUE.toLong()).toInt()
                 liveHelloGate?.prepareHello(controlSocket)
                 val proxy = DiagnosticProxyNegotiation.capability()
                 if (claim != null) {
@@ -1029,7 +1225,7 @@ class ReceiverLink internal constructor(
             if (acceptance.json().has("audioOrigin"))
                 throw IOException("PROTOCOL: retired audio origin profile")
             activeSession = session
-            val created = SenderV4Tracks(session, ReceiverTarget(connectedHost, target.port), token, budget,
+            val created = SenderV4Tracks(session, selectedTarget.copy(host = connectedHost), token, budget,
                 settings.video, settings.audio, requestKeyFrame, onFailure = onFailure,
                 onTrackUnavailable = onTrackUnavailable,
                 attachAdmission = attachAdmission)
@@ -1064,6 +1260,7 @@ class ReceiverLink internal constructor(
             deadline(10_000) {
                 val output = connection.outputStream
                 writeCastHello(connection, ordinaryFields, checkCast = {
+                    checkConnectionCancellation()
                     checkCastBeforeHelloWrite()
                     if (closed.get() || controlHelloStarted || controlSocket !== connection ||
                         connection.isClosed || !connection.isConnected)
@@ -1095,7 +1292,10 @@ class ReceiverLink internal constructor(
                 if (message.type == Wire.STREAM_CONFIG)
                     dev.redrain.cast.diagnostics.TelemetryRegistry.evidence("sender", message.session, message.track,
                         message.generation, dev.redrain.cast.diagnostics.IncidentEvidence.Stage.CONFIG_WRITING)
-                deadline(10_000) { writeFrame((if (lane == 0) controlSocket else sockets[lane]).outputStream, message) }
+                deadline(10_000) {
+                    if (message.type == Wire.HELLO) checkConnectionCancellation()
+                    writeFrame((if (lane == 0) controlSocket else sockets[lane]).outputStream, message)
+                }
             }
         } catch (error: Exception) {
             if (v4Control) try { close() } catch (cleanup: Exception) { error.addSuppressed(cleanup) }
@@ -1191,6 +1391,16 @@ class ReceiverLink internal constructor(
         acceptedOptionalFeatures = emptySet()
         liveAdmission = null
         remoteCapability = null
+        val manager = networkManager
+        val callback = networkCallback
+        if (manager != null && callback != null) {
+            try { manager.unregisterNetworkCallback(callback) }
+            catch (error: IllegalArgumentException) {
+                android.util.Log.w("ScreenCopySender", "event=CONNECT_NETWORK_CALLBACK_CLEANUP_FAILED", error)
+            }
+            networkManager = null
+            networkCallback = null
+        }
         // Join any transfer that checked closed before it was set, then close its exact socket.
         val connection = synchronized(controlLifecycle) { controlSocket }
         try { liveHelloGate?.retireConnection(connection) } finally {

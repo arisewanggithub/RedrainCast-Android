@@ -15,6 +15,10 @@ The sibling checkout is not modified by the Android build or protocol probe.
 Android normal casts use mandatory SCPY v4 without v3 negotiation or fallback.
 Discovery advertises and accepts version 4. Control HELLO offers only `[4]`;
 media connections carry the same v4 framing and a lane incarnation.
+The multicast discovery design and Android implementation are documented
+separately in [Multicast receiver discovery design](MULTICAST_DISCOVERY.md).
+Device-level ingress attribution, shared-port delivery and source binding still
+require validation.
 Both control HELLO offer and acknowledgement require the JSON integer
 `audioRecoveryCommitRevision:2`, including video-only sessions. Missing,
 Boolean, string, floating-point, exponent or other revisions are VERSION

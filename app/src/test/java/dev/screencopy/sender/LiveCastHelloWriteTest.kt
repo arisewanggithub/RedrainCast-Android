@@ -24,7 +24,7 @@ class LiveCastHelloWriteTest {
         val created = Socket()
         var retired: Socket? = null
         val gate = object : LiveCastHelloGate {
-            override fun createControlConnection(deadlineNs: Long) = created
+            override fun createControlConnection(deadlineNs: Long, candidate: ReceiverTarget) = created
             override fun prepareHello(connection: Socket) {}
             override fun admitHello(connection: Socket) = LiveHelloAdmission.Ordinary
             override fun retireConnection(connection: Socket) { retired = connection }
@@ -58,7 +58,7 @@ class LiveCastHelloWriteTest {
             server.accept().use { peer ->
                 peer.soTimeout = 2000
                 val gate = object : LiveCastHelloGate {
-                    override fun createControlConnection(deadlineNs: Long) = created
+                    override fun createControlConnection(deadlineNs: Long, candidate: ReceiverTarget) = created
                     override fun prepareHello(connection: Socket) {}
                     override fun admitHello(connection: Socket) = LiveHelloAdmission.Ordinary
                     override fun retireConnection(connection: Socket) {}
@@ -81,7 +81,7 @@ class LiveCastHelloWriteTest {
         val release = CountDownLatch(1)
         val retired = Collections.synchronizedList(mutableListOf<Socket>())
         val gate = object : LiveCastHelloGate {
-            override fun createControlConnection(deadlineNs: Long): Socket {
+            override fun createControlConnection(deadlineNs: Long, candidate: ReceiverTarget): Socket {
                 entered.countDown()
                 check(release.await(2, TimeUnit.SECONDS))
                 return created

@@ -10,6 +10,53 @@ import java.util.concurrent.TimeUnit
 class SendRequestsTest {
     private val target = ReceiverTarget("192.0.2.1", 49152, "Receiver")
 
+    @Test fun confirmedEndpointIsSeparateOneTimeAndOwnedByTheAdoptedRequest() {
+        val requests = SendRequests(RoleOwner())
+        val automatic = target.copy(selection = dev.screencopy.sender.ReceiverSelection.Auto("receiver"))
+        val winner = target.copy(host = "192.0.2.2")
+        val candidates = listOf(target, winner)
+        val pending = requests.reserve("settings", automatic, candidates)
+        assertFalse(requests.connected(pending.id, winner))
+        assertNull(requests.snapshot()?.connectedTarget)
+        requests.adopt(pending.id)
+        assertFalse(requests.connected(pending.id + 1, winner))
+        assertTrue(requests.connected(pending.id, winner))
+        val connected = checkNotNull(requests.snapshot())
+        assertEquals(winner, connected.connectedTarget)
+        assertEquals(automatic, connected.target)
+        assertEquals(candidates, connected.connectionCandidates)
+        assertNull("Publication must not mutate older snapshots", pending.connectedTarget)
+        assertFalse(requests.connected(pending.id, target))
+        assertEquals(winner, requests.snapshot()?.connectedTarget)
+        requests.finish(pending.id)
+        assertNull(requests.snapshot())
+
+        val next = requests.reserve("next", target)
+        requests.adopt(next.id)
+        assertFalse(requests.connected(pending.id, winner))
+        assertNull(requests.snapshot()?.connectedTarget)
+        requests.finish(next.id)
+        val cancelled = requests.reserve("cancelled", target)
+        requests.cancel(cancelled.id)
+        assertFalse(requests.connected(cancelled.id, winner))
+    }
+
+    @Test fun confirmedEndpointCannotPublishAfterItsRoleLeaseIsLost() {
+        val roles = RoleOwner()
+        val requests = SendRequests(roles)
+        val pending = requests.reserve("settings", target)
+        requests.adopt(pending.id)
+        val lease = SendRequests::class.java.getDeclaredField("lease").apply { isAccessible = true }
+            .get(requests) as RoleOwner.Lease
+        roles.release(lease)
+        val receive = roles.acquire(RoleOwner.Role.RECEIVE)
+        assertFalse(requests.connected(pending.id, target))
+        assertNull(requests.snapshot()?.connectedTarget)
+        requests.finish(pending.id)
+        assertTrue(roles.owns(receive))
+        roles.release(receive)
+    }
+
     @Test fun consentStageBelongsToTheLiveReservationAndSurvivesAdoption() {
         val roles = RoleOwner()
         val requests = SendRequests(roles)
@@ -21,6 +68,22 @@ class SendRequestsTest {
         assertTrue(requests.adopt(pending.id).consentStarted)
         assertThrows(IllegalStateException::class.java) { requests.beginConsent(pending.id) }
         requests.finish(pending.id)
+    }
+
+    @Test fun autoSelectionAndCandidateSnapshotSurviveConsentWithoutDiscoveryUpdates() {
+        val requests = SendRequests(RoleOwner())
+        val selection = dev.screencopy.sender.ReceiverSelection.Auto("0123456789abcdef0123456789abcdef")
+        val selectedTarget = target.copy(selection = selection)
+        val candidates = mutableListOf(target, target.copy(host = "192.0.2.2"))
+        val pending = requests.reserve("settings", selectedTarget, candidates)
+        candidates.clear()
+
+        assertEquals(2, pending.connectionCandidates.size)
+        assertEquals("192.0.2.1", pending.connectionCandidates.first().host)
+        assertEquals(selection, pending.target.selection)
+        requests.beginConsent(pending.id)
+        assertEquals(selection, requests.snapshot()?.target?.selection)
+        requests.cancel(pending.id)
     }
 
     @Test fun staleConsentContinuationCannotAdvanceAReplacementReservation() {

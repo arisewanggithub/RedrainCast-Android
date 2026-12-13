@@ -1,12 +1,23 @@
 package dev.screencopy.sender
 
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import org.json.JSONArray
 import dev.redrain.cast.diagnostics.DiagnosticKind
 import dev.redrain.cast.diagnostics.DiagnosticPoint
 import dev.redrain.cast.diagnostics.DiagnosticStage
 import dev.redrain.cast.diagnostics.IncidentEvidence
+import dev.redrain.cast.diagnostics.LiveAndroidNetwork
+import dev.redrain.cast.diagnostics.LiveCastNetworkSelection
+import dev.redrain.cast.diagnostics.LiveInterfaceAssignment
+import dev.redrain.cast.diagnostics.LiveNetworkInspector
+import dev.redrain.cast.diagnostics.LiveNetworkPolicy
+import dev.redrain.cast.diagnostics.LivePlatformNetworkBinding
+import dev.redrain.cast.diagnostics.LiveUnavailableReason
 import org.junit.Assert.*
 import org.junit.Test
+import org.mockito.Mockito
 import org.screencopy.receiver.protocol.ProtocolException
 import org.screencopy.receiver.protocol.OptionalFeatureProtocol
 import java.io.ByteArrayOutputStream
@@ -68,6 +79,192 @@ class SenderSocketTest {
 
     private fun legacyLink(target: ReceiverTarget, senderVideoEnabled: Boolean = true) =
         ReceiverLink(target, senderVideoEnabled, null, checkCastBeforeHelloWrite = {})
+
+    private fun assertFirstAttemptAllocation(
+        target: ReceiverTarget,
+        candidates: List<ReceiverTarget>,
+        budgetMs: Long,
+        expected: (Long) -> Long
+    ) {
+        val socket = Mockito.mock(Socket::class.java)
+        var allocated = 0
+        var atConnect = 0L
+        Mockito.doAnswer { invocation ->
+            allocated = invocation.getArgument<Int>(1)
+            atConnect = System.nanoTime()
+            throw SessionCancelledException()
+        }.`when`(socket).connect(Mockito.any(java.net.SocketAddress::class.java), Mockito.anyInt())
+        legacyLink(target).use { link ->
+            link.setConnectionCandidates(candidates)
+            ReceiverLink::class.java.getDeclaredField("controlSocket").apply { isAccessible = true }
+                .set(link, socket)
+            val method = ReceiverLink::class.java.getDeclaredMethod("connectCandidates", java.lang.Long.TYPE)
+                .apply { isAccessible = true }
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMs)
+            val before = System.nanoTime()
+            val error = assertThrows(java.lang.reflect.InvocationTargetException::class.java) {
+                method.invoke(link, deadline)
+            }
+            assertTrue(error.cause is SessionCancelledException)
+            val earliestRemaining = ((deadline - before) / 1_000_000L).coerceAtLeast(1)
+            val latestRemaining = ((deadline - atConnect) / 1_000_000L).coerceAtLeast(1)
+            assertTrue("budget=$budgetMs allocated=$allocated expected=${expected(latestRemaining)}..${expected(earliestRemaining)}",
+                allocated.toLong() in expected(latestRemaining)..expected(earliestRemaining))
+        }
+    }
+
+    @Test fun singletonAutoReservesHelloWithinRemainingBudget() {
+        val target = ReceiverTarget("127.0.0.1", 41001, selection = ReceiverSelection.Auto("receiver"))
+        for (budget in listOf(10_000L, 8_000L, 4_000L)) {
+            assertFirstAttemptAllocation(target, listOf(target), budget) { remaining ->
+                remaining - minOf(2_000L, remaining / 4)
+            }
+        }
+    }
+
+    @Test fun singletonManualAndExplicitKeepFullAttemptBudget() {
+        val endpoint = Mockito.mock(Discovery.Endpoint::class.java)
+        val manual = ReceiverTarget("127.0.0.1", 41001)
+        val explicit = manual.copy(selection = ReceiverSelection.Explicit("receiver", endpoint))
+        for (target in listOf(manual, explicit)) {
+            assertFirstAttemptAllocation(target, listOf(target), 10_000L) { it }
+        }
+    }
+
+    @Test fun multipleCandidatesKeepExistingFirstAttemptAllocation() {
+        val first = ReceiverTarget("127.0.0.1", 41001, selection = ReceiverSelection.Auto("receiver"))
+        val second = ReceiverTarget("127.0.0.1", 41002)
+        for (budget in listOf(10_000L, 4_000L)) {
+            assertFirstAttemptAllocation(first, listOf(first, second), budget) { remaining ->
+                minOf(2_500L, (remaining - minOf(2_000L, remaining / 4)).coerceAtLeast(1) / 2)
+            }
+        }
+    }
+
+    @Test(timeout = 15_000) fun incompatibleLiveNetworkUsesCandidateControlAndReportsUnavailable() {
+        val candidateNetwork = Mockito.mock(Network::class.java)
+        Mockito.`when`(candidateNetwork.networkHandle).thenReturn(1L)
+        val selected = Mockito.mock(LiveCastNetworkSelection::class.java)
+        val platform = Mockito.mock(LivePlatformNetworkBinding::class.java)
+        val owner = Any()
+        Mockito.`when`(selected.claim(owner)).thenReturn(true)
+        Mockito.`when`(selected.owns(owner)).thenReturn(true)
+        Mockito.`when`(selected.networkHandle).thenReturn(2L)
+        Mockito.`when`(selected.platform).thenReturn(platform)
+        Mockito.`when`(selected.assignment).thenReturn(LiveInterfaceAssignment("test", 1, 0x7f000001, 1))
+        Mockito.`when`(selected.current(Mockito.anyLong())).thenReturn(true)
+        val cache = LiveAndroidNetwork(Mockito.mock(LiveNetworkInspector::class.java), LiveNetworkPolicy { true })
+        val unavailable = java.util.Collections.synchronizedList(mutableListOf<LiveUnavailableReason>())
+        val manager = Mockito.mock(ConnectivityManager::class.java)
+        Mockito.`when`(manager.getNetworkCapabilities(candidateNetwork))
+            .thenReturn(Mockito.mock(NetworkCapabilities::class.java))
+        ServerSocket(0).use { server ->
+            val peer = CompletableFuture.supplyAsync {
+                server.accept().use { socket ->
+                    socket.soTimeout = 3000
+                    val hello = Wire.read(socket.inputStream).json()
+                    Wire.write(socket.outputStream, this.hello())
+                    hello
+                }
+            }
+            val target = ReceiverTarget("127.0.0.1", server.localPort, network = candidateNetwork)
+            lateinit var link: ReceiverLink
+            val host = object : LiveCastSocketOwner {
+                override fun construction() = LiveCastConstructionState(owner, 1, 1, 0, true,
+                    Long.MAX_VALUE, probeOptIn = true, permitted = true)
+                override fun current(connection: Socket) = LiveCastSocketState(connection, owner, 1, 1, 0,
+                    true, link.liveNoHelloBytes, Long.MAX_VALUE, probeOptIn = true, permitted = true)
+            }
+            val gate = checkNotNull(createLiveCastUdpGate(target, owner, true, host, cache, selected,
+                unavailable = { unavailable.add(it) }))
+            link = ReceiverLink(target, true, gate, checkCastBeforeHelloWrite = {})
+            link.use {
+                ReceiverLink::class.java.getDeclaredField("networkManager").apply { isAccessible = true }
+                    .set(it, manager)
+                val fence = ReceiverLink::class.java.getDeclaredField("candidateAttemptFence")
+                    .apply { isAccessible = true }.get(it) as CandidateAttemptFence
+                fence.networkAvailable(candidateNetwork)
+                it.connect()
+                assertEquals(target, it.connectedTarget)
+            }
+            val sent = peer.get(3, TimeUnit.SECONDS)
+            assertFalse(sent.has("liveSummary"))
+            assertEquals(2, sent.getJSONObject("diagProxy").getInt("version"))
+            Mockito.verify(candidateNetwork).bindSocket(Mockito.any(Socket::class.java))
+            Mockito.verifyNoInteractions(platform)
+            assertEquals(listOf(LiveUnavailableReason.TCP_NETWORK_ASSOCIATION_UNPROVEN), unavailable)
+        }
+        cache.close()
+    }
+
+    @Test(timeout = 15_000) fun automaticConnectionFallsBackBeforeSendingExactlyOneHello() {
+        val unavailablePort = ServerSocket(0).use { it.localPort }
+        ServerSocket(0).use { receiver ->
+            val peer = CompletableFuture.runAsync {
+                controlHello(receiver).use { control -> assertEquals(-1, control.inputStream.read()) }
+            }
+            val first = ReceiverTarget("127.0.0.1", unavailablePort)
+            val second = ReceiverTarget("127.0.0.1", receiver.localPort)
+            legacyLink(first).use { link ->
+                link.setConnectionCandidates(listOf(first, second))
+                link.connect()
+                assertEquals(second, link.connectedTarget)
+            }
+            peer.get(3, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test(timeout = 15_000) fun managedFirstAttemptCanFallBackToOrdinaryControl() {
+        val unavailablePort = ServerSocket(0).use { it.localPort }
+        ServerSocket(0).use { receiver ->
+            val peer = CompletableFuture.runAsync {
+                controlHello(receiver).use { control -> assertEquals(-1, control.inputStream.read()) }
+            }
+            val first = ReceiverTarget("127.0.0.1", unavailablePort)
+            val second = ReceiverTarget("127.0.0.1", receiver.localPort)
+            val managed = Socket().apply { bind(java.net.InetSocketAddress("127.0.0.1", 0)) }
+            var prepared: Socket? = null
+            val gate = object : LiveCastHelloGate {
+                override fun createControlConnection(deadlineNs: Long, candidate: ReceiverTarget) = managed
+                override fun prepareHello(connection: Socket) { prepared = connection }
+                override fun admitHello(connection: Socket) = dev.redrain.cast.diagnostics.LiveHelloAdmission.Ordinary
+                override fun retireConnection(connection: Socket) {}
+            }
+            ReceiverLink(first, true, gate, checkCastBeforeHelloWrite = {}).use { link ->
+                link.setConnectionCandidates(listOf(first, second))
+                link.connect()
+                assertEquals(second, link.connectedTarget)
+                assertTrue(managed.isClosed)
+                assertNotSame(managed, prepared)
+                assertSame(link.liveControlSocket, prepared)
+            }
+            peer.get(3, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test(timeout = 10_000) fun protocolRejectionAfterTcpSuccessDoesNotTryAnotherCandidate() {
+        ServerSocket(0).use { first ->
+            ServerSocket(0).use { second ->
+                second.soTimeout = 400
+                val peer = CompletableFuture.runAsync {
+                    first.accept().use { control ->
+                        assertEquals(Wire.HELLO, Wire.read(control.inputStream).type)
+                        Wire.write(control.outputStream, Wire.control(Wire.REJECT, 0,
+                            Wire.obj("code" to "VERSION", "message" to "unsupported")))
+                    }
+                }
+                val initial = ReceiverTarget("127.0.0.1", first.localPort)
+                val fallback = ReceiverTarget("127.0.0.1", second.localPort)
+                legacyLink(initial).use { link ->
+                    link.setConnectionCandidates(listOf(initial, fallback))
+                    assertTrue(assertThrows(IOException::class.java) { link.connect() }.message.orEmpty()
+                        .contains("VERSION"))
+                }
+                peer.get(3, TimeUnit.SECONDS)
+                assertThrows(SocketTimeoutException::class.java) { second.accept() }
+            }
+        }
+    }
 
     @Test(timeout = 20000) fun optionalFeaturesSelectOnlyTheAcceptedCurrentSessionSubsetAndClearOnClose() {
         val names = OptionalFeatureProtocol.DIAGNOSTIC_VIDEO_DROP_POINTS.toList()

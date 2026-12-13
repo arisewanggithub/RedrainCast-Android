@@ -333,6 +333,9 @@ class DeferredAudioSenderTest {
             val frames = LinkedBlockingQueue<Message>()
             val unavailable = LinkedBlockingQueue<String>()
             val failure = LinkedBlockingQueue<Exception>()
+            val videoConfigWritten = CountDownLatch(1)
+            val finishVideoConfig = CountDownLatch(1)
+            val keyRequested = CountDownLatch(1)
             val sockets = java.util.concurrent.CopyOnWriteArrayList<java.net.Socket>()
             ServerSocket(0, 2, InetAddress.getLoopbackAddress()).use { server ->
                 val peers = java.util.concurrent.CopyOnWriteArrayList<CompletableFuture<Void>>()
@@ -357,8 +360,22 @@ class DeferredAudioSenderTest {
                 val budget = MediaBudget(true)
                 try {
                     SenderV4Tracks(19, ReceiverTarget("127.0.0.1", server.localPort), "a".repeat(64),
-                        budget, true, true, requestKeyFrame = {}, onFailure = { failure.add(it) },
+                        budget, true, true, requestKeyFrame = { keyRequested.countDown() }, onFailure = { failure.add(it) },
                         onTrackUnavailable = { unavailable.add(it) }).use { tracks ->
+                        val states = SenderV4Tracks::class.java.getDeclaredField("tracks")
+                            .apply { isAccessible = true }.get(tracks) as Map<*, *>
+                        val videoState = checkNotNull(states[1])
+                        val transport = videoState.javaClass.getDeclaredField("transport")
+                            .apply { isAccessible = true }.get(videoState) as SenderV4Lane
+                        val writeFrame: (java.io.OutputStream, Message) -> Unit = { output, message ->
+                            WireV4.write(output, message)
+                            if (message.type == Type.STREAM_CONFIG) {
+                                videoConfigWritten.countDown()
+                                check(finishVideoConfig.await(3, TimeUnit.SECONDS))
+                            }
+                        }
+                        SenderV4Lane::class.java.getDeclaredField("writeFrame")
+                            .apply { isAccessible = true }.set(transport, writeFrame)
                         tracks.config(1, 1, Wire.obj("codec" to "h264"))
                         tracks.config(2, 1, Wire.obj("codec" to "raw", "sampleRate" to 48000, "channels" to 2))
                         tracks.start()
@@ -366,8 +383,16 @@ class DeferredAudioSenderTest {
                             checkNotNull(configs.poll(3, TimeUnit.SECONDS)))
                         val video = pending.single { it.track == 1 }
                         val audio = pending.single { it.track == 2 }
-                        assertTrue(tracks.ready(Wire.Message(Wire.STREAM_READY, 0, 19, 1, 1, -1,
-                            Wire.obj("ok" to true, "incarnation" to video.json().getInt("incarnation")).toString().toByteArray())))
+                        try {
+                            assertTrue(videoConfigWritten.await(2, TimeUnit.SECONDS))
+                            assertEquals(1L, keyRequested.count)
+                            assertFalse(tracks.ready(Wire.Message(Wire.STREAM_READY, 0, 19, 1, 1, -1,
+                                Wire.obj("ok" to true, "incarnation" to video.json().getInt("incarnation")).toString().toByteArray())))
+                            assertEquals("Early READY must not request a key before CONFIG completes", 1L, keyRequested.count)
+                        } finally {
+                            finishVideoConfig.countDown()
+                        }
+                        assertTrue("Replayed READY must request a key", keyRequested.await(3, TimeUnit.SECONDS))
                         fun frame(key: Boolean) = Wire.Message(Wire.VIDEO_FRAME, if (key) 1 else 0, 19, 1, 1,
                             System.nanoTime() / 1000, byteArrayOf(0, 0, 0, 1, if (key) 0x65 else 0x41))
                         tracks.packet(frame(true))

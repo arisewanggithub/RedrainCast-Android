@@ -15,6 +15,7 @@ import android.os.IBinder
 import android.os.Looper
 import dev.screencopy.sender.PlaybackMute
 import dev.screencopy.sender.ProjectionOwner
+import dev.screencopy.sender.ReceiverTarget
 import dev.screencopy.sender.SenderSession
 import dev.screencopy.sender.Settings
 import dev.screencopy.sender.Wire
@@ -59,9 +60,11 @@ class CastService : Service() {
             }) { error ->
                 session?.captureFailed(error)
             }
-            val current = SenderSession(applicationContext, settings, request.target, ::status) {
-                main.post { finishSession() }
-            }
+            lateinit var current: SenderSession
+            current = SenderSession(applicationContext, settings, request.target,
+                status = ::status, finished = { main.post { finishSession() } },
+                onConnected = { connected(current, request.id, it) },
+                connectionCandidates = request.connectionCandidates)
             current.projectionOwner = checkNotNull(projection)
             dev.redrain.cast.diagnostics.LiveSummaryRuntime.configureSender(applicationContext, current, request) { error ->
                 main.post {
@@ -83,6 +86,12 @@ class CastService : Service() {
             finishSession()
         }
         return START_NOT_STICKY
+    }
+
+    private fun connected(owner: SenderSession, id: Long, target: ReceiverTarget) {
+        main.post {
+            if (session === owner && requestId == id) CastState.requests.connected(id, target)
+        }
     }
 
     private fun status(message: String) {

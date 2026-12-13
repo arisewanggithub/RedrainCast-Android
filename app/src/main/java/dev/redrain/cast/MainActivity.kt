@@ -31,6 +31,7 @@ import dev.screencopy.sender.Discovery
 import dev.screencopy.sender.PlaybackMute
 import dev.screencopy.sender.ProjectionInventory
 import dev.screencopy.sender.ReceiverTarget
+import dev.screencopy.sender.ReceiverSelection
 import dev.screencopy.sender.Settings
 import org.screencopy.receiver.lifecycle.ResourceSlot
 import org.screencopy.receiver.media.VideoPlayer
@@ -198,7 +199,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
     private lateinit var settings: Settings
     private var discovery: Discovery? = null
     private var discoveryAttempted = false
-    private var receivers = emptyList<Discovery.Receiver>()
+    private var receivers = emptyList<Discovery.ReceiverGroup>()
     private val self = SelfReceivers(CastState.instanceId)
     @Volatile private var listenerRun: ListenerRun? = null
     private val retiringRuns = mutableSetOf<ListenerRun>()
@@ -412,7 +413,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
             endpoints = if (role == RoleOwner.Role.SEND) emptyList() else endpoints,
             sending = role == RoleOwner.Role.SEND,
             receiving = role == RoleOwner.Role.RECEIVE,
-            outgoing = request?.target, status = CastState.message +
+            outgoing = request?.target, connectedTarget = request?.connectedTarget,
+            connectionCandidates = request?.connectionCandidates.orEmpty(), status = CastState.message +
                 dev.redrain.cast.diagnostics.LiveSummaryRuntime.display.let { if (it.isEmpty()) "" else "\n$it" },
             error = problem ?: CastState.failure, settingsSummary = SharingSettings.summary(settings),
             localNetworkPermissionRequired = !LocalNetworkPermission.granted(this)))
@@ -491,7 +493,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
                     onStatus = { state, message -> main.post {
                         if (current(run)) {
                             if (state.contains("failed", true) || state.contains("error", true) ||
-                                state.contains("timed out", true) || state.contains("stalled", true))
+                                state.contains("timed out", true) || state.contains("stalled", true) ||
+                                state.equals("Discovery unavailable", ignoreCase = true))
                                 showError(IllegalStateException("$state: $message"))
                         }
                     } },
@@ -663,6 +666,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
     }
 
     private fun prepareSend(target: ReceiverTarget) {
+        val selection = target.selection
+        if (selection == null) {
+            reserveSend(target, listOf(target))
+            return
+        }
         if (updateDialog?.isShowing == true) return
         if (!LocalNetworkPermission.granted(this)) {
             requestLocalNetworkPermission()
@@ -670,9 +678,46 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
         }
         try {
             check(foreground && CastState.roles.role() == null) { getString(R.string.flow_busy) }
-            check(!self.contains(target)) { getString(R.string.flow_self_target) }
+            val group = self.visible(receivers).firstOrNull {
+                it.instanceId.equals(selection.instanceId, ignoreCase = true)
+            } ?: throw IllegalStateException("Receiver discovery expired; choose the receiver again.")
+            check(group.state == "available") { getString(R.string.flow_busy) }
+            when (selection) {
+                is ReceiverSelection.Auto -> {
+                    val endpoints = group.orderedEndpoints()
+                    check(endpoints.isNotEmpty()) { "Receiver has no available endpoints." }
+                    check(endpoints.size <= SendRequests.MAX_CONNECTION_CANDIDATES) {
+                        "Receiver has too many connection endpoints."
+                    }
+                    val candidates = endpoints.map(group::target)
+                    reserveSend(group.autoTarget().copy(network = candidates.first().network),
+                        candidates)
+                }
+                is ReceiverSelection.Explicit -> {
+                    val endpoint = group.endpoints.firstOrNull {
+                        it == selection.endpoint && it.port == selection.endpoint.port
+                    } ?: throw IllegalStateException("Selected receiver endpoint changed; choose it again.")
+                    val exact = group.target(endpoint)
+                    reserveSend(exact, listOf(exact))
+                }
+            }
+        } catch (error: Exception) { showError(error) }
+    }
+
+    private fun reserveSend(
+        target: ReceiverTarget,
+        candidates: List<ReceiverTarget>
+    ) {
+        if (updateDialog?.isShowing == true) return
+        if (!LocalNetworkPermission.granted(this)) {
+            requestLocalNetworkPermission()
+            return
+        }
+        try {
+            check(foreground && CastState.roles.role() == null) { getString(R.string.flow_busy) }
+            if (target.selection == null) check(!self.contains(target)) { getString(R.string.flow_self_target) }
             val resolved = ProjectionInventory.validate(this, settings, true)
-            val request = CastState.requests.reserve(resolved.saved().toString(), target)
+            val request = CastState.requests.reserve(resolved.saved().toString(), target, candidates)
             pendingRequestId = request.id
             CastState.message = getString(R.string.flow_waiting_consent)
             CastState.failure = null

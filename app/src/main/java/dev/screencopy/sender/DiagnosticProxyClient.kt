@@ -78,6 +78,7 @@ internal class DiagnosticProxyClient(
         var published = false
         try {
             socket.tcpNoDelay = true
+            target.network?.bindSocket(socket)
             socket.connect(InetSocketAddress(target.host, target.port),
                 minOf(2000L, (remainingNs / 1_000_000L).coerceAtLeast(1)).toInt())
             val afterConnect = minOf(deadlineNs, claim.expiresNs) - System.nanoTime()

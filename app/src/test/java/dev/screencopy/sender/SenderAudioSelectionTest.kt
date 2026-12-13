@@ -103,7 +103,7 @@ class SenderAudioSelectionTest {
                         Mockito.`when`(context.getString(dev.redrain.cast.R.string.rc_raw_hint))
                             .thenReturn("Raw PCM audio")
                         val sender = SenderSession(context, original,
-                            ReceiverTarget("127.0.0.1", receiver.listeningPort), statuses::add, {}, {})
+                            ReceiverTarget("127.0.0.1", receiver.listeningPort), statuses::add, {}, diagnostic = {})
                         sender.projectionOwner = Mockito.mock(ProjectionOwner::class.java)
                         original.audio = !enabled
                         sender.run()

@@ -13,6 +13,12 @@ internal class SelfReceivers(private val instanceId: String) {
 
     @Synchronized fun contains(target: ReceiverTarget): Boolean = target.host.lowercase() to target.port in retired
 
-    @Synchronized fun visible(receivers: List<Discovery.Receiver>): List<Discovery.Receiver> =
-        receivers.filter { it.instanceId?.equals(instanceId, ignoreCase = true) != true && !contains(it.target()) }
+    @Synchronized fun visible(receivers: List<Discovery.ReceiverGroup>): List<Discovery.ReceiverGroup> =
+        receivers.mapNotNull { receiver ->
+            if (receiver.instanceId.equals(instanceId, ignoreCase = true)) return@mapNotNull null
+            val endpoints = receiver.endpoints.filterNot {
+                contains(ReceiverTarget(it.host, it.port, receiver.name, it.network))
+            }
+            receiver.copy(endpoints = endpoints).takeIf { endpoints.isNotEmpty() }
+        }
 }
