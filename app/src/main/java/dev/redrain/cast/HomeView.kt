@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.res.ColorStateList
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.net.InetAddresses
 import android.os.Build
 import android.view.Gravity
 import android.view.View
@@ -558,5 +559,14 @@ class HomeView(
     }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
-    private fun endpoint(host: String, port: Int) = if (':' in host && !host.startsWith("[")) "[$host]:$port" else "$host:$port"
+    private fun endpoint(host: String, port: Int): String {
+        val literal = host.removeSurrounding("[", "]")
+        val unscoped = literal.substringBefore('%')
+        val displayHost = if ('%' in literal && ':' in literal &&
+            InetAddresses.isNumericAddress(unscoped) &&
+            InetAddresses.parseNumericAddress(unscoped).isLinkLocalAddress) {
+            if (host.startsWith("[")) "[$unscoped]" else unscoped
+        } else host
+        return if (':' in displayHost && !displayHost.startsWith("[")) "[$displayHost]:$port" else "$displayHost:$port"
+    }
 }

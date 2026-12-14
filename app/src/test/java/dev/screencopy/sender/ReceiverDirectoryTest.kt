@@ -126,7 +126,8 @@ class ReceiverDirectoryTest {
     @Test fun ingressIndexSelectsTheCorrectWorkerForBothFamilies() {
         for ((host, family) in listOf(
             "192.168.1.108" to Discovery.AddressFamily.IPV4,
-            "fd12::108" to Discovery.AddressFamily.IPV6
+            "fd12::108" to Discovery.AddressFamily.IPV6,
+            "fe80::108" to Discovery.AddressFamily.IPV6
         )) {
             val directory = ReceiverDirectory()
             val packet = packet(host, 4)

@@ -40,6 +40,150 @@ import java.net.Socket
 @GraphicsMode(GraphicsMode.Mode.LEGACY)
 @ConscryptMode(ConscryptMode.Mode.OFF)
 class MainActivityTest {
+    private fun manualViews(view: View): List<View> = listOf(view) +
+        if (view is ViewGroup) (0 until view.childCount).flatMap { manualViews(view.getChildAt(it)) } else emptyList()
+
+    private fun manualNetwork(activity: MainActivity, id: Int, name: String): android.net.Network {
+        val manager = shadowOf(activity.getSystemService(android.net.ConnectivityManager::class.java))
+        val network = org.robolectric.shadows.ShadowNetwork.newInstance(id)
+        val address = org.mockito.Mockito.mock(android.net.LinkAddress::class.java)
+        org.mockito.Mockito.`when`(address.address).thenReturn(InetAddress.getByName("fe80::$id"))
+        val properties = org.mockito.Mockito.mock(android.net.LinkProperties::class.java)
+        org.mockito.Mockito.`when`(properties.interfaceName).thenReturn(name)
+        org.mockito.Mockito.`when`(properties.linkAddresses).thenReturn(listOf(address))
+        val capabilities = org.mockito.Mockito.mock(android.net.NetworkCapabilities::class.java)
+        org.mockito.Mockito.`when`(capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)).thenReturn(true)
+        manager.addNetwork(network, org.mockito.Mockito.mock(android.net.NetworkInfo::class.java))
+        manager.setLinkProperties(network, properties)
+        manager.setNetworkCapabilities(network, capabilities)
+        return network
+    }
+
+    @Test fun manualZoneFreeLinkLocalReservesScopedNetworkBeforeConsent() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val manager = shadowOf(activity.getSystemService(android.net.ConnectivityManager::class.java))
+        manager.clearAllNetworks()
+        val network = manualNetwork(activity, 7, "sender-wifi")
+        val local = org.mockito.Mockito.mock(java.net.NetworkInterface::class.java)
+        org.mockito.Mockito.`when`(local.index).thenReturn(7)
+        org.mockito.Mockito.`when`(local.isUp).thenReturn(true)
+        org.mockito.Mockito.`when`(local.inetAddresses).thenAnswer {
+            java.util.Collections.enumeration(listOf(InetAddress.getByName("fe80::7")))
+        }
+        org.robolectric.util.ReflectionHelpers.setField(activity, "settings",
+            Settings().apply { video = false; audioCodec = "raw" })
+        try {
+            org.mockito.Mockito.mockStatic(java.net.NetworkInterface::class.java).use { interfaces ->
+                interfaces.`when`<java.net.NetworkInterface> { java.net.NetworkInterface.getByName("sender-wifi") }.thenReturn(local)
+                org.robolectric.util.ReflectionHelpers.callInstanceMethod<Unit>(activity, "manualConnect")
+                shadowOf(Looper.getMainLooper()).idle()
+                val dialog = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+                val fields = manualViews(dialog.window!!.decorView).filterIsInstance<android.widget.EditText>()
+                fields[0].setText("fe80::1234")
+                fields[1].setText("35191")
+                dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+                assertFalse(dialog.isShowing)
+                val request = checkNotNull(CastState.requests.snapshot())
+                assertEquals(network, request.target.network)
+                assertEquals(7, (request.target.socketAddress().address as java.net.Inet6Address).scopeId)
+                assertEquals(listOf(request.target), request.connectionCandidates)
+                assertNull(request.target.selection)
+                assertFalse(request.adopted)
+            }
+        } finally {
+            CastState.requests.snapshot()?.let { CastState.requests.finish(it.id) }
+            controller.pause().stop().destroy()
+        }
+        await { activity.resourcesRetired }
+    }
+
+    @Test fun manualLinkLocalAmbiguityKeepsEditableDialogWithLocalZoneChoices() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        shadowOf(activity.getSystemService(android.net.ConnectivityManager::class.java)).clearAllNetworks()
+        manualNetwork(activity, 7, "sender-wifi")
+        manualNetwork(activity, 12, "sender-ethernet")
+        org.robolectric.util.ReflectionHelpers.setField(activity, "settings",
+            Settings().apply { video = false; audioCodec = "raw" })
+        try {
+            org.mockito.Mockito.mockStatic(java.net.NetworkInterface::class.java).use { interfaces ->
+                for ((name, index) in listOf("sender-wifi" to 7, "sender-ethernet" to 12)) {
+                    val local = org.mockito.Mockito.mock(java.net.NetworkInterface::class.java)
+                    org.mockito.Mockito.`when`(local.index).thenReturn(index)
+                    org.mockito.Mockito.`when`(local.isUp).thenReturn(true)
+                    org.mockito.Mockito.`when`(local.inetAddresses).thenAnswer {
+                        java.util.Collections.enumeration(listOf(InetAddress.getByName("fe80::$index")))
+                    }
+                    interfaces.`when`<java.net.NetworkInterface> { java.net.NetworkInterface.getByName(name) }.thenReturn(local)
+                }
+                org.robolectric.util.ReflectionHelpers.callInstanceMethod<Unit>(activity, "manualConnect")
+                shadowOf(Looper.getMainLooper()).idle()
+                val dialog = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+                val views = manualViews(dialog.window!!.decorView)
+                val fields = views.filterIsInstance<android.widget.EditText>()
+                fields[0].setText("fe80::1234")
+                fields[1].setText("35191")
+                dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+                assertTrue(dialog.isShowing)
+                val text = views.filterIsInstance<android.widget.TextView>()
+                    .filter { it.visibility == View.VISIBLE }.joinToString { it.text }
+                assertTrue(text.contains("%sender-wifi"))
+                assertTrue(text.contains("%sender-ethernet"))
+                assertNull(CastState.requests.snapshot())
+                assertNull(CastState.roles.role())
+                assertEquals("fe80::1234", fields[0].text.toString())
+                fields[0].setText("fe80::1234%7")
+                dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+                assertFalse(dialog.isShowing)
+                val selected = checkNotNull(CastState.requests.snapshot()).target
+                assertEquals(7, (selected.socketAddress().address as java.net.Inet6Address).scopeId)
+                assertNull(selected.network)
+                assertNull(selected.manualScope)
+            }
+        } finally {
+            CastState.requests.snapshot()?.let { CastState.requests.finish(it.id) }
+            controller.pause().stop().destroy()
+        }
+        await { activity.resourcesRetired }
+    }
+
+    @Test @Config(sdk = [34])
+    fun manualLinkLocalPermissionDenialDoesNotResolveOrReserveBeforeGrant() {
+        val previousSdk = Build.VERSION.SDK_INT
+        try {
+            org.robolectric.util.ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", 37)
+            val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+            val activity = controller.get()
+            try {
+                org.robolectric.util.ReflectionHelpers.callInstanceMethod<Unit>(activity, "manualConnect")
+                shadowOf(Looper.getMainLooper()).idle()
+                val dialog = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+                val fields = manualViews(dialog.window!!.decorView).filterIsInstance<android.widget.EditText>()
+                fields[0].setText("fe80::1234")
+                fields[1].setText("35191")
+                org.mockito.Mockito.mockStatic(java.net.NetworkInterface::class.java).use { interfaces ->
+                    dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+                    assertTrue(dialog.isShowing)
+                    assertOnlyLocalNetworkPrompt(activity)
+                    assertNull(CastState.requests.snapshot())
+                    interfaces.verifyNoInteractions()
+                }
+                shadowOf(activity.application).grantPermissions(LocalNetworkPermission.NAME)
+                activity.onRequestPermissionsResult(LocalNetworkPermission.REQUEST,
+                    arrayOf(LocalNetworkPermission.NAME), intArrayOf(android.content.pm.PackageManager.PERMISSION_GRANTED))
+                shadowOf(activity.getSystemService(android.net.ConnectivityManager::class.java)).clearAllNetworks()
+                dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+                assertTrue(dialog.isShowing)
+                assertNull(CastState.requests.snapshot())
+                assertTrue(manualViews(dialog.window!!.decorView).filterIsInstance<android.widget.TextView>()
+                    .any { it.visibility == View.VISIBLE && it.text.contains("No usable sender") })
+            } finally { controller.pause().stop().destroy() }
+        } finally {
+            org.robolectric.util.ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", previousSdk)
+        }
+    }
+
     @Test fun manualConnectDoesNotOfferPerCastDiagnosticOptIn() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         try {

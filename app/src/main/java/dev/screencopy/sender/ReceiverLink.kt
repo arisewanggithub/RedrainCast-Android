@@ -9,7 +9,6 @@ import org.json.JSONArray
 import java.io.Closeable
 import java.io.IOException
 import java.io.EOFException
-import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.Executors
@@ -267,7 +266,7 @@ internal class SenderV4Lane(
                 socket.tcpNoDelay = true
                 socket.soTimeout = minOf(timeoutMillis, Int.MAX_VALUE.toLong()).toInt()
                 target.network?.bindSocket(socket)
-                socket.connect(InetSocketAddress(target.host, target.port), socket.soTimeout)
+                socket.connect(target.socketAddress(), socket.soTimeout)
                 writeCurrentFrame(created, V4Message.json(V4Type.HELLO,
                     Wire.obj("role" to "media", "channel" to if (track == 1) "video" else "audio",
                         "token" to token, "incarnation" to next), session))
@@ -772,7 +771,7 @@ class ReceiverLink internal constructor(
         if (candidate.network != null && socket.localPort == -1)
             candidate.network.bindSocket(socket)
         checkAdmission()
-        socket.connect(InetSocketAddress(candidate.host, candidate.port), timeoutMillis)
+        socket.connect(candidate.socketAddress(), timeoutMillis)
     }
 
     private fun connectSocket(socket: Socket) =
