@@ -9,7 +9,6 @@ import org.screencopy.receiver.protocol.DiagnosticProxyNegotiation
 import org.screencopy.receiver.protocol.StrictJson
 import java.io.EOFException
 import java.io.IOException
-import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.ScheduledExecutorService
@@ -79,7 +78,7 @@ internal class DiagnosticProxyClient(
         try {
             socket.tcpNoDelay = true
             target.network?.bindSocket(socket)
-            socket.connect(InetSocketAddress(target.host, target.port),
+            socket.connect(target.socketAddress(),
                 minOf(2000L, (remainingNs / 1_000_000L).coerceAtLeast(1)).toInt())
             val afterConnect = minOf(deadlineNs, claim.expiresNs) - System.nanoTime()
             if (afterConnect <= 0 || !open.get() || !claim.valid.get())

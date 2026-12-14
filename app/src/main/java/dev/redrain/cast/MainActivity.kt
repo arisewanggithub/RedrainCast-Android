@@ -31,6 +31,7 @@ import dev.screencopy.sender.Discovery
 import dev.screencopy.sender.PlaybackMute
 import dev.screencopy.sender.ProjectionInventory
 import dev.screencopy.sender.ReceiverTarget
+import dev.screencopy.sender.resolveManualScope
 import dev.screencopy.sender.ReceiverSelection
 import dev.screencopy.sender.Settings
 import org.screencopy.receiver.lifecycle.ResourceSlot
@@ -668,7 +669,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
     private fun prepareSend(target: ReceiverTarget) {
         val selection = target.selection
         if (selection == null) {
-            reserveSend(target, listOf(target))
+            if (!LocalNetworkPermission.granted(this)) {
+                requestLocalNetworkPermission()
+                return
+            }
+            try {
+                check(!self.contains(target)) { getString(R.string.flow_self_target) }
+                val scoped = target.resolveManualScope(checkNotNull(getSystemService(android.net.ConnectivityManager::class.java)))
+                reserveSend(scoped, listOf(scoped))
+            } catch (error: Exception) { showError(error) }
             return
         }
         if (updateDialog?.isShowing == true) return
@@ -863,17 +872,24 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
         val error = TextView(this).apply { visibility = View.GONE }
         error.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
         content.addView(error); content.addView(host); content.addView(port)
-        val prompt = AlertDialog.Builder(this).setTitle(R.string.flow_manual_title).setView(content)
+        content.addView(TextView(this).apply { setText(R.string.flow_manual_scope_help) })
+        val prompt = AlertDialog.Builder(this).setTitle(R.string.flow_manual_title)
+            .setView(android.widget.ScrollView(this).apply { addView(content) })
             .setPositiveButton(R.string.flow_send, null).setNegativeButton(android.R.string.cancel, null)
             .create()
         prompt.setOnShowListener {
             prompt.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 try {
+                    if (!LocalNetworkPermission.granted(this)) {
+                        requestLocalNetworkPermission()
+                        return@setOnClickListener
+                    }
                     val target = ReceiverTarget(host.text.toString().trim(), port.text.toString().toInt())
                     check(!self.contains(target)) { getString(R.string.flow_self_target) }
                     check(CastState.roles.role() == null) { getString(R.string.flow_busy) }
+                    val scoped = target.resolveManualScope(checkNotNull(getSystemService(android.net.ConnectivityManager::class.java)))
                     prompt.dismiss()
-                    prepareSend(target)
+                    prepareSend(scoped)
                 } catch (failure: Exception) {
                     android.util.Log.w("RedrainCast", "Invalid manual endpoint", failure)
                     error.text = failure.message

@@ -28,10 +28,17 @@ and HELLO validate usability, not identity or authenticity.
   of IP address, interface and Android `Network`, applying the exact current
   receiver display-address policy once. The receiver display and required
   advertisement `addresses` list must represent the same selected addresses.
-  Preserve current interface and IPv4 exclusions, exclusion of IPv6 link-local
-  addresses, conditional suppression of temporary IPv6 addresses and the
-  fallback when metadata is incomplete. Do not introduce an ACL or restrict
-  wildcard listeners as part of this change.
+  Preserve current interface and IPv4 exclusions. On interfaces identified by
+  Android `NetworkCapabilities` as Wi-Fi or Ethernet, select only link-local
+  IPv6 (not ULA, global or other IPv6); IPv4 is unchanged. Match transport
+  metadata through `LinkProperties.interfaceName`, not interface-name guesses
+  or Internet capability. Non-LAN and unidentified interfaces retain their
+  existing policy: exclude IPv6 link-local, conditionally suppress temporary
+  IPv6, and preserve the fallback when address metadata is incomplete.
+  Keep scoped `Inet6Address` objects and interface/network identities internally
+  for native sockets, but omit the device-local zone from link-local display
+  and copy text and from all wire address literals. Do not introduce an ACL
+  or restrict wildcard listeners as part of this change.
 - Preserve `protocol:"screencopy"`, wire `version:4`, `name`, actual dynamic
   TCP `port`, `state:"available"|"busy"`, existing capabilities and the
   GUID-shaped `instanceId`. The ID remains stable for its current lifetime
@@ -44,9 +51,9 @@ and HELLO validate usability, not identity or authenticity.
   unicast address and select its outgoing interface/network. Send only on
   multicast-capable paths and only for a family covered by the TCP listener.
   Every packet still contains the full displayed address list, not just its
-  source. An allowed ULA or global IPv6 address may source traffic to the
-  link-local multicast group; an IPv6-link-local-only path offers no IPv6
-  source. Never silently substitute an excluded address.
+  source. Wi-Fi and Ethernet IPv6 offers use the selected link-local source,
+  retaining its local scope for binding. Other interfaces may still use an
+  allowed ULA or global IPv6 source. Never silently substitute an excluded address.
 - Send immediately, then approximately every 2 seconds from **each** offered
   source in every round, with bounded jitter so a single missed packet is
   normally recovered within 5 seconds. Do not rotate one address per round;
@@ -64,6 +71,35 @@ The parsed observed source IP must be a member of `addresses`. Only the
 observed source becomes or refreshes a candidate; never connect to another
 listed address unless it is separately observed. Retain the receiving Android
 network and interface context with the candidate.
+
+For a discovered IPv6 link-local source (including Windows receivers), keep the
+stored host zone-free, but construct each control, media and diagnostic TCP
+destination with an `Inet6Address` scoped to the sender's ingress interface
+index. Bind the socket to the captured Android `Network` as before; network
+binding alone does not supply the destination's `sin6_scope_id`. Never reuse a
+receiver's zone number or guess another interface if the captured path is
+unavailable. IPv4, other IPv6 and explicitly zoned manual targets are unchanged. This
+does not change the Android receiver's advertised-address eligibility above.
+
+For a copied, zone-free link-local address in **Manual connection**, check the
+local-network permission before resolving its sender-local scope. Select
+automatically only when exactly one live, non-VPN Wi-Fi/Ethernet Android
+`Network` has an up interface and usable link-local IPv6 address (Internet and
+multicast support are not required). Pin that Network, interface name/index
+and scoped destination before capture consent; control, both media lanes,
+reattachments and the diagnostic proxy reuse this selection. Existing Network
+loss monitoring/binding and interface identity checks must fail closed rather
+than switch interfaces after consent.
+
+If there are no eligible interfaces, explain how to connect to the LAN or use
+IPv4. If there are multiple choices, keep the manual dialog open and list
+sender-local scoped address examples. Enter the desired zone in the address
+field, such as `fe80::1234%wlan0` or `fe80::1234%7`; use the **sender's**
+interface name/index, never a zone copied from the receiver. Retry when network
+metadata is incomplete. Explicit zones retain their existing OS routing
+behavior; no automatic fallback or new network callback is added for them.
+Android's TCP IPv6 connect requires a link-local scope (otherwise `EINVAL`);
+Android `Network.bindSocket` is not a substitute for that scope.
 
 Group entries by normalized GUID and hide the local GUID. Serialize accepted
 updates so the entry's name, state and capabilities come from the latest
@@ -113,6 +149,11 @@ but their cards must be visibly and accessibly distinguishable.
   or ellipsis. Auto is the default and
   tries candidates sequentially. An explicit selection means exactly that IP,
   port and network, with no fallback.
+- Omit the local IPv6 link-local scope suffix from sender address labels,
+  including the confirmed connection address. Keep the captured endpoint,
+  interface and Android `Network` unchanged. Equal link-local addresses on
+  different paths use the existing interface/network label to distinguish
+  choices; IPv4 and non-link-local address labels are unchanged.
 - If an explicit selection expires or its port changes while other endpoints
   remain, show it as unavailable and disable Send until the exact endpoint
   returns or the user chooses Auto or another endpoint. Keep the chooser even

@@ -212,6 +212,66 @@ class ReceiverServerTest {
         assertEquals(orderedReceiverAddresses(retained), receiverDisplayAddresses(listOf(mixed), ReceiverDisplayNetworks()))
     }
 
+    @Test fun lanIpv6SelectionKeepsOnlyLinkLocalAndPreservesIpv4AndInterfaceExclusions() {
+        val linkLocal = InetAddress.getByName("fe80::1%3")
+        val upperLinkLocal = InetAddress.getByName("febf::1%3")
+        val ipv4 = listOf("10.0.0.1", "169.254.1.2", "192.0.0.9").map { InetAddress.getByName(it) }
+        val excluded = listOf("fd12::1", "2001:4860::1", "fec0::1", "::", "::1", "ff02::1",
+            "192.0.0.2", "127.0.0.1", "224.1.2.3").map { InetAddress.getByName(it) }
+        val addresses = ipv4 + linkLocal + upperLinkLocal + excluded
+        val names = setOf("wifi", "wired", "vendor-vpn", "ims", "tun0", "virtual")
+        val interfaces = names.map { ReceiverDisplayInterface(it, it == "virtual", addresses) }
+        val metadata = ReceiverDisplayNetworks(vpnInterfaces = setOf("vendor-vpn"),
+            imsOnlyInterfaces = setOf("ims"), lanInterfaces = names)
+        val selected = receiverDisplayAddressSnapshot(interfaces, metadata)
+        assertEquals(setOf("wifi", "wired"), selected.map { it.interfaceName }.toSet())
+        for (name in listOf("wifi", "wired")) {
+            assertEquals((ipv4 + linkLocal + upperLinkLocal).toSet(),
+                selected.filter { it.interfaceName == name }.map { it.address }.toSet())
+        }
+        assertTrue(receiverDisplayAddresses(interfaces, metadata).none { '%' in it })
+        assertTrue(receiverDisplayAddresses(
+            listOf(ReceiverDisplayInterface("wifi", false, excluded)), metadata).isEmpty())
+    }
+
+    @Test fun linkLocalAdvertisementUsesZoneFreeDisplayAndMatchesScopedObservedSource() {
+        val network = Mockito.mock(Network::class.java)
+        val scoped = InetAddress.getByName("fe80::1%42") as Inet6Address
+        val snapshot = receiverDisplayAddressSnapshot(
+            listOf(ReceiverDisplayInterface("wifi", false,
+                listOf(scoped, InetAddress.getByName("fd12::1"), InetAddress.getByName("2001:4860::1")))),
+            ReceiverDisplayNetworks(lanInterfaces = setOf("wifi"),
+                addressNetworks = mapOf(receiverAddressNetworkKey("wifi", scoped) to network)))
+        ReceiverServer.forProtocolTests("Receiver", discoveryEnabled = false).use { server ->
+            server.start()
+            server.close()
+            server.javaClass.getDeclaredField("advertisedAddressSnapshot").apply {
+                isAccessible = true
+                set(server, snapshot)
+            }
+            val bytes = server.advertisement()
+            val listed = StrictJson.decode(bytes).getJSONArray("addresses")
+            assertEquals(1, listed.length())
+            assertEquals(server.displayAddresses(), listOf(listed.getString(0)))
+            assertFalse(listed.getString(0).contains('%'))
+            assertSame(scoped, server.displayAddressSnapshot().single().address)
+            val ingressSource = Inet6Address.getByAddress(null, scoped.address, 7)
+            val endpoint = dev.screencopy.sender.Discovery.decode(bytes, ingressSource, network, "sender-wifi", 1).second
+            assertEquals(listed.getString(0), endpoint.host)
+            assertSame(network, endpoint.network)
+            assertEquals("sender-wifi", endpoint.interfaceName)
+            assertThrows(IOException::class.java) {
+                dev.screencopy.sender.Discovery.decode(bytes, InetAddress.getByName("fe80::2%7"),
+                    network, "sender-wifi", 1)
+            }
+            val invalid = StrictJson.decode(bytes).put("addresses", JSONArray().put(scoped.hostAddress))
+            assertThrows(IOException::class.java) {
+                dev.screencopy.sender.Discovery.decode(invalid.toString().toByteArray(),
+                    ingressSource, network, "sender-wifi", 1)
+            }
+        }
+    }
+
     @Test fun receiverDisplayFiltersUnusableSpecialIpv4WithoutExcludingReachableExceptions() {
         val hidden = listOf("0.1.2.3", "127.1.2.3", "192.0.0.2", "192.0.0.7", "192.0.0.8",
             "192.0.0.170", "192.0.2.1", "198.51.100.1", "203.0.113.1", "224.1.2.3", "255.255.255.255")

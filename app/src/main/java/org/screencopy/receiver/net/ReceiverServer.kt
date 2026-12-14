@@ -73,14 +73,20 @@ internal data class ReceiverDisplayInterface(
 
 internal data class ReceiverDisplayAddress(
     val address: InetAddress, val interfaceName: String, val network: Network?
-)
+) {
+    val displayHost: String get() {
+        val host = checkNotNull(address.hostAddress)
+        return if (address is Inet6Address && address.isLinkLocalAddress) host.substringBefore('%') else host
+    }
+}
 
 data class ReceiverDisplayNetworks(
     val vpnInterfaces: Set<String> = emptySet(),
     val imsOnlyInterfaces: Set<String> = emptySet(),
     val internetCellularInterfaces: Set<String> = emptySet(),
     val ipv6Addresses: Map<String, List<ReceiverIpv6Address>> = emptyMap(),
-    val addressNetworks: Map<String, Network> = emptyMap()
+    val addressNetworks: Map<String, Network> = emptyMap(),
+    val lanInterfaces: Set<String> = emptySet()
 )
 
 data class ReceiverIpv6Address(
@@ -96,7 +102,7 @@ private val cellularInterfaceName = Regex("^(?:r_)?rmnet.*|^ccmni.*|^pdp.*|^wwan
 
 internal fun receiverDisplayAddresses(
     interfaces: List<ReceiverDisplayInterface>, networks: ReceiverDisplayNetworks
-): List<String> = receiverDisplayAddressSnapshot(interfaces, networks).map { it.address.hostAddress }
+): List<String> = receiverDisplayAddressSnapshot(interfaces, networks).map { it.displayHost }
 
 internal fun receiverDisplayAddressSnapshot(
     interfaces: List<ReceiverDisplayInterface>, networks: ReceiverDisplayNetworks
@@ -106,6 +112,7 @@ internal fun receiverDisplayAddressSnapshot(
             !softwareInterfaceName.matches(it.name) &&
             (!it.isVirtual || it.name in networks.internetCellularInterfaces || cellularInterfaceName.matches(it.name))
     }.flatMap { iface ->
+        val lan = iface.name in networks.lanInterfaces
         val metadata = networks.ipv6Addresses[iface.name].orEmpty()
             .groupBy { it.address }.mapValues { (_, entries) -> entries.distinct().singleOrNull() }
         val stable = iface.addresses.mapNotNull { metadata[it] }.filter {
@@ -114,7 +121,7 @@ internal fun receiverDisplayAddressSnapshot(
         }
         iface.addresses.filterNot { address ->
             val info = metadata[address]
-            (address is Inet6Address && address.isLinkLocalAddress) ||
+            (address is Inet6Address && if (lan) !address.isLinkLocalAddress else address.isLinkLocalAddress) ||
                 (address is Inet4Address && unusableDisplayIpv4(address)) ||
                 (info != null && info.temporary && stable.any { equivalentIpv6Prefix(info, it) })
         }.map { address ->
@@ -438,7 +445,7 @@ class ReceiverServer private constructor(
         }
 
     internal fun displayAddresses(): List<String> =
-        displayAddressSnapshot().map { it.address.hostAddress }
+        displayAddressSnapshot().map { it.displayHost }
 
     fun disconnect(reason: String) { active.get()?.requestStop(reason) }
 

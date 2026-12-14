@@ -85,6 +85,10 @@ internal class ReceiverDisplayNetworkInfo(private val manager: ConnectivityManag
             internetCellularInterfaces = byInterface.filterValues { entries ->
                 entries.any { it != null && it.internet() && it.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) }
             }.keys,
+            lanInterfaces = byInterface.filterValues { entries ->
+                entries.any { it != null && (it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    it.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) }
+            }.keys,
             ipv6Addresses = addresses,
             addressNetworks = addressNetworks
         )

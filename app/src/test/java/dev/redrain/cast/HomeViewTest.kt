@@ -610,6 +610,78 @@ class HomeViewTest {
         } finally { controller.pause().stop().destroy() }
     }
 
+    @Test fun linkLocalChoicesRetainExactInterfaceAndNetworkThroughSelectionAndExpiry() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        var sent: ReceiverTarget? = null
+        val home = HomeView(activity, {}, {}, { sent = it }, {}, {}, {})
+        activity.setContentView(home)
+        try {
+            val wifi = endpoint("fe80::8", network = 1)
+            val ethernet = endpoint("fe80::8", network = 2)
+            val ipv4 = endpoint("192.168.1.8")
+            val global = endpoint("2001:db8::8")
+            val group = receiver("TV", wifi, ethernet, global, ipv4)
+            home.setReceivers(listOf(group))
+            val connection = home.findViewWithTag<Button>("receiver_connection")
+            connection.performClick()
+            val popup = ShadowListPopupWindow.getLatestListPopupWindow()
+            val list = checkNotNull(popup.listView)
+            fun label(candidate: Discovery.Endpoint) = activity.getString(R.string.rc_connection_network,
+                "[fe80::8]:12345", "${candidate.interfaceName} / ${candidate.network}")
+            assertEquals(listOf("Auto", "192.168.1.8:12345", label(wifi), label(ethernet),
+                "[2001:db8::8]:12345"), (0 until list.adapter.count).map { list.adapter.getItem(it) })
+            list.performItemClick(list.getChildAt(3), 3, 3)
+            assertEquals("Address: ${label(ethernet)}", connection.text.toString())
+            val send = button(home, activity.getString(R.string.rc_send_to, group.name))
+            send.performClick()
+            assertEquals(group.target(ethernet), sent)
+            assertSame(ethernet.network, sent!!.network)
+            assertSame(ethernet, (sent!!.selection as ReceiverSelection.Explicit).endpoint)
+            val connected = sent!!.copy(host = "fe80::8%42")
+            home.render(HomeView.State(sending = true, outgoing = sent,
+                connectedTarget = connected,
+                connectionCandidates = listOf(group.target(wifi), group.target(ethernet))))
+            val address = (send.parent as ViewGroup).getChildAt(0) as TextView
+            assertEquals(label(ethernet), address.text.toString())
+            assertEquals("fe80::8%42", connected.host)
+            home.setReceivers(emptyList())
+            assertEquals(label(ethernet), address.text.toString())
+            home.setReceivers(listOf(group.copy(endpoints = listOf(wifi))))
+            home.render(HomeView.State())
+            assertTrue(connection.text.contains("${label(ethernet)} (unavailable)"))
+            assertFalse(send.isEnabled)
+        } finally { controller.pause().stop().destroy() }
+    }
+
+    @Test fun confirmedLinkLocalDisplayHidesScopeWithoutChangingTargetOrOtherAddresses() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val home = HomeView(activity, {}, {}, {}, {}, {}, {})
+        activity.setContentView(home)
+        try {
+            for ((host, displayed) in listOf(
+                "fe80::8%42" to "[fe80::8]:12345",
+                "[fe80::8%42]" to "[fe80::8]:12345",
+                "febf::8%7" to "[febf::8]:12345",
+                "fe80::8%wlan0" to "[fe80::8]:12345",
+                "2001:db8::8%42" to "[2001:db8::8%42]:12345",
+                "fec0::8%42" to "[fec0::8%42]:12345",
+                "192.168.1.8" to "192.168.1.8:12345",
+                "tv.example" to "tv.example:12345"
+            )) {
+                val target = ReceiverTarget(host, 12345, "Manual TV")
+                val state = HomeView.State(sending = true, outgoing = target, connectedTarget = target)
+                home.render(state)
+                val stop = button(home, activity.getString(R.string.rc_stop_to, target.name))
+                val address = (stop.parent as ViewGroup).getChildAt(0) as TextView
+                assertEquals(host, displayed, address.text.toString())
+                assertEquals(host, state.connectedTarget!!.host)
+                assertTrue(stop.isEnabled)
+            }
+        } finally { controller.pause().stop().destroy() }
+    }
+
     @Test fun manyAddressesStayInPopupAndKeepWithinFamilyOrderAcrossRefreshes() {
         val controller = Robolectric.buildActivity(Activity::class.java).setup()
         val activity = controller.get()
