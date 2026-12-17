@@ -164,8 +164,8 @@ class PlaybackStatisticsOverlayTest {
                     parent.layout(0, 0, width, height)
                     val cell = checkNotNull(overlay.findViewWithTag<TextView>("value:pcmBufferTarget"))
                     val full = "$current ($peak) / 50.0 ms"
-                    assertTrue(cell.text.toString() in listOf("$current ($peak)/50.0 ms",
-                        "$current($peak)/50.0 ms", "$peak/50.0 ms"))
+                    assertTrue(cell.text.toString() in listOf(full,
+                        "$current($peak) / 50.0 ms", "$peak / 50.0 ms"))
                     assertEquals(full, cell.contentDescription.toString())
                     assertTrue(cell.layout.height <= cell.height - cell.compoundPaddingTop - cell.compoundPaddingBottom)
                     repeat(cell.lineCount) { line ->
@@ -219,12 +219,12 @@ class PlaybackStatisticsOverlayTest {
                             cell.compoundPaddingTop - cell.compoundPaddingBottom)
                     }
                     val pcm = overlay.findViewWithTag<TextView>("value:pcmBufferTarget").text.toString()
-                    assertTrue(pcm in listOf("$current ($peak)/50.0 ms", "$current($peak)/50.0 ms",
-                        "$peak/50.0 ms"))
+                    assertTrue(pcm in listOf("$current ($peak) / 50.0 ms", "$current($peak) / 50.0 ms",
+                        "$peak / 50.0 ms"))
                     assertTrue(overlay.findViewWithTag<TextView>("value:insertedSilence").text.toString() in
-                        listOf("20.0(last +10.0)", "20.0(+10.0)"))
+                        listOf("20.0 (last +10.0)", "20.0 (+10.0)"))
                     assertTrue(overlay.findViewWithTag<TextView>("value:discardedPcm").text.toString() in
-                        listOf("131.0(last +9.8)", "131.0(+9.8)"))
+                        listOf("131.0 (last +9.8)", "131.0 (+9.8)"))
                 }
             }
         } finally { controller.pause().stop().destroy() }
@@ -273,9 +273,9 @@ class PlaybackStatisticsOverlayTest {
                 bufferedPeakMs = 79.2, targetMs = 50.0, silenceMs = 20.0, discardedMs = 131.0)),
                 recentSilenceMs = 10.0, recentDiscardedMs = 9.8), 800, 360)
             for ((id, compact, short) in listOf(
-                Triple("pcmBufferTarget", "39.2 (79.2)/50.0 ms", "79.2/50.0 ms"),
-                Triple("insertedSilence", "20.0(last +10.0)", "20.0(+10.0)"),
-                Triple("discardedPcm", "131.0(last +9.8)", "131.0(+9.8)"))) {
+                Triple("pcmBufferTarget", "39.2 (79.2) / 50.0 ms", "79.2 / 50.0 ms"),
+                Triple("insertedSilence", "20.0 (last +10.0)", "20.0 (+10.0)"),
+                Triple("discardedPcm", "131.0 (last +9.8)", "131.0 (+9.8)"))) {
                 val cell = checkNotNull(overlay.findViewWithTag<TextView>("value:$id"))
                 fun fitWidth(text: String): Int = kotlin.math.ceil(maxOf(cell.paint.measureText(text),
                     android.text.Layout.getDesiredWidth(text, cell.paint))).toInt() +
@@ -315,8 +315,7 @@ class PlaybackStatisticsOverlayTest {
                     val value = checkNotNull(overlay.findViewWithTag<TextView>("value:$id"))
                     val label = checkNotNull(overlay.findViewWithTag<TextView>("label:$id"))
                     val normal = if (compact) short else full
-                    assertTrue(value.text.toString() in listOf(normal,
-                        normal.replace(" (last ", "(").replace("(last ", "(")))
+                    assertTrue(value.text.toString() in listOf(normal, normal.replace(" (last ", " (")))
                     assertEquals(full, value.contentDescription.toString())
                     assertEquals(if (compact) if (id == "insertedSilence") "Silence ms" else "Discard ms"
                         else if (id == "insertedSilence") "Inserted silence" else "Discarded PCM", label.text.toString())
@@ -338,8 +337,8 @@ class PlaybackStatisticsOverlayTest {
                     parent.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                         View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
                     parent.layout(0, 0, width, height)
-                    assertField("insertedSilence", "470.0 (last $silenceText) ms", "470.0(last $silenceText)")
-                    assertField("discardedPcm", "12.5 (last $discardText) ms", "12.5(last $discardText)")
+                    assertField("insertedSilence", "470.0 (last $silenceText) ms", "470.0 (last $silenceText)")
+                    assertField("discardedPcm", "12.5 (last $discardText) ms", "12.5 (last $discardText)")
                     assertTrue(overlay.text.contains("Silence/discard: total (last positive increase)"))
                 }
                 overlay.show(base.copy(input = base.input.copy(audio = null)), width, height)

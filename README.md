@@ -250,7 +250,7 @@ PCM buffer / target shows decoded PCM milliseconds as `current (peak) / target`,
 including equal peaks. The peak covers actual buffer increases during the panel
 sampling interval, including occupancy at its boundaries; the adaptive target is
 not the buffer's hard capacity. On narrow panels the value may show only
-`peak/target`; accessibility retains the complete value.
+`peak / target`; accessibility retains the complete value.
 Arrival jitter (Jitter in compact panels) shows receiver arrival timing variation
 after accounting for source PTS cadence, in milliseconds (one decimal); missing
 audio statistics or a recent valid pair show N/A; a valid zero measurement shows 0.0 ms.
@@ -260,7 +260,7 @@ increase independently for each field; before the first positive increase it is
 `(last N/A)`, and absent/stale audio is N/A. Positive increases below 0.1 ms
 show `+<0.1`. A new session/audio instance/owner/codec or counter regression
 clears the history. Compact panels use their `Silence ms`/`Discard ms` captions
-for the unit and omit the separator space. If necessary, they omit `last` while
+for the unit and retain a space before `(`. If necessary, they omit `last` while
 retaining both figures; accessibility retains the complete value.
 Each track's counter discontinuity, recovery, or epoch change invalidates only
 that track's rolling measurement baseline. The incoming-session transition

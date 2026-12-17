@@ -664,7 +664,7 @@ Android's PCM buffer / target shows decoded PCM milliseconds as
 `current (peak) / target`, including equal values. Its peak captures actual
 buffer increases between panel samples and includes the boundary occupancy;
 the current adaptive target is not a hard capacity. On narrow panels the visible
-value can omit current and show `peak/target`, while accessibility retains the
+value can omit current and show `peak / target`, while accessibility retains the
 complete value. Silence and discard values may omit `last` to fit, without
 omitting either figure.
 Recent renderer skipped percentage is skipped / (actual presented + skipped);
@@ -836,7 +836,7 @@ the first positive increase, the cumulative total remains and its increase is
 `(last N/A)`. Missing/stale audio displays N/A, and session/audio instance,
 owner, codec changes or counter regressions clear the increase history.
 Positive increases below 0.1 ms display `+<0.1`. Compact panels omit the final
-` ms` and separator space because their captions already include the unit.
+` ms` because their captions already include the unit; a space remains before `(`.
 Renderer Skipped is not loss.
 ## Legacy v3 reference: connections and lifecycle
 

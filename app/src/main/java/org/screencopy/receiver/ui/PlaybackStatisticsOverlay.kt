@@ -80,9 +80,9 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
                 val close = fullValue.indexOf(')', open + 1)
                 val target = if (close >= 0) fullValue.substring(close + 1).trimStart() else ""
                 if (open >= 0 && close > open && target.startsWith('/'))
-                    candidates.add(fullValue.substring(open + 1, close) + target)
+                    candidates.add(fullValue.substring(open + 1, close) + " " + target)
             } else {
-                candidates.add(fullValue.replace(" (last ", "(").replace("(last ", "("))
+                candidates.add(fullValue.replace(" (last ", " ("))
             }
             val available = MeasureSpec.getSize(widthMeasureSpec) - compoundPaddingLeft - compoundPaddingRight
             val selected = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) fullValue
@@ -414,8 +414,7 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
             "receiverCanvas" -> field.value.replace(" × ", "×").removeSuffix(" px")
             "renderTarget", "displayOutput" -> field.value.replace(" × ", "×").removeSuffix(" px")
             "rotation" -> field.value.replace(" · ", "/")
-            "pcmBufferTarget" -> field.value.replace(" / ", "/")
-            "insertedSilence", "discardedPcm" -> field.value.replace(" (last ", "(last ").removeSuffix(" ms")
+            "insertedSilence", "discardedPcm" -> field.value.removeSuffix(" ms")
             else -> field.value
         }
 
