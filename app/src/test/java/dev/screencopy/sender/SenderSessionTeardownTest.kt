@@ -1490,9 +1490,12 @@ class SenderSessionTeardownTest {
                         session.startWorkers()
                         arms.receiverEnded(claim, expected = false)
                         assertEquals("draining", arms.status("collector", pair).getString("state"))
-                        if (fatal) link.send(Wire.control(Wire.ERROR, ID,
-                            Wire.obj("code" to "AUDIO_FAILED", "message" to "controlled failure", "fatal" to true)))
-                        else session.sender.stop()
+                        if (fatal) {
+                            link.send(Wire.control(Wire.ERROR, ID,
+                                Wire.obj("code" to "AUDIO_FAILED", "message" to "controlled failure", "fatal" to true)))
+                            assertTrue("Receiver fatal response was not processed",
+                                session.receiverReleased.await(8, TimeUnit.SECONDS))
+                        } else session.sender.stop()
                         session.sender.retireTransport()
                         if (fatal) assertTrue(session.outcome.failure is ReceiverReportedFailure)
                         else assertNull(session.outcome.failure)
