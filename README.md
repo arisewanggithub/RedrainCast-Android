@@ -43,6 +43,8 @@ diagnostics are unauthenticated and unencrypted: use a trusted LAN and VPN.
 For explicitly opted-in debug receiver media capture, see
 [private incoming audio (PCM WAV)](tools/PRIVATE_AUDIO_CAPTURE.md) and
 [private incoming video](tools/PRIVATE_VIDEO_CAPTURE.md).
+For a text-only convention for discussing processing stages and queues, see
+[media pipeline notation](tools/MEDIA_PIPELINE_NOTATION.md).
 
 **Available live records:** Save **Allow unpaired LAN / VPN diagnostics** on the
 sender, then use the LAN collector. The sender proxies receiver records over
