@@ -1446,8 +1446,24 @@ class SenderSessionTeardownTest {
     private fun receiverFinalPreparationTimeoutReachesReport(fatal: Boolean) {
         val player = Mockito.mock(org.screencopy.receiver.media.VideoPlayer::class.java)
         Mockito.`when`(player.supportsRenderedProof()).thenReturn(true)
+        val receiverEvents = java.util.concurrent.ConcurrentLinkedQueue<String>()
         org.screencopy.receiver.net.ReceiverServer.forProtocolTests("Receiver",
-            videoFactory = { _, _, _, _ -> player }).use { receiver ->
+            videoFactory = { _, _, _, _ -> player },
+            onStatus = { state, detail ->
+                if (state.contains("error", ignoreCase = true) || state.contains("failed", ignoreCase = true))
+                    receiverEvents.add("$state: $detail")
+            },
+            onDiscoveryDiagnostic = {
+                if (it.contains("UNOWNED_CONNECTION_FAILURE") || it.contains("TELEMETRY_FINAL_PREPARATION_TIMEOUT"))
+                    receiverEvents.add(it)
+            },
+            v4ControlWriteForTests = { socket, message ->
+                if (message.type == org.screencopy.receiver.protocol.Type.ERROR)
+                    receiverEvents.add("ERROR writing: ${message.json()}")
+                org.screencopy.receiver.protocol.WireV4.write(socket.outputStream, message)
+                if (message.type == org.screencopy.receiver.protocol.Type.ERROR)
+                    receiverEvents.add("ERROR written")
+            }).use { receiver ->
             receiver.start()
             ReceiverLink(ReceiverTarget("127.0.0.1", receiver.listeningPort)).use { link ->
                 Harness(receiver.listeningPort).use { session ->
@@ -1493,14 +1509,24 @@ class SenderSessionTeardownTest {
                         session.startWorkers()
                         arms.receiverEnded(claim, expected = false)
                         assertEquals("draining", arms.status("collector", pair).getString("state"))
+                        val initialFailure = session.outcome.failure
+                        val initialIncarnation = session.videoTransport().activeIncarnation
                         if (fatal) {
                             link.send(Wire.control(Wire.ERROR, ID,
                                 Wire.obj("code" to "AUDIO_FAILED", "message" to "controlled failure", "fatal" to true)))
-                            assertTrue("Receiver fatal response was not processed",
-                                session.receiverReleased.await(8, TimeUnit.SECONDS))
+                            val released = session.receiverReleased.await(8, TimeUnit.SECONDS)
+                            assertTrue("Receiver reader did not finish; failure=${session.outcome.failure}; " +
+                                "sender=${session.diagnostics}; receiver=$receiverEvents", released)
                         } else session.sender.stop()
+                        val beforeRetirement = session.outcome.failure
+                        val terminalSeen = session.receiverTerminalSeen()
+                        val incarnation = session.videoTransport().activeIncarnation
                         session.sender.retireTransport()
-                        if (fatal) assertTrue(session.outcome.failure is ReceiverReportedFailure)
+                        if (fatal) assertTrue("failure=${session.outcome.failure?.stackTraceToString()}; " +
+                            "initialFailure=$initialFailure; beforeRetirement=$beforeRetirement; " +
+                            "terminalSeen=$terminalSeen; incarnation=$initialIncarnation->$incarnation; " +
+                            "sender=${session.diagnostics}; receiver=$receiverEvents",
+                            session.outcome.failure is ReceiverReportedFailure)
                         else assertNull(session.outcome.failure)
                         assertTrue(sender.finish())
                         assertTrue(finished.await(3, TimeUnit.SECONDS))
