@@ -802,8 +802,15 @@ display changes.
 
 Common video codec labels are H.264, H.265 (HEVC), AV1; audio labels are PCM,
 Opus, AAC, Off. Android does not display unmeasured network loss; renderer
-skips are not network loss. Recent silence/discard
-values are sample-frame-derived milliseconds; renderer Skipped is not loss.
+skips are not network loss. Silence/discard totals and their last positive 1-Hz
+increases are sample-frame-derived milliseconds: e.g. `470.0 (last +5.0) ms`.
+Zero increases retain the last positive value independently per field; before
+the first positive increase, the cumulative total remains and its increase is
+`(last N/A)`. Missing/stale audio displays N/A, and session/audio instance,
+owner, codec changes or counter regressions clear the increase history.
+Positive increases below 0.1 ms display `+<0.1`. Compact panels omit the final
+` ms` and separator space because their captions already include the unit.
+Renderer Skipped is not loss.
 ## Legacy v3 reference: connections and lifecycle
 
 The following legacy v3 description is retained for historical fixture and

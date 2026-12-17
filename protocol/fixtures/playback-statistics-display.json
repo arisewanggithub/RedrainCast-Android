@@ -37,8 +37,8 @@
     {"id":"pcmBufferTarget","label":"PCM buffer / target","unit":"ms"},
     {"id":"devicePadding","label":"Device padding","unit":"ms"},
     {"id":"arrivalJitterMs","label":"Arrival jitter","unit":"ms","meaning":"Receiver arrival timing variation after accounting for source PTS cadence; unavailable when audio statistics or the measurement are absent."},
-    {"id":"insertedSilence","label":"Inserted silence","unit":"total ms and recent ms"},
-    {"id":"discardedPcm","label":"Discarded PCM","unit":"total ms and recent ms"},
+    {"id":"insertedSilence","label":"Inserted silence","unit":"total ms and last positive increase ms","meaning":"Cumulative inserted silence plus the last positive 1-Hz increase; N/A for the increase until first positive, independent of discarded PCM."},
+    {"id":"discardedPcm","label":"Discarded PCM","unit":"total ms and last positive increase ms","meaning":"Cumulative discarded PCM plus the last positive 1-Hz increase; N/A for the increase until first positive, independent of inserted silence."},
     {"id":"audioEpoch","label":"Audio instance","unit":"local audio instance counter; not protocol generation"},
     {"id":"devicePlayed","label":"Device played","unit":"cumulative device seconds, including silence"}
   ],
@@ -60,7 +60,8 @@
     "rtt": "Only Control has matching-own-nonce RTT; Video and Audio are not applicable.",
     "skippedRecent": "recent skipped / (recent actual presented + recent skipped); unavailable or empty denominator is N/A.",
     "queueSpan": "Actual packet-start timestamp span / selected per-track maximum; safety byte and packet caps may also apply.",
-    "audioDeltaFormat": "total (+recent) ms; both values use the same sample-frame-derived millisecond unit.",
+    "audioDeltaFormat": "total (last +increase) ms, e.g. 470.0 (last +5.0) ms; a zero or unavailable increase never replaces the last positive increase. Before the first positive increase the display is total (last N/A) ms; absent/stale audio is N/A. Both values use the same sample-frame-derived millisecond unit; positive increases below 0.1 ms display +<0.1. Compact panels omit the final ms and separator space because their captions include ms.",
+    "audioDeltaReset": "A session, audio instance/owner/codec change, counter regression or explicit reset clears last positive increases; absent audio statistics on the same owner/codec/instance clear the display but retain history for return. Stale snapshots clear audio and increases.",
     "androidPresented": "MediaCodec frame-rendered callback; scheduled releases are separate.",
     "windowsPresented": "Successful platform presentation submission; not actual scanout.",
     "androidPlaybackEpoch": "Not displayed; audio instance is not a full playback epoch.",
@@ -69,6 +70,6 @@
     "presentationOutput": "HDR output describes validated BT2020/PQ/limited decoder output rendered to the direct Surface, not physical HDR emission/OEM state. Optional tone-map requests alone do not prove mapping and remain N/A.",
     "displayOutput": "Android's reported active Display.Mode dimensions in its mode orientation; not optical projection resolution or proof of native scanout.",
     "receiverCanvas": "App view coordinates, available only in full display diagnostics. Not physical video-buffer resolution.",
-    "notes": ["Queue span is packet-start PTS range","Silence/discard: total (+recent)"]
+    "notes": ["Queue span is packet-start PTS range","Silence/discard: total (last positive increase)"]
   }
 }

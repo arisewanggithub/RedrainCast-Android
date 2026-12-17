@@ -261,6 +261,110 @@ class PlaybackStatisticsTest {
         assertEquals(0.0, sampler.sample(3000, input(count = 60)).rxFps!!, 0.0)
     }
 
+    @Test fun silenceAndDiscardKeepTheirLastPositiveIncreaseIndependentlyAcrossIdleSamples() {
+        val sampler = PlaybackStatisticsSampler()
+        val owner = Any()
+        fun sample(at: Long, silence: Double, discard: Double) = sampler.sample(at,
+            input().copy(audio = checkNotNull(input().audio).copy(silenceMs = silence, discardedMs = discard)),
+            audioOwner = owner)
+        fun field(snapshot: PlaybackStatisticsSnapshot, id: String) =
+            PlaybackStatisticsText.display(snapshot, 1, 1).audio.single { it.id == id }.value
+        val first = sample(1000, 465.0, 10.0)
+        assertNull(first.recentSilenceMs)
+        assertNull(first.recentDiscardedMs)
+        assertEquals("465.0 (last N/A) ms", field(first, "insertedSilence"))
+        val idle = sample(2000, 465.0, 10.0)
+        assertNull(idle.recentSilenceMs)
+        assertNull(idle.recentDiscardedMs)
+        assertEquals("10.0 (last N/A) ms", field(idle, "discardedPcm"))
+        val increase = sample(3000, 470.0, 10.0)
+        assertEquals(5.0, increase.recentSilenceMs!!, 0.0)
+        assertNull(increase.recentDiscardedMs)
+        assertEquals("470.0 (last +5.0) ms", field(increase, "insertedSilence"))
+        val discard = sample(4000, 470.0, 12.5)
+        assertEquals(5.0, discard.recentSilenceMs!!, 0.0)
+        assertEquals(2.5, discard.recentDiscardedMs!!, 0.0)
+        assertEquals("12.5 (last +2.5) ms", field(discard, "discardedPcm"))
+        repeat(5) { index ->
+            val held = sample(5000L + index * 1000, 470.0, 12.5)
+            assertEquals(5.0, held.recentSilenceMs!!, 0.0)
+            assertEquals(2.5, held.recentDiscardedMs!!, 0.0)
+            assertEquals("470.0 (last +5.0) ms", field(held, "insertedSilence"))
+        }
+        val next = sample(10_000, 471.0, 12.5)
+        assertEquals(1.0, next.recentSilenceMs!!, 0.0)
+        assertEquals(2.5, next.recentDiscardedMs!!, 0.0)
+        val small = sample(11_000, 471.02, 12.5)
+        assertEquals(0.02, small.recentSilenceMs!!, 0.000001)
+        assertEquals("471.0 (last +<0.1) ms", field(small, "insertedSilence"))
+        assertEquals("471.0 (last +<0.1) ms", field(sample(12_000, 471.02, 12.5), "insertedSilence"))
+        val stale = next.forDisplay(12_501)
+        assertNull(stale.recentSilenceMs)
+        assertNull(stale.recentDiscardedMs)
+        assertEquals("N/A", field(stale, "insertedSilence"))
+        assertEquals("N/A", field(stale, "discardedPcm"))
+        assertEquals(5.0, increase.forDisplay(5500).recentSilenceMs!!, 0.0)
+    }
+
+    @Test fun audioIncreasesResetForInstanceOwnerCodecRegressionsAndExplicitReset() {
+        fun source(silence: Double = 20.0, discard: Double = 15.0, epoch: Long = 1, codec: String? = "raw") =
+            input(epoch = epoch).copy(audioCodec = codec, audio = checkNotNull(input().audio)
+                .copy(silenceMs = silence, discardedMs = discard))
+        fun assertUnknown(snapshot: PlaybackStatisticsSnapshot) {
+            assertNull(snapshot.recentSilenceMs)
+            assertNull(snapshot.recentDiscardedMs)
+            val model = PlaybackStatisticsText.display(snapshot, 1, 1)
+            assertTrue(model.audio.single { it.id == "insertedSilence" }.value.endsWith("(last N/A) ms"))
+            assertTrue(model.audio.single { it.id == "discardedPcm" }.value.endsWith("(last N/A) ms"))
+        }
+        for (transition in listOf("epoch", "codec", "owner", "silence regression", "discard regression", "session", "reset")) {
+            val sampler = PlaybackStatisticsSampler()
+            val owner = Any()
+            sampler.sample(1000, source(10.0, 10.0), audioOwner = owner)
+            val positive = sampler.sample(2000, source(), audioOwner = owner)
+            assertEquals(10.0, positive.recentSilenceMs!!, 0.0)
+            assertEquals(5.0, positive.recentDiscardedMs!!, 0.0)
+            if (transition == "reset") sampler.reset()
+            val next = when (transition) {
+                "epoch" -> source(epoch = 2)
+                "codec" -> source(codec = "opus")
+                "silence regression" -> source(silence = 1.0)
+                "discard regression" -> source(discard = 1.0)
+                "session" -> source().copy(session = 8)
+                else -> source()
+            }
+            val nextOwner = if (transition == "owner") Any() else owner
+            val unknown = sampler.sample(3000, next, audioOwner = nextOwner)
+            assertUnknown(unknown)
+            val newIncrease = sampler.sample(4000, next.copy(audio = next.audio?.copy(
+                silenceMs = checkNotNull(next.audio).silenceMs + 2, discardedMs = checkNotNull(next.audio).discardedMs + 3)),
+                audioOwner = nextOwner)
+            assertEquals(2.0, newIncrease.recentSilenceMs!!, 0.0)
+            assertEquals(3.0, newIncrease.recentDiscardedMs!!, 0.0)
+        }
+    }
+
+    @Test fun absentAudioClearsDisplayButAnUnchangedOwnerCanResumeLastPositiveIncrease() {
+        val sampler = PlaybackStatisticsSampler()
+        val owner = Any()
+        fun source(silence: Double, discard: Double) = input().copy(audio = checkNotNull(input().audio)
+            .copy(silenceMs = silence, discardedMs = discard))
+        sampler.sample(1000, source(10.0, 10.0), audioOwner = owner)
+        val positive = sampler.sample(2000, source(15.0, 12.0), audioOwner = owner)
+        assertEquals(5.0, positive.recentSilenceMs!!, 0.0)
+        val absent = sampler.sample(3000, input().copy(audio = null), audioOwner = owner)
+        assertNull(absent.recentSilenceMs)
+        assertNull(absent.recentDiscardedMs)
+        assertEquals("N/A", PlaybackStatisticsText.display(absent, 1, 1).audio.single { it.id == "insertedSilence" }.value)
+        val returned = sampler.sample(4000, source(15.0, 12.0), audioOwner = owner)
+        assertEquals(5.0, returned.recentSilenceMs!!, 0.0)
+        assertEquals(2.0, returned.recentDiscardedMs!!, 0.0)
+        sampler.sample(5000, input().copy(audio = null), audioOwner = Any())
+        val replacement = sampler.sample(6000, source(15.0, 12.0), audioOwner = owner)
+        assertNull(replacement.recentSilenceMs)
+        assertNull(replacement.recentDiscardedMs)
+    }
+
     @Test fun audioBitrateDisplaysKbpsWhileVideoAndConfiguredVideoRemainMbps() {
         fun field(snapshot: PlaybackStatisticsSnapshot, id: String) =
             PlaybackStatisticsText.display(snapshot, 1080, 1920).let { model ->
@@ -390,6 +494,9 @@ class PlaybackStatisticsTest {
         }
         assertEquals(listOf("Channel", "Queued", "Span", "Safety caps", "Last activity", "RTT"), model.connectionHeaders)
         assertEquals(listOf("Video", "Audio", "Control"), model.connections.map { it.channel })
+        assertEquals("Silence/discard: total (last positive increase)", model.notes.first())
+        assertEquals(model.notes.first(), fixture.getJSONObject("semantics").getJSONArray("notes").getString(1))
+        assertTrue(fixture.getJSONObject("semantics").getString("audioDeltaFormat").contains("total (last +increase) ms"))
         assertEquals("H.264", model.video.first().value)
         assertTrue(model.video.none { it.id == "networkLoss" })
         assertEquals("60 FPS", model.video.first { it.id == "captureLimit" }.value)
@@ -400,9 +507,10 @@ class PlaybackStatisticsTest {
             assertEquals(unit, (0 until entries.length()).map { entries.getJSONObject(it) }
                 .single { it.getString("id") == id }.getString("unit"))
         }
-        val shared = javaClass.getResourceAsStream("/playback-statistics-display-contract.json")!!.use {
+        val sharedFixture = javaClass.getResourceAsStream("/playback-statistics-display-contract.json")!!.use {
             org.screencopy.receiver.protocol.StrictJson.decode(it.readBytes())
-        }.getJSONArray("groups")
+        }
+        val shared = sharedFixture.getJSONArray("groups")
         val sharedVideo = shared.getJSONObject(0).getJSONArray("fields")
         val sharedAudio = shared.getJSONObject(1).getJSONArray("fields")
         fun sharedUnit(fields: org.json.JSONArray, id: String) = (0 until fields.length())
@@ -410,6 +518,8 @@ class PlaybackStatisticsTest {
         assertEquals("Mbps", sharedUnit(sharedVideo, "videoBitrate"))
         assertEquals("Mbps", sharedUnit(sharedVideo, "configuredVideoBitrate"))
         assertEquals("kbps", sharedUnit(sharedAudio, "audioBitrate"))
+        assertEquals(model.notes.first(), sharedFixture.getJSONArray("notes").getString(1))
+        for (index in 5..6) assertTrue(sharedAudio.getJSONObject(index).getString("meaning").contains("last positive"))
         for ((raw, label) in listOf("h265" to "H.265 (HEVC)", "av1" to "AV1")) {
             val display = PlaybackStatisticsText.display(PlaybackStatisticsSampler().sample(1000, input().copy(videoCodec = raw)), 1, 1)
             assertEquals(label, display.video.first().value)

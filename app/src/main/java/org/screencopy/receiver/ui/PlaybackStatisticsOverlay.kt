@@ -229,7 +229,7 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
             "renderTarget", "displayOutput" -> field.value.replace(" × ", "×").removeSuffix(" px")
             "rotation" -> field.value.replace(" · ", "/")
             "pcmBufferTarget" -> field.value.replace(" / ", "/")
-            "insertedSilence", "discardedPcm" -> field.value.replace(" (+", "(+").removeSuffix(" ms")
+            "insertedSilence", "discardedPcm" -> field.value.replace(" (last ", "(last ").removeSuffix(" ms")
             else -> field.value
         }
 

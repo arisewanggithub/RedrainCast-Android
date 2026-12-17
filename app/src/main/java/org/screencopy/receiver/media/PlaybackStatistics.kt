@@ -60,12 +60,17 @@ class PlaybackStatisticsSampler {
     private var videoOutput: Baseline? = null
     private var audioTransport: Baseline? = null
     private var audioOutput: Baseline? = null
+    // The increase history can survive an absent observation, but never a new owner or counter lifetime.
+    private data class AudioIncreases(val epoch: Long, val codec: String?, val owner: Any?,
+        val silence: Double? = null, val discarded: Double? = null)
+    private var audioIncreases: AudioIncreases? = null
     @Synchronized fun reset() {
         session = null
         videoTransport = null
         videoOutput = null
         audioTransport = null
         audioOutput = null
+        audioIncreases = null
     }
 
     @Synchronized fun sample(nowMs: Long, input: PlaybackStatisticsInput,
@@ -100,10 +105,25 @@ class PlaybackStatisticsSampler {
         val priorVideoOutput = videoOutput?.takeIf { it.owner === videoOwner && videoOutputValid(it.input) }
         val priorAudioTransport = audioTransport?.takeIf { audioTransportValid(it.input) }
         val priorAudioOutput = audioOutput?.takeIf { it.owner === audioOwner && audioOutputValid(it.input) }
+        val priorAudioIncreases = audioIncreases?.takeIf {
+            it.epoch == input.audioEpoch && it.codec == input.audioCodec && it.owner === audioOwner &&
+                (audioOutput == null || priorAudioOutput != null || input.audio == null)
+        }
+        fun increase(current: Double?, previous: Double?, last: Double?): Double? =
+            if (current == null || previous == null) last else (current - previous).takeIf { it > 0 } ?: last
+        val silenceIncrease = increase(input.audio?.silenceMs, priorAudioOutput?.input?.audio?.silenceMs,
+            priorAudioIncreases?.silence)
+        val discardIncrease = increase(input.audio?.discardedMs, priorAudioOutput?.input?.audio?.discardedMs,
+            priorAudioIncreases?.discarded)
+        if (input.audio != null) {
+            audioIncreases = AudioIncreases(input.audioEpoch, input.audioCodec, audioOwner,
+                silenceIncrease, discardIncrease)
+        } else if (priorAudioIncreases == null) {
+            audioIncreases = AudioIncreases(input.audioEpoch, input.audioCodec, audioOwner)
+        }
         val videoTransportSeconds = seconds(priorVideoTransport)
         val videoOutputSeconds = seconds(priorVideoOutput)
         val audioTransportSeconds = seconds(priorAudioTransport)
-        val audioOutputSeconds = seconds(priorAudioOutput)
         videoTransport = input.takeIf { it.videoEnabled }?.let { Baseline(nowMs, it) }
         if (input.video != null) videoOutput = Baseline(nowMs, input, videoOwner)
         else if (videoOutput?.input?.generation != input.generation ||
@@ -111,7 +131,7 @@ class PlaybackStatisticsSampler {
         audioTransport = input.takeIf { it.audioCodec != null }?.let { Baseline(nowMs, it) }
         if (input.audio != null) audioOutput = Baseline(nowMs, input, audioOwner)
         else if (audioOutput?.input?.audioEpoch != input.audioEpoch ||
-            audioOutput?.input?.audioCodec != input.audioCodec) audioOutput = null
+            audioOutput?.input?.audioCodec != input.audioCodec || audioOutput?.owner !== audioOwner) audioOutput = null
         return PlaybackStatisticsSnapshot(input,
             if (input.videoEnabled) rate(input.receivedVideo, priorVideoTransport?.input?.receivedVideo,
                 videoTransportSeconds) else null,
@@ -133,12 +153,7 @@ class PlaybackStatisticsSampler {
                     rendered - previousRendered + discarded else 0
                 if (total > 0) discarded * 100.0 / total else null
             } },
-            input.audio?.let { current -> priorAudioOutput?.input?.audio?.let {
-                (current.silenceMs - it.silenceMs).coerceAtLeast(0.0)
-            } },
-            input.audio?.let { current -> priorAudioOutput?.input?.audio?.let {
-                (current.discardedMs - it.discardedMs).coerceAtLeast(0.0)
-            } }, nowMs)
+            input.audio?.let { silenceIncrease }, input.audio?.let { discardIncrease }, nowMs)
     }
 }
 
@@ -161,7 +176,7 @@ data class PlaybackStatisticsDisplay(
     val diagnostics: List<StatisticsField> = emptyList()
 ) {
     val connectionHeaders = listOf("Channel", "Queued", "Span", "Safety caps", "Last activity", "RTT")
-    val notes = listOf("Silence/discard: total (+recent)", "Queue span is packet-start PTS range")
+    val notes = listOf("Silence/discard: total (last positive increase)", "Queue span is packet-start PTS range")
     val queueCaption = "Encoded queues: waiting packets · other limits may also apply"
     val totalsCaption = "Current generation totals · renderer skips, not network loss"
 }
@@ -213,8 +228,11 @@ object PlaybackStatisticsText {
         val audio = s.audio
         fun field(id: String, label: String, value: String) = StatisticsField(id, label, value)
         fun total(value: Long?) = value?.toString() ?: "N/A"
-        fun change(value: Double?, recent: Double?): String =
-            if (value == null) "N/A" else "${number(value)} (+${number(recent)}) ms"
+        fun change(value: Double?, recent: Double?): String {
+            if (value == null) return "N/A"
+            val increase = if (recent == null || recent <= 0) "N/A" else if (recent < 0.05) "+<0.1" else "+${number(recent)}"
+            return "${number(value)} (last $increase) ms"
+        }
         fun bytes(value: Int): String =
             if (value > 0 && value < 102.4) "<0.1 KiB" else "${number(value / 1024.0)} KiB"
         fun connection(id: String, label: String, queue: EncodedQueueStatistics?, activity: Long?) =

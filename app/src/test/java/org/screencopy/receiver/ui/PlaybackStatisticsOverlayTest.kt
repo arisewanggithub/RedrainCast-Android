@@ -140,6 +140,56 @@ class PlaybackStatisticsOverlayTest {
         } finally { controller.pause().stop().destroy() }
     }
 
+    @Test fun audioIncreasesShowLastPositiveValuesInNormalAndCompactPanelsWithoutClipping() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        try {
+            val density = activity.resources.displayMetrics.density
+            for ((widthDp, heightDp) in listOf(800 to 800, 400 to 800, 800 to 360)) {
+                val width = (widthDp * density).toInt()
+                val height = (heightDp * density).toInt()
+                val parent = FrameLayout(activity)
+                val overlay = PlaybackStatisticsOverlay(activity)
+                parent.addView(overlay, FrameLayout.LayoutParams(-1, -2))
+                activity.setContentView(parent)
+                val base = snapshot()
+                val audio = checkNotNull(base.input.audio)
+                val compact = minOf(widthDp, heightDp) < 600
+                fun assertField(id: String, full: String, short: String) {
+                    val value = checkNotNull(overlay.findViewWithTag<TextView>("value:$id"))
+                    val label = checkNotNull(overlay.findViewWithTag<TextView>("label:$id"))
+                    assertEquals(if (compact) short else full, value.text.toString())
+                    assertEquals(if (compact) if (id == "insertedSilence") "Silence ms" else "Discard ms"
+                        else if (id == "insertedSilence") "Inserted silence" else "Discarded PCM", label.text.toString())
+                    assertTrue(overlay.text.contains(full))
+                    assertTrue(value.width > 0 && value.height > 0)
+                    repeat(value.lineCount) { line ->
+                        assertTrue("Clipped ${value.text} at ${widthDp}x$heightDp",
+                            value.layout.getLineRight(line) <= value.width - value.compoundPaddingLeft - value.compoundPaddingRight + 1)
+                        assertEquals(0, value.layout.getEllipsisCount(line))
+                    }
+                }
+                for ((silence, discard, text) in listOf(
+                    Triple(null, null, "N/A" to "N/A"),
+                    Triple(5.0, 2.5, "+5.0" to "+2.5"),
+                    Triple(5.0, 0.0, "+5.0" to "N/A"))) {
+                    val (silenceText, discardText) = text
+                    overlay.show(base.copy(input = base.input.copy(audio = audio.copy(silenceMs = 470.0, discardedMs = 12.5)),
+                        recentSilenceMs = silence, recentDiscardedMs = discard), width, height)
+                    parent.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+                    parent.layout(0, 0, width, height)
+                    assertField("insertedSilence", "470.0 (last $silenceText) ms", "470.0(last $silenceText)")
+                    assertField("discardedPcm", "12.5 (last $discardText) ms", "12.5(last $discardText)")
+                    assertTrue(overlay.text.contains("Silence/discard: total (last positive increase)"))
+                }
+                overlay.show(base.copy(input = base.input.copy(audio = null)), width, height)
+                assertEquals("N/A", checkNotNull(overlay.findViewWithTag<TextView>("value:insertedSilence")).text.toString())
+                assertEquals("N/A", checkNotNull(overlay.findViewWithTag<TextView>("value:discardedPcm")).text.toString())
+            }
+        } finally { controller.pause().stop().destroy() }
+    }
+
     @Test fun accessibilityViewportKeepsPreviouslyVisibleTrackFields() {
         val controller = Robolectric.buildActivity(Activity::class.java).setup()
         val activity = controller.get()
@@ -446,7 +496,7 @@ class PlaybackStatisticsOverlayTest {
                     overlay.show(value, width, height)
                     val captions = descendants(overlay).filterIsInstance<TextView>().map { it.text.toString() }
                     assertFalse(captions.contains("Waiting packets / KiB"))
-                    assertFalse(captions.contains("Queue span is actual / limit · PCM total (+recent) ms"))
+                    assertFalse(captions.contains("Queue span is actual / limit · PCM total (last positive increase) ms"))
                     assertEquals(!compact, captions.contains(checkNotNull(overlay.display).queueCaption))
                     assertEquals(if (compact) "Played s" else "Device played",
                         overlay.findViewWithTag<TextView>("label:devicePlayed").text.toString())

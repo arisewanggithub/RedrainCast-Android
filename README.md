@@ -249,6 +249,13 @@ including device silence rather than only source audio.
 Arrival jitter (Jitter in compact panels) shows receiver arrival timing variation
 after accounting for source PTS cadence, in milliseconds (one decimal); missing
 audio statistics or a recent valid pair show N/A; a valid zero measurement shows 0.0 ms.
+Inserted silence and Discarded PCM show cumulative milliseconds plus the last
+positive 1-Hz increase, e.g. `470.0 (last +5.0) ms`. Zero samples retain that
+increase independently for each field; before the first positive increase it is
+`(last N/A)`, and absent/stale audio is N/A. Positive increases below 0.1 ms
+show `+<0.1`. A new session/audio instance/owner/codec or counter regression
+clears the history. Compact panels use their `Silence ms`/`Discard ms` captions
+for the unit and omit the separator space.
 Each track's counter discontinuity, recovery, or epoch change invalidates only
 that track's rolling measurement baseline. The incoming-session transition
 closes any idle full diagnostics dialog before playback starts.

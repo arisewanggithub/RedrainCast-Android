@@ -37,8 +37,8 @@
         { "id": "pcmBufferTarget", "label": "PCM buffer / target", "unit": "ms" },
         { "id": "devicePadding", "label": "Device padding", "unit": "ms", "meaning": "Cached native device padding; no added UI-thread query." },
         { "id": "arrivalJitterMs", "label": "Arrival jitter", "unit": "ms", "meaning": "Receiver arrival timing variation after accounting for source PTS cadence; unavailable when audio statistics or the measurement are absent." },
-        { "id": "insertedSilence", "label": "Inserted silence", "unit": "ms", "meaning": "Total plus recent sample delta, not acoustic-silence measurement." },
-        { "id": "discardedPcm", "label": "Discarded PCM", "unit": "ms", "meaning": "Total plus recent sample delta, not compressed packet drops." }
+        { "id": "insertedSilence", "label": "Inserted silence", "unit": "ms", "meaning": "Cumulative total plus the last positive 1-Hz increase (N/A until first positive); not an acoustic-silence measurement. Android formats this as total (last +increase) ms and retains it across zero increases." },
+        { "id": "discardedPcm", "label": "Discarded PCM", "unit": "ms", "meaning": "Cumulative total plus the last positive 1-Hz increase (N/A until first positive); not compressed packet drops. Android formats this as total (last +increase) ms and retains it across zero increases." }
       ]
     }
   ],
@@ -57,7 +57,7 @@
     "footnote": "Other encoded queue limits may also apply."
   },
   "footer": ["State", "Generation", "Playback epoch", "Occluded"],
-  "notes": ["Queue span is packet-start PTS range", "Silence/discard: total (+recent)"],
+  "notes": ["Queue span is packet-start PTS range", "Silence/discard: total (last positive increase)"],
   "formatting": {
     "videoCodecs": { "h264": "H.264", "h265": "H.265 (HEVC)", "av1": "AV1" },
     "audioCodecs": { "raw": "PCM", "pcm": "PCM", "opus": "Opus", "aac": "AAC" },
@@ -109,7 +109,7 @@
     "enabled": "Only the existing negotiated playbackStats option; no wire change.",
     "firstRates": "N/A until two comparable samples.",
     "idleRates": "A genuine zero delta is 0; static content is not automatically unhealthy.",
-    "reset": "Session, generation, playback epoch, counter regression, missing snapshot, retirement, hide or Stop resets rate/peak baselines.",
+    "reset": "Session, generation, playback epoch, counter regression, missing snapshot, retirement, hide or Stop resets rate/peak baselines. Android also clears last positive audio increases when audio instance, owner or codec changes; absent/stale audio hides them.",
     "nativeAccess": "Typed cached snapshots only; no extra per-frame UI/JSON/logging or UI-thread native media queries."
   }
 }
