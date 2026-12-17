@@ -238,6 +238,7 @@ class ReceiverServer private constructor(
     private val bindAddress: InetAddress? = null,
     private val discoveryEnabled: Boolean = true,
     private val discoveryMaintenanceForTests: () -> Unit = {},
+    private val discoveryAdvertisedForTests: (String, List<ReceiverDisplayAddress>) -> Unit = { _, _ -> },
     private val controlObservedForTests: (Message, String) -> Unit = { _, _ -> },
     private val controlQueuedForTests: ((Message) -> Unit)? = null,
     private val beforeTrackPollForTests: () -> Unit = {},
@@ -252,6 +253,7 @@ class ReceiverServer private constructor(
     private val controlRequestReadForTests: () -> Unit = {},
     private val configurationBoundaryForTests: (String, Long, Boolean) -> Unit = { _, _, _ -> },
     private val displayNetworks: () -> ReceiverDisplayNetworks = { ReceiverDisplayNetworks() },
+    private val displayInterfacesForTests: (() -> List<ReceiverDisplayInterface>)? = null,
     private val listenerFactory: () -> ServerSocket = ::ServerSocket
 ) : AutoCloseable {
     init {
@@ -433,7 +435,7 @@ class ReceiverServer private constructor(
     fun addresses(): List<String> = orderedReceiverAddresses(interfaces().flatMap { it.inetAddresses.toList() })
 
     private fun computeDisplayAddressSnapshot(): List<ReceiverDisplayAddress> =
-        receiverDisplayAddressSnapshot(interfaces().map {
+        receiverDisplayAddressSnapshot(displayInterfacesForTests?.invoke() ?: interfaces().map {
             ReceiverDisplayInterface(it.name, it.isVirtual, it.inetAddresses.toList())
         }, displayNetworks())
 
@@ -535,7 +537,7 @@ class ReceiverServer private constructor(
         val selected = displayAddressSnapshot()
         if (selected.isEmpty()) {
             if (ticks % 10 == 1)
-                onDiscoveryDiagnostic("event=DISCOVERY_ADVERTISE sources=0 scheduled=0 udpPort=$DISCOVERY_PORT packets=${advertisementPackets.get()}")
+                onDiscoveryAdvertisementDiagnostic("event=DISCOVERY_ADVERTISE sources=0 scheduled=0 udpPort=$DISCOVERY_PORT packets=${advertisementPackets.get()}", selected)
             return
         }
         if (selected.size > MAX_ADVERTISEMENT_ADDRESSES) {
@@ -574,8 +576,13 @@ class ReceiverServer private constructor(
             }
         }
         if (ticks % 10 == 1)
-            onDiscoveryDiagnostic("event=DISCOVERY_ADVERTISE sources=${selected.size} scheduled=$scheduled udpPort=$DISCOVERY_PORT " +
-                "packets=${advertisementPackets.get()} busy=${active.get() != null || ReceiverV4NativeAttempts.process.occupied()}")
+            onDiscoveryAdvertisementDiagnostic("event=DISCOVERY_ADVERTISE sources=${selected.size} scheduled=$scheduled udpPort=$DISCOVERY_PORT " +
+                "packets=${advertisementPackets.get()} busy=${active.get() != null || ReceiverV4NativeAttempts.process.occupied()}", selected)
+    }
+
+    private fun onDiscoveryAdvertisementDiagnostic(line: String, selected: List<ReceiverDisplayAddress>) {
+        onDiscoveryDiagnostic(line)
+        discoveryAdvertisedForTests(line, selected)
     }
 
     private fun sendMulticastAdvertisement(source: ReceiverDisplayAddress, network: Network, bytes: ByteArray) {
@@ -5208,6 +5215,7 @@ class ReceiverServer private constructor(
             bindAddress: InetAddress? = null,
             discoveryEnabled: Boolean = true,
             discoveryMaintenanceForTests: () -> Unit = {},
+            discoveryAdvertisedForTests: (String, List<ReceiverDisplayAddress>) -> Unit = { _, _ -> },
             controlObservedForTests: (Message, String) -> Unit = { _, _ -> },
             controlQueuedForTests: ((Message) -> Unit)? = null,
             beforeTrackPollForTests: () -> Unit = {},
@@ -5221,6 +5229,7 @@ class ReceiverServer private constructor(
             controlObservation: ReceiverControlObservation? = null,
             controlRequestReadForTests: () -> Unit = {},
             configurationBoundaryForTests: (String, Long, Boolean) -> Unit = { _, _, _ -> },
+            displayInterfacesForTests: (() -> List<ReceiverDisplayInterface>)? = null,
             listenerFactoryForTests: () -> ServerSocket = ::ServerSocket) =
             ReceiverServer(name, null, onStatus, onVideoSize, onListener, port, videoOutput, validateRequest, onScreenEvent,
                 onFailure, onPresentationStart, videoFactory, audioFactory,
@@ -5244,6 +5253,7 @@ class ReceiverServer private constructor(
                 liveCastAccess = liveCastAccess, bindAddress = bindAddress,
                 discoveryEnabled = discoveryEnabled,
                 discoveryMaintenanceForTests = discoveryMaintenanceForTests,
+                discoveryAdvertisedForTests = discoveryAdvertisedForTests,
                 controlObservedForTests = controlObservedForTests,
                 controlQueuedForTests = controlQueuedForTests,
                 beforeTrackPollForTests = beforeTrackPollForTests,
@@ -5256,6 +5266,7 @@ class ReceiverServer private constructor(
                 controlObservation = controlObservation,
                 controlRequestReadForTests = controlRequestReadForTests,
                 configurationBoundaryForTests = configurationBoundaryForTests,
+                displayInterfacesForTests = displayInterfacesForTests,
                 listenerFactory = listenerFactoryForTests)
 
         private fun validateCapabilities(settings: Request) {

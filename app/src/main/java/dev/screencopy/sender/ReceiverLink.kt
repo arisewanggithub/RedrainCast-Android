@@ -278,6 +278,16 @@ internal class SenderV4Lane(
                     if (code in setOf("AUDIO_FAILED", "TIMEOUT"))
                         throw AudioUnavailable(code, rejection.getString("message"))
                 }
+                if (next > 1 && acknowledgement.session == session && acknowledgement.type == V4Type.ERROR) {
+                    val rejection = acknowledgement.json()
+                    val detail = rejection.opt("message")
+                    if (rejection.keys().asSequence().toSet() == setOf("code", "message", "fatal") &&
+                        rejection.opt("code") == "PROTOCOL" && rejection.opt("fatal") == true &&
+                        detail is String && detail.length <= 2048) {
+                        // A replacement may be rejected before the session's fatal control terminal arrives.
+                        throw MediaAdmissionRejection(detail)
+                    }
+                }
                 created.identity.requireAcknowledgement(acknowledgement)
                 socket.soTimeout = 0
             }

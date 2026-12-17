@@ -7,9 +7,12 @@ import java.net.SocketException
 
 internal class SessionCancelledException(cause: Throwable? = null) : IOException("Session cancelled", cause)
 
-internal class MediaConnectionFailure(cause: IOException) : IOException(
+internal open class MediaConnectionFailure(cause: IOException) : IOException(
     if (cause is java.net.SocketTimeoutException) "TIMEOUT: media connection timed out"
     else "PROTOCOL: media connection closed", cause)
+
+internal class MediaAdmissionRejection(detail: String) :
+    MediaConnectionFailure(ReceiverReportedFailure("PROTOCOL", detail))
 
 internal class ReceiverReportedFailure(val code: String, detail: String) : IOException("$code: $detail") {
     init {
@@ -47,6 +50,7 @@ internal class SessionOutcome {
         val previous = first
         if (previous != null) {
             if (previous.error !is MediaConnectionFailure || error !is ReceiverReportedFailure) return false
+            if (previous.error is MediaAdmissionRejection) error.addSuppressed(previous.error)
             commit()
             first = Failure(error, origin)
             if (atStop === previous) atStop = first

@@ -953,6 +953,12 @@ cancelled without using the local-startup transport-abort exception.
 A media transport failure is provisional: a valid fatal receiver ERROR received
 during draining supersedes that fallback, but never an earlier capture, codec or
 congestion failure. Matching user-stop cancellation stays nonfatal.
+For a replacement media HELLO, a same-session fatal `PROTOCOL` ERROR containing
+only `code`, `message` and `fatal` is a provisional media-admission failure.
+It remains a fatal protocol outcome if no control ERROR arrives; a later valid
+session-wide fatal ERROR supersedes it while retaining the rejection as local
+diagnostic evidence. Initial attachment rejections and malformed replies retain
+their existing protocol-failure handling. This adds no wire fields or codes.
 
 For handled receiver playback/media failures, ERROR is queued before media
 retirement. A serialized receiver retirement worker cleans up playback, drains
