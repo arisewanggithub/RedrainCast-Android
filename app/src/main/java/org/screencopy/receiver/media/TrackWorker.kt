@@ -92,6 +92,7 @@ abstract class TrackWorker(
         thread.start()
     }
     protected open fun packetEvent(kind: String, packet: AccessUnit, queued: Int, sequence: Long, atNs: Long) {}
+    protected open fun packetDequeued(packet: AccessUnit) {}
     private data class PacketEvent(val kind: String, val packet: AccessUnit, val queued: Int,
                                    val sequence: Long)
     private var packetEventSequence = 0L
@@ -171,7 +172,8 @@ abstract class TrackWorker(
         QueuePressure(track, QueueLimit.BYTES, queue.size, encoded + retainedInputBytes, queue.size,
             encoded.toLong() + retainedInputBytes + bytes, span, maxPackets, maxBytes, maxSpanUs,
             detectedAtNs = causalNowNs(), incomingPtsUs = queue.first().ptsUs,
-            encodedBytes = encoded, retainedDecodedBytes = retainedDecodedBytes)
+            encodedBytes = encoded, retainedDecodedBytes = retainedDecodedBytes,
+            reservationPressure = true)
     }
     private data class QueueObservation(val value: EncodedQueueStatistics, val oldestAtNs: Long?,
                                         val epoch: Long, val sequence: Long)
@@ -366,9 +368,10 @@ abstract class TrackWorker(
     }
 
     fun tryOffer(packet: AccessUnit, durationUs: Long = -1): QueuePressure? =
-        admission(packet, durationUs, 0, null, true).pressure
+        admission(packet.also { it.markReceiverArrival(causalNowNs()) }, durationUs, 0, null, true).pressure
 
     fun offer(packet: AccessUnit, durationUs: Long = -1) {
+        packet.markReceiverArrival(causalNowNs())
         val started = System.nanoTime()
         val deadline = started + TimeUnit.MILLISECONDS.toNanos(250)
         var arrival = true
@@ -450,6 +453,7 @@ abstract class TrackWorker(
             try { publishTiming(events) } finally { capture?.close() }
         }
         publishPacketEvent(event)
+        if (packet != null) packetDequeued(packet)
         return packet
     }
 

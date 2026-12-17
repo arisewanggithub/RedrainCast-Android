@@ -7,6 +7,8 @@
             android:grantUriPermissions="false" />
         <receiver android:name="dev.redrain.cast.capture.CaptureControlReceiver"
             android:exported="true" android:permission="android.permission.DUMP" />
+        <receiver android:name="dev.redrain.cast.capture.AudioCaptureControlReceiver"
+            android:exported="true" android:permission="android.permission.DUMP" />
         <receiver android:name="dev.redrain.cast.capture.ProjectionControlReceiver"
             android:exported="true" android:permission="android.permission.DUMP" />
         <receiver android:name="dev.redrain.cast.capture.GeometryControlReceiver"

@@ -16,17 +16,27 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 class ReceiverV4AvRuntimeTest {
-    @Test(timeout = 20000) fun initialRawWrittenCompletionDoesNotClearDeliveredPressureRequest() {
+    @Test(timeout = 20000) fun initialRawWrittenCompletionDoesNotClearDeliveredPressureRequest() =
+        initialRawWrittenCompletionDoesNotClearDeliveredPressureRequest(2, 3)
+
+    @Test(timeout = 20000) fun recoveryAttributionSurvivesSkippedIncarnationsUntilLaterReplacement() =
+        initialRawWrittenCompletionDoesNotClearDeliveredPressureRequest(4, 6)
+
+    private fun initialRawWrittenCompletionDoesNotClearDeliveredPressureRequest(
+        firstReplacement: Int, laterReplacement: Int) {
         val session = 500L
         val audioOwner = AtomicReference<AudioPlayer>()
         val writes = LinkedBlockingQueue<Int>()
         val completeOnSocket = CountDownLatch(1)
         val returnWrite = CountDownLatch(1)
         val published = CountDownLatch(1)
+        val retired = LinkedBlockingQueue<Pair<Int, Int>>()
         val completionClock = ThreadLocal<Int>()
         try {
             ReceiverServer.forProtocolTests("Receiver", protocolVersionForTests = 4,
+                supportsPlaybackStatistics = true,
                 bindAddress = InetAddress.getLoopbackAddress(), discoveryEnabled = false,
+                v4RetiredForTests = { track, incarnation -> retired.add(track to incarnation) },
                 timeMilliseconds = {
                     when (completionClock.get()) {
                         1 -> completionClock.set(2)
@@ -58,7 +68,8 @@ class ReceiverV4AvRuntimeTest {
                     send(Message.json(Type.HELLO, V4Fixtures.hello("sender", "test").put("audioOnlyVersion", 1)))
                     assertEquals(Type.HELLO, next().type)
                     val request = JSONObject("""{"video":{"enabled":false,"codec":"h264","encoder":"","bitrate":8000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":true,"codec":"raw","encoder":"","bitrate":192000,"source":"output","codecOptions":""}}""")
-                    ReceiverOptionProtocol.apply(request, ReceiverOptions(audioQueueLimitMs = 250),
+                    ReceiverOptionProtocol.apply(request, ReceiverOptions(
+                        playbackStats = true, audioQueueLimitMs = 250),
                         videoEnabled = false, audioEnabled = true)
                     send(Message.json(Type.SESSION_REQUEST, request, session))
                     val accepted = next()
@@ -76,6 +87,7 @@ class ReceiverV4AvRuntimeTest {
                             .put("sampleFormat", "s16le").put("csd", JSONArray()).put("incarnation", 1),
                             session, 2, 1))
                         assertEquals(Type.STREAM_READY, next().type)
+                        server.showPlaybackStatistics(true)
                         val owner = (ReceiverServer::class.java.getDeclaredField("active")
                             .apply { isAccessible = true }.get(server) as AtomicReference<*>).get()!!
                         val registry = owner.javaClass.getDeclaredField("v4Lanes")
@@ -105,8 +117,10 @@ class ReceiverV4AvRuntimeTest {
                                 gate.get() is ReceiverV4Lanes.AudioWriteState.Written)
                             assertTrue(registry.current(lease, 1, worker))
                             // Exercise the production callback installed for this exact live worker.
-                            worker.onRecoveryPressure(QueuePressure(2, QueueLimit.PACKETS,
-                                256, 0, 257, 3840, 0, 256, 512 * 1024, 250_000))
+                            worker.onRecoveryPressure(QueuePressure(2, QueueLimit.BYTES,
+                                1, 512 * 1024, 2, 516 * 1024L, 0, 256, 512 * 1024, 250_000,
+                                encodedBytes = 3840, retainedDecodedBytes = 524_288,
+                                reservationPressure = true))
                             assertEquals(1000L, slot.javaClass.getDeclaredField("unresolvedAt")
                                 .apply { isAccessible = true }.get(slot))
                         }
@@ -117,11 +131,45 @@ class ReceiverV4AvRuntimeTest {
                         assertEquals(2, delivered.json().getInt("track"))
                         assertEquals(1, delivered.json().getInt("generation"))
                         assertEquals(lease.identity.incarnation, delivered.json().getInt("incarnation"))
+                        assertEquals(StreamRecoveryProtocol.RecoveryCause.RETAINED_RESERVATION_BYTES.code,
+                            delivered.json().getInt("recoveryCause"))
+                        assertEquals(524_288, delivered.json().getJSONObject("recoveryDetail")
+                            .getInt("retainedDecodedBytes"))
+                        fun sample() = owner.javaClass.getDeclaredMethod("sampleStatistics", Long::class.javaPrimitiveType)
+                            .apply { isAccessible = true }.invoke(owner, 2000L)
+                        sample()
+                        assertEquals(AudioRecoveryStatistics("receiver", "retained_reservation_bytes"),
+                            checkNotNull(server.playbackStatistics).input.audioRecovery)
                         assertTrue(registry.current(lease, 1, worker))
                         synchronized(lock) {
                             assertEquals("Initial COMPLETE settlement must preserve the later delivered REQUEST",
                                 1000L, slot.javaClass.getDeclaredField("unresolvedAt")
                                     .apply { isAccessible = true }.get(slot))
+                        }
+                        fun replacement(incarnation: Int, previous: Int): Socket {
+                            val replacement = Socket(InetAddress.getLoopbackAddress(), server.listeningPort)
+                            replacement.soTimeout = 5000
+                            WireV4.write(replacement.outputStream, Message.json(Type.HELLO, JSONObject()
+                                .put("role", "media").put("channel", "audio").put("token", token)
+                                .put("incarnation", incarnation), session))
+                            assertEquals(Type.HELLO, WireV4.read(replacement.inputStream).type)
+                            assertEquals(2 to previous, retired.poll(3, TimeUnit.SECONDS))
+                            WireV4.write(replacement.outputStream, Message.json(Type.STREAM_CONFIG, JSONObject()
+                                .put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
+                                .put("sampleFormat", "s16le").put("csd", JSONArray()).put("incarnation", incarnation),
+                                session, 2, 1))
+                            assertEquals(Type.STREAM_READY, next().type)
+                            return replacement
+                        }
+                        replacement(firstReplacement, 1).use {
+                            sample()
+                            assertEquals(AudioRecoveryStatistics("receiver", "retained_reservation_bytes"),
+                                checkNotNull(server.playbackStatistics).input.audioRecovery)
+                            replacement(laterReplacement, firstReplacement).use {
+                                sample()
+                                assertNull("A later sender replacement has no receiver-request attribution",
+                                    checkNotNull(server.playbackStatistics).input.audioRecovery)
+                            }
                         }
                         send(Message.json(Type.STOP, JSONObject().put("reason", "done"), session))
                         assertEquals(Type.SESSION_END, next().type)

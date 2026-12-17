@@ -10,7 +10,10 @@ data class VideoStatistics(val decoded: Long, val scheduled: Long, val skipped: 
 
 data class AudioStatistics(val bufferedMs: Double, val targetMs: Double, val paddingMs: Double,
     val silenceMs: Double, val discardedMs: Double, val playedSourcePtsUs: Long?, val devicePlayedMs: Double,
-    val playedSourceObservedAtNs: Long? = null)
+    val playedSourceObservedAtNs: Long? = null, val jitterBufferLimitMs: Double? = null,
+    val arrivalJitterMs: Double? = null, val adaptiveJitterEnabled: Boolean = false)
+
+data class AudioRecoveryStatistics(val origin: String, val cause: String)
 
 data class SourceTimestampObservation(val ptsUs: Long, val observedAtNs: Long)
 
@@ -26,7 +29,8 @@ data class PlaybackStatisticsInput(
     val playbackEpoch: Long? = null, val occluded: Boolean? = null,
     val decodedVideo: DecodedVideoStatistics? = null,
     val presentation: VideoPresentationStatistics? = null,
-    val videoEnabled: Boolean = true
+    val videoEnabled: Boolean = true,
+    val audioRecovery: AudioRecoveryStatistics? = null
 )
 
 data class PlaybackStatisticsSnapshot(val input: PlaybackStatisticsInput, val rxFps: Double?,
@@ -251,10 +255,17 @@ object PlaybackStatisticsText {
                 field("scheduledFrames", "Scheduled frames", total(video?.scheduled))),
             listOf(
                 field("audioFormat", "Audio format", codec(s.audioCodec)),
-                field("audioBitrate", "Audio bitrate", number(snapshot.audioMbps, " Mbps")),
+                field("audioBitrate", "Audio bitrate", number(snapshot.audioMbps?.times(1000), " kbps")))
+                + listOfNotNull(s.audioRecovery?.let { recovery ->
+                    field("audioRecovery", "Last recovery",
+                        "${recovery.origin.replaceFirstChar { char -> char.uppercase() }} · " +
+                            recovery.cause.replace('_', ' '))
+                })
+                + listOf(
                 field("pcmBufferTarget", "PCM buffer / target", if (audio == null) "N/A"
                     else "${number(audio.bufferedMs)} / ${number(audio.targetMs)} ms"),
                 field("devicePadding", "Device padding", number(audio?.paddingMs, " ms")),
+                field("arrivalJitterMs", "Arrival jitter", number(audio?.arrivalJitterMs, " ms")),
                 field("insertedSilence", "Inserted silence", change(audio?.silenceMs, snapshot.recentSilenceMs)),
                 field("discardedPcm", "Discarded PCM", change(audio?.discardedMs, snapshot.recentDiscardedMs)),
                 field("audioEpoch", "Audio instance", s.audioEpoch.takeIf { it > 0 }?.toString() ?: "N/A"),

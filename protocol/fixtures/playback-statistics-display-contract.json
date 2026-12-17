@@ -33,9 +33,10 @@
       "title": "AUDIO",
       "fields": [
         { "id": "audioCodec", "label": "Audio format" },
-        { "id": "audioBitrate", "label": "Audio bitrate", "unit": "Mbps", "meaning": "Received audio payload over the sample interval." },
+        { "id": "audioBitrate", "label": "Audio bitrate", "unit": "kbps", "meaning": "Received audio payload over the sample interval." },
         { "id": "pcmBufferTarget", "label": "PCM buffer / target", "unit": "ms" },
         { "id": "devicePadding", "label": "Device padding", "unit": "ms", "meaning": "Cached native device padding; no added UI-thread query." },
+        { "id": "arrivalJitterMs", "label": "Arrival jitter", "unit": "ms", "meaning": "Receiver arrival timing variation after accounting for source PTS cadence; unavailable when audio statistics or the measurement are absent." },
         { "id": "insertedSilence", "label": "Inserted silence", "unit": "ms", "meaning": "Total plus recent sample delta, not acoustic-silence measurement." },
         { "id": "discardedPcm", "label": "Discarded PCM", "unit": "ms", "meaning": "Total plus recent sample delta, not compressed packet drops." }
       ]

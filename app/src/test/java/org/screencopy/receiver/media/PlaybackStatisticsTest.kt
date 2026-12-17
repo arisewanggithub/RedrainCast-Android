@@ -261,6 +261,34 @@ class PlaybackStatisticsTest {
         assertEquals(0.0, sampler.sample(3000, input(count = 60)).rxFps!!, 0.0)
     }
 
+    @Test fun audioBitrateDisplaysKbpsWhileVideoAndConfiguredVideoRemainMbps() {
+        fun field(snapshot: PlaybackStatisticsSnapshot, id: String) =
+            PlaybackStatisticsText.display(snapshot, 1080, 1920).let { model ->
+                (model.video + model.audio).single { it.id == id }.value
+            }
+        val sampler = PlaybackStatisticsSampler()
+        val first = sampler.sample(1000, input())
+        assertNull(first.audioMbps)
+        assertEquals("N/A", field(first, "audioBitrate"))
+        val snapshot = sampler.sample(2000, input(count = 60).copy(audioBytes = 16_000))
+        assertEquals(0.128, checkNotNull(snapshot.audioMbps), 0.00001)
+        assertEquals(0.48, checkNotNull(snapshot.videoMbps), 0.00001)
+        assertEquals("128.0 kbps", field(snapshot, "audioBitrate"))
+        assertEquals("0.5 Mbps", field(snapshot, "videoBitrate"))
+        assertEquals("8.0 Mbps", field(snapshot, "configuredBitrate"))
+        assertTrue(PlaybackStatisticsText.format(snapshot, 1080, 1920).contains("Audio bitrate: 128.0 kbps"))
+        assertEquals("0.0 kbps", field(snapshot.copy(audioMbps = 0.0), "audioBitrate"))
+        assertEquals("0.8 kbps", field(snapshot.copy(audioMbps = 0.0008), "audioBitrate"))
+        assertEquals("1.3 kbps", field(snapshot.copy(audioMbps = 0.00126), "audioBitrate"))
+        assertEquals("N/A", field(snapshot.copy(audioMbps = null), "audioBitrate"))
+        assertEquals("N/A", field(snapshot.forDisplay(4501), "audioBitrate"))
+        assertEquals("N/A", field(snapshot.forDisplay(4501), "videoBitrate"))
+        assertEquals("8.0 Mbps", field(snapshot.forDisplay(4501), "configuredBitrate"))
+        val configured = snapshot.copy(input = snapshot.input.copy(configuredVideoBps = 1_500_000))
+        assertEquals("1.5 Mbps", field(configured, "configuredBitrate"))
+        assertEquals("N/A", field(configured.copy(input = configured.input.copy(configuredVideoBps = 0)), "configuredBitrate"))
+    }
+
     @Test fun uncappedCaptureLimitIsNotShownAsZeroFpsOrAsMeasuredThroughput() {
         val snapshot = PlaybackStatisticsSampler().sample(1000, input().copy(requestedFps = 0))
         val display = PlaybackStatisticsText.display(snapshot, 1080, 1920)
@@ -365,6 +393,23 @@ class PlaybackStatisticsTest {
         assertEquals("H.264", model.video.first().value)
         assertTrue(model.video.none { it.id == "networkLoss" })
         assertEquals("60 FPS", model.video.first { it.id == "captureLimit" }.value)
+        for ((id, unit) in listOf("videoBitrate" to "payload Mbps", "configuredBitrate" to "configured video Mbps",
+            "audioBitrate" to "payload kbps")) {
+            val group = if (id == "audioBitrate") "audio" else "video"
+            val entries = fixture.getJSONArray(group)
+            assertEquals(unit, (0 until entries.length()).map { entries.getJSONObject(it) }
+                .single { it.getString("id") == id }.getString("unit"))
+        }
+        val shared = javaClass.getResourceAsStream("/playback-statistics-display-contract.json")!!.use {
+            org.screencopy.receiver.protocol.StrictJson.decode(it.readBytes())
+        }.getJSONArray("groups")
+        val sharedVideo = shared.getJSONObject(0).getJSONArray("fields")
+        val sharedAudio = shared.getJSONObject(1).getJSONArray("fields")
+        fun sharedUnit(fields: org.json.JSONArray, id: String) = (0 until fields.length())
+            .map { fields.getJSONObject(it) }.single { it.getString("id") == id }.getString("unit")
+        assertEquals("Mbps", sharedUnit(sharedVideo, "videoBitrate"))
+        assertEquals("Mbps", sharedUnit(sharedVideo, "configuredVideoBitrate"))
+        assertEquals("kbps", sharedUnit(sharedAudio, "audioBitrate"))
         for ((raw, label) in listOf("h265" to "H.265 (HEVC)", "av1" to "AV1")) {
             val display = PlaybackStatisticsText.display(PlaybackStatisticsSampler().sample(1000, input().copy(videoCodec = raw)), 1, 1)
             assertEquals(label, display.video.first().value)
@@ -414,6 +459,63 @@ class PlaybackStatisticsTest {
         val source = input()
         assertEquals("0.2 s", value(source))
         assertEquals("N/A", value(source.copy(audio = null)))
+    }
+
+    @Test fun arrivalJitterDisplaysExistingAudioStatisticAndPreservesZeroAndUnavailable() {
+        val source = input()
+        val audio = checkNotNull(source.audio)
+        fun snapshot(audio: AudioStatistics?) = PlaybackStatisticsSampler().sample(1000, source.copy(audio = audio))
+        fun field(snapshot: PlaybackStatisticsSnapshot) = PlaybackStatisticsText.display(snapshot, 1, 1)
+            .audio.single { it.id == "arrivalJitterMs" }
+        for ((jitter, expected) in listOf(12.34 to "12.3 ms", 0.0 to "0.0 ms", null to "N/A")) {
+            val sample = snapshot(audio.copy(arrivalJitterMs = jitter))
+            assertEquals(StatisticsField("arrivalJitterMs", "Arrival jitter", expected), field(sample))
+            assertTrue(PlaybackStatisticsText.format(sample, 1, 1).contains("Arrival jitter: $expected"))
+        }
+        assertEquals(StatisticsField("arrivalJitterMs", "Arrival jitter", "N/A"), field(snapshot(null)))
+        assertEquals("N/A", field(snapshot(audio.copy(arrivalJitterMs = 12.34)).forDisplay(3501)).value)
+    }
+
+    @Test fun opusPlayerPublishesUnavailableUntilAPairAndKeepsJitterAcrossValidPtsReordering() {
+        val now = java.util.concurrent.atomic.AtomicLong(1_000_000_000)
+        val demand = java.util.concurrent.atomic.AtomicLong(1)
+        val output = Output()
+        val clock = PlaybackClock(now::get) { now.addAndGet(it * 1_000_000) }.apply { audioExpected = true }
+        val player = testAudioPlayer(AudioFormat("opus", 48000, 2, byteArrayOf()), clock,
+            { code, detail -> fail("$code $detail") }, { output }, opusFactory = {
+                object : OpusPacketDecoder {
+                    override fun decode(packet: ByteArray) = ShortArray(1920)
+                    override fun close() {}
+                }
+            }).apply { useStatisticsDemand(demand) }
+        val step = AudioPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
+        val pump = AudioPlayer::class.java.getDeclaredMethod("pumpOutput", Boolean::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        fun feed(at: Long, pts: Long): Double? {
+            now.set(at)
+            player.offer(AccessUnit(pts, byteArrayOf(1)))
+            step.invoke(player)
+            output.consume()
+            demand.addAndGet(2)
+            pump.invoke(player, false)
+            return checkNotNull(player.audioStatistics).arrivalJitterMs
+        }
+        try {
+            assertNull(player.audioStatistics)
+            assertNull(feed(1_000_000_000, 1_000_000))
+            assertEquals(0.0, feed(1_020_000_000, 1_020_000)!!, 0.0)
+            assertEquals(0.0, feed(1_040_000_000, 1_020_000)!!, 0.0)
+            assertEquals(0.0, feed(1_060_000_000, 999_551)!!, 0.0)
+            assertEquals(0.0, feed(1_080_000_000, 1_019_551)!!, 0.0)
+            val jitter = feed(1_150_000_000, 1_039_551)!!
+            assertTrue(jitter > 0)
+            assertEquals(jitter, feed(1_170_000_000, 1_039_551)!!, 0.0)
+            assertEquals(jitter, feed(1_190_000_000, 700_000)!!, 0.0)
+            assertTrue(feed(1_210_000_000, 720_000)!! > 0)
+            assertNull(feed(1_230_000_000, 1_220_001))
+            assertNull(feed(1_250_000_000, 1_240_001))
+            assertEquals(0.0, feed(1_270_000_000, 1_260_001)!!, 0.0)
+        } finally { player.close() }
     }
 
     @Test fun queueAndSafetyCapBytesUseComparableKibibytes() {

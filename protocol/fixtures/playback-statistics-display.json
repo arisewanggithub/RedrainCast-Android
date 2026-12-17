@@ -33,9 +33,10 @@
   ],
   "audio": [
     {"id":"audioFormat","label":"Audio format","unit":"text"},
-    {"id":"audioBitrate","label":"Audio bitrate","unit":"payload Mbps"},
+    {"id":"audioBitrate","label":"Audio bitrate","unit":"payload kbps"},
     {"id":"pcmBufferTarget","label":"PCM buffer / target","unit":"ms"},
     {"id":"devicePadding","label":"Device padding","unit":"ms"},
+    {"id":"arrivalJitterMs","label":"Arrival jitter","unit":"ms","meaning":"Receiver arrival timing variation after accounting for source PTS cadence; unavailable when audio statistics or the measurement are absent."},
     {"id":"insertedSilence","label":"Inserted silence","unit":"total ms and recent ms"},
     {"id":"discardedPcm","label":"Discarded PCM","unit":"total ms and recent ms"},
     {"id":"audioEpoch","label":"Audio instance","unit":"local audio instance counter; not protocol generation"},

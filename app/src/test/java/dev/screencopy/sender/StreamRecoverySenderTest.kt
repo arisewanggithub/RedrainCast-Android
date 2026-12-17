@@ -3,6 +3,8 @@ package dev.screencopy.sender
 import org.junit.Assert.*
 import org.junit.Test
 import org.screencopy.receiver.protocol.AudioPacketTiming
+import org.screencopy.receiver.protocol.StreamRecoveryProtocol
+import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.CountDownLatch
@@ -12,6 +14,100 @@ import java.util.concurrent.TimeUnit
 import dev.redrain.cast.diagnostics.*
 
 class StreamRecoverySenderTest {
+    @Test(timeout = 10_000) fun receiverRecoveryCauseIsParsedAndLoggedForV4() {
+        val details = org.screencopy.receiver.protocol.StreamRecoveryProtocol.RecoveryDetails(
+            queuedPackets = 8, queuedBytes = 4096, attemptedPackets = 9,
+            attemptedBytes = 5000, retainedDecodedBytes = 1024, maxPackets = 8,
+            maxBytes = 8192)
+        val request = org.screencopy.receiver.protocol.StreamRecoveryProtocol.request(
+            2, 1, org.screencopy.receiver.protocol.StreamRecoveryProtocol.RecoveryCause
+                .RETAINED_RESERVATION_BYTES, details)
+        val parsed = org.screencopy.receiver.protocol.StreamRecoveryProtocol.requestCause(request)
+
+        val testNow = AtomicLong(1_000_000_000)
+        val lines = CopyOnWriteArrayList<String>()
+        val logged = CountDownLatch(1)
+        val v4Budget = MediaBudget(true, testNow::get, 1)
+        val v4 = StreamRecoverySenderV4(73, v4Budget, testNow::get, withVideo = false,
+            retireLane = { _, _, _ -> }, diagnostic = {
+                lines.add(it)
+                logged.countDown()
+            })
+        v4.config(2, 1, Wire.obj("codec" to "raw", "sampleRate" to 48000, "channels" to 2))
+        v4.attached(2, 1)
+        assertTrue(v4.request(2, 1, 1, parsed))
+        assertTrue(logged.await(2, TimeUnit.SECONDS))
+        assertTrue(lines.single().startsWith(
+            "event=STREAM_RECOVERY_BEGIN track=2 reason=retained_reservation_bytes generation=1 incarnation=1"))
+        assertTrue(lines.single().contains("attempted_bytes=5000"))
+        assertTrue(lines.single().contains("retained_decoded_bytes=1024"))
+        v4.attached(2, 2)
+        val replacement = checkNotNull(v4Budget.takeV4(2, 2))
+        assertFalse(replacement.json().has("recoveryOrigin"))
+        assertFalse(replacement.json().has("recoveryCauseName"))
+    }
+
+    @Test(timeout = 10_000) fun olderReceiverRequestWithoutCauseRemainsCompatible() {
+        val legacy = StreamRecoveryProtocol.requestCause(JSONObject().put("state", StreamRecoveryProtocol.REQUEST))
+        assertEquals("receiver", legacy.reason())
+
+        val budget = MediaBudget(withVideo = false, withAudio = true)
+        val retired = CopyOnWriteArrayList<String>()
+        val sender = StreamRecoverySenderV4(73, budget, withVideo = false,
+            retireLane = { _, _, reason -> retired.add(reason) })
+        sender.config(2, 1, Wire.obj("codec" to "raw", "sampleRate" to 48000, "channels" to 2))
+        sender.attached(2, 1)
+        assertTrue(sender.request(2, 1, 1, legacy))
+        assertEquals(listOf("receiver:receiver"), retired)
+    }
+
+    @Test(timeout = 10_000) fun senderOriginIsLoggedLocallyWithoutChangingReplacementAudioConfig() {
+        val budget = MediaBudget(withAudio = true, withVideo = false)
+        val logged = CountDownLatch(1)
+        val lines = CopyOnWriteArrayList<String>()
+        val sender = StreamRecoverySenderV4(73, budget, withVideo = false,
+            retireLane = { _, _, _ -> }, diagnostic = { lines.add(it); logged.countDown() })
+        sender.config(2, 1, Wire.obj("codec" to "raw", "sampleRate" to 48000, "channels" to 2))
+        sender.attached(2, 1)
+        val first = checkNotNull(budget.takeV4(2, 1))
+        assertTrue(sender.retired(2, 1))
+        sender.attached(2, 2)
+        val replacement = checkNotNull(budget.takeV4(2, 2))
+        assertTrue(logged.await(2, TimeUnit.SECONDS))
+        assertTrue(lines.single().startsWith(
+            "event=STREAM_RECOVERY_BEGIN track=2 reason=transport generation=1 incarnation=1 session=73"))
+        assertFalse(replacement.json().has("recoveryOrigin"))
+        assertFalse(replacement.json().has("recoveryCauseName"))
+        assertEquals(first.json().apply { remove("incarnation") }.toString(),
+            replacement.json().apply { remove("incarnation") }.toString())
+    }
+
+    @Test fun v4ReplacementConfigRetainsLegacySourceIdentityAfterRetirement() {
+        for (track in listOf(1, 2)) {
+            val budget = MediaBudget(withVideo = track == 1, withAudio = track == 2)
+            val sender = StreamRecoverySenderV4(73, budget, withVideo = track == 1, withAudio = track == 2,
+                retireLane = { _, _, _ -> })
+            val config = if (track == 1) Wire.obj("codec" to "h264") else
+                Wire.obj("codec" to "raw", "sampleRate" to 48000, "channels" to 2)
+            sender.config(track, 1, config)
+            sender.attached(track, 1)
+            val original = checkNotNull(budget.takeV4(track, 1))
+            assertTrue(sender.retired(track, 1))
+            sender.attached(track, 2)
+            val replacement = checkNotNull(budget.takeV4(track, 2))
+            assertEquals(original.generation, replacement.generation)
+            assertEquals(2, replacement.json().getInt("incarnation"))
+            fun legacySource(message: Wire.Message): String {
+                val json = message.json()
+                json.remove("incarnation")
+                json.remove("recoveryPtsUs")
+                json.remove("audioRecovery")
+                return json.toString()
+            }
+            assertEquals(legacySource(original), legacySource(replacement))
+        }
+    }
+
     @Test(timeout = 10000) fun v4BufferedAudioCommitDoesNotBlockControlDrainOnStreamingCheck() {
         val budget = MediaBudget(withAudio = true, withVideo = false)
         val lockHeld = CountDownLatch(1)
@@ -293,9 +389,11 @@ class StreamRecoverySenderTest {
         val now = AtomicLong(1_000_000_000)
         val budget = MediaBudget(true, now::get, 1)
         val retired = CopyOnWriteArrayList<Triple<Int, Int, String>>()
+        val logged = CountDownLatch(1)
+        val lines = CopyOnWriteArrayList<String>()
         val sender = StreamRecoverySenderV4(73, budget, now::get, retireLane = { track, incarnation, reason ->
             retired.add(Triple(track, incarnation, reason))
-        })
+        }, diagnostic = { lines.add(it); logged.countDown() })
         sender.config(2, 1, Wire.obj("codec" to "raw", "sampleRate" to 48000, "channels" to 2))
         sender.attached(2, 1)
         assertTrue(budget.endWriteV4(2, 1, checkNotNull(budget.takeV4(2, 1))))
@@ -311,6 +409,10 @@ class StreamRecoverySenderTest {
         assertEquals(1, retired.size)
         assertEquals(2, retired.single().first)
         assertTrue(retired.single().third.startsWith("TIMEOUT:"))
+        assertTrue(logged.await(2, TimeUnit.SECONDS))
+        assertEquals(1, lines.size)
+        assertTrue(lines.single().startsWith(
+            "event=STREAM_RECOVERY_BEGIN track=2 reason=deadline generation=1 incarnation=1 session=73"))
     }
 
     @Test fun v4AudioSourceReplacementDropsOldPrerollAndFencesOldProofs() {

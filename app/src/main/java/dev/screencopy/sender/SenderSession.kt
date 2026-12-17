@@ -53,6 +53,7 @@ internal class SenderV4Tracks(
     initialIncarnations: Map<Int, Int> = emptyMap(),
     private val onLaneExhausted: (Int) -> Unit = {},
     private val onTrackUnavailable: (String) -> Unit = { System.err.println(it) },
+    private val diagnostic: ((String) -> Unit)? = null,
     private val now: () -> Long = System::nanoTime,
     private val attachAdmission: SenderV4Lane.AttachAdmission = SenderV4Lane.AttachAdmission()
 ) : java.io.Closeable, ScrcpyAdapter.Sink {
@@ -85,7 +86,7 @@ internal class SenderV4Tracks(
             if (reason.startsWith("AUDIO_FAILED:") || reason.startsWith("TIMEOUT:")) {
                 terminalAudio(reason.substringBefore(':'), reason.substringAfter(": "))
             } else state.transport.retire(incarnation, IOException("Track retired: $reason"))
-        })
+        }, diagnostic = diagnostic)
 
     fun start() {
         check(!closed.get() && started.compareAndSet(false, true))
@@ -260,7 +261,8 @@ internal class SenderV4Tracks(
         val generation = Json.integer(json, "generation")
         if (incarnation <= 0 || generation <= 0) throw IOException("PROTOCOL: invalid lane proof identity")
         return when (Json.string(json, "state")) {
-            StreamRecoveryProtocol.REQUEST -> recovery.request(track, incarnation, generation)
+            StreamRecoveryProtocol.REQUEST -> recovery.request(track, incarnation, generation,
+                StreamRecoveryProtocol.requestCause(json))
             StreamRecoveryProtocol.KEY -> {
                 if (track != 1) throw IOException("PROTOCOL: audio cannot prove a video key")
                 recovery.keyProved(incarnation, generation, StreamRecoveryProtocol.timestamp(json, "keyPtsUs"))
@@ -1129,7 +1131,7 @@ class SenderSession internal constructor(
                 onTrackUnavailable = { message ->
                     diagnostic(message)
                     if (!stopping && !closing) status(message)
-                }, attachAdmission = v4AttachAdmission) {
+                }, diagnostic = diagnostic, attachAdmission = v4AttachAdmission) {
                 if (!stopping && !closing) backend?.requestKeyFrame()
             }
             v4Tracks = tracks

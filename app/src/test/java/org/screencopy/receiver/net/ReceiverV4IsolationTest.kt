@@ -1579,6 +1579,8 @@ class ReceiverV4IsolationTest {
                     message.json().optString("state") == StreamRecoveryProtocol.REQUEST) {
                     assertEquals(track, message.json().getInt("track"))
                     assertEquals(incarnation, message.json().getInt("incarnation"))
+                    assertEquals(StreamRecoveryProtocol.RecoveryCause.DIAGNOSTIC_ISOLATION.code,
+                        message.json().getInt("recoveryCause"))
                     return
                 }
             }

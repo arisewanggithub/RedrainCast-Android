@@ -5,8 +5,62 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.screencopy.receiver.media.AudioPlayer
 import org.screencopy.receiver.media.TrimmedAudio
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 
 class StreamRecoveryProtocolTest {
+    @Test fun recoveryRequestsSerializeBoundedCausesAndOptionalDetails() {
+        for (cause in StreamRecoveryProtocol.RecoveryCause.entries) {
+            val details = if (cause == StreamRecoveryProtocol.RecoveryCause.DIAGNOSTIC_ISOLATION)
+                StreamRecoveryProtocol.RecoveryDetails()
+            else StreamRecoveryProtocol.RecoveryDetails(
+                queuedPackets = 7, queuedBytes = 1024, attemptedPackets = 8,
+                attemptedBytes = 1200, ptsSpanUs = 250_001, maxPackets = 8,
+                maxBytes = 1100, maxSpanUs = 250_000, encodedBytes = 512,
+                retainedDecodedBytes = 512, retainedInputBytes = 512)
+            val json = StreamRecoveryProtocol.request(2, 9, cause, details)
+            val parsed = StreamRecoveryProtocol.requestCause(StrictJson.decode(json.toString().toByteArray()))
+            assertEquals(cause, parsed.cause)
+            assertEquals(details, parsed.details)
+            assertFalse(parsed.logFields().contains("message"))
+        }
+        assertEquals("receiver", StreamRecoveryProtocol.requestCause(
+            JSONObject().put("state", StreamRecoveryProtocol.REQUEST)).reason())
+        for (unknown in listOf("q1_packet_count", 0, 999, JSONObject.NULL))
+            assertEquals("receiver", StreamRecoveryProtocol.requestCause(
+                JSONObject().put("recoveryCause", unknown)).reason())
+        assertThrows(ProtocolException::class.java) {
+            StreamRecoveryProtocol.requestCause(JSONObject().put("recoveryCause", 1)
+                .put("recoveryDetail", JSONObject().put("queuedPackets", -1)))
+        }
+        for (invalid in listOf("details", 1, JSONObject.NULL)) {
+            assertThrows(ProtocolException::class.java) {
+                StreamRecoveryProtocol.requestCause(JSONObject().put("recoveryCause", 1)
+                    .put("recoveryDetail", invalid))
+            }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            StreamRecoveryProtocol.RecoveryDetails(attemptedBytes = -1)
+        }
+    }
+
+    @Test fun v4StatusRoundTripParsesCompleteRecoveryRequest() {
+        val details = StreamRecoveryProtocol.RecoveryDetails(
+            queuedPackets = 7, queuedBytes = 1024, attemptedPackets = 8,
+            attemptedBytes = 1200, ptsSpanUs = 250_001, maxPackets = 8,
+            maxBytes = 1100, maxSpanUs = 250_000, encodedBytes = 512,
+            retainedDecodedBytes = 512, retainedInputBytes = 176)
+        val request = StreamRecoveryProtocol.request(
+            2, 9, StreamRecoveryProtocol.RecoveryCause.RETAINED_RESERVATION_BYTES, details)
+            .put("incarnation", 3).put("message", "fixture")
+        val encoded = ByteArrayOutputStream().also {
+            WireV4.write(it, Message.json(Type.STATUS, request, 73))
+        }.toByteArray()
+        val parsed = StreamRecoveryProtocol.requestCause(WireV4.read(ByteArrayInputStream(encoded)).json())
+        assertEquals(StreamRecoveryProtocol.RecoveryCause.RETAINED_RESERVATION_BYTES, parsed.cause)
+        assertEquals(details, parsed.details)
+    }
+
     @Test fun proofTimestampsAreCanonicalInt64StringsNeverJsonNumbers() {
         val proof = StreamRecoveryProtocol.status(StreamRecoveryProtocol.COMPLETE, 1, Int.MAX_VALUE.toLong(),
             Long.MAX_VALUE - 1)
