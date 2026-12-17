@@ -14,7 +14,8 @@ data class VideoStatistics(val decoded: Long, val scheduled: Long, val skipped: 
 data class AudioStatistics(val bufferedMs: Double, val targetMs: Double, val paddingMs: Double,
     val silenceMs: Double, val discardedMs: Double, val playedSourcePtsUs: Long?, val devicePlayedMs: Double,
     val playedSourceObservedAtNs: Long? = null, val jitterBufferLimitMs: Double? = null,
-    val arrivalJitterMs: Double? = null, val adaptiveJitterEnabled: Boolean = false)
+    val arrivalJitterMs: Double? = null, val adaptiveJitterEnabled: Boolean = false,
+    val bufferedPeakMs: Double = bufferedMs)
 
 data class AudioRecoveryStatistics(val origin: String, val cause: String)
 
@@ -294,7 +295,7 @@ object PlaybackStatisticsText {
                 })
                 + listOf(
                 field("pcmBufferTarget", "PCM buffer / target", if (audio == null) "N/A"
-                    else "${number(audio.bufferedMs)} / ${number(audio.targetMs)} ms"),
+                    else "${number(audio.bufferedMs)} (${number(audio.bufferedPeakMs)}) / ${number(audio.targetMs)} ms"),
                 field("devicePadding", "Device padding", number(audio?.paddingMs, " ms")),
                 field("arrivalJitterMs", "Arrival jitter", number(audio?.arrivalJitterMs, " ms")),
                 field("insertedSilence", "Inserted silence", change(audio?.silenceMs, snapshot.recentSilenceMs)),

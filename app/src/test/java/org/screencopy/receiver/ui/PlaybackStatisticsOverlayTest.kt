@@ -140,6 +140,41 @@ class PlaybackStatisticsOverlayTest {
         } finally { controller.pause().stop().destroy() }
     }
 
+    @Test fun pcmBufferPeakRendersAndUpdatesInNormalAndCompactPanels() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val configuration = android.content.res.Configuration(activity.resources.configuration).apply {
+            densityDpi = 450
+            fontScale = 1.15f
+        }
+        val context = activity.createConfigurationContext(configuration)
+        try {
+            for ((width, height) in listOf(2236 to 1080, 1013 to 2250)) {
+                val parent = FrameLayout(context)
+                val overlay = PlaybackStatisticsOverlay(context)
+                parent.addView(overlay, FrameLayout.LayoutParams(-1, -2))
+                activity.setContentView(parent)
+                val base = snapshot()
+                val audio = checkNotNull(base.input.audio)
+                for ((current, peak) in listOf(12.0 to 80.0, 0.0 to 0.0)) {
+                    overlay.show(base.copy(input = base.input.copy(audio = audio.copy(bufferedMs = current,
+                        bufferedPeakMs = peak, targetMs = 50.0))), width, height)
+                    parent.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+                    parent.layout(0, 0, width, height)
+                    val cell = checkNotNull(overlay.findViewWithTag<TextView>("value:pcmBufferTarget"))
+                    assertEquals("$current ($peak)/50.0 ms", cell.text.toString())
+                    assertTrue(cell.layout.height <= cell.height - cell.compoundPaddingTop - cell.compoundPaddingBottom)
+                    repeat(cell.lineCount) { line ->
+                        assertTrue(cell.layout.getLineRight(line) <=
+                            cell.width - cell.compoundPaddingLeft - cell.compoundPaddingRight + 1)
+                        assertEquals(0, cell.layout.getEllipsisCount(line))
+                    }
+                }
+            }
+        } finally { controller.pause().stop().destroy() }
+    }
+
     @Test fun audioIncreasesShowLastPositiveValuesInNormalAndCompactPanelsWithoutClipping() {
         val controller = Robolectric.buildActivity(Activity::class.java).setup()
         val activity = controller.get()

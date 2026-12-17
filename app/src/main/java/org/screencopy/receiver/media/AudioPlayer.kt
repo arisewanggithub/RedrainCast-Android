@@ -194,6 +194,8 @@ class AudioPlayer(
                         recoveryAudio.clear()
                         clearInputRetention()
                         waiting = null
+                        audioObservationGeneration++
+                        audioObservation = null
                         regulator.clear()
                         resampler.close()
                         resampler = resamplerFactory(format.sampleRate, format.channels)
@@ -331,7 +333,7 @@ class AudioPlayer(
     @Volatile private var firstPtsUs: Long? = null
     private val underruns = AudioUnderrunMonitor()
     private var lastUnderrunObservationNs: Long? = null
-    private val regulator = AudioRegulator(format.sampleRate, format.channels, format.codec == "opus")
+    private val regulator = AudioRegulator(format.sampleRate, format.channels, format.codec == "opus") { statisticsEpoch() }
     private val presentation = AudioPresentationTimeline(format.sampleRate)
     private val outputBlockFrames = maxOf(1, format.sampleRate * 5 / 1000)
     private val silence = ShortArray(outputBlockFrames * format.channels)
@@ -357,12 +359,24 @@ class AudioPlayer(
     private var submittedReported = false
     private data class AudioObservation(val atNs: Long, val epoch: Long, val value: AudioStatistics)
     @Volatile private var audioObservation: AudioObservation? = null
+    @Volatile private var audioObservationGeneration = 0L
     internal val audioStatistics: AudioStatistics?
         get() = audioObservation?.takeIf { it.epoch == statisticsEpoch() }?.value
     internal fun freshAudioStatistics(nowMs: Long): AudioStatistics? {
         val observed = audioObservation ?: return null
         return observed.value.takeIf { observed.epoch == statisticsEpoch() &&
             nowMs - observed.atNs / 1_000_000 in 0..1000 }
+    }
+    internal fun sampleAudioStatistics(nowMs: Long, epoch: Long): AudioStatistics? {
+        val generation = audioObservationGeneration
+        val observed = audioObservation ?: return null
+        if (observed.epoch != epoch || statisticsEpoch() != epoch ||
+            nowMs - observed.atNs / 1_000_000 !in 0..1000) return null
+        val window = regulator.pcmBufferPeak.sample(epoch)
+        if (audioObservationGeneration != generation || statisticsEpoch() != epoch) return null
+        val rate = format.sampleRate.toDouble()
+        return observed.value.copy(bufferedMs = window.current * 1000.0 / rate,
+            bufferedPeakMs = window.peak * 1000.0 / rate)
     }
     private var statisticsAtNs = Long.MIN_VALUE
     private var statisticsAtEpoch = 0L
@@ -1136,6 +1150,7 @@ class AudioPlayer(
                 now - statisticsAtNs >= 100_000_000)) {
             statisticsAtNs = now
             statisticsAtEpoch = statisticsEpoch
+            regulator.pcmBufferPeak.record(statisticsEpoch, regulator.bufferedFrames)
             val diagnostic = regulator.diagnostic()
             val rate = format.sampleRate.toDouble()
             val source = if (timing.presentedFrames > 0) clock.cachedPlayedAudioObservation() else null

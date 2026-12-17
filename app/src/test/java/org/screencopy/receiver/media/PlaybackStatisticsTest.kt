@@ -580,6 +580,19 @@ class PlaybackStatisticsTest {
         assertEquals("N/A", value(source.copy(audio = null)))
     }
 
+    @Test fun pcmBufferShowsCurrentPeakAndAdaptiveTargetIncludingEqualValues() {
+        val source = input()
+        val audio = checkNotNull(source.audio)
+        fun display(value: AudioStatistics?) = PlaybackStatisticsText.display(
+            PlaybackStatisticsSampler().sample(1000, source.copy(audio = value)), 800, 900)
+            .audio.single { it.id == "pcmBufferTarget" }.value
+        assertEquals("12.0 (80.0) / 50.0 ms",
+            display(audio.copy(bufferedMs = 12.0, bufferedPeakMs = 80.0, targetMs = 50.0)))
+        assertEquals("0.0 (0.0) / 50.0 ms",
+            display(audio.copy(bufferedMs = 0.0, bufferedPeakMs = 0.0, targetMs = 50.0)))
+        assertEquals("N/A", display(null))
+    }
+
     @Test fun arrivalJitterDisplaysExistingAudioStatisticAndPreservesZeroAndUnavailable() {
         val source = input()
         val audio = checkNotNull(source.audio)

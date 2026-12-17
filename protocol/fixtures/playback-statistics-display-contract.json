@@ -34,7 +34,7 @@
       "fields": [
         { "id": "audioCodec", "label": "Audio format" },
         { "id": "audioBitrate", "label": "Audio bitrate", "unit": "kbps", "meaning": "Received audio payload over the sample interval." },
-        { "id": "pcmBufferTarget", "label": "PCM buffer / target", "unit": "ms" },
+        { "id": "pcmBufferTarget", "label": "PCM buffer / target", "unit": "ms", "meaning": "Decoded PCM current (interval peak) / adaptive target; target is not hard capacity." },
         { "id": "devicePadding", "label": "Device padding", "unit": "ms", "meaning": "Cached native device padding; no added UI-thread query." },
         { "id": "arrivalJitterMs", "label": "Arrival jitter", "unit": "ms", "meaning": "Receiver arrival timing variation after accounting for source PTS cadence; unavailable when audio statistics or the measurement are absent." },
         { "id": "insertedSilence", "label": "Inserted silence", "unit": "ms", "meaning": "Cumulative total plus the last positive 1-Hz increase (N/A until first positive); not an acoustic-silence measurement. Android formats this as total (last +increase) ms and retains it across zero increases." },

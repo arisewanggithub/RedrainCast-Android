@@ -660,6 +660,10 @@ remain per-track; no combined synchronization estimate is reported.
 First rates, unknown metrics and disabled audio are N/A; a later idle delta can
 legitimately be zero. Queue spans describe waiting packet-start PTS ranges, not
 decoded PCM or native output padding.
+Android's PCM buffer / target shows decoded PCM milliseconds as
+`current (peak) / target`, including equal values. Its peak captures actual
+buffer increases between panel samples and includes the boundary occupancy;
+the current adaptive target is not a hard capacity.
 Recent renderer skipped percentage is skipped / (actual presented + skipped);
 an empty or unavailable denominator is N/A, not receive-minus-decode loss.
 Encoded waiting queues exclude packets already dequeued into codec work.

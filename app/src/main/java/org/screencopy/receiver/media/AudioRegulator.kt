@@ -189,8 +189,37 @@ internal class AudioAdaptiveBufferController(private val rate: Int, allowPtsReor
     }
 }
 
+/** Atomic window rollover keeps playback independent of the panel sampler. */
+internal class PcmBufferPeak {
+    internal data class Window(val epoch: Long, val current: Int, val peak: Int)
+    private val state = java.util.concurrent.atomic.AtomicReference(Window(0, 0, 0))
+
+    fun record(epoch: Long, current: Int) {
+        state.updateAndGet { previous ->
+            when {
+                epoch > previous.epoch -> Window(epoch, current, maxOf(previous.current, current))
+                epoch == 0L -> previous.copy(current = current)
+                else -> previous.copy(current = current, peak = maxOf(previous.peak, current))
+            }
+        }
+    }
+
+    fun reset(epoch: Long) {
+        state.updateAndGet { Window(maxOf(it.epoch, epoch), 0, 0) }
+    }
+
+    fun sample(epoch: Long): Window {
+        while (true) {
+            val previous = state.get()
+            val current = if (epoch > previous.epoch) Window(epoch, previous.current, previous.current) else previous
+            if (state.compareAndSet(previous, current.copy(peak = current.current))) return current
+        }
+    }
+}
+
 /** Decoded FIFO only: compressed packets always retain their codec dependencies. */
-internal class AudioRegulator(private val rate: Int, private val channels: Int, allowPtsReordering: Boolean = false) {
+internal class AudioRegulator(private val rate: Int, private val channels: Int, allowPtsReordering: Boolean = false,
+    private val statisticsEpoch: () -> Long = { 0L }) {
     private data class Entry(val samples: ShortArray, val slice: TrimmedAudio, val sourceUnits: Long,
         val originalStartUnits: Long?, var used: Int = 0)
     private val queue = ArrayDeque<Entry>()
@@ -200,6 +229,7 @@ internal class AudioRegulator(private val rate: Int, private val channels: Int, 
     private val startupLimit = targetFrames + rate * 10 / 1000
     var bufferedFrames = 0
         private set
+    internal val pcmBufferPeak = PcmBufferPeak()
     var started = false
         private set
     private var average = targetFrames.toDouble()
@@ -249,6 +279,7 @@ internal class AudioRegulator(private val rate: Int, private val channels: Int, 
         }
         queue.addLast(Entry(samples, slice, sourceUnits, originalStartUnits))
         bufferedFrames += slice.frames
+        pcmBufferPeak.record(statisticsEpoch(), bufferedFrames)
         val excess = if (preserve) 0 else (bufferedFrames - limit()).coerceAtLeast(0)
         if (excess > 0) {
             discard(excess)
@@ -329,6 +360,7 @@ internal class AudioRegulator(private val rate: Int, private val channels: Int, 
         targetFrames = adaptive.targetFrames
         queue.clear()
         bufferedFrames = 0
+        pcmBufferPeak.reset(statisticsEpoch())
         started = false
         average = targetFrames.toDouble()
         convertedSinceCorrection = 0
@@ -354,6 +386,7 @@ internal class AudioRegulator(private val rate: Int, private val channels: Int, 
             bufferedFrames -= count
             if (first.used == first.slice.frames) queue.removeFirst()
         }
+        pcmBufferPeak.record(statisticsEpoch(), bufferedFrames)
     }
 }
 

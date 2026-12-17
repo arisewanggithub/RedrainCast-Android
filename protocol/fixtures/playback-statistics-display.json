@@ -34,7 +34,7 @@
   "audio": [
     {"id":"audioFormat","label":"Audio format","unit":"text"},
     {"id":"audioBitrate","label":"Audio bitrate","unit":"payload kbps"},
-    {"id":"pcmBufferTarget","label":"PCM buffer / target","unit":"ms"},
+    {"id":"pcmBufferTarget","label":"PCM buffer / target","unit":"ms","meaning":"Decoded PCM current (interval peak) / adaptive target; target is not hard capacity."},
     {"id":"devicePadding","label":"Device padding","unit":"ms"},
     {"id":"arrivalJitterMs","label":"Arrival jitter","unit":"ms","meaning":"Receiver arrival timing variation after accounting for source PTS cadence; unavailable when audio statistics or the measurement are absent."},
     {"id":"insertedSilence","label":"Inserted silence","unit":"total ms and last positive increase ms","meaning":"Cumulative inserted silence plus the last positive 1-Hz increase; N/A for the increase until first positive, independent of discarded PCM."},

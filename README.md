@@ -246,6 +246,10 @@ Scheduled frames appear in Video stream; Audio instance and Device played appear
 in Audio. Audio instance is the local audio counter, not a protocol generation.
 Device played is the cumulative device duration in seconds (one decimal),
 including device silence rather than only source audio.
+PCM buffer / target shows decoded PCM milliseconds as `current (peak) / target`,
+including equal peaks. The peak covers actual buffer increases during the panel
+sampling interval, including occupancy at its boundaries; the adaptive target is
+not the buffer's hard capacity.
 Arrival jitter (Jitter in compact panels) shows receiver arrival timing variation
 after accounting for source PTS cadence, in milliseconds (one decimal); missing
 audio statistics or a recent valid pair show N/A; a valid zero measurement shows 0.0 ms.
