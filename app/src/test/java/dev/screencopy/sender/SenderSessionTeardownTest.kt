@@ -1444,18 +1444,10 @@ class SenderSessionTeardownTest {
     }
 
     private fun receiverFinalPreparationTimeoutReachesReport(fatal: Boolean) {
-        val events = java.util.concurrent.ConcurrentLinkedQueue<String>()
-        fun note(event: String) { events.add("${System.nanoTime()} $event") }
+        val player = Mockito.mock(org.screencopy.receiver.media.VideoPlayer::class.java)
+        Mockito.`when`(player.supportsRenderedProof()).thenReturn(true)
         org.screencopy.receiver.net.ReceiverServer.forProtocolTests("Receiver",
-            onStatus = { state, detail -> note("receiver status=$state detail=$detail") },
-            onDiscoveryDiagnostic = { note("receiver diagnostic=$it") },
-            v4ControlWriteForTests = { socket, message ->
-                val detail = if (message.type == org.screencopy.receiver.protocol.Type.ERROR)
-                    " body=${message.json()}" else ""
-                note("receiver write begin type=${message.type}$detail")
-                org.screencopy.receiver.protocol.WireV4.write(socket.outputStream, message)
-                note("receiver write complete type=${message.type}")
-            }).use { receiver ->
+            videoFactory = { _, _, _, _ -> player }).use { receiver ->
             receiver.start()
             ReceiverLink(ReceiverTarget("127.0.0.1", receiver.listeningPort)).use { link ->
                 Harness(receiver.listeningPort).use { session ->
@@ -1483,10 +1475,7 @@ class SenderSessionTeardownTest {
                         link.send(Wire.control(Wire.SESSION_REQUEST, ID, request))
                         val acceptance = link.receive()
                         assertTrue(link.acceptedSessionTelemetry(acceptance.json()))
-                        installV4Media(link, session, acceptance, onFailure = {
-                            note("sender V4 failure=${it.stackTraceToString()}")
-                            session.failV4(it)
-                        })
+                        installReadyV4Video(link, session, acceptance)
                         val activeField = receiver.javaClass.getDeclaredField("active").apply { isAccessible = true }
                         val connection = (activeField.get(receiver) as AtomicReference<*>).get()
                         val ownerField = checkNotNull(connection).javaClass.getDeclaredField("telemetry").apply { isAccessible = true }
@@ -1505,19 +1494,13 @@ class SenderSessionTeardownTest {
                         arms.receiverEnded(claim, expected = false)
                         assertEquals("draining", arms.status("collector", pair).getString("state"))
                         if (fatal) {
-                            note("sending controlled fatal error")
                             link.send(Wire.control(Wire.ERROR, ID,
                                 Wire.obj("code" to "AUDIO_FAILED", "message" to "controlled failure", "fatal" to true)))
-                            val received = session.receiverReleased.await(8, TimeUnit.SECONDS)
-                            assertTrue("Receiver fatal response was not processed; " +
-                                "sender=${session.diagnostics}; events=$events", received)
+                            assertTrue("Receiver fatal response was not processed",
+                                session.receiverReleased.await(8, TimeUnit.SECONDS))
                         } else session.sender.stop()
-                        val beforeRetirement = session.outcome.failure?.stackTraceToString()
-                        note("before retirement terminalSeen=${session.receiverTerminalSeen()} failure=$beforeRetirement")
                         session.sender.retireTransport()
-                        if (fatal) assertTrue("failure=${session.outcome.failure?.stackTraceToString()}; " +
-                            "beforeRetirement=$beforeRetirement; sender=${session.diagnostics}; events=$events",
-                            session.outcome.failure is ReceiverReportedFailure)
+                        if (fatal) assertTrue(session.outcome.failure is ReceiverReportedFailure)
                         else assertNull(session.outcome.failure)
                         assertTrue(sender.finish())
                         assertTrue(finished.await(3, TimeUnit.SECONDS))
