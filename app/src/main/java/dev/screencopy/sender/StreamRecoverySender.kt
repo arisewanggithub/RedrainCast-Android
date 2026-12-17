@@ -3,6 +3,7 @@ package dev.screencopy.sender
 import org.json.JSONObject
 import org.screencopy.receiver.protocol.AudioPacketTiming
 import org.screencopy.receiver.protocol.RandomAccessPoint
+import org.screencopy.receiver.protocol.StreamRecoveryProtocol
 import java.io.IOException
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicIntegerArray
@@ -143,7 +144,8 @@ internal class StreamRecoverySender(
         private val now: () -> Long = System::nanoTime,
         private val withVideo: Boolean = true,
         private val withAudio: Boolean = true,
-        private val retireLane: (Int, Int, String) -> Unit
+        private val retireLane: (Int, Int, String) -> Unit,
+        private val diagnostic: ((String) -> Unit)? = null
     ) {
         private enum class Phase { DETACHED, WAIT_CONFIG, WAIT_READY, WAIT_SOURCE, WAIT_PROOF, ACTIVE }
         private class Track {
@@ -282,6 +284,13 @@ internal class StreamRecoverySender(
 
         private fun retireLocked(track: Int, lane: Track, incarnation: Int, reason: String, notify: Boolean): Boolean {
             if (!budget.isActive() || incarnation <= 0 || lane.incarnation != incarnation) return false
+            senderRecoveryCause(reason)?.let { cause ->
+                diagnostic?.let {
+                    RecoveryDiagnosticReports.dispatcher.publish(
+                        "event=STREAM_RECOVERY_BEGIN track=$track reason=${cause.wireName} " +
+                            "generation=${lane.sourceGeneration} incarnation=$incarnation session=$session", it)
+                }
+            }
             if (track == 2 && lane.unresolvedAt == null) lane.unresolvedAt = now()
             budget.retireV4(track, incarnation)
             lane.incarnation = 0
@@ -300,6 +309,19 @@ internal class StreamRecoverySender(
             if (notify) checkNotNull(retirements.get()).add(Triple(track, incarnation, reason))
             return true
         }
+
+        private fun senderRecoveryCause(reason: String): StreamRecoveryProtocol.RecoveryCause? =
+            when (reason) {
+                "sender-pressure" -> StreamRecoveryProtocol.RecoveryCause.SENDER_PRESSURE
+                "audio-preroll-capacity", "audio-preroll-retired" ->
+                    StreamRecoveryProtocol.RecoveryCause.AUDIO_PREROLL_CAPACITY
+                "audio-source-window-lost" -> StreamRecoveryProtocol.RecoveryCause.AUDIO_SOURCE_WINDOW_LOST
+                "audio-proof-capacity" -> StreamRecoveryProtocol.RecoveryCause.AUDIO_PROOF_CAPACITY
+                "deadline", "TIMEOUT" -> StreamRecoveryProtocol.RecoveryCause.DEADLINE
+                "source-configuration" -> StreamRecoveryProtocol.RecoveryCause.SOURCE_CONFIGURATION
+                "transport", "replaced" -> StreamRecoveryProtocol.RecoveryCause.TRANSPORT
+                else -> null
+            }
 
         /** Returns true only for the matching current lane and source configuration. */
         fun ready(track: Int, incarnation: Int, generation: Int, readyNonce: String? = null): Boolean = withRetirements {
@@ -450,13 +472,22 @@ internal class StreamRecoverySender(
             }
         }
 
-        fun request(track: Int, incarnation: Int, generation: Int): Boolean = withRetirements {
+        fun request(track: Int, incarnation: Int, generation: Int,
+                    cause: StreamRecoveryProtocol.RequestCause = StreamRecoveryProtocol.RequestCause(null)
+        ): Boolean = withRetirements {
             val lane = track(track)
             lane.lock.withLock {
                 budget.checkActive()
                 if (!current(lane, incarnation, generation)) return@withLock false
                 if (expireLocked(track, lane)) return@withLock false
-                retireLocked(track, lane, incarnation, "receiver-request", true)
+                val detail = cause.details.logFields()
+                val event = "event=STREAM_RECOVERY_BEGIN track=$track reason=${cause.reason()} " +
+                    "generation=$generation incarnation=$incarnation" +
+                    if (detail.isEmpty()) "" else " $detail"
+                if (diagnostic != null)
+                    checkNotNull(RecoveryDiagnosticReports.dispatcher)
+                        .publish("$event session=$session", diagnostic)
+                retireLocked(track, lane, incarnation, "receiver:${cause.reason()}", true)
             }
         }
 
@@ -976,7 +1007,8 @@ internal class StreamRecoverySender(
             track, wireGeneration[track], cutoff = minimumPts[track],
             reason = when (reason) {
                 "capture" -> DiagnosticReason.CAPTURE
-                "receiver" -> DiagnosticReason.RECEIVER
+                "receiver", "q1_packet_count", "q1_byte_limit", "q1_pts_span",
+                "retained_reservation_bytes", "diagnostic_isolation" -> DiagnosticReason.RECEIVER
                 "audio-source-window-lost" -> DiagnosticReason.SOURCE_WINDOW_LOST
                 "initial-audio-preroll-retired" -> DiagnosticReason.PREROLL_MISSING
                 "audio-proof-window-capacity" -> DiagnosticReason.PROOF_CAPACITY

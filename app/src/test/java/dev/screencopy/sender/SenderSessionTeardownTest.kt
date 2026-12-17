@@ -1061,6 +1061,8 @@ class SenderSessionTeardownTest {
                         session.videoTransport().retire(1, EOFException("modeled media EOF"))
                         assertTrue(retired.await(3, TimeUnit.SECONDS))
                         assertTrue(reconstructed.await(3, TimeUnit.SECONDS))
+                        assertTrue("sender did not process replacement READY",
+                            session.recoveredVideoReady.await(3, TimeUnit.SECONDS))
                         assertNull(session.outcome.failure)
                         session.sender.captureFailed(java.io.IOException("TIMEOUT: session control failure"))
                         session.sender.retireTransport()
@@ -2730,6 +2732,7 @@ class SenderSessionTeardownTest {
         val receiverReleased = field("receiverReleased").get(sender) as CountDownLatch
         val laneAttached = CountDownLatch(1)
         val videoReady = CountDownLatch(1)
+        val recoveredVideoReady = CountDownLatch(1)
         private val workers = mutableListOf<Thread>()
 
         fun prepare(link: ReceiverLink, playing: Boolean = true) {
@@ -2758,6 +2761,11 @@ class SenderSessionTeardownTest {
             val states = tracks.javaClass.getDeclaredField("tracks").apply { isAccessible = true }.get(tracks) as Map<*, *>
             val state = checkNotNull(states[1])
             return state.javaClass.getDeclaredField("transport").apply { isAccessible = true }.get(state) as SenderV4Lane
+        }
+
+        fun requestVideoKey() {
+            videoReady.countDown()
+            if (videoTransport().activeIncarnation == 2) recoveredVideoReady.countDown()
         }
 
         fun interceptVideoWrites(action: (org.mockito.invocation.InvocationOnMock) -> Any?) {
@@ -2919,7 +2927,7 @@ class SenderSessionTeardownTest {
         val settings = Settings().apply { audio = false }
         val tracks = link.prepareV4Media(ID, acceptance, settings, session.mux,
             onFailure = onFailure,
-            requestKeyFrame = session.videoReady::countDown)
+            requestKeyFrame = session::requestVideoKey)
         session.installV4Tracks(tracks)
         if (start) tracks.start()
         return tracks
@@ -2929,7 +2937,10 @@ class SenderSessionTeardownTest {
         val tracks = installV4Media(link, session, acceptance)
         tracks.config(1, 1, Wire.obj("codec" to "h264", "width" to 640, "height" to 360,
             "csd" to JSONArray().put("AAAAAWdkACg=")))
-        val ready = link.receive()
+        var ready: Wire.Message
+        do {
+            ready = link.receive()
+        } while (ready.type == Wire.STATUS && ready.json().optString("state") == "session-telemetry")
         assertEquals(Wire.STREAM_READY, ready.type)
         tracks.ready(ready)
         assertTrue("Current READY must settle after its CONFIG write", session.videoReady.await(3, TimeUnit.SECONDS))

@@ -192,6 +192,7 @@ internal class ReceiverV4Lanes(
             "Compressed V4 CONFIG cannot commit an audio cutoff")
         val source = JSONObject(json.toString()).also {
             it.remove("incarnation"); it.remove("recoveryPtsUs"); it.remove("audioRecovery")
+            it.remove("recoveryOrigin"); it.remove("recoveryCauseName")
         }
         return PreparedConfiguration(lease, configuration, canonical(source),
             json.opt("codec") in setOf("aac", "opus"), deferred,

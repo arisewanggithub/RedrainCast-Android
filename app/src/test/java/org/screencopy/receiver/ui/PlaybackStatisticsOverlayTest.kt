@@ -28,6 +28,118 @@ import org.screencopy.receiver.media.*
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @ConscryptMode(ConscryptMode.Mode.OFF)
 class PlaybackStatisticsOverlayTest {
+    @Test fun audioRecoveryCauseIsHiddenUntilPresentAndShowsOrigin() {
+        val base = snapshot()
+        assertNull(PlaybackStatisticsText.display(base, 800, 900).audio
+            .firstOrNull { it.id == "audioRecovery" })
+        for ((origin, expected) in listOf(
+            "receiver" to "Receiver · q1 byte limit",
+            "sender" to "Sender · audio preroll capacity")) {
+            val cause = expected.substringAfter("· ").replace(' ', '_')
+            val withCause = base.copy(input = base.input.copy(
+                audioRecovery = AudioRecoveryStatistics(origin, cause)))
+            assertEquals(expected, PlaybackStatisticsText.display(withCause, 800, 900).audio
+                .single { it.id == "audioRecovery" }.value)
+        }
+
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        try {
+            val overlay = PlaybackStatisticsOverlay(controller.get())
+            overlay.show(base, 800, 900)
+            assertNull(overlay.findViewWithTag<TextView>("value:audioRecovery"))
+            val recovered = base.copy(input = base.input.copy(
+                audioRecovery = AudioRecoveryStatistics("receiver", "retained_reservation_bytes")))
+            overlay.show(recovered, 800, 900)
+            assertEquals("Receiver · retained reservation bytes",
+                checkNotNull(overlay.findViewWithTag<TextView>("value:audioRecovery")).text.toString())
+            overlay.show(base, 800, 900)
+            assertNull(overlay.findViewWithTag<TextView>("value:audioRecovery"))
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test fun bitrateUnitsRenderInNormalAndCompactPanelsAndClearWithUnavailableAudio() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        try {
+            val density = activity.resources.displayMetrics.density
+            for ((widthDp, heightDp) in listOf(800 to 800, 400 to 800, 800 to 360)) {
+                val width = (widthDp * density).toInt()
+                val height = (heightDp * density).toInt()
+                val parent = FrameLayout(activity)
+                val overlay = PlaybackStatisticsOverlay(activity)
+                parent.addView(overlay, FrameLayout.LayoutParams(-1, -2))
+                activity.setContentView(parent)
+                for ((rate, expected) in listOf(0.128 to "128.0 kbps", 0.0 to "0.0 kbps", null to "N/A")) {
+                    overlay.show(snapshot().copy(audioMbps = rate, videoMbps = 0.48), width, height)
+                    parent.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+                    parent.layout(0, 0, width, height)
+                    val audio = checkNotNull(overlay.findViewWithTag<TextView>("value:audioBitrate"))
+                    val video = checkNotNull(overlay.findViewWithTag<TextView>("value:videoBitrate"))
+                    val configured = checkNotNull(overlay.findViewWithTag<TextView>("value:configuredBitrate"))
+                    assertEquals(expected, audio.text.toString())
+                    assertEquals("0.5 Mbps", video.text.toString())
+                    assertEquals("8.0 Mbps", configured.text.toString())
+                    assertTrue(overlay.text.contains("Audio bitrate: $expected"))
+                    for (cell in listOf(audio, video, configured)) {
+                        assertTrue(cell.width > 0 && cell.height > 0)
+                        assertTrue(cell.layout.getLineRight(0) <=
+                            cell.width - cell.compoundPaddingLeft - cell.compoundPaddingRight + 1)
+                        assertEquals(0, cell.layout.getEllipsisCount(0))
+                    }
+                }
+            }
+        } finally { controller.pause().stop().destroy() }
+    }
+
+    @Test fun arrivalJitterRendersInAudioAndUpdatesAcrossNormalAndNarrowLayouts() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        try {
+            val density = activity.resources.displayMetrics.density
+            for ((widthDp, heightDp) in listOf(800 to 800, 400 to 800, 800 to 360)) {
+                val width = (widthDp * density).toInt()
+                val height = (heightDp * density).toInt()
+                val parent = FrameLayout(activity)
+                val overlay = PlaybackStatisticsOverlay(activity)
+                parent.addView(overlay, FrameLayout.LayoutParams(-1, -2))
+                activity.setContentView(parent)
+                val original = snapshot()
+                val audio = checkNotNull(original.input.audio)
+                for ((jitter, expected) in listOf(12.34 to "12.3 ms", 0.0 to "0.0 ms", null to "N/A",
+                    3.26 to "3.3 ms")) {
+                    overlay.show(original.copy(input = original.input.copy(audio = audio.copy(arrivalJitterMs = jitter))),
+                        width, height)
+                    parent.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+                    parent.layout(0, 0, width, height)
+                    val section = overlay.findViewWithTag<ViewGroup>("section:AUDIO")
+                    val label = checkNotNull(section.findViewWithTag<TextView>("label:arrivalJitterMs"))
+                    val value = checkNotNull(section.findViewWithTag<TextView>("value:arrivalJitterMs"))
+                    val compact = minOf(widthDp, heightDp) < 600
+                    assertEquals(if (compact) "Jitter" else "Arrival jitter", label.text.toString())
+                    assertEquals("Arrival jitter", label.contentDescription.toString())
+                    assertEquals(expected, value.text.toString())
+                    assertTrue(overlay.text.contains("Arrival jitter: $expected"))
+                    assertTrue("Jitter row has no layout at ${widthDp}x$heightDp", label.width > 0 && value.width > 0)
+                    for (cell in listOf(label, value)) {
+                        assertTrue("Jitter text clipped at ${widthDp}x$heightDp: ${cell.text}",
+                            cell.layout.height <= cell.height - cell.compoundPaddingTop - cell.compoundPaddingBottom)
+                        repeat(cell.lineCount) { line ->
+                            assertTrue(cell.layout.getLineRight(line) <=
+                                cell.width - cell.compoundPaddingLeft - cell.compoundPaddingRight + 1)
+                            assertEquals(0, cell.layout.getEllipsisCount(line))
+                        }
+                    }
+                }
+                overlay.show(original.copy(input = original.input.copy(audio = null)), width, height)
+                assertEquals("N/A", overlay.findViewWithTag<TextView>("value:arrivalJitterMs").text.toString())
+            }
+        } finally { controller.pause().stop().destroy() }
+    }
+
     @Test fun accessibilityViewportKeepsPreviouslyVisibleTrackFields() {
         val controller = Robolectric.buildActivity(Activity::class.java).setup()
         val activity = controller.get()
@@ -49,7 +161,7 @@ class PlaybackStatisticsOverlayTest {
                 val video = listOf("videoCodec", "videoDynamicRange", "videoDecodeFormat", "presentationOutput",
                     "encodedSize", "captureLimit", "displayOutput") +
                     if (width < height) listOf("displayRefreshHz", "rotation", "videoBitrate", "configuredBitrate") else emptyList()
-                val audio = listOf("audioFormat", "audioBitrate", "pcmBufferTarget", "devicePadding") +
+                val audio = listOf("audioFormat", "audioBitrate", "pcmBufferTarget", "devicePadding", "arrivalJitterMs") +
                     if (width < height) listOf("insertedSilence", "discardedPcm") else emptyList()
                 for (id in video + audio) for (kind in listOf("label", "value")) {
                     val cell = overlay.findViewWithTag<TextView>("$kind:$id")
@@ -66,7 +178,7 @@ class PlaybackStatisticsOverlayTest {
         PlaybackStatisticsInput(7, 2, 3, "Playing", "h264", "raw", 888, 1920, 60,
             8_000_000, null, 270, "auto", 282, 200, 1_000_000, 500_000,
             VideoStatistics(282, 270, 14, 268, 1_234_000),
-            AudioStatistics(89.6, 50.0, 12.0, 135.3, 5.0, 1_049_800, 2310.2),
+            AudioStatistics(89.6, 50.0, 12.0, 135.3, 5.0, 1_049_800, 2310.2, arrivalJitterMs = 12.34),
             EncodedQueueStatistics(2, 2048, 20000, 25, 8 * 1024 * 1024),
             EncodedQueueStatistics(1, 3840, 20000, 10, 512 * 1024), 78, 266, 125, 150),
         11.8, 11.8, 8.9, 0.04, 1.4, 25.0, 12.3, 0.0)

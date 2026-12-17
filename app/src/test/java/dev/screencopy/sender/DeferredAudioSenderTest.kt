@@ -76,6 +76,8 @@ class DeferredAudioSenderTest {
                 assertEquals(1, retry.generation)
                 assertEquals(AudioRecoveryCommit.MODE, retry.json().getString("audioRecovery"))
                 assertFalse(retry.json().has("recoveryPtsUs"))
+                assertFalse(retry.json().has("recoveryOrigin"))
+                assertFalse(retry.json().has("recoveryCauseName"))
                 assertEquals(original.toString(), retry.json().apply {
                     remove("incarnation"); remove("audioRecovery")
                 }.toString())

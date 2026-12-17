@@ -40,6 +40,9 @@ collection, and interpreting logs and metrics, see the
 [troubleshooting runbook](TROUBLESHOOTING.md). Automatic telemetry and live
 LAN diagnostics are separate; both carry sensitive metadata. Casting and live
 diagnostics are unauthenticated and unencrypted: use a trusted LAN and VPN.
+For explicitly opted-in debug receiver media capture, see
+[private incoming audio (PCM WAV)](tools/PRIVATE_AUDIO_CAPTURE.md) and
+[private incoming video](tools/PRIVATE_VIDEO_CAPTURE.md).
 
 **Available live records:** Save **Allow unpaired LAN / VPN diagnostics** on the
 sender, then use the LAN collector. The sender proxies receiver records over
@@ -219,7 +222,9 @@ It distinguishes requested FPS/bitrate from measured payload and actual rendered
 frames, encoded queues from decoded PCM/device padding, and played source audio
 from the device clock. Video scheduling and audio playback use independent
 monotonic timelines; statistics report each track separately. Renderer skips
-are not network packet loss. Unavailable metrics show N/A.
+are not network packet loss. Unavailable metrics show N/A. Measured audio
+bitrate is displayed in kbps (one decimal); measured and configured video
+bitrates remain in Mbps.
 The main video section separates **Encoded size** and **Display mode**
 (**Display px** in the compact panel).
 Render target is kept only in Full playback diagnostics: it is N/A on the
@@ -239,6 +244,9 @@ Scheduled frames appear in Video stream; Audio instance and Device played appear
 in Audio. Audio instance is the local audio counter, not a protocol generation.
 Device played is the cumulative device duration in seconds (one decimal),
 including device silence rather than only source audio.
+Arrival jitter (Jitter in compact panels) shows receiver arrival timing variation
+after accounting for source PTS cadence, in milliseconds (one decimal); missing
+audio statistics or a recent valid pair show N/A; a valid zero measurement shows 0.0 ms.
 Each track's counter discontinuity, recovery, or epoch change invalidates only
 that track's rolling measurement baseline. The incoming-session transition
 closes any idle full diagnostics dialog before playback starts.
@@ -1010,9 +1018,9 @@ partial writes preserve samples/PTS and the existing 250 ms no-progress limit.
 Pre-input servicing never inserts silence ahead of already-queued PCM; the small
 silence cushion is considered only after input/decode servicing finds a gap.
 For normal startup, native-buffer, encoded-queue, rate and quality limits are
-unchanged, as are the ordinary decoded-FIFO limits.
-During startup catch-up, decoding pauses whenever the FIFO reaches its existing
-50 ms target, including after the first actual source-sample write. This keeps
+unchanged. The decoded-FIFO target starts at 50 ms.
+During startup catch-up, decoding pauses whenever the FIFO reaches its current
+target, including after the first actual source-sample write. This keeps
 a held startup burst from discarding source samples while the native ring is
 temporarily full. Additional source packets stay in the existing bounded encoded
 queue. Startup catch-up ends only after that queue drains and at least one
@@ -1023,7 +1031,7 @@ steady-state compensation/overflow retain their existing behavior, including
 bounded decoded trimming to recover low latency after repeated short gaps.
 Recovery is different: its retained source PCM shares the 512 KiB input budget
 with encoded data and reservations, and its preservation path permits a
-converted FIFO up to the 50 ms target plus 120 ms of frames plus 256 frames.
+converted FIFO up to the current target plus 120 ms of frames plus 256 frames.
 See [bounded stream recovery](#bounded-stream-recovery) for retention and
 admission limits; this is not an increase to the encoded queue budget.
 Regression tests exercise a 3921-frame native ring with a 1920-frame mixer
@@ -1049,6 +1057,24 @@ source-sample positions, with explicit silence spans; partial writes cannot
 accumulate per-chunk rounding loss. Retired sessions discard their owned filter
 state, and every new audio epoch gets a fresh resampler. Source frames retained
 in the filter are accounted for rather than mislabeled as packet loss.
+
+The audio worker always enables bounded adaptive decoded-PCM buffering; there is
+no build property or user switch. Its 50 ms target can rise in 25 ms steps to
+150 ms only after three stress episodes, debounced by 500 ms, within a two-second
+rolling window with at least three recent receiver-arrival/PTS jitter samples.
+Overlapping qualifying episodes remain eligible; repeated evidence for the same
+episode does not count again. Source
+shortages, accepted silence and native underruns can supply stress; zero native
+writes are local output failures, not network evidence. Invalid or discontinuous
+arrival/PTS samples clear recent jitter and pending stress, without discarding an
+already learned bounded target. Valid equal or decreasing Opus PTS observations
+skip that cadence comparison without clearing recent jitter or stress. Healthy
+playback permits slow 25 ms decay after
+15 seconds. The steady-state FIFO ceiling is 110% of its target plus 60 ms;
+encoded admission and native output capacities do not grow. Playback already in
+progress resumes with available source PCM rather than waiting to refill a new
+target. This state is worker-local and never gates video or adds diagnostic
+locks.
 
 ### Investigation leading to the new audio path
 

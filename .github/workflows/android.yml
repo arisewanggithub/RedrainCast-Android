@@ -18,6 +18,8 @@ jobs:
         run: python3 -B tools/diagnostics-test.py
       - name: Test private ADB video collector (no device access)
         run: python3 -B tools/private-video-test.py
+      - name: Test private ADB audio collector (no device access)
+        run: python3 -B tools/private-audio-test.py
       - name: Test private ADB sender GPU collector (no device access)
         run: python3 -B tools/private-projection-test.py
       - name: Test private ADB geometry metadata collector (no device access)

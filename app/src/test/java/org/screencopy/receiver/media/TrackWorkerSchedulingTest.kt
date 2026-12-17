@@ -262,6 +262,7 @@ class TrackWorkerSchedulingTest {
         val worker = object : TrackWorker("retained-input", 10, { _, _ -> fail("not started") }, 2) {
             fun retain(bytes: Int) = reserveInputBytes(bytes).also { if (it) retainDecodedInput(bytes) }
             fun discard(bytes: Int) = releaseDecodedInput(bytes)
+            fun reservation(bytes: Int) = reservationPressure(bytes)
             override fun step() {}
             override fun release() {}
         }
@@ -277,6 +278,12 @@ class TrackWorkerSchedulingTest {
             assertEquals(2, pressure.encodedBytes)
             assertEquals(8, pressure.retainedDecodedBytes)
             assertTrue(pressure.detectedAtNs > 0)
+            val reservation = checkNotNull(worker.reservation(1))
+            assertEquals(QueueLimit.BYTES, reservation.limit)
+            assertEquals(11L, reservation.attemptedBytes)
+            assertEquals(2, reservation.encodedBytes)
+            assertEquals(8, reservation.retainedDecodedBytes)
+            assertTrue(reservation.reservationPressure)
             worker.discard(8)
             assertNull(worker.tryOffer(AccessUnit(250_000, ByteArray(1))))
             assertEquals(QueueLimit.PTS, checkNotNull(

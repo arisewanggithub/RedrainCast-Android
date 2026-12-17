@@ -331,7 +331,7 @@ class AudioPlayer(
     @Volatile private var firstPtsUs: Long? = null
     private val underruns = AudioUnderrunMonitor()
     private var lastUnderrunObservationNs: Long? = null
-    private val regulator = AudioRegulator(format.sampleRate, format.channels)
+    private val regulator = AudioRegulator(format.sampleRate, format.channels, format.codec == "opus")
     private val presentation = AudioPresentationTimeline(format.sampleRate)
     private val outputBlockFrames = maxOf(1, format.sampleRate * 5 / 1000)
     private val silence = ShortArray(outputBlockFrames * format.channels)
@@ -539,6 +539,9 @@ class AudioPlayer(
     }
     override fun packetEvent(kind: String, packet: AccessUnit, queued: Int, sequence: Long, atNs: Long) {
         eventHistory?.recordQueue(sequence, atNs, kind, packet.ptsUs, queued.toLong())
+    }
+    override fun packetDequeued(packet: AccessUnit) {
+        packet.receiverArrivalNs?.let { regulator.observeArrival(it, packet.ptsUs) }
     }
 
     val decoderDescription: String
@@ -1125,6 +1128,8 @@ class AudioPlayer(
         serviceDiagnostic.beforeRefill(now,
             (timing.submittedFrames - timing.consumedFrames) * 1_000_000 / format.sampleRate,
             regulator.bufferedFrames, lastAudioAdmissionNs?.let { (now - it).coerceAtLeast(0) / 1000 })
+        regulator.observeRefill(now, timing.submittedFrames - timing.consumedFrames,
+            regulator.bufferedFrames, queuedPackets() > 0 || pending != null || waiting != null)
         val statisticsEpoch = statisticsEpoch()
         if (output !is VirtualDiscardAudioOutput && statisticsEpoch != 0L &&
             (statisticsAtEpoch != statisticsEpoch || statisticsAtNs == Long.MIN_VALUE ||
@@ -1137,7 +1142,10 @@ class AudioPlayer(
             val statistics = AudioStatistics(diagnostic.bufferedFrames * 1000.0 / rate,
                 diagnostic.targetFrames * 1000.0 / rate, timing.bufferedUs / 1000.0,
                 diagnostic.silenceFrames * 1000.0 / rate, diagnostic.droppedFrames * 1000.0 / rate,
-                source?.ptsUs, timing.presentedUs / 1000.0, source?.observedAtNs)
+                source?.ptsUs, timing.presentedUs / 1000.0, source?.observedAtNs,
+                diagnostic.limitFrames * 1000.0 / rate,
+                if (diagnostic.arrivalJitterAvailable) diagnostic.arrivalJitterUs / 1000.0 else null,
+                diagnostic.adaptiveEnabled)
             audioObservation = AudioObservation(now, statisticsEpoch, statistics)
         }
         if (timing.consumedFrames > lastConsumedFrames) lastOutputProgressNs = now
@@ -1201,7 +1209,7 @@ class AudioPlayer(
                 finishRecoveryPreservation()
                 totalFrames += accepted
                 clock.audioWritten(sourceWrittenUnits / format.sampleRate)
-            } else regulator.insertedSilence(accepted)
+            } else regulator.insertedSilence(accepted, clock.monotonicNs())
             if (chunk == null) eventHistory?.record(clock.monotonicNs(), "silence", accepted.toLong(),
                 regulator.bufferedFrames.toLong())
             deviceFrames += accepted
@@ -1323,6 +1331,7 @@ class AudioPlayer(
         stage = "UNDERRUN_CHECK"
         lastUnderrunObservationNs = now
         val count = observedUnderrunCount()
+        if (count.toLong() > cachedUnderruns) regulator.observeUnderrun(now)
         val timing = readOutputTiming()
         val queued = queuedPackets()
         TelemetryRegistry.evidence("receiver", diagnosticSession, 2, diagnosticGeneration,

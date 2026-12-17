@@ -102,6 +102,7 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
             "audioBitrate" -> "Bitrate"
             "pcmBufferTarget" -> "PCM/target"
             "devicePadding" -> "Padding"
+            "arrivalJitterMs" -> "Jitter"
             "insertedSilence" -> "Silence ms"
             "discardedPcm" -> "Discard ms"
             "scheduledFrames" -> "Scheduled"
@@ -403,7 +404,12 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
         }
         val model = if (snapshot == null) unavailableModel()
             else localizedModel(snapshot, canvasWidth, canvasHeight, measurements)
-        if (mode != layoutMode) {
+        if (mode != layoutMode ||
+            display?.kpis?.map { it.id } != model.kpis.map { it.id } ||
+            display?.totals?.map { it.id } != model.totals.map { it.id } ||
+            display?.video?.map { it.id } != model.video.map { it.id } ||
+            display?.audio?.map { it.id } != model.audio.map { it.id } ||
+            display?.footer?.map { it.id } != model.footer.map { it.id }) {
             mode = layoutMode
             build(model, layoutMode)
         }

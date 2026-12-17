@@ -3063,6 +3063,12 @@ class ThreeSocketReceiverTest {
                             assertEquals(1, request.json().getInt("track"))
                             assertEquals(1, request.json().getInt("generation"))
                             assertEquals(1, request.json().getInt("incarnation"))
+                            val expectedCause = if (limit == QueueLimit.PACKETS)
+                                StreamRecoveryProtocol.RecoveryCause.Q1_PACKET_COUNT
+                            else StreamRecoveryProtocol.RecoveryCause.Q1_BYTE_LIMIT
+                            assertEquals(expectedCause.code, request.json().getInt("recoveryCause"))
+                            assertEquals(9L, request.json().getJSONObject("recoveryDetail")
+                                .getLong("attemptedBytes"))
                         }
                         if (scenario != "rotation")
                             send(owner, Type.STOP, JSONObject().put("reason", "test"), session)
@@ -3231,6 +3237,10 @@ class ThreeSocketReceiverTest {
                     assertEquals(1, request.json().getInt("track"))
                     assertEquals(1, request.json().getInt("generation"))
                     assertEquals(1, request.json().getInt("incarnation"))
+                    assertEquals(StreamRecoveryProtocol.RecoveryCause.Q1_PTS_SPAN.code,
+                        request.json().getInt("recoveryCause"))
+                    assertTrue(request.json().getJSONObject("recoveryDetail")
+                        .getLong("ptsSpanUs") > 250_000)
                     assertFalse(saved.get())
                     Wire.write(media.video.outputStream, videoConfig(23).copy(generation = 2))
                     val ready = readTrackControl(owner)

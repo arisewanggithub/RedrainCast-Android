@@ -38,6 +38,12 @@ def duration(value):
 class Collector:
     root = ROOT
     control_component = "dev.redrain.cast.capture.CaptureControlReceiver"
+    extension = ".mp4"
+    media_name = "MP4"
+    pending = PENDING
+    keyframe_wait_seconds = KEYFRAME_WAIT_SECONDS
+    recording_grace_seconds = RECORDING_GRACE_SECONDS
+    max_file_bytes = None
 
     def __init__(self, adb, serial):
         if not serial or serial.startswith("-") or any(c.isspace() for c in serial):
@@ -85,6 +91,12 @@ class Collector:
             raise CaptureError("Capture ownership changed")
         return status.get("state")
 
+    def validate(self, header, total):
+        return total >= 12 and header[4:8] == b"ftyp"
+
+    def wait(self):
+        time.sleep(0.1)
+
     def transfer(self, destination):
         destination = Path(destination)
         partial = destination.with_name(destination.name + ".partial")
@@ -99,7 +111,7 @@ class Collector:
             with os.fdopen(fd, "wb") as output:
                 # exec-out is binary-safe; payload never passes through a console, log or LAN endpoint.
                 process = subprocess.Popen(self.adb + ["exec-out", "run-as", PACKAGE, "cat",
-                                                       ROOT + "/sample-" + self.token + ".mp4"],
+                                                       self.root + "/sample-" + self.token + self.extension],
                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
                 watchdog = threading.Timer(20, process.kill)
                 watchdog.daemon = True
@@ -111,17 +123,17 @@ class Collector:
                     if not chunk:
                         break
                     total += len(chunk)
-                    if total > MAX_FILE_BYTES:
+                    if total > (self.max_file_bytes if self.max_file_bytes is not None else MAX_FILE_BYTES):
                         raise CaptureError("Private file byte limit exceeded")
-                    if not header:
-                        header = chunk[:12]
+                    if len(header) < 44:
+                        header += chunk[:44 - len(header)]
                     output.write(chunk)
-                if process.wait(timeout=12) != 0 or total < 12 or header[4:8] != b"ftyp":
-                    raise CaptureError("Private MP4 transfer failed")
+                if process.wait(timeout=12) != 0 or not self.validate(header, total):
+                    raise CaptureError("Private " + self.media_name + " transfer failed")
             # Atomic, exclusive publication: never expose an incomplete destination or overwrite it.
             os.link(partial, destination)
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise CaptureError("Private MP4 transfer failed") from error
+            raise CaptureError("Private " + self.media_name + " transfer failed") from error
         finally:
             if watchdog is not None:
                 watchdog.cancel()
@@ -139,19 +151,19 @@ class Collector:
         try:
             self.command("start", seconds)
             started = True
-            deadline = (time.monotonic() + seconds + KEYFRAME_WAIT_SECONDS +
-                        RECORDING_GRACE_SECONDS + COLLECTION_MARGIN_SECONDS)
+            deadline = (time.monotonic() + seconds + self.keyframe_wait_seconds +
+                        self.recording_grace_seconds + COLLECTION_MARGIN_SECONDS)
             while True:
                 state = self.state()
                 if state == "COMPLETE":
                     break
-                if state not in PENDING:
+                if state not in self.pending:
                     raise CaptureError("Receiver capture failed: " +
                                        (state if isinstance(state, str) and
                                         re.fullmatch("[A-Z_]+", state) else "INVALID_STATUS"))
                 if time.monotonic() >= deadline:
                     raise CaptureError("Capture deadline exceeded")
-                time.sleep(0.1)
+                self.wait()
             self.transfer(output)
         except BaseException as error:
             original_error = error

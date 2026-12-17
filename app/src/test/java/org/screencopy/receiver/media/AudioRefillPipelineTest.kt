@@ -53,6 +53,50 @@ class AudioRefillPipelineTest {
         }
     }
 
+    @Test fun adaptiveTargetCanRiseDuringStartupAndPacesEncodedBacklogAtThatTarget() {
+        Fixture().use { fixture ->
+            val startup = AudioPlayer::class.java.getDeclaredField("startupCatchup").apply { isAccessible = true }
+            fixture.packet(960)
+            fixture.step()
+            fixture.output.mix(960)
+            for ((delay, pts) in listOf(50_000_000L to 1_020_000L, 50_000_000L to 1_020_020L,
+                500_000_000L to 1_020_041L)) {
+                fixture.advance(delay)
+                fixture.packet(1, pts)
+                fixture.step()
+                fixture.output.mix(fixture.output.buffered.toInt())
+            }
+            fixture.advance(500_000_000)
+            fixture.step()
+            assertTrue(startup.getBoolean(fixture.player))
+            assertEquals(3600, fixture.regulation().targetFrames)
+            fixture.output.mix(fixture.output.buffered.toInt())
+            fixture.output.zeroAfter = fixture.output.calls
+
+            repeat(4) { index ->
+                fixture.advance(1_000)
+                fixture.packet(960, 1_040_000 + index * 20_000L)
+            }
+            repeat(3) { fixture.step() }
+            assertEquals(2880, fixture.regulation().bufferedFrames)
+            assertEquals(1, fixture.player.queuedPackets())
+            fixture.step()
+            assertEquals(3840, fixture.regulation().bufferedFrames)
+            assertEquals(0, fixture.player.queuedPackets())
+            assertEquals(0L, fixture.regulation().droppedFrames)
+            fixture.output.zeroAfter = Int.MAX_VALUE
+            fixture.step()
+            assertEquals(3840L, fixture.player.sourceSubmittedFrames - 963)
+            fixture.output.mix(1437)
+            fixture.step()
+            assertTrue("50 ms of source must not end a 75 ms catch-up target",
+                startup.getBoolean(fixture.player))
+            fixture.output.mix(1200)
+            fixture.step()
+            assertFalse(startup.getBoolean(fixture.player))
+        }
+    }
+
     @Test fun oneDecodeStepServicesAWholeFortyMillisecondMixerQuantum() {
         Fixture().use { fixture ->
             fixture.packet(2880)
@@ -91,6 +135,90 @@ class AudioRefillPipelineTest {
             fixture.step()
             assertEquals(240L, fixture.output.submitted - before)
             assertEquals(1920L, fixture.player.sourceSubmittedFrames)
+        }
+    }
+
+    @Test fun adaptiveArrivalBurstsAndNativeStarvationRaiseTargetButResumeBelowIt() {
+        Fixture().use { fixture ->
+            fixture.packet(960)
+            fixture.step()
+            repeat(16) { index ->
+                fixture.output.mix(1920)
+                fixture.advance(600_000_000)
+                fixture.packet(960, 1_020_000 + index * 20_000L, (index + 1) * 1920)
+                fixture.step()
+            }
+            val adapted = fixture.regulation()
+            assertTrue(adapted.adaptiveEnabled)
+            assertEquals(7200, adapted.targetFrames)
+            assertEquals(10800, adapted.limitFrames)
+            assertTrue(adapted.arrivalJitterUs > 0)
+            assertEquals(17 * 960L, fixture.player.sourceSubmittedFrames)
+            assertEquals((0 until 17 * 1920).map(Int::toShort), fixture.output.samples)
+
+            fixture.output.mix(fixture.output.buffered.toInt())
+            val beforeBurst = fixture.player.sourceSubmittedFrames
+            repeat(4) { index ->
+                fixture.packet(960, 1_340_000 + index * 20_000L, (index + 17) * 1920)
+            }
+            repeat(4) { fixture.step() }
+            assertEquals("A sub-target burst must not wait for a new preroll",
+                beforeBurst + 3840, fixture.player.sourceSubmittedFrames)
+            assertEquals(3840L, fixture.output.buffered)
+            assertEquals((0 until 21 * 1920).map(Int::toShort), fixture.output.samples)
+            assertEquals(0L, fixture.regulation().droppedFrames)
+
+            fixture.output.mix(4800)
+            fixture.advance(20_000_000)
+            val beforeSilence = fixture.output.submitted
+            fixture.step()
+            assertEquals(beforeSilence + 240, fixture.output.submitted)
+            assertEquals(21 * 960L, fixture.player.sourceSubmittedFrames)
+            assertEquals(listOf((21 * 1920 - 2).toShort(), (21 * 1920 - 1).toShort()),
+                fixture.output.samples.dropLast(480).takeLast(2))
+            assertTrue(fixture.output.samples.takeLast(480).all { it == 0.toShort() })
+
+            fixture.advance(20_000_000)
+            fixture.packet(960, 1_420_000, 21 * 1920)
+            fixture.step()
+            assertEquals(22 * 960L, fixture.player.sourceSubmittedFrames)
+            assertEquals((21 * 1920 until 22 * 1920).map(Int::toShort),
+                fixture.output.samples.takeLast(1920))
+            assertEquals(7200, fixture.regulation().targetFrames)
+            assertEquals(240L, fixture.regulation().silenceFrames)
+            assertTrue(fixture.output.maximumBuffered <= 3921)
+            assertTrue(fixture.output.speedChanges.isEmpty())
+        }
+    }
+
+    @Test fun zeroNativeWritesWithRecentNetworkJitterDoNotRaiseAdaptiveTarget() {
+        Fixture().use { fixture ->
+            fixture.packet(960)
+            fixture.step()
+            repeat(5) { index ->
+                fixture.output.mix((fixture.output.buffered - 960).toInt())
+                fixture.advance(600_000_000)
+                fixture.packet(960, 1_020_000 + index * 40_000L)
+                fixture.step()
+
+                fixture.advance(20_000_000)
+                fixture.output.zeroAfter = fixture.output.calls
+                fixture.packet(960, 1_040_000 + index * 40_000L)
+                fixture.step()
+                assertEquals(960, fixture.regulation().bufferedFrames)
+                assertEquals((index * 2 + 2) * 960L, fixture.player.sourceSubmittedFrames)
+                assertTrue(fixture.regulation().arrivalJitterUs > 0)
+                assertEquals(2400, fixture.regulation().targetFrames)
+                assertEquals(0, fixture.regulation().stressEpisodes)
+
+                fixture.output.zeroAfter = Int.MAX_VALUE
+                fixture.advance(1_000_000)
+                fixture.step()
+                assertEquals((index * 2 + 3) * 960L, fixture.player.sourceSubmittedFrames)
+            }
+            assertEquals(0, fixture.output.underrunCount)
+            assertEquals(0L, fixture.regulation().silenceFrames)
+            assertEquals(2400, fixture.regulation().targetFrames)
         }
     }
 
@@ -221,12 +349,14 @@ class AudioRefillPipelineTest {
         val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), clock,
             { code, detail -> fail("$code: $detail") }, { output }, onServiceDiagnostic = diagnostic)
         private val step = AudioPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
+        private val regulator = AudioPlayer::class.java.getDeclaredField("regulator").apply { isAccessible = true }
         fun packet(frames: Int, pts: Long = 1_000_000, firstSample: Int = 0) {
             val bytes = ByteBuffer.allocate(frames * 4).order(ByteOrder.LITTLE_ENDIAN)
             repeat(frames * 2) { bytes.putShort((firstSample + it).toShort()) }
             player.offer(AccessUnit(pts, bytes.array()))
         }
         fun step() { step.invoke(player) }
+        fun regulation() = (regulator.get(player) as AudioRegulator).diagnostic()
         fun advance(ns: Long) { time.addAndGet(ns) }
         override fun close() = player.close()
     }
@@ -240,6 +370,7 @@ class AudioRefillPipelineTest {
         var maximumBuffered = 0L
         var calls = 0
         val samples = mutableListOf<Short>()
+        val speedChanges = mutableListOf<Float>()
         override fun play() { playbackActive = true }
         override fun pause() { playbackActive = false }
         override fun write(samples: ShortArray, offset: Int, count: Int): Int {
@@ -256,7 +387,7 @@ class AudioRefillPipelineTest {
         }
         override fun timing() = AudioOutputTiming(48000, 3921, submitted, consumed, consumed,
             0, AudioClockSource.TIMESTAMP)
-        override fun setSpeed(speed: Float) {}
+        override fun setSpeed(speed: Float) { speedChanges.add(speed) }
         override fun close() {}
     }
 }

@@ -13,7 +13,9 @@ import org.screencopy.receiver.media.AudioPlayer
 import org.screencopy.receiver.media.PlaybackClock
 import org.screencopy.receiver.media.PlaybackException
 import org.screencopy.receiver.media.QueueCongestionException
+import org.screencopy.receiver.media.QueueLimit
 import org.screencopy.receiver.media.QueuePressure
+import org.screencopy.receiver.media.AudioRecoveryStatistics
 import org.screencopy.receiver.media.AudioOutputPreparationException
 import org.screencopy.receiver.media.OutputPreparationDiagnostic
 import org.screencopy.receiver.media.VideoPlayer
@@ -170,6 +172,8 @@ private data class AudioWrittenProof(
 private data class VideoWrittenIdentity(
     val proof: Triple<ReceiverV4Lanes.Lease, Long, VideoPlayer>, val keyPtsUs: String
 )
+private data class AudioRecoveryAttribution(val requested: Int, val statistics: AudioRecoveryStatistics,
+    val replacement: Int? = null)
 
 /**
  * Protocol v3 uses one control socket and token-bound video/audio sockets, including an idle audio
@@ -262,7 +266,7 @@ class ReceiverServer private constructor(
     private data class VideoProofCandidate(val generation: Long, val ptsUs: Long)
     private data class MediaValidationSnapshot(
         val settings: Request, val worker: TrackWorker?, val generation: Long,
-        val audioEpoch: Long, val videoFormat: VideoFormat?, val timing: AudioPacketTiming?,
+        val audioEpoch: Long, val videoFormat: VideoFormat?, val audioFormat: AudioFormat?, val timing: AudioPacketTiming?,
         val recovering: Boolean, val awaitingKey: Boolean, val audioAdmitted: Boolean,
         val retiredAudioGeneration: Long, val clock: PlaybackClock
     )
@@ -991,8 +995,10 @@ class ReceiverServer private constructor(
             set(value) { field = value; isolationChanged() }
         @Volatile private var audioRecoveryAt = 0L
             set(value) { field = value; isolationChanged() }
+        private val lastAudioRecovery = AtomicReference<AudioRecoveryAttribution?>()
         private var recoveryFormat: AudioFormat? = null
         @Volatile private var activeVideoFormat: VideoFormat? = null
+        @Volatile private var activeAudioFormat: AudioFormat? = null
         @Volatile private var recoveryKeyPts: Long? = null
         private var audioRecoveryAdmitted = false
         private var audioRecoveryCutoff = 0L
@@ -1447,7 +1453,18 @@ class ReceiverServer private constructor(
                     mediaTrack = admittedClaim?.lease?.identity?.track ?: if (channel == "video") 1 else 2
                     if (admittedClaim == null)
                         protocolRequire(owner.mediaChannels[mediaTrack - 1] == null, "Duplicate media channel")
-                    else replacedConnection = owner.mediaChannels[mediaTrack - 1]
+                    else {
+                        replacedConnection = owner.mediaChannels[mediaTrack - 1]
+                        if (mediaTrack == 2) {
+                            owner.lastAudioRecovery.updateAndGet { last ->
+                                when {
+                                    last == null -> null
+                                    last.replacement != null || admittedClaim.lease.identity.incarnation <= last.requested -> null
+                                    else -> last.copy(replacement = admittedClaim.lease.identity.incarnation)
+                                }
+                            }
+                        }
+                    }
                     mediaOwner = owner
                     mediaLaneLease = admittedClaim?.lease
                     owner.mediaChannels[mediaTrack - 1] = this
@@ -1929,6 +1946,7 @@ class ReceiverServer private constructor(
 
         private fun closeTransport() {
             dev.redrain.cast.capture.PrivateVideoCapture.invalidate(this)
+            dev.redrain.cast.capture.PrivateAudioCapture.invalidate(this)
             retireLive()
             fenceProxyControl()
             socket.close()
@@ -2083,7 +2101,9 @@ class ReceiverServer private constructor(
             }
         }
 
-        private fun requestV4Recovery(worker: TrackWorker, generation: Long, epoch: Long): Boolean {
+        private fun requestV4Recovery(worker: TrackWorker, generation: Long, epoch: Long,
+                                      pressure: QueuePressure? = null,
+                                      cause: StreamRecoveryProtocol.RecoveryCause? = null): Boolean {
             val owner = mediaOwner ?: return false
             val lease = mediaLaneLease ?: return false
             val registry = owner.v4Lanes ?: return false
@@ -2096,11 +2116,19 @@ class ReceiverServer private constructor(
             if (!current()) return false
             val started = registry.withCurrent(lease, generation, worker) {
                 if (!v4RecoveryRequested.compareAndSet(false, true)) false
-                else registry.recoveryStarted(lease, generation, worker)
+                else registry.recoveryStarted(lease, generation, worker).also { admitted ->
+                    if (admitted && track == 2) {
+                        val recoveryCause = cause ?: pressure?.let(::recoveryCause)
+                            ?: StreamRecoveryProtocol.RecoveryCause.DIAGNOSTIC_ISOLATION
+                        owner.lastAudioRecovery.set(AudioRecoveryAttribution(lease.identity.incarnation,
+                            AudioRecoveryStatistics("receiver", recoveryCause.wireName)))
+                    }
+                }
             } ?: return false
             if (!started) return current()
-            val request = Message.json(Type.STATUS, JSONObject().put("state", StreamRecoveryProtocol.REQUEST)
-                .put("track", track).put("generation", generation.toInt())
+            val recoveryCause = cause ?: pressure?.let(::recoveryCause)
+                ?: StreamRecoveryProtocol.RecoveryCause.DIAGNOSTIC_ISOLATION
+            val request = Message.json(Type.STATUS, recoveryRequest(track, generation, recoveryCause, pressure)
                 .put("incarnation", lease.identity.incarnation)
                 .put("message", "Receiver is retiring a pressured track lane"), owner.session)
             try {
@@ -2147,7 +2175,10 @@ class ReceiverServer private constructor(
                         dev.redrain.cast.capture.PrivateVideoCapture.invalidate(this)
                         video = null
                     }
-                    else if (track == 2 && audio === worker) { audio = null; audioV4Lease = null }
+                    else if (track == 2 && audio === worker) {
+                        audio = null
+                        audioV4Lease = null
+                    }
                     else return@withTrackLock false
                     true
                 }
@@ -2229,6 +2260,7 @@ class ReceiverServer private constructor(
         private fun disableV4Audio(code: String, detail: String,
                                    expired: ReceiverV4Lanes.Failure? = null,
                                    peer: org.screencopy.receiver.protocol.AudioTrackFailure? = null) {
+            dev.redrain.cast.capture.PrivateAudioCapture.invalidate(this)
             val disabled = withMediaLock {
                 val failure = expired ?: v4Lanes?.disableTrack(2, code, peer, pendingV4LaneCompletions.get()) ?: return
                 val lane = mediaChannels[1]
@@ -2309,6 +2341,7 @@ class ReceiverServer private constructor(
                 MediaValidationSnapshot(checkNotNull(request), if (message.track == 1) video else audio,
                     if (message.track == 1) videoGeneration else audioGeneration, audioEpoch,
                     if (message.track == 1) activeVideoFormat else null,
+                    if (message.track == 2) activeAudioFormat else null,
                     if (message.track == 2) audioPacketTiming else null,
                     if (message.track == 1) videoRecovering else audioRecovering,
                     message.track == 1 && awaitingRecoveryKey,
@@ -2341,7 +2374,7 @@ class ReceiverServer private constructor(
                     (if (message.track == 1) videoGeneration != state.generation || video !== state.worker ||
                         activeVideoFormat !== state.videoFormat
                     else audioGeneration != state.generation || audio !== state.worker || audioEpoch != state.audioEpoch ||
-                        audioPacketTiming !== state.timing)) return@withTrackLock null
+                        activeAudioFormat !== state.audioFormat || audioPacketTiming !== state.timing)) return@withTrackLock null
                 if (if (message.track == 1) videoRecovering != state.recovering ||
                         awaitingRecoveryKey != state.awaitingKey
                     else (!state.recovering && audioRecovering) ||
@@ -2397,6 +2430,8 @@ class ReceiverServer private constructor(
             if (target is AudioPlayer) target.packetReceived(packet.ptsUs, packet.bytes.size)
             if (target is VideoPlayer) dev.redrain.cast.capture.PrivateVideoCapture.offer(
                 this, session, message.generation, checkNotNull(snapshot?.videoFormat), packet)
+            if (target is AudioPlayer) dev.redrain.cast.capture.PrivateAudioCapture.offer(
+                this, session, message.generation, checkNotNull(snapshot?.audioFormat), packet)
             val ingress = (target as? VideoPlayer)?.isolationIngress
             val audioIngress = (target as? AudioPlayer)?.isolationIngress
             fun overlap(value: org.screencopy.receiver.media.VideoIsolationIngress) {
@@ -2466,7 +2501,7 @@ class ReceiverServer private constructor(
                 pressure?.let {
                     if (lane?.mediaLaneLease != null) {
                         recordTelemetryPressure(it, message.generation.toInt())
-                        lane.requestV4Recovery(target, message.generation, admissionEpoch)
+                        lane.requestV4Recovery(target, message.generation, admissionEpoch, it)
                     }
                     else requestRecoveryFromAdmission(it, target, message.generation, admissionEpoch)
                 }
@@ -2516,6 +2551,35 @@ class ReceiverServer private constructor(
             }
         }
 
+        private fun recoveryCause(pressure: QueuePressure): StreamRecoveryProtocol.RecoveryCause = when {
+            pressure.limit == QueueLimit.BYTES &&
+                (pressure.reservationPressure || pressure.retainedDecodedBytes > 0 ||
+                    pressure.encodedBytes >= 0 && pressure.queuedBytes > pressure.encodedBytes) ->
+                StreamRecoveryProtocol.RecoveryCause.RETAINED_RESERVATION_BYTES
+            pressure.limit == QueueLimit.PACKETS -> StreamRecoveryProtocol.RecoveryCause.Q1_PACKET_COUNT
+            pressure.limit == QueueLimit.BYTES -> StreamRecoveryProtocol.RecoveryCause.Q1_BYTE_LIMIT
+            else -> StreamRecoveryProtocol.RecoveryCause.Q1_PTS_SPAN
+        }
+
+        private fun recoveryRequest(track: Int, generation: Long,
+                                    cause: StreamRecoveryProtocol.RecoveryCause,
+                                    pressure: QueuePressure? = null): JSONObject =
+            StreamRecoveryProtocol.request(track, generation, cause,
+                StreamRecoveryProtocol.RecoveryDetails(
+                    queuedPackets = pressure?.queuedPackets,
+                    queuedBytes = pressure?.queuedBytes,
+                    attemptedPackets = pressure?.attemptedPackets,
+                    attemptedBytes = pressure?.attemptedBytes,
+                    ptsSpanUs = pressure?.spanUs,
+                    maxPackets = pressure?.maxPackets,
+                    maxBytes = pressure?.maxBytes,
+                    maxSpanUs = pressure?.maxSpanUs,
+                    encodedBytes = pressure?.encodedBytes?.takeIf { it >= 0 },
+                    retainedDecodedBytes = pressure?.retainedDecodedBytes?.takeIf { it >= 0 },
+                    retainedInputBytes = pressure?.takeIf { it.encodedBytes >= 0 }
+                        ?.let { (it.queuedBytes - it.encodedBytes).coerceAtLeast(0) }
+                ))
+
         private fun requestRecovery(pressure: QueuePressure, expectedAudioEpoch: Long? = null) {
             requestRecoveryIfCurrent(pressure, expectedAudioEpoch, null, null)
         }
@@ -2525,7 +2589,8 @@ class ReceiverServer private constructor(
             if (protocolVersion == WireV4.VERSION) {
                 if (!owner.workerRetirementComplete) return false
                 val lane = withMediaLock { mediaChannels[0] } ?: return false
-                return lane.requestV4Recovery(owner, generation, 0)
+                return lane.requestV4Recovery(owner, generation, 0,
+                    cause = StreamRecoveryProtocol.RecoveryCause.DIAGNOSTIC_ISOLATION)
             }
             val status = Message.json(Type.STATUS, JSONObject().put("state", "stream-recovery-request")
                 .put("message", "Receiver is restoring video dependencies after diagnostic isolation")
@@ -2553,7 +2618,8 @@ class ReceiverServer private constructor(
             if (protocolVersion == WireV4.VERSION) {
                 if (!owner.workerRetirementComplete) return false
                 val lane = withMediaLock { mediaChannels[1] } ?: return false
-                return lane.requestV4Recovery(owner, generation, epoch)
+                return lane.requestV4Recovery(owner, generation, epoch,
+                    cause = StreamRecoveryProtocol.RecoveryCause.DIAGNOSTIC_ISOLATION)
             }
             val status = Message.json(Type.STATUS, JSONObject().put("state", "stream-recovery-request")
                 .put("message", "Receiver is restoring audio dependencies after diagnostic isolation")
@@ -2642,6 +2708,7 @@ class ReceiverServer private constructor(
 
         private fun fenceMedia(): List<Connection> {
             dev.redrain.cast.capture.PrivateVideoCapture.invalidate(this)
+            dev.redrain.cast.capture.PrivateAudioCapture.invalidate(this)
             retireLive()
             val channels = withMediaLock {
                 accepted = false
@@ -3836,6 +3903,13 @@ class ReceiverServer private constructor(
                                 audio = createdAudio
                                 audioV4Lease = lease
                                 recoveryFormat = format
+                                activeAudioFormat = format
+                                val configureCapture = if (lease != null && lease.identity.incarnation > 1)
+                                    dev.redrain.cast.capture.PrivateAudioCapture::recover
+                                else dev.redrain.cast.capture.PrivateAudioCapture::configure
+                                configureCapture(this@Connection, session, message.generation, format) {
+                                    liveCastCurrent()
+                                }
                                 audioPacketTiming = checkNotNull(packetTiming)
                                 actualAudio = "Actual audio: ${format.codec} ${format.sampleRate} Hz ${format.channels}ch, pre-skip ${format.preSkip}, generation ${message.generation}\n${checkNotNull(audioDescription)}"
                             }
@@ -4079,6 +4153,12 @@ class ReceiverServer private constructor(
                                         awaitingRecoveryKey = true
                                     } else {
                                         audio = createdAudio
+                                        val format = checkNotNull(audioFormat)
+                                        activeAudioFormat = format
+                                        dev.redrain.cast.capture.PrivateAudioCapture.recover(
+                                            this@Connection, session, message.generation, format) {
+                                            liveCastCurrent()
+                                        }
                                         actualAudio = "Audio playback resynchronized; ${checkNotNull(audioDescription)}"
                                     }
                                     trackState(track).ready(track)
@@ -4228,7 +4308,7 @@ class ReceiverServer private constructor(
                 }
                 if (streamRecovery) it.onRecoveryPressure = { pressure ->
                     if (lane == null) requestRecovery(pressure, epoch)
-                    else player.get()?.let { worker -> lane.requestV4Recovery(worker, generation, epoch) }
+                    else player.get()?.let { worker -> lane.requestV4Recovery(worker, generation, epoch, pressure) }
                 }
                 if (lane == null) it.start()
             }
@@ -4877,6 +4957,7 @@ class ReceiverServer private constructor(
         }
 
         private fun retirePlayers() {
+            dev.redrain.cast.capture.PrivateAudioCapture.invalidate(this)
             statisticsPublication = null
             resetStatistics()
             val retired = withPlaybackLock {
@@ -5053,7 +5134,7 @@ class ReceiverServer private constructor(
                 lastVideoPacketAt?.let { (time - it).coerceAtLeast(0) },
                 lastAudioPacketAt?.let { (time - it).coerceAtLeast(0) },
                 decodedVideo = videoPath?.video, presentation = videoPath?.presentation,
-                videoEnabled = settings.videoEnabled)
+                videoEnabled = settings.videoEnabled, audioRecovery = lastAudioRecovery.get()?.statistics)
             synchronized(this@ReceiverServer) {
                 if (active.get() === this && video === players.first && audio === players.second &&
                     videoGeneration == epochs.first && audioEpoch == epochs.second && statisticsRequested() &&

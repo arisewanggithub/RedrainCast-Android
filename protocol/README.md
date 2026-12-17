@@ -206,6 +206,11 @@ another HELLO or incarnation change. Duplicate/current, regressing, and
 construction-in-flight CONFIGs remain errors. Replacement sockets may replay an
 unchanged source configuration at the same generation; a changed configuration
 requires a higher generation. Audio CONFIG replacement still requires a new lane.
+Sender recovery diagnostics are local; replacement CONFIG does not add recovery
+origin or cause fields to the source configuration.
+Receiver playback statistics retain a receiver-requested audio recovery for its
+first subsequently admitted replacement, even when failed connection attempts
+skip incarnation numbers; a later replacement without a new receiver request clears it.
 Video generation advancement fences the old worker, callbacks, READY and proofs
 before bounded native retirement outside lane bookkeeping locks. New construction
 requires successful old-owner cleanup; timeout/failure must not release a
@@ -722,7 +727,10 @@ are absent from the Android panel; the Windows comparison remains unchanged.
 The display-only golden manifest `fixtures/playback-statistics-display.json`
 uses local `displayContractVersion: 2`, `wireContractChanged: false`. The
 Windows canonical comparison manifest is copied without schema changes to
-`fixtures/playback-statistics-display-contract.json`. Android retains its
+`fixtures/playback-statistics-display-contract.json`. Both manifests specify
+measured audio payload bitrate in kbps; measured and configured video bitrate
+remain in Mbps. Android displays one decimal, with N/A before a comparable
+sample is available. Android retains its
 existing platform dimension fields; both begin the video group with
 `videoCodec`, `videoDynamicRange` (Stream range), `videoDecodeFormat`
 (Profile / depth), and `presentationOutput` (Output). The three new fields

@@ -23,6 +23,11 @@ data class AudioFormat(
 data class AccessUnit(val ptsUs: Long, val bytes: ByteArray, val keyFrame: Boolean = false, val rotation: Int = 0) {
     internal var diagnosticAudioTiming: dev.redrain.cast.diagnostics.DiagnosticAudioTiming? = null
     internal var diagnosticPacketId = 0L
+    @Volatile internal var receiverArrivalNs: Long? = null
+        private set
+    internal fun markReceiverArrival(atNs: Long) {
+        if (receiverArrivalNs == null) receiverArrivalNs = atNs
+    }
 }
 
 open class PlaybackException(message: String, val code: String = "DECODER_FAILED") : IllegalStateException(message)
@@ -44,7 +49,8 @@ data class QueuePressure(
     val detectedAtNs: Long = -1,
     val incomingPtsUs: Long = -1,
     val encodedBytes: Int = -1,
-    val retainedDecodedBytes: Int = -1
+    val retainedDecodedBytes: Int = -1,
+    val reservationPressure: Boolean = false
 ) {
     fun logMessage(): String = "track=$track queue_limit=$limit queued_packets=$queuedPackets queued_bytes=$queuedBytes" +
         " attempted_packets=$attemptedPackets attempted_bytes=$attemptedBytes relative_pts_span_us=$spanUs" +

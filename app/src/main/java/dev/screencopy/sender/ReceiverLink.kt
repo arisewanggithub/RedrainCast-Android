@@ -1216,6 +1216,7 @@ class ReceiverLink internal constructor(
     internal fun prepareV4Media(session: Long, acceptance: Wire.Message, settings: Settings, budget: MediaBudget,
                                 onFailure: (Exception) -> Unit = { throw it },
                                 onTrackUnavailable: (String) -> Unit = { System.err.println(it) },
+                                diagnostic: ((String) -> Unit)? = null,
                                 attachAdmission: SenderV4Lane.AttachAdmission = SenderV4Lane.AttachAdmission(),
                                 requestKeyFrame: () -> Unit): SenderV4Tracks {
         check(v4Control && !closed.get() && !mediaClosed.get() && controlSocket.isConnected)
@@ -1227,6 +1228,7 @@ class ReceiverLink internal constructor(
             val created = SenderV4Tracks(session, selectedTarget.copy(host = connectedHost), token, budget,
                 settings.video, settings.audio, requestKeyFrame, onFailure = onFailure,
                 onTrackUnavailable = onTrackUnavailable,
+                diagnostic = diagnostic,
                 attachAdmission = attachAdmission)
             val installed = synchronized(controlLifecycle) {
                 if (closed.get() || mediaClosed.get() || v4Media != null) false else {

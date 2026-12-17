@@ -19,6 +19,16 @@ class CaptureControlReceiver : BroadcastReceiver() {
     }
 }
 
+class AudioCaptureControlReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val pending = goAsync()
+        PrivateAudioCapture.command(intent.getStringExtra("token").orEmpty()) { result ->
+            pending.setResultData(result)
+            pending.finish()
+        }
+    }
+}
+
 class ProjectionControlReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val pending = goAsync()
@@ -42,6 +52,7 @@ class GeometryControlReceiver : BroadcastReceiver() {
 class CaptureInitializer : ContentProvider() {
     override fun onCreate(): Boolean {
         PrivateVideoCapture.initialize(checkNotNull(context))
+        PrivateAudioCapture.initialize(checkNotNull(context))
         PrivateProjectionCapture.initialize(checkNotNull(context))
         GeometryTrace.initialize(checkNotNull(context))
         return true
