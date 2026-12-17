@@ -5,7 +5,8 @@ import java.util.Locale
 data class EncodedQueueStatistics(val entries: Int, val bytes: Int, val spanUs: Long, val oldestAgeMs: Long?,
     val maximumBytes: Int, val maximumEntries: Int = 48, val maximumSpanUs: Long = 250_000,
     val peakEntries: Int = entries, val peakBytes: Int = bytes, val peakSpanUs: Long = spanUs,
-    val lastPressure: QueuePressure? = null, val lastRejected: Boolean = false)
+    val lastPressure: QueuePressure? = null, val lastRejected: Boolean = false,
+    val trackedBytes: Int = bytes, val peakTrackedBytes: Int = maxOf(peakBytes, trackedBytes))
 
 data class VideoStatistics(val decoded: Long, val scheduled: Long, val skipped: Long,
     val rendered: Long?, val renderedPtsUs: Long?, val renderedAtNs: Long? = null)
@@ -161,7 +162,10 @@ class PlaybackStatisticsSampler {
 
 data class StatisticsField(val id: String, val label: String, val value: String)
 data class StatisticsConnection(val id: String, val channel: String, val queued: String,
-    val span: String, val limits: String, val lastActivity: String, val rtt: String, val pressure: String = "—")
+    val span: String, val limits: String, val lastActivity: String, val rtt: String, val pressure: String = "—") {
+    fun columns(rttVisible: Boolean): List<String> =
+        listOf(channel, queued, span, limits, lastActivity) + if (rttVisible) listOf(rtt) else emptyList()
+}
 data class PixelDimensions(val width: Int, val height: Int) {
     init { require(width > 0 && height > 0) }
     fun format() = "$width × $height px"
@@ -175,12 +179,13 @@ data class PlaybackStatisticsDisplay(
     val header: String, val kpis: List<StatisticsField>, val totals: List<StatisticsField>,
     val video: List<StatisticsField>, val audio: List<StatisticsField>,
     val connections: List<StatisticsConnection>, val footer: List<StatisticsField>,
-    val diagnostics: List<StatisticsField> = emptyList()
+    val diagnostics: List<StatisticsField> = emptyList(), val rttVisible: Boolean = true
 ) {
-    val connectionHeaders = listOf("Channel", "Queued", "Span", "Safety caps", "Last activity", "RTT")
-    val notes = listOf("Silence/discard: total (last positive increase)", "Queue span is packet-start PTS range",
-        "Queue: current/peak (1 s; single = equal)")
-    val queueCaption = "Encoded queues: waiting packets · other limits may also apply"
+    val connectionTitle = "CONNECTIONS & QUEUES — current (peak) / ceiling"
+    val connectionHeaders = listOf("Channel", "Packets", "Span", "Size", "Last activity") +
+        if (rttVisible) listOf("RTT") else emptyList()
+    val notes = listOf("Silence/discard: total (last positive increase)", "Queue span is packet-start PTS range")
+    val queueCaption = "Packets/Span: waiting encoded packets · Size: queued + retained input"
     val totalsCaption = "Current generation totals · renderer skips, not network loss"
 }
 
@@ -236,18 +241,18 @@ object PlaybackStatisticsText {
             val increase = if (recent == null || recent <= 0) "N/A" else if (recent < 0.05) "+<0.1" else "+${number(recent)}"
             return "${number(value)} (last $increase) ms"
         }
-        fun bytes(value: Int): String =
-            if (value > 0 && value < 102.4) "<0.1 KiB" else "${number(value / 1024.0)} KiB"
-        fun peak(current: Int, peak: Int) = if (peak > current) "$current/$peak" else "$current"
+        fun byteNumber(value: Int): String =
+            if (value > 0 && value < 102.4) "<0.1" else number(value / 1024.0)
+        fun peak(current: Int, peak: Int) = if (peak > current) "$current ($peak)" else "$current"
         fun peakBytes(current: Int, peak: Int): String =
-            if (peak > current) "${bytes(current).removeSuffix(" KiB")}/${bytes(peak)}" else bytes(current)
+            if (peak > current) "${byteNumber(current)} (${byteNumber(peak)})" else byteNumber(current)
         fun peakSpan(current: Long, peak: Long): String =
-            if (peak > current) "${number(current / 1000.0)}/${number(peak / 1000.0)}" else number(current / 1000.0)
+            if (peak > current) "${number(current / 1000.0)} (${number(peak / 1000.0)})" else number(current / 1000.0)
         fun connection(id: String, label: String, queue: EncodedQueueStatistics?, activity: Long?) =
             StatisticsConnection(id, label,
-                queue?.let { "${peak(it.entries, it.peakEntries)} packets · ${peakBytes(it.bytes, it.peakBytes)}" } ?: "N/A",
+                queue?.let { "${peak(it.entries, it.peakEntries)} / ${it.maximumEntries}" } ?: "N/A",
                 queue?.let { "${peakSpan(it.spanUs, it.peakSpanUs)} / ${number(it.maximumSpanUs / 1000.0)} ms" } ?: "N/A",
-                queue?.let { "${it.maximumEntries} packets · ${bytes(it.maximumBytes)}" } ?: "N/A",
+                queue?.let { "${peakBytes(it.trackedBytes, it.peakTrackedBytes)} / ${byteNumber(it.maximumBytes)} KiB" } ?: "N/A",
                 age(activity), "—", queue?.lastPressure?.let {
                     "${if (queue.lastRejected) "Rejected" else "Pressure"}: ${it.limit} · queued ${it.queuedPackets} · incoming ${it.incomingPtsUs} us"
                 } ?: "—")
@@ -309,7 +314,8 @@ object PlaybackStatisticsText {
                 field("renderTargetMeasurement", "Render target measurement",
                     if (measurements.renderTarget == null) "Unavailable; view size is not a buffer measurement" else "Measured compositor target"),
                 field("displayOutputMeasurement", "Display mode source",
-                    if (measurements.displayOutput == null) "Unavailable" else "Android active display mode; not scanout proof")))
+                    if (measurements.displayOutput == null) "Unavailable" else "Android active display mode; not scanout proof")),
+            rttVisible = s.rttMs != null)
     }
 
     fun format(snapshot: PlaybackStatisticsSnapshot, canvasWidth: Int, canvasHeight: Int,
@@ -318,9 +324,9 @@ object PlaybackStatisticsText {
         fun fields(values: List<StatisticsField>) = values.joinToString("\n") { "${it.label}: ${it.value}" }
         return listOf(model.header, fields(model.kpis), model.totalsCaption, fields(model.totals),
             "VIDEO STREAM", fields(model.video), "AUDIO", fields(model.audio),
-            model.notes.joinToString("\n"), "CONNECTIONS & QUEUES",
+            model.notes.joinToString("\n"), model.connectionTitle,
             model.connectionHeaders.joinToString(" | "), model.connections.joinToString("\n") {
-                "${it.channel} | ${it.queued} | ${it.span} | ${it.limits} | ${it.lastActivity} | ${it.rtt}"
+                it.columns(model.rttVisible).joinToString(" | ")
             } + model.connections.filter { it.pressure != "—" }.joinToString("") {
                 "\n${it.channel}: ${it.pressure}"
             }, model.queueCaption, fields(model.footer),

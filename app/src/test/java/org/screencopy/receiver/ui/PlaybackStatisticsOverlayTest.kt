@@ -248,8 +248,10 @@ class PlaybackStatisticsOverlayTest {
             val fields = model.kpis + model.totals + model.video + model.audio + model.diagnostics
             assertTrue(fields.all { it.value == unknown })
             assertTrue(model.connections.all {
-                listOf(it.queued, it.span, it.limits, it.lastActivity, it.rtt).all { value -> value == unknown }
+                listOf(it.queued, it.span, it.limits, it.lastActivity).all { value -> value == unknown } &&
+                    it.rtt == if (it.id == "control") unknown else "—"
             })
+            assertNull(overlay.findViewWithTag<View>("connection:header:5"))
             assertEquals(controller.get().getString(dev.redrain.cast.R.string.rc_statistics_data_unavailable),
                 model.footer.single().value)
             overlay.show(snapshot().copy(input = snapshot().input.copy(generation = 9)), 800, 900)
@@ -476,22 +478,15 @@ class PlaybackStatisticsOverlayTest {
                     videoQueue = EncodedQueueStatistics(1, 1, 0, null, 102, 48),
                     audioQueue = EncodedQueueStatistics(0, 0, 0, null, 512 * 1024, 256)))
                 val expected = listOf(
-                    mapOf("video" to listOf("Video", "2 packets · 2.0 KiB", "20.0 / 250.0 ms", "48 packets · 8192.0 KiB", "125 ms", "—"),
-                        "audio" to listOf("Audio", "1 packets · 3.8 KiB", "20.0 / 250.0 ms", "48 packets · 512.0 KiB", "150 ms", "—"),
+                    mapOf("video" to listOf("Video", "2 / 48", "20.0 / 250.0 ms", "2.0 / 8192.0 KiB", "125 ms", "—"),
+                        "audio" to listOf("Audio", "1 / 48", "20.0 / 250.0 ms", "3.8 / 512.0 KiB", "150 ms", "—"),
                         "control" to listOf("Control", "—", "—", "—", "266 ms", "78 ms")),
-                    mapOf("video" to listOf("Video", "3 packets · 4.0 KiB", "30.0 / 500.0 ms", "20 packets · 1024.0 KiB", "12 ms", "—"),
-                        "audio" to listOf("Audio", "4 packets · 0.5 KiB", "40.0 / 750.0 ms", "30 packets · 256.0 KiB", "34 ms", "—"),
+                    mapOf("video" to listOf("Video", "3 / 20", "30.0 / 500.0 ms", "4.0 / 1024.0 KiB", "12 ms", "—"),
+                        "audio" to listOf("Audio", "4 / 30", "40.0 / 750.0 ms", "0.5 / 256.0 KiB", "34 ms", "—"),
                         "control" to listOf("Control", "—", "—", "—", "56 ms", "99 ms")),
-                    mapOf("video" to listOf("Video", "1 packets · <0.1 KiB", "0.0 / 250.0 ms", "48 packets · <0.1 KiB", "125 ms", "—"),
-                        "audio" to listOf("Audio", "0 packets · 0.0 KiB", "0.0 / 250.0 ms", "256 packets · 512.0 KiB", "150 ms", "—"),
+                    mapOf("video" to listOf("Video", "1 / 48", "0.0 / 250.0 ms", "<0.1 / <0.1 KiB", "125 ms", "—"),
+                        "audio" to listOf("Audio", "0 / 256", "0.0 / 250.0 ms", "0.0 / 512.0 KiB", "150 ms", "—"),
                         "control" to listOf("Control", "—", "—", "—", "266 ms", "78 ms")))
-                val compactQueues = listOf(
-                    mapOf("video" to listOf("2 / 2.0 KiB", "48 / 8192.0 KiB"),
-                        "audio" to listOf("1 / 3.8 KiB", "48 / 512.0 KiB")),
-                    mapOf("video" to listOf("3 / 4.0 KiB", "20 / 1024.0 KiB"),
-                        "audio" to listOf("4 / 0.5 KiB", "30 / 256.0 KiB")),
-                    mapOf("video" to listOf("1 / <0.1 KiB", "48 / <0.1 KiB"),
-                        "audio" to listOf("0 / 0.0 KiB", "256 / 512.0 KiB")))
                 listOf(first, second, small).forEachIndexed { index, value ->
                     overlay.show(value, width, height)
                     val captions = descendants(overlay).filterIsInstance<TextView>().map { it.text.toString() }
@@ -504,7 +499,7 @@ class PlaybackStatisticsOverlayTest {
                         cells.forEachIndexed { column, text ->
                             val displayed = if (!compact) text else when (column) {
                                 0 -> if (text == "Control") "Ctrl" else text
-                                1, 3 -> compactQueues[index][id]?.get(if (column == 1) 0 else 1) ?: text
+                                3 -> text.removeSuffix(" KiB")
                                 2, 4, 5 -> text.removeSuffix(" ms")
                                 else -> text
                             }
@@ -546,8 +541,8 @@ class PlaybackStatisticsOverlayTest {
                     val compact = minOf(widthDp, heightDp) < 600
                     val expected = sample === changed
                     for ((id, entries, span) in listOf(
-                        Triple("video", "2/4", "20.0/60.0"),
-                        Triple("audio", "1/3", "0.0/40.0"))) {
+                        Triple("video", "2 (4)", "20.0 (60.0)"),
+                        Triple("audio", "1 (3)", "0.0 (40.0)"))) {
                         val queued = checkNotNull(overlay.findViewWithTag<TextView>("connection:$id:1"))
                         assertEquals(expected, queued.text.contains(entries))
                         assertEquals(expected, checkNotNull(overlay.findViewWithTag<TextView>("connection:$id:2"))
@@ -561,8 +556,40 @@ class PlaybackStatisticsOverlayTest {
                             assertEquals(0, line.layout.getEllipsisCount(0))
                         }
                         assertTrue(queued.width > 0)
-                        if (!compact) assertTrue(queued.text.contains("packets"))
+                        assertTrue(queued.text.contains(" / "))
                     }
+                }
+
+            }
+        } finally { controller.pause().stop().destroy() }
+    }
+
+    @Test fun rttColumnHidesAndReappearsInCompactAndNormalPanels() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        try {
+            val density = activity.resources.displayMetrics.density
+            for (widthDp in listOf(400, 800)) {
+                val overlay = PlaybackStatisticsOverlay(activity)
+                val width = (widthDp * density).toInt()
+                val height = (800 * density).toInt()
+                val base = snapshot()
+                for (rtt in listOf(null, 78L, null, 0L)) {
+                    overlay.show(base.copy(input = base.input.copy(rttMs = rtt)), width, height)
+                    val header = overlay.findViewWithTag<TextView>("connection:header:5")
+                    if (rtt == null) {
+                        assertNull(header)
+                        assertNull(overlay.findViewWithTag<View>("connection:control:5"))
+                        assertFalse(overlay.text.contains("78 ms"))
+                    } else {
+                        assertEquals(if (widthDp == 400) "RTT ms" else "RTT", checkNotNull(header).text.toString())
+                        assertEquals(if (widthDp == 400) "$rtt" else "$rtt ms",
+                            checkNotNull(overlay.findViewWithTag<TextView>("connection:control:5")).text.toString())
+                        assertEquals("—", checkNotNull(overlay.findViewWithTag<TextView>("connection:video:5")).text.toString())
+                        assertEquals("—", checkNotNull(overlay.findViewWithTag<TextView>("connection:audio:5")).text.toString())
+                    }
+                    assertEquals("CONNECTIONS & QUEUES — current (peak) / ceiling",
+                        checkNotNull(overlay.findViewWithTag<TextView>("connectionTitle")).text.toString())
                 }
             }
         } finally { controller.pause().stop().destroy() }

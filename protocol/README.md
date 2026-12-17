@@ -663,16 +663,24 @@ decoded PCM or native output padding.
 Recent renderer skipped percentage is skipped / (actual presented + skipped);
 an empty or unavailable denominator is N/A, not receive-minus-decode loss.
 Encoded waiting queues exclude packets already dequeued into codec work.
-Android reports current/peak packets, payload bytes and packet-start PTS span
-for Video and Audio over the preceding 1-second panel interval; a single value
-means current equals peak, and the three maxima are independent. Each panel
-sample resets that track's window; hiding or a new generation/epoch clears it.
+Android reports `Packets` (waiting encoded count), `Size` (queued encoded bytes
+plus retained input bytes), and `Span` (waiting packet-start PTS range) for
+Video and Audio over the preceding 1-second panel interval. The title is
+`CONNECTIONS & QUEUES — current (peak) / ceiling`; peaks are omitted when equal
+to current, and the three maxima are independent. Retained decoded recovery
+bytes are a subset of retained input, not counted twice; reservation/release
+changes also update Size and its peak. Audio's temporary reservation conservatively
+covers up to 120 ms PCM. Normal PCM output is not part of the cap, and video
+native decoder buffers are not tracked. Each panel sample resets that track's
+window; hiding or a new generation/epoch clears it.
 Last admission pressure is separate from queued data and distinguishes a
 rejected packet from transient pressure; an incoming packet is not queued.
 The connection table's Last activity is cached monotonic age since the last
 fully received valid video/audio packet, or the last valid control message.
 It is N/A before a packet arrives and does not reuse oldest queue admission age.
-Media RTT and control Queued/Span are not applicable (an em dash), not zero.
+Media RTT and control Packets/Span/Size are not applicable (an em dash), not
+zero. The RTT column hides when no control RTT is available and reappears when
+available; Control is N/A if the column is visible for another reason.
 RTT uses only a matching locally generated heartbeat nonce and monotonic send
 time; peer PING is not an RTT sample and no new probes are generated.
 New sessions reset both tracks' rolling baselines. A track's generation, epoch,
@@ -691,7 +699,7 @@ existing byte/packet safety caps also apply. This is separate from audio decoded
 PCM and native output buffering. Sender queue caps and normal playback/stale
 output handling are unchanged by the receiver selections.
 The full aligned layout uses four equal KPI cells, generation totals, actual
-label/value grids and a five-column connection table. A phone-sized viewport
+label/value grids and a connection table. A phone-sized viewport
 retains every metric with shorter labels, content-measured label widths and
 explicitly shared millisecond units in connection headers. Values and units
 are not removed; the full shared model remains available independently of these
@@ -736,7 +744,9 @@ Windows canonical comparison manifest is copied without schema changes to
 `fixtures/playback-statistics-display-contract.json`. Both manifests specify
 measured audio payload bitrate in kbps; measured and configured video bitrate
 remain in Mbps. Android displays one decimal, with N/A before a comparable
-sample is available. Android retains its
+sample is available. The Android-only connection title, column names, tracked
+Size and conditional RTT are recorded in the local manifest; the canonical
+Windows comparison retains its original connection fields. Android retains its
 existing platform dimension fields; both begin the video group with
 `videoCodec`, `videoDynamicRange` (Stream range), `videoDecodeFormat`
 (Profile / depth), and `presentationOutput` (Output). The three new fields
@@ -753,11 +763,12 @@ Within that panel, video and audio receive column shares of 1.35 and 1.25.
 Connections and queues occupy a full-width table below them rather than a
 narrow third column. Shared content-sized columns align all channel rows and
 headers as live queue sizes change, without reducing text size or removing units.
-Android shows both queued payload and safety byte caps in KiB to one decimal;
+Android shows tracked Size and its ceiling in KiB to one decimal;
 zero is `0.0 KiB`, and positive values below 0.1 KiB are `<0.1 KiB`.
-Compact queue counts and byte values use a spaced slash, e.g. `0 / 0.0 KiB`.
-Queued counts waiting encoded packets only; a byte cap can also include retained
-input or decoded data, so it is not necessarily a direct limit on Queued alone.
+Compact cells share units in headers (KiB and ms); full cells carry their units.
+Explicit examples are `0 (3) / 256`, `0.0 (8.0) / 512.0 KiB`,
+`0.0 (11.0) / 500.0 ms`. Packets counts waiting encoded packets only; Size
+also includes retained input, so it is not necessarily a direct limit on Packets alone.
 When larger accessibility fonts exceed the available width, the shared columns
 shrink and cells wrap rather than clipping the rightmost metrics.
 At large font scales the compact track columns also use condensed text and
@@ -799,7 +810,7 @@ display changes.
 | Item | Aligned meaning | Honest platform difference |
 |---|---|---|
 | Presented FPS / Presented | Source-picture presentation progress, separate from decoded/scheduled | Android counts MediaCodec frame-rendered callbacks. Windows counts successful presentation API calls, not physical scanout. |
-| Queued / Span | Waiting encoded packets and their actual packet-start PTS span, excluding dequeued/in-flight codec work | Android also shows each track's selected maximum timestamp span (250/500/750/1000 ms); existing byte/packet safety caps still apply. |
+| Packets / Span / Size | Waiting encoded packet count and their actual packet-start PTS span, excluding dequeued/in-flight codec work; Android Size includes queued encoded and retained input bytes | Android shows each track's packet, byte and selected timestamp ceilings (250/500/750/1000 ms); retained decoded recovery is a subset, not double-counted. |
 | Last activity | Age since last received media packet / valid control message | Not oldest queued-packet age, source freshness or a health verdict. |
 | Playback epoch | Equivalent native playback-instance lifetime, if available | Not displayed on Android; Audio instance is not a full playback epoch. |
 | Occluded | Cached platform occlusion status, if available | Not displayed on Android. |

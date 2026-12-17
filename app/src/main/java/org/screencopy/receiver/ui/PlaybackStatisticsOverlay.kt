@@ -31,7 +31,7 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
     val text: String get() = display?.let { model ->
         (listOf(model.header) + (model.kpis + model.totals + model.video + model.audio +
             model.footer).map { "${it.label}: ${it.value}" } +
-            model.connections.map { "${it.channel}: ${it.queued}, ${it.span}, ${it.limits}, ${it.lastActivity}, ${it.rtt}" } +
+            model.connections.map { "${it.channel}: ${it.columns(model.rttVisible).drop(1).joinToString(", ")}" } +
             model.connections.filter { it.pressure != "—" }.map { "${it.channel}: ${it.pressure}" } +
             model.notes + listOf(model.queueCaption, model.totalsCaption) +
             if (detailed) model.diagnostics.map { "${it.label}: ${it.value}" } else emptyList()).joinToString("\n")
@@ -177,7 +177,7 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
     }
 
     private fun connections(parent: LinearLayout, model: PlaybackStatisticsDisplay, size: Float) {
-        parent.addView(label("CONNECTIONS & QUEUES", size, bold = true))
+        parent.addView(label(model.connectionTitle, size, bold = true).apply { tag = "connectionTitle" })
         val table = TableLayout(context).apply {
             tag = "connectionTable"
             isStretchAllColumns = true
@@ -189,12 +189,13 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
                     if (id == null) when (index) {
                         0 -> "Ch."
                         2 -> "Span ms"
-                        3 -> "Caps"
+                        3 -> "Size KiB"
                         4 -> "Last ms"
                         5 -> "RTT ms"
                         else -> text
                     } else if (index == 0 && text == "Control") "Ctrl"
-                    else if (index == 2 || index >= 4) text.removeSuffix(" ms") else text
+                    else if (index == 2 || index >= 4) text.removeSuffix(" ms")
+                    else if (index == 3) text.removeSuffix(" KiB") else text
                 } else text
                 val cell = label(title, size, numeric = id != null && index > 0, bold = id == null).apply {
                     if (size <= 12f) {
@@ -212,8 +213,7 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
         }
         table.addView(row(null, model.connectionHeaders), LayoutParams(-1, -2))
         model.connections.forEach { item ->
-            table.addView(row(item.id, listOf(item.channel, queueText(item.queued, size),
-                item.span, queueText(item.limits, size), item.lastActivity, item.rtt)), LayoutParams(-1, -2))
+            table.addView(row(item.id, item.columns(model.rttVisible)), LayoutParams(-1, -2))
         }
         parent.addView(table, LayoutParams(-1, -2))
         if (size > 12f) parent.addView(label(model.queueCaption, size))
@@ -222,11 +222,7 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
                 tag = "pressure:${item.id}"
             })
         }
-        if (mode == 2) parent.addView(label(model.notes.last(), size))
     }
-
-    private fun queueText(value: String, size: Float): String = if (size <= 12f)
-        value.replace(" packets · ", " / ") else value
 
     private fun fieldValue(field: StatisticsField, size: Float): String = if (size > 12f) field.value else
         when (field.id) {
@@ -378,7 +374,8 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
         return model.copy(kpis = clear(model.kpis), totals = clear(model.totals),
             video = clear(model.video), audio = clear(model.audio), footer = clear(model.footer),
             diagnostics = clear(model.diagnostics), connections = model.connections.map {
-                it.copy(queued = unknown, span = unknown, limits = unknown, lastActivity = unknown, rtt = unknown)
+                it.copy(queued = unknown, span = unknown, limits = unknown, lastActivity = unknown,
+                    rtt = if (it.id == "control") unknown else "—")
             })
     }
 
@@ -412,6 +409,7 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
         val model = if (snapshot == null) unavailableModel()
             else localizedModel(snapshot, canvasWidth, canvasHeight, measurements)
         if (mode != layoutMode ||
+            display?.rttVisible != model.rttVisible ||
             display?.kpis?.map { it.id } != model.kpis.map { it.id } ||
             display?.totals?.map { it.id } != model.totals.map { it.id } ||
             display?.video?.map { it.id } != model.video.map { it.id } ||
@@ -428,11 +426,13 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
             values[it.id]?.text = fieldValue(it, if (mode == 0) 16f else 10f)
         }
         model.connections.forEach {
-            listOf(queueText(it.queued, if (mode == 0) 16f else 10f),
-                it.span, queueText(it.limits, if (mode == 0) 16f else 10f),
-                it.lastActivity, it.rtt).forEachIndexed { index, value ->
-                values["connection:${it.id}:${index + 1}"]?.text =
-                    if (mode != 0 && (index == 1 || index >= 3)) value.removeSuffix(" ms") else value
+            it.columns(model.rttVisible).drop(1).forEachIndexed { index, value ->
+                val column = index + 1
+                values["connection:${it.id}:$column"]?.text = if (mode == 0) value else when (column) {
+                    2, 4, 5 -> value.removeSuffix(" ms")
+                    3 -> value.removeSuffix(" KiB")
+                    else -> value
+                }
             }
             findViewWithTag<TextView>("pressure:${it.id}")?.apply {
                 text = "${it.channel}: ${it.pressure}"

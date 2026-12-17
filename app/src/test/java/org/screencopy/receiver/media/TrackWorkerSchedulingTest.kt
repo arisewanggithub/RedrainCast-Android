@@ -12,6 +12,67 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class TrackWorkerSchedulingTest {
+    @Test fun trackedBudgetIncludesReservationsOnceAndKeepsIndependentPeakAcrossReleaseAndSamples() {
+        val demand = java.util.concurrent.atomic.AtomicLong(1)
+        val worker = object : TrackWorker("tracked-budget", 20, { _, _ -> fail("not started") }, 2,
+            maxPackets = 4, maxSpanUs = 100) {
+            fun dequeue() = next()
+            fun reserve(bytes: Int) = reserveInputBytes(bytes)
+            fun decoded(bytes: Int) = retainDecodedInput(bytes)
+            fun releaseReservation(bytes: Int) = releaseInputReservation(bytes)
+            fun releaseDecoded(bytes: Int) = releaseDecodedInput(bytes)
+            fun clear() = clearInputRetention()
+            override fun step() {}
+            override fun release() {}
+        }.also { it.useStatisticsDemand(demand); it.diagnosticSession = 70; it.diagnosticGeneration = 3 }
+        try {
+            assertNull(worker.panelQueueStatistics())
+            assertTrue(worker.reserve(8))
+            val reserved = checkNotNull(worker.panelQueueStatistics())
+            assertEquals(0, reserved.entries)
+            assertEquals(0, reserved.bytes)
+            assertEquals(8, reserved.trackedBytes)
+            assertEquals(8, reserved.peakTrackedBytes)
+            assertNull(worker.tryOffer(AccessUnit(20, ByteArray(4))))
+            worker.decoded(6)
+            val retained = checkNotNull(worker.panelQueueStatistics())
+            assertEquals(1, retained.entries)
+            assertEquals(4, retained.bytes)
+            assertEquals(12, retained.trackedBytes)
+            assertEquals(12, retained.peakTrackedBytes)
+            assertEquals(4, retained.peakBytes)
+            worker.releaseReservation(2)
+            val partlyReleased = checkNotNull(worker.panelQueueStatistics())
+            assertEquals(10, partlyReleased.trackedBytes)
+            assertEquals(12, partlyReleased.peakTrackedBytes)
+            assertEquals(10, checkNotNull(worker.panelQueueStatistics()).peakTrackedBytes)
+            assertEquals(20L, worker.dequeue()?.ptsUs)
+            val dequeued = checkNotNull(worker.panelQueueStatistics())
+            assertEquals(0, dequeued.entries)
+            assertEquals(0, dequeued.bytes)
+            assertEquals(6, dequeued.trackedBytes)
+            assertEquals(10, dequeued.peakTrackedBytes)
+            worker.releaseDecoded(6)
+            val released = checkNotNull(worker.panelQueueStatistics())
+            assertEquals(0, released.trackedBytes)
+            assertEquals(6, released.peakTrackedBytes)
+            assertTrue(worker.reserve(20))
+            assertEquals(20, checkNotNull(worker.panelQueueStatistics()).peakTrackedBytes)
+            worker.clear()
+            val cleared = checkNotNull(worker.panelQueueStatistics())
+            assertEquals(0, cleared.trackedBytes)
+            assertEquals(20, cleared.peakTrackedBytes)
+            assertEquals(0, checkNotNull(worker.panelQueueStatistics()).peakTrackedBytes)
+            demand.set(2)
+            assertTrue(worker.reserve(3))
+            assertEquals(0, worker.queueStatistics().trackedBytes)
+            demand.set(3)
+            assertNull(worker.panelQueueStatistics())
+            worker.releaseReservation(3)
+            assertEquals(0, checkNotNull(worker.panelQueueStatistics()).trackedBytes)
+        } finally { worker.close() }
+    }
+
     @Test fun bothTracksPublishIndependentQueuePeaksResetAtPanelSamplesAndSeparatePressure() {
         for (track in listOf(1, 2)) {
             val demand = java.util.concurrent.atomic.AtomicLong(1)

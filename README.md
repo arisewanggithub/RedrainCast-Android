@@ -260,10 +260,19 @@ Each track's counter discontinuity, recovery, or epoch change invalidates only
 that track's rolling measurement baseline. The incoming-session transition
 closes any idle full diagnostics dialog before playback starts.
 Media Last activity is the age of the last received packet, not oldest queue age.
-Queues contain waiting packets only, excluding dequeued codec work.
-Video and Audio each show current/peak packets, payload bytes and packet-start PTS
-span over the preceding 1-second panel interval; a single value means current
-equals peak. The maxima are independent. Last admission pressure is shown
+Queues contain waiting packets only, excluding dequeued codec work. The table
+title is **CONNECTIONS & QUEUES — current (peak) / ceiling**. Video and Audio
+show `Packets` (waiting encoded packets), `Size` (queued encoded bytes plus
+retained input bytes), and `Span` (waiting packet-start PTS range) over the
+preceding 1-second panel interval. Peaks are omitted when equal to current; the
+maxima are independent and include retained reservation/release changes. Examples:
+`0 (3) / 256`, `0.0 (8.0) / 512.0 KiB`, `0.0 (11.0) / 500.0 ms`.
+Retained decoded recovery bytes are a subset of retained input, not counted twice.
+Audio's temporary reservation conservatively covers up to 120 ms PCM; normal PCM
+output is not part of the cap, and video native decoder buffers are not tracked.
+RTT hides without a control sample and reappears when available; media RTT is
+`—` and Control is `N/A` if the column is visible for another reason.
+Last admission pressure is shown
 separately and distinguishes rejected from transient pressure; an incoming
 packet is never counted as queued unless admitted.
 Android's actual MediaCodec-rendered
@@ -476,7 +485,7 @@ statistics.
 
 The playback statistics connection/queue table spans the full overlay width,
 including on landscape phones. Shared content-sized columns keep headers and
-live values aligned instead of squeezing five columns into a narrow sidebar.
+live values aligned instead of squeezing the columns into a narrow sidebar.
 
 ### Android media scheduling
 
