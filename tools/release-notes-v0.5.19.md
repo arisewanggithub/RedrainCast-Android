@@ -7,7 +7,8 @@ Embedded version: `0.5.19` (version code 53).
 - Playback statistics retain the last positive silence and discarded-PCM
   increases and show decoded-PCM buffer peaks.
 - Media queue statistics show current and interval-peak packet counts,
-  tracked sizes and spans alongside their ceilings.
+  tracked sizes and spans alongside their ceilings. Last admission status
+  distinguishes transient pressure from rejected packets.
 - Statistics layouts keep columns stable during ordinary updates and adapt
   to narrow panels and enlarged text.
 
