@@ -1122,17 +1122,20 @@ class ReceiverServerTest {
 
     @Test fun protocolFixtureMaintenanceHasNoPhysicalLanTargetsByDefault() {
         val advertised = CountDownLatch(1)
-        val diagnostic = AtomicReference<String>()
-        ReceiverServer.forProtocolTests("Receiver", onDiscoveryDiagnostic = {
-            if (it.startsWith("event=DISCOVERY_ADVERTISE ")) {
-                diagnostic.set(it)
+        val result = AtomicReference<Pair<String, List<ReceiverDisplayAddress>>>()
+        val address = InetAddress.getByName("10.23.45.67")
+        ReceiverServer.forProtocolTests("Receiver",
+            displayInterfacesForTests = { listOf(ReceiverDisplayInterface("fixture0", false, listOf(address))) },
+            discoveryAdvertisedForTests = { line, sources ->
+                result.set(line to sources)
                 advertised.countDown()
-            }
-        }).use { server ->
+            }).use { server ->
             server.start()
-            assertTrue("maintenance did not run", advertised.await(5, TimeUnit.SECONDS))
-            assertTrue(diagnostic.get(), diagnostic.get().contains("sources="))
-            assertTrue(diagnostic.get(), diagnostic.get().contains("scheduled="))
+            assertTrue("advertisement did not run", advertised.await(5, TimeUnit.SECONDS))
+            val (diagnostic, sources) = checkNotNull(result.get())
+            assertTrue(diagnostic, diagnostic.contains("event=DISCOVERY_ADVERTISE sources=1 scheduled=0 "))
+            assertTrue(diagnostic, diagnostic.contains("packets=0 "))
+            assertEquals(listOf(ReceiverDisplayAddress(address, "fixture0", null)), sources)
         }
     }
 
