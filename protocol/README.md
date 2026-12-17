@@ -663,7 +663,10 @@ decoded PCM or native output padding.
 Android's PCM buffer / target shows decoded PCM milliseconds as
 `current (peak) / target`, including equal values. Its peak captures actual
 buffer increases between panel samples and includes the boundary occupancy;
-the current adaptive target is not a hard capacity.
+the current adaptive target is not a hard capacity. On narrow panels the visible
+value can omit current and show `peak/target`, while accessibility retains the
+complete value. Silence and discard values may omit `last` to fit, without
+omitting either figure.
 Recent renderer skipped percentage is skipped / (actual presented + skipped);
 an empty or unavailable denominator is N/A, not receive-minus-decode loss.
 Encoded waiting queues exclude packets already dequeued into codec work.

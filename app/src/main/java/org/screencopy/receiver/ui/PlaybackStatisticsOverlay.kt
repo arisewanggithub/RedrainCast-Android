@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.text.Layout
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -61,8 +62,41 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
 
     override fun dispatchTouchEvent(event: MotionEvent?): Boolean = false
 
-    private fun label(value: String, size: Float, numeric: Boolean = false, bold: Boolean = false): TextView =
-        TextView(context).apply {
+    private inner class AdaptiveAudioValue(private val fieldId: String) : TextView(context) {
+        private var fullValue = ""
+
+        fun setValue(value: String, accessibleValue: String) {
+            fullValue = value
+            contentDescription = accessibleValue
+            if (text.toString() != value) text = value
+            requestLayout()
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val candidates = mutableListOf(fullValue)
+            if (fieldId == "pcmBufferTarget") {
+                candidates.add(fullValue.replace(" (", "("))
+                val open = fullValue.indexOf('(')
+                val close = fullValue.indexOf(')', open + 1)
+                val target = if (close >= 0) fullValue.substring(close + 1).trimStart() else ""
+                if (open >= 0 && close > open && target.startsWith('/'))
+                    candidates.add(fullValue.substring(open + 1, close) + target)
+            } else {
+                candidates.add(fullValue.replace(" (last ", "(").replace("(last ", "("))
+            }
+            val available = MeasureSpec.getSize(widthMeasureSpec) - compoundPaddingLeft - compoundPaddingRight
+            val selected = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) fullValue
+                else candidates.firstOrNull {
+                    maxOf(paint.measureText(it), Layout.getDesiredWidth(it, paint)) + 1 <= available
+                } ?: candidates.last()
+            if (text.toString() != selected) text = selected
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        }
+    }
+
+    private fun label(value: String, size: Float, numeric: Boolean = false, bold: Boolean = false,
+        adaptiveAudioId: String? = null): TextView =
+        (adaptiveAudioId?.let { AdaptiveAudioValue(it) } ?: TextView(context)).apply {
             text = value
             textSize = size
             setTextColor(if (numeric) foregroundColor else secondary)
@@ -123,14 +157,20 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
                 orientation = HORIZONTAL
                 isBaselineAligned = false
                 tag = "row:${field.id}"
+                val adaptiveAudio = field.id in setOf("pcmBufferTarget", "insertedSilence", "discardedPcm")
                 addView(captions[index].apply {
                     tag = "label:${field.id}"
                     contentDescription = field.label
                 }, if (size <= 12f && !largeCompactText)
-                    LayoutParams(captionWidth, -2) else LayoutParams(0, -2, labelWeight))
-                val value = label(fieldValue(field, size), size, numeric = true).apply {
+                    LayoutParams(if (adaptiveAudio) kotlin.math.ceil(captions[index].paint.measureText(
+                        captions[index].text.toString())).toInt() + captions[index].compoundPaddingLeft +
+                        captions[index].compoundPaddingRight else captionWidth, -2)
+                    else LayoutParams(0, -2, labelWeight))
+                val value = label(fieldValue(field, size), size, numeric = true,
+                    adaptiveAudioId = field.id.takeIf { adaptiveAudio }).apply {
                     tag = "value:${field.id}"
-                    if (largeCompactText) typeface = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+                    if (largeCompactText || adaptiveAudio && size <= 12f)
+                        typeface = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
                 }
                 values[field.id] = value
                 addView(value, LayoutParams(0, -2, valueWeight))
@@ -566,7 +606,9 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
         display = model
         (model.kpis + model.totals + model.video + model.audio + model.footer +
             if (detailed) model.diagnostics else emptyList()).forEach {
-            values[it.id]?.text = fieldValue(it, if (mode == 0) 16f else 10f)
+            val value = values[it.id]
+            val formatted = fieldValue(it, if (mode == 0) 16f else 10f)
+            if (value is AdaptiveAudioValue) value.setValue(formatted, it.value) else value?.text = formatted
         }
         model.connections.forEach {
             it.columns(model.rttVisible).drop(1).forEachIndexed { index, value ->

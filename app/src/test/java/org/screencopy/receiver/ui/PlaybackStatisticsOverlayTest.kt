@@ -163,7 +163,10 @@ class PlaybackStatisticsOverlayTest {
                         View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
                     parent.layout(0, 0, width, height)
                     val cell = checkNotNull(overlay.findViewWithTag<TextView>("value:pcmBufferTarget"))
-                    assertEquals("$current ($peak)/50.0 ms", cell.text.toString())
+                    val full = "$current ($peak) / 50.0 ms"
+                    assertTrue(cell.text.toString() in listOf("$current ($peak)/50.0 ms",
+                        "$current($peak)/50.0 ms", "$peak/50.0 ms"))
+                    assertEquals(full, cell.contentDescription.toString())
                     assertTrue(cell.layout.height <= cell.height - cell.compoundPaddingTop - cell.compoundPaddingBottom)
                     repeat(cell.lineCount) { line ->
                         assertTrue(cell.layout.getLineRight(line) <=
@@ -171,6 +174,124 @@ class PlaybackStatisticsOverlayTest {
                         assertEquals(0, cell.layout.getEllipsisCount(line))
                     }
                 }
+            }
+        } finally { controller.pause().stop().destroy() }
+    }
+
+    @Test fun onePlusLandscapeAudioValuesFitOneNativeLineAtNormalAndEnlargedFonts() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        try {
+            for (scale in listOf(1f, 1.15f)) {
+                val context = activity.createConfigurationContext(
+                    android.content.res.Configuration(activity.resources.configuration).apply {
+                        densityDpi = 480
+                        fontScale = scale
+                    })
+                val parent = FrameLayout(context)
+                val overlay = PlaybackStatisticsOverlay(context)
+                parent.addView(overlay, FrameLayout.LayoutParams(-1, -2))
+                activity.setContentView(parent)
+                val base = snapshot()
+                val audio = checkNotNull(base.input.audio)
+                for ((current, peak) in listOf(39.2 to 79.2, 0.0 to 0.0, 39.2 to 79.2)) {
+                    overlay.show(base.copy(input = base.input.copy(audio = audio.copy(bufferedMs = current,
+                        bufferedPeakMs = peak, targetMs = 50.0, silenceMs = 20.0, discardedMs = 131.0),
+                        audioRecovery = AudioRecoveryStatistics("Receiver", "q1 pts span")),
+                        recentSilenceMs = 10.0, recentDiscardedMs = 9.8), 2376, 1080)
+                    parent.measure(View.MeasureSpec.makeMeasureSpec(2376, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY))
+                    parent.layout(0, 0, 2376, 1080)
+                    val expected = mapOf(
+                        "pcmBufferTarget" to "$current ($peak) / 50.0 ms",
+                        "insertedSilence" to "20.0 (last +10.0) ms",
+                        "discardedPcm" to "131.0 (last +9.8) ms")
+                    for ((id, full) in expected) {
+                        val cell = checkNotNull(overlay.findViewWithTag<TextView>("value:$id"))
+                        assertEquals(full, cell.contentDescription.toString())
+                        assertEquals("Wrapped $id at font scale $scale: ${cell.text}", 1, cell.lineCount)
+                        assertEquals(cell.text.length, cell.layout.getLineEnd(0))
+                        assertEquals(0, cell.layout.getEllipsisCount(0))
+                        assertTrue(cell.layout.getLineLeft(0) >= -1)
+                        assertTrue(cell.layout.getLineRight(0) <= cell.width -
+                            cell.compoundPaddingLeft - cell.compoundPaddingRight + 1)
+                        assertTrue(cell.layout.height <= cell.height -
+                            cell.compoundPaddingTop - cell.compoundPaddingBottom)
+                    }
+                    val pcm = overlay.findViewWithTag<TextView>("value:pcmBufferTarget").text.toString()
+                    assertTrue(pcm in listOf("$current ($peak)/50.0 ms", "$current($peak)/50.0 ms",
+                        "$peak/50.0 ms"))
+                    assertTrue(overlay.findViewWithTag<TextView>("value:insertedSilence").text.toString() in
+                        listOf("20.0(last +10.0)", "20.0(+10.0)"))
+                    assertTrue(overlay.findViewWithTag<TextView>("value:discardedPcm").text.toString() in
+                        listOf("131.0(last +9.8)", "131.0(+9.8)"))
+                }
+            }
+        } finally { controller.pause().stop().destroy() }
+    }
+
+    @Test fun wideAudioValuesRetainFullText() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val configuration = android.content.res.Configuration(activity.resources.configuration).apply { densityDpi = 160 }
+        val context = activity.createConfigurationContext(configuration)
+        val parent = FrameLayout(context)
+        val overlay = PlaybackStatisticsOverlay(context)
+        parent.addView(overlay, FrameLayout.LayoutParams(-1, -2))
+        activity.setContentView(parent)
+        try {
+            val base = snapshot()
+            val audio = checkNotNull(base.input.audio)
+            overlay.show(base.copy(input = base.input.copy(audio = audio.copy(bufferedMs = 39.2,
+                bufferedPeakMs = 79.2, targetMs = 50.0, silenceMs = 20.0, discardedMs = 131.0)),
+                recentSilenceMs = 10.0, recentDiscardedMs = 9.8), 1100, 900)
+            parent.measure(View.MeasureSpec.makeMeasureSpec(1100, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(900, View.MeasureSpec.EXACTLY))
+            parent.layout(0, 0, 1100, 900)
+            for ((id, expected) in mapOf(
+                "pcmBufferTarget" to "39.2 (79.2) / 50.0 ms",
+                "insertedSilence" to "20.0 (last +10.0) ms",
+                "discardedPcm" to "131.0 (last +9.8) ms")) {
+                val cell = checkNotNull(overlay.findViewWithTag<TextView>("value:$id"))
+                assertEquals(expected, cell.text.toString())
+                assertEquals(1, cell.lineCount)
+            }
+        } finally { controller.pause().stop().destroy() }
+    }
+
+    @Test fun audioValuesShortenOnlyWhenNeededAndRestoreAfterResize() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val parent = FrameLayout(activity)
+        val overlay = PlaybackStatisticsOverlay(activity)
+        parent.addView(overlay, FrameLayout.LayoutParams(-1, -2))
+        activity.setContentView(parent)
+        try {
+            val base = snapshot()
+            val audio = checkNotNull(base.input.audio)
+            overlay.show(base.copy(input = base.input.copy(audio = audio.copy(bufferedMs = 39.2,
+                bufferedPeakMs = 79.2, targetMs = 50.0, silenceMs = 20.0, discardedMs = 131.0)),
+                recentSilenceMs = 10.0, recentDiscardedMs = 9.8), 800, 360)
+            for ((id, compact, short) in listOf(
+                Triple("pcmBufferTarget", "39.2 (79.2)/50.0 ms", "79.2/50.0 ms"),
+                Triple("insertedSilence", "20.0(last +10.0)", "20.0(+10.0)"),
+                Triple("discardedPcm", "131.0(last +9.8)", "131.0(+9.8)"))) {
+                val cell = checkNotNull(overlay.findViewWithTag<TextView>("value:$id"))
+                fun fitWidth(text: String): Int = kotlin.math.ceil(maxOf(cell.paint.measureText(text),
+                    android.text.Layout.getDesiredWidth(text, cell.paint))).toInt() +
+                    cell.compoundPaddingLeft + cell.compoundPaddingRight + 2
+                fun measure(width: Int) {
+                    cell.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+                    cell.layout(0, 0, width, cell.measuredHeight)
+                    assertEquals(1, cell.lineCount)
+                    assertEquals(cell.text.length, cell.layout.getLineEnd(0))
+                    assertEquals(0, cell.layout.getEllipsisCount(0))
+                }
+                measure(fitWidth(short))
+                assertEquals(short, cell.text.toString())
+                measure(fitWidth(compact))
+                assertEquals(compact, cell.text.toString())
             }
         } finally { controller.pause().stop().destroy() }
     }
@@ -193,7 +314,10 @@ class PlaybackStatisticsOverlayTest {
                 fun assertField(id: String, full: String, short: String) {
                     val value = checkNotNull(overlay.findViewWithTag<TextView>("value:$id"))
                     val label = checkNotNull(overlay.findViewWithTag<TextView>("label:$id"))
-                    assertEquals(if (compact) short else full, value.text.toString())
+                    val normal = if (compact) short else full
+                    assertTrue(value.text.toString() in listOf(normal,
+                        normal.replace(" (last ", "(").replace("(last ", "(")))
+                    assertEquals(full, value.contentDescription.toString())
                     assertEquals(if (compact) if (id == "insertedSilence") "Silence ms" else "Discard ms"
                         else if (id == "insertedSilence") "Inserted silence" else "Discarded PCM", label.text.toString())
                     assertTrue(overlay.text.contains(full))
