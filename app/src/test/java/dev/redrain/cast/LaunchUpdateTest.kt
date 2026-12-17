@@ -87,10 +87,19 @@ class LaunchUpdateTest {
     @Test fun debugBuildComparesItsBaseVersionWithoutTreatingDebugAsAPrerelease() {
         result = null
         open()
-        assertEquals("0.5.19", checkedVersion)
-        if (BuildConfig.DEBUG)
-            assertTrue(BuildConfig.VERSION_NAME.matches(Regex("0\\.5\\.19-debug-\\d{4}-\\d{2}-\\d{2}-\\d{2}-\\d{2}-\\d{2}")))
-        else assertEquals("0.5.19", BuildConfig.VERSION_NAME)
+        val number = "(?:0|[1-9]\\d*)"
+        val base = "$number\\.$number\\.$number(?:-(?:alpha|beta|rc)\\.[1-9]\\d*)?"
+        val experiment = when {
+            BuildConfig.VIRTUAL_AUDIO_EXPERIMENT -> "virtual-audio-"
+            BuildConfig.HYBRID_AUDIO_EXPERIMENT -> "hybrid-audio-"
+            else -> ""
+        }
+        val suffix = if (BuildConfig.DEBUG)
+            "-debug-${Regex.escape(experiment)}\\d{4}-\\d{2}-\\d{2}-\\d{2}-\\d{2}-\\d{2}"
+        else ""
+        val match = Regex("($base)$suffix").matchEntire(BuildConfig.VERSION_NAME)
+        assertNotNull(match)
+        assertEquals(checkNotNull(match).groupValues[1], checkedVersion)
         assertEquals(1, checks)
         assertNull(ShadowAlertDialog.getLatestAlertDialog())
     }
