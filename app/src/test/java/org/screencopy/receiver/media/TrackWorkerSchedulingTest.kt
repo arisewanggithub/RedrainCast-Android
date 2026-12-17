@@ -12,6 +12,216 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class TrackWorkerSchedulingTest {
+    @Test fun trackedBudgetIncludesReservationsOnceAndKeepsIndependentPeakAcrossReleaseAndSamples() {
+        val demand = java.util.concurrent.atomic.AtomicLong(1)
+        val worker = object : TrackWorker("tracked-budget", 20, { _, _ -> fail("not started") }, 2,
+            maxPackets = 4, maxSpanUs = 100) {
+            fun dequeue() = next()
+            fun reserve(bytes: Int) = reserveInputBytes(bytes)
+            fun decoded(bytes: Int) = retainDecodedInput(bytes)
+            fun releaseReservation(bytes: Int) = releaseInputReservation(bytes)
+            fun releaseDecoded(bytes: Int) = releaseDecodedInput(bytes)
+            fun clear() = clearInputRetention()
+            override fun step() {}
+            override fun release() {}
+        }.also { it.useStatisticsDemand(demand); it.diagnosticSession = 70; it.diagnosticGeneration = 3 }
+        try {
+            assertNull(worker.panelQueueStatistics())
+            assertTrue(worker.reserve(8))
+            val reserved = checkNotNull(worker.panelQueueStatistics())
+            assertEquals(0, reserved.entries)
+            assertEquals(0, reserved.bytes)
+            assertEquals(8, reserved.trackedBytes)
+            assertEquals(8, reserved.peakTrackedBytes)
+            assertNull(worker.tryOffer(AccessUnit(20, ByteArray(4))))
+            worker.decoded(6)
+            val retained = checkNotNull(worker.panelQueueStatistics())
+            assertEquals(1, retained.entries)
+            assertEquals(4, retained.bytes)
+            assertEquals(12, retained.trackedBytes)
+            assertEquals(12, retained.peakTrackedBytes)
+            assertEquals(4, retained.peakBytes)
+            worker.releaseReservation(2)
+            val partlyReleased = checkNotNull(worker.panelQueueStatistics())
+            assertEquals(10, partlyReleased.trackedBytes)
+            assertEquals(12, partlyReleased.peakTrackedBytes)
+            assertEquals(10, checkNotNull(worker.panelQueueStatistics()).peakTrackedBytes)
+            assertEquals(20L, worker.dequeue()?.ptsUs)
+            val dequeued = checkNotNull(worker.panelQueueStatistics())
+            assertEquals(0, dequeued.entries)
+            assertEquals(0, dequeued.bytes)
+            assertEquals(6, dequeued.trackedBytes)
+            assertEquals(10, dequeued.peakTrackedBytes)
+            worker.releaseDecoded(6)
+            val released = checkNotNull(worker.panelQueueStatistics())
+            assertEquals(0, released.trackedBytes)
+            assertEquals(6, released.peakTrackedBytes)
+            assertTrue(worker.reserve(20))
+            assertEquals(20, checkNotNull(worker.panelQueueStatistics()).peakTrackedBytes)
+            worker.clear()
+            val cleared = checkNotNull(worker.panelQueueStatistics())
+            assertEquals(0, cleared.trackedBytes)
+            assertEquals(20, cleared.peakTrackedBytes)
+            assertEquals(0, checkNotNull(worker.panelQueueStatistics()).peakTrackedBytes)
+            demand.set(2)
+            assertTrue(worker.reserve(3))
+            assertEquals(0, worker.queueStatistics().trackedBytes)
+            demand.set(3)
+            assertNull(worker.panelQueueStatistics())
+            worker.releaseReservation(3)
+            assertEquals(0, checkNotNull(worker.panelQueueStatistics()).trackedBytes)
+        } finally { worker.close() }
+    }
+
+    @Test fun bothTracksPublishIndependentQueuePeaksResetAtPanelSamplesAndSeparatePressure() {
+        for (track in listOf(1, 2)) {
+            val demand = java.util.concurrent.atomic.AtomicLong(1)
+            val worker = object : TrackWorker("panel-peaks-$track", 20, { _, _ -> fail("not started") }, track,
+                maxPackets = 4, maxSpanUs = 100) {
+                fun dequeue() = next()
+                override fun step() {}
+                override fun release() {}
+            }.also { it.useStatisticsDemand(demand); it.diagnosticSession = 70; it.diagnosticGeneration = 3 }
+            try {
+                assertNull(worker.panelQueueStatistics())
+                assertNull(worker.tryOffer(AccessUnit(20, ByteArray(2))))
+                assertNull(worker.tryOffer(AccessUnit(10, ByteArray(8))))
+                assertNull(worker.tryOffer(AccessUnit(90, ByteArray(3))))
+                assertEquals(20L, worker.dequeue()?.ptsUs)
+                assertNull(worker.tryOffer(AccessUnit(100, ByteArray(1))))
+                assertEquals(10L, worker.dequeue()?.ptsUs)
+                val pressure = checkNotNull(worker.tryOffer(AccessUnit(90, ByteArray(20))))
+                assertEquals(QueueLimit.BYTES, pressure.limit)
+                val first = checkNotNull(worker.panelQueueStatistics())
+                assertEquals(2, first.entries)
+                assertEquals(4, first.bytes)
+                assertEquals(10L, first.spanUs)
+                assertEquals(3, first.peakEntries)
+                assertEquals(13, first.peakBytes)
+                assertEquals(90L, first.peakSpanUs)
+                assertEquals(pressure, first.lastPressure)
+                assertTrue(first.lastRejected)
+                assertEquals(2, checkNotNull(first.lastPressure).queuedPackets)
+                assertEquals(3, checkNotNull(first.lastPressure).attemptedPackets)
+                assertEquals(90L, checkNotNull(first.lastPressure).incomingPtsUs)
+                val reset = checkNotNull(worker.panelQueueStatistics())
+                assertEquals(2, reset.peakEntries)
+                assertEquals(4, reset.peakBytes)
+                assertEquals(10L, reset.peakSpanUs)
+                assertEquals(pressure, reset.lastPressure)
+                assertEquals(90L, worker.dequeue()?.ptsUs)
+                assertEquals(100L, worker.dequeue()?.ptsUs)
+                val drained = checkNotNull(worker.panelQueueStatistics())
+                assertEquals(0, drained.entries)
+                assertEquals(2, drained.peakEntries)
+                assertEquals(10L, drained.peakSpanUs)
+                worker.diagnosticGeneration = 4
+                assertNull(worker.panelQueueStatistics())
+                assertNull(worker.tryOffer(AccessUnit(0, ByteArray(1))))
+                val fenced = checkNotNull(worker.panelQueueStatistics())
+                assertEquals(1, fenced.peakEntries)
+                assertEquals(0L, fenced.peakSpanUs)
+                assertNull(fenced.lastPressure)
+                demand.set(2)
+                assertNull(worker.tryOffer(AccessUnit(1, ByteArray(1))))
+                assertNull(worker.panelQueueStatistics())
+                demand.set(3)
+                assertNull(worker.panelQueueStatistics())
+                assertNull(worker.tryOffer(AccessUnit(2, ByteArray(1))))
+                val reopened = checkNotNull(worker.panelQueueStatistics())
+                assertEquals(3, reopened.peakEntries)
+                assertEquals(3, reopened.peakBytes)
+                assertEquals(2L, reopened.peakSpanUs)
+            } finally { worker.close() }
+        }
+    }
+
+    @Test fun transientAdmissionPressureIsNotLabeledRejectedAndDoesNotCountIncomingAsQueued() {
+        val worker = object : TrackWorker("panel-pressure", 3, { _, _ -> fail("not started") }, 2) {
+            fun dequeue() = next()
+            override fun step() {}
+            override fun release() {}
+        }.also { it.statisticsEnabled = true }
+        try {
+            assertNull(worker.tryOffer(AccessUnit(10, ByteArray(3))))
+            val waiting = Thread {
+                try { worker.offer(AccessUnit(11, ByteArray(2))) }
+                catch (error: Throwable) { fail(error.toString()) }
+            }
+            val pressureSeen = CountDownLatch(1)
+            worker.afterAdmissionPressureForTest = { pressureSeen.countDown() }
+            waiting.start()
+            assertTrue(pressureSeen.await(3, TimeUnit.SECONDS))
+            val pressure = checkNotNull(worker.panelQueueStatistics())
+            assertEquals(1, pressure.entries)
+            assertEquals(3, pressure.bytes)
+            assertEquals(1, pressure.peakEntries)
+            assertFalse(pressure.lastRejected)
+            assertEquals(2, checkNotNull(pressure.lastPressure).attemptedPackets)
+            assertEquals(10L, worker.dequeue()?.ptsUs)
+            waiting.join(3000)
+            assertFalse(waiting.isAlive)
+            assertEquals(1, checkNotNull(worker.panelQueueStatistics()).entries)
+            assertFalse(checkNotNull(worker.panelQueueStatistics()).lastRejected)
+        } finally { worker.close() }
+    }
+
+    @Test fun inFlightPublicationCannotRegressPanelWindowOrOldPeaks() {
+        for (initialAdmission in listOf(false, true)) {
+            val session = if (initialAdmission) 142L else 141L
+            val telemetry = ReceiverTelemetrySession({ true })
+            TelemetryRegistry.beginReceiver(session, telemetry)
+            val captured = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val failure = AtomicReference<Throwable>()
+            val worker = object : TrackWorker("panel-window-$session", 3, { _, _ -> fail("not started") }, 2) {
+                override fun step() {}
+                override fun release() {}
+            }.also { it.statisticsEnabled = true; it.diagnosticSession = session; it.diagnosticGeneration = 3 }
+            val field = TrackWorker::class.java.getDeclaredField("queueObservation").apply { isAccessible = true }
+            fun observation() = (field.get(worker) as AtomicReference<*>).get()!!
+            fun window(): Long = observation().javaClass.getDeclaredField("window").apply { isAccessible = true }
+                .getLong(observation())
+            fun sequence(): Long = observation().javaClass.getDeclaredField("sequence").apply { isAccessible = true }
+                .getLong(observation())
+            val admission = Thread {
+                try { checkNotNull(worker.tryOffer(AccessUnit(12, ByteArray(4)))) }
+                catch (error: Throwable) { failure.compareAndSet(null, error) }
+            }
+            try {
+                if (initialAdmission) assertNull(worker.tryOffer(AccessUnit(10, ByteArray(1))))
+                assertEquals(if (initialAdmission) 1L else 0L, sequence())
+                worker.afterRejectionReservationForTest = {
+                    captured.countDown()
+                    check(release.await(3, TimeUnit.SECONDS))
+                }
+                admission.start()
+                assertTrue(captured.await(3, TimeUnit.SECONDS))
+                if (initialAdmission) assertEquals(1, checkNotNull(worker.panelQueueStatistics()).entries)
+                else assertNull(worker.panelQueueStatistics())
+                assertEquals(1L, window())
+                release.countDown()
+                admission.join(3000)
+                assertFalse(admission.isAlive)
+                assertNull(failure.get())
+                assertEquals(1L, window())
+                assertEquals(if (initialAdmission) 1 else 0, worker.queueStatistics().entries)
+                assertEquals(if (initialAdmission) 1 else 0, worker.queueStatistics().peakEntries)
+                assertTrue(worker.queueStatistics().lastRejected)
+                assertEquals(12L, checkNotNull(worker.queueStatistics().lastPressure).incomingPtsUs)
+                assertNull(worker.tryOffer(AccessUnit(11, ByteArray(1))))
+                assertEquals(if (initialAdmission) 2 else 1, worker.queueStatistics().peakEntries)
+                assertEquals(1L, window())
+            } finally {
+                release.countDown()
+                if (admission.state != Thread.State.NEW) admission.join(3000)
+                worker.close()
+                TelemetryRegistry.end("receiver", telemetry)
+                telemetry.requestFinal(false, System.nanoTime())
+            }
+        }
+    }
+
     @Test fun liveQueuePublishesRequestedCoherentStateWithoutPerPacketSnapshots() {
         val worker = object : TrackWorker("live-queue", 100, { _, _ -> fail("not started") }, 2) {
             override fun step() {}

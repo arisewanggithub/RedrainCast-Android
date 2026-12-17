@@ -5,6 +5,39 @@ import org.junit.Test
 
 class AudioRegulatorTest {
     private val rate = 48000
+    @Test fun pcmPeakTracksRealOffersAndRollsOverWithCurrentOccupancy() {
+        var epoch = 1L
+        val fifo = AudioRegulator(rate, 2, statisticsEpoch = { epoch })
+        fun sample() = fifo.pcmBufferPeak.sample(epoch)
+        packet(fifo, 2400)
+        assertEquals(PcmBufferPeak.Window(1, 2400, 2400), sample())
+        packet(fifo, 960)
+        fifo.consumed(1920)
+        assertEquals(PcmBufferPeak.Window(1, 1440, 3360), sample())
+        fifo.consumed(960)
+        assertEquals(PcmBufferPeak.Window(1, 480, 1440), sample())
+        assertEquals(PcmBufferPeak.Window(1, 480, 480), sample())
+
+        epoch = 0
+        packet(fifo, 960)
+        fifo.consumed(960)
+        epoch = 3
+        fifo.consumed(240)
+        assertEquals(PcmBufferPeak.Window(3, 240, 480), sample())
+        fifo.clear()
+        assertEquals(PcmBufferPeak.Window(3, 0, 0), sample())
+        val replacement = AudioRegulator(rate, 2, statisticsEpoch = { epoch })
+        assertEquals(PcmBufferPeak.Window(3, 0, 0), replacement.pcmBufferPeak.sample(epoch))
+    }
+
+    @Test fun pcmPeakIncludesIncreaseEvenWhenImmediatelyTrimmed() {
+        val fifo = AudioRegulator(rate, 2, statisticsEpoch = { 1L })
+        packet(fifo, 960)
+        packet(fifo, 4800)
+        assertEquals(2880, fifo.bufferedFrames)
+        assertEquals(PcmBufferPeak.Window(1, 2880, 5760), fifo.pcmBufferPeak.sample(1))
+    }
+
     @Test fun preservedRecoveryOutputIsOrderedAndHasAHardConvertedFrameBound() {
         val fifo = AudioRegulator(rate, 2)
         fifo.offer(ShortArray(2399 * 2) { 1 }, TrimmedAudio(0, 2399, 0), preserve = true)

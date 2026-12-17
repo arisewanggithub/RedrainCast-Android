@@ -12,8 +12,8 @@ class PlaybackStatisticsTest {
         fun observation() = (field.get(player) as java.util.concurrent.atomic.AtomicReference<*>).get()
         try {
             player.offer(AccessUnit(0, ByteArray(4)))
-            val initial = checkNotNull(observation())
             assertEquals(1, checkNotNull(player.panelQueueStatistics()).entries)
+            val initial = checkNotNull(observation())
             demand.set(2)
             player.offer(AccessUnit(1000, ByteArray(4)))
             assertSame(initial, observation())
@@ -261,6 +261,110 @@ class PlaybackStatisticsTest {
         assertEquals(0.0, sampler.sample(3000, input(count = 60)).rxFps!!, 0.0)
     }
 
+    @Test fun silenceAndDiscardKeepTheirLastPositiveIncreaseIndependentlyAcrossIdleSamples() {
+        val sampler = PlaybackStatisticsSampler()
+        val owner = Any()
+        fun sample(at: Long, silence: Double, discard: Double) = sampler.sample(at,
+            input().copy(audio = checkNotNull(input().audio).copy(silenceMs = silence, discardedMs = discard)),
+            audioOwner = owner)
+        fun field(snapshot: PlaybackStatisticsSnapshot, id: String) =
+            PlaybackStatisticsText.display(snapshot, 1, 1).audio.single { it.id == id }.value
+        val first = sample(1000, 465.0, 10.0)
+        assertNull(first.recentSilenceMs)
+        assertNull(first.recentDiscardedMs)
+        assertEquals("465.0 (last N/A) ms", field(first, "insertedSilence"))
+        val idle = sample(2000, 465.0, 10.0)
+        assertNull(idle.recentSilenceMs)
+        assertNull(idle.recentDiscardedMs)
+        assertEquals("10.0 (last N/A) ms", field(idle, "discardedPcm"))
+        val increase = sample(3000, 470.0, 10.0)
+        assertEquals(5.0, increase.recentSilenceMs!!, 0.0)
+        assertNull(increase.recentDiscardedMs)
+        assertEquals("470.0 (last +5.0) ms", field(increase, "insertedSilence"))
+        val discard = sample(4000, 470.0, 12.5)
+        assertEquals(5.0, discard.recentSilenceMs!!, 0.0)
+        assertEquals(2.5, discard.recentDiscardedMs!!, 0.0)
+        assertEquals("12.5 (last +2.5) ms", field(discard, "discardedPcm"))
+        repeat(5) { index ->
+            val held = sample(5000L + index * 1000, 470.0, 12.5)
+            assertEquals(5.0, held.recentSilenceMs!!, 0.0)
+            assertEquals(2.5, held.recentDiscardedMs!!, 0.0)
+            assertEquals("470.0 (last +5.0) ms", field(held, "insertedSilence"))
+        }
+        val next = sample(10_000, 471.0, 12.5)
+        assertEquals(1.0, next.recentSilenceMs!!, 0.0)
+        assertEquals(2.5, next.recentDiscardedMs!!, 0.0)
+        val small = sample(11_000, 471.02, 12.5)
+        assertEquals(0.02, small.recentSilenceMs!!, 0.000001)
+        assertEquals("471.0 (last +<0.1) ms", field(small, "insertedSilence"))
+        assertEquals("471.0 (last +<0.1) ms", field(sample(12_000, 471.02, 12.5), "insertedSilence"))
+        val stale = next.forDisplay(12_501)
+        assertNull(stale.recentSilenceMs)
+        assertNull(stale.recentDiscardedMs)
+        assertEquals("N/A", field(stale, "insertedSilence"))
+        assertEquals("N/A", field(stale, "discardedPcm"))
+        assertEquals(5.0, increase.forDisplay(5500).recentSilenceMs!!, 0.0)
+    }
+
+    @Test fun audioIncreasesResetForInstanceOwnerCodecRegressionsAndExplicitReset() {
+        fun source(silence: Double = 20.0, discard: Double = 15.0, epoch: Long = 1, codec: String? = "raw") =
+            input(epoch = epoch).copy(audioCodec = codec, audio = checkNotNull(input().audio)
+                .copy(silenceMs = silence, discardedMs = discard))
+        fun assertUnknown(snapshot: PlaybackStatisticsSnapshot) {
+            assertNull(snapshot.recentSilenceMs)
+            assertNull(snapshot.recentDiscardedMs)
+            val model = PlaybackStatisticsText.display(snapshot, 1, 1)
+            assertTrue(model.audio.single { it.id == "insertedSilence" }.value.endsWith("(last N/A) ms"))
+            assertTrue(model.audio.single { it.id == "discardedPcm" }.value.endsWith("(last N/A) ms"))
+        }
+        for (transition in listOf("epoch", "codec", "owner", "silence regression", "discard regression", "session", "reset")) {
+            val sampler = PlaybackStatisticsSampler()
+            val owner = Any()
+            sampler.sample(1000, source(10.0, 10.0), audioOwner = owner)
+            val positive = sampler.sample(2000, source(), audioOwner = owner)
+            assertEquals(10.0, positive.recentSilenceMs!!, 0.0)
+            assertEquals(5.0, positive.recentDiscardedMs!!, 0.0)
+            if (transition == "reset") sampler.reset()
+            val next = when (transition) {
+                "epoch" -> source(epoch = 2)
+                "codec" -> source(codec = "opus")
+                "silence regression" -> source(silence = 1.0)
+                "discard regression" -> source(discard = 1.0)
+                "session" -> source().copy(session = 8)
+                else -> source()
+            }
+            val nextOwner = if (transition == "owner") Any() else owner
+            val unknown = sampler.sample(3000, next, audioOwner = nextOwner)
+            assertUnknown(unknown)
+            val newIncrease = sampler.sample(4000, next.copy(audio = next.audio?.copy(
+                silenceMs = checkNotNull(next.audio).silenceMs + 2, discardedMs = checkNotNull(next.audio).discardedMs + 3)),
+                audioOwner = nextOwner)
+            assertEquals(2.0, newIncrease.recentSilenceMs!!, 0.0)
+            assertEquals(3.0, newIncrease.recentDiscardedMs!!, 0.0)
+        }
+    }
+
+    @Test fun absentAudioClearsDisplayButAnUnchangedOwnerCanResumeLastPositiveIncrease() {
+        val sampler = PlaybackStatisticsSampler()
+        val owner = Any()
+        fun source(silence: Double, discard: Double) = input().copy(audio = checkNotNull(input().audio)
+            .copy(silenceMs = silence, discardedMs = discard))
+        sampler.sample(1000, source(10.0, 10.0), audioOwner = owner)
+        val positive = sampler.sample(2000, source(15.0, 12.0), audioOwner = owner)
+        assertEquals(5.0, positive.recentSilenceMs!!, 0.0)
+        val absent = sampler.sample(3000, input().copy(audio = null), audioOwner = owner)
+        assertNull(absent.recentSilenceMs)
+        assertNull(absent.recentDiscardedMs)
+        assertEquals("N/A", PlaybackStatisticsText.display(absent, 1, 1).audio.single { it.id == "insertedSilence" }.value)
+        val returned = sampler.sample(4000, source(15.0, 12.0), audioOwner = owner)
+        assertEquals(5.0, returned.recentSilenceMs!!, 0.0)
+        assertEquals(2.0, returned.recentDiscardedMs!!, 0.0)
+        sampler.sample(5000, input().copy(audio = null), audioOwner = Any())
+        val replacement = sampler.sample(6000, source(15.0, 12.0), audioOwner = owner)
+        assertNull(replacement.recentSilenceMs)
+        assertNull(replacement.recentDiscardedMs)
+    }
+
     @Test fun audioBitrateDisplaysKbpsWhileVideoAndConfiguredVideoRemainMbps() {
         fun field(snapshot: PlaybackStatisticsSnapshot, id: String) =
             PlaybackStatisticsText.display(snapshot, 1080, 1920).let { model ->
@@ -388,8 +492,16 @@ class PlaybackStatisticsTest {
                 assertTrue(entry.optString("unit").isNotEmpty() || entry.optString("meaning").isNotEmpty())
             }
         }
-        assertEquals(listOf("Channel", "Queued", "Span", "Safety caps", "Last activity", "RTT"), model.connectionHeaders)
+        assertEquals(listOf("Channel", "Packets", "Span", "Size", "Last activity"), model.connectionHeaders)
+        assertEquals(fixture.getString("connectionTitle"), model.connectionTitle)
+        val visible = PlaybackStatisticsText.display(PlaybackStatisticsSampler().sample(1000, input().copy(rttMs = 0)), 1, 1)
+        assertEquals((0 until fixture.getJSONArray("connectionHeaders").length()).map {
+            fixture.getJSONArray("connectionHeaders").getString(it)
+        }, visible.connectionHeaders)
         assertEquals(listOf("Video", "Audio", "Control"), model.connections.map { it.channel })
+        assertEquals("Silence/discard: total (last positive increase)", model.notes.first())
+        assertEquals(model.notes.first(), fixture.getJSONObject("semantics").getJSONArray("notes").getString(1))
+        assertTrue(fixture.getJSONObject("semantics").getString("audioDeltaFormat").contains("total (last +increase) ms"))
         assertEquals("H.264", model.video.first().value)
         assertTrue(model.video.none { it.id == "networkLoss" })
         assertEquals("60 FPS", model.video.first { it.id == "captureLimit" }.value)
@@ -400,9 +512,14 @@ class PlaybackStatisticsTest {
             assertEquals(unit, (0 until entries.length()).map { entries.getJSONObject(it) }
                 .single { it.getString("id") == id }.getString("unit"))
         }
-        val shared = javaClass.getResourceAsStream("/playback-statistics-display-contract.json")!!.use {
+        val sharedFixture = javaClass.getResourceAsStream("/playback-statistics-display-contract.json")!!.use {
             org.screencopy.receiver.protocol.StrictJson.decode(it.readBytes())
-        }.getJSONArray("groups")
+        }
+        assertEquals(listOf("Channel", "Queued", "Span", "Safety caps", "Last activity", "RTT"),
+            (0 until sharedFixture.getJSONObject("connections").getJSONArray("columns").length()).map {
+                sharedFixture.getJSONObject("connections").getJSONArray("columns").getString(it)
+            })
+        val shared = sharedFixture.getJSONArray("groups")
         val sharedVideo = shared.getJSONObject(0).getJSONArray("fields")
         val sharedAudio = shared.getJSONObject(1).getJSONArray("fields")
         fun sharedUnit(fields: org.json.JSONArray, id: String) = (0 until fields.length())
@@ -410,6 +527,8 @@ class PlaybackStatisticsTest {
         assertEquals("Mbps", sharedUnit(sharedVideo, "videoBitrate"))
         assertEquals("Mbps", sharedUnit(sharedVideo, "configuredVideoBitrate"))
         assertEquals("kbps", sharedUnit(sharedAudio, "audioBitrate"))
+        assertEquals(model.notes.first(), sharedFixture.getJSONArray("notes").getString(1))
+        for (index in 5..6) assertTrue(sharedAudio.getJSONObject(index).getString("meaning").contains("last positive"))
         for ((raw, label) in listOf("h265" to "H.265 (HEVC)", "av1" to "AV1")) {
             val display = PlaybackStatisticsText.display(PlaybackStatisticsSampler().sample(1000, input().copy(videoCodec = raw)), 1, 1)
             assertEquals(label, display.video.first().value)
@@ -459,6 +578,19 @@ class PlaybackStatisticsTest {
         val source = input()
         assertEquals("0.2 s", value(source))
         assertEquals("N/A", value(source.copy(audio = null)))
+    }
+
+    @Test fun pcmBufferShowsCurrentPeakAndAdaptiveTargetIncludingEqualValues() {
+        val source = input()
+        val audio = checkNotNull(source.audio)
+        fun display(value: AudioStatistics?) = PlaybackStatisticsText.display(
+            PlaybackStatisticsSampler().sample(1000, source.copy(audio = value)), 800, 900)
+            .audio.single { it.id == "pcmBufferTarget" }.value
+        assertEquals("12.0 (80.0) / 50.0 ms",
+            display(audio.copy(bufferedMs = 12.0, bufferedPeakMs = 80.0, targetMs = 50.0)))
+        assertEquals("0.0 (0.0) / 50.0 ms",
+            display(audio.copy(bufferedMs = 0.0, bufferedPeakMs = 0.0, targetMs = 50.0)))
+        assertEquals("N/A", display(null))
     }
 
     @Test fun arrivalJitterDisplaysExistingAudioStatisticAndPreservesZeroAndUnavailable() {
@@ -526,15 +658,43 @@ class PlaybackStatisticsTest {
             return PlaybackStatisticsText.display(PlaybackStatisticsSampler().sample(1000, sample), 1, 1).connections
         }
         val small = display(0, 1, 102, 103)
-        assertEquals("2 packets · 0.0 KiB", small[0].queued)
-        assertEquals("1 packets · <0.1 KiB", small[1].queued)
-        assertEquals("48 packets · <0.1 KiB", small[0].limits)
-        assertEquals("256 packets · 0.1 KiB", small[1].limits)
+        assertEquals("2 (2) / 48", small[0].queued)
+        assertEquals("1 (1) / 256", small[1].queued)
+        assertEquals("0.0 (0.0) / <0.1 KiB", small[0].limits)
+        assertEquals("<0.1 (<0.1) / 0.1 KiB", small[1].limits)
         val typical = display(2_048, 3_840, 8 * 1024 * 1024, 512 * 1024)
-        assertEquals("2 packets · 2.0 KiB", typical[0].queued)
-        assertEquals("1 packets · 3.8 KiB", typical[1].queued)
-        assertEquals("48 packets · 8192.0 KiB", typical[0].limits)
-        assertEquals("256 packets · 512.0 KiB", typical[1].limits)
+        assertEquals("2 (2) / 48", typical[0].queued)
+        assertEquals("1 (1) / 256", typical[1].queued)
+        assertEquals("2.0 (2.0) / 8192.0 KiB", typical[0].limits)
+        assertEquals("3.8 (3.8) / 512.0 KiB", typical[1].limits)
+    }
+
+    @Test fun currentAndIndependentPeaksAndLastPressureAreShownForBothMediaTracks() {
+        fun queue(entries: Int, bytes: Int, span: Long, peakEntries: Int, peakBytes: Int, peakSpan: Long,
+                  rejected: Boolean) = EncodedQueueStatistics(entries, bytes, span, null, 1024,
+            peakEntries = peakEntries, peakBytes = peakBytes, peakSpanUs = peakSpan,
+            lastPressure = QueuePressure(0, QueueLimit.PTS, entries, bytes, entries + 1, bytes + 1L,
+                peakSpan, 48, 1024, 250_000, incomingPtsUs = 123), lastRejected = rejected)
+        val sample = input().copy(videoQueue = queue(2, 2048, 20_000, 4, 4096, 60_000, true),
+            audioQueue = queue(1, 1024, 0, 3, 3072, 40_000, false))
+        val model = PlaybackStatisticsText.display(PlaybackStatisticsSampler().sample(1000, sample), 800, 900)
+        assertEquals("2 (4) / 48", model.connections[0].queued)
+        assertEquals("2.0 (4.0) / 1.0 KiB", model.connections[0].limits)
+        assertEquals("20.0 (60.0) / 250.0 ms", model.connections[0].span)
+        assertEquals("Rejected: PTS · queued 2 · incoming 123 us", model.connections[0].pressure)
+        assertEquals("1 (3) / 48", model.connections[1].queued)
+        assertEquals("1.0 (3.0) / 1.0 KiB", model.connections[1].limits)
+        assertEquals("0.0 (40.0) / 250.0 ms", model.connections[1].span)
+        assertEquals("Pressure: PTS · queued 1 · incoming 123 us", model.connections[1].pressure)
+        assertEquals("—", model.connections[2].pressure)
+        assertEquals("CONNECTIONS & QUEUES — current (peak) / ceiling", model.connectionTitle)
+        val equal = PlaybackStatisticsText.display(PlaybackStatisticsSampler().sample(2000,
+            sample.copy(videoQueue = EncodedQueueStatistics(2, 2048, 20_000, null, 1024))), 800, 900)
+        assertEquals("2 (2) / 48", equal.connections[0].queued)
+        assertEquals("2.0 (2.0) / 1.0 KiB", equal.connections[0].limits)
+        assertEquals("20.0 (20.0) / 250.0 ms", equal.connections[0].span)
+        assertTrue(PlaybackStatisticsText.format(PlaybackStatisticsSampler().sample(3000, sample), 800, 900)
+            .contains("Video: Rejected: PTS"))
     }
 
     @Test fun lastPacketActivityNeverReusesQueueAdmissionAgeAndOnlyControlHasRtt() {
@@ -547,10 +707,45 @@ class PlaybackStatisticsTest {
         assertEquals(listOf("—", "—"), model.connections.take(2).map { it.rtt })
         assertEquals("—", model.connections[2].queued)
         assertEquals("—", model.connections[2].span)
+        assertEquals(listOf("Channel", "Packets", "Span", "Size", "Last activity", "RTT"), model.connectionHeaders)
         val empty = model.copy(connections = PlaybackStatisticsText.display(
             PlaybackStatisticsSampler().sample(1000, input()), 1920, 1080).connections)
         assertEquals("N/A", empty.connections[0].lastActivity)
         assertEquals("N/A", empty.connections[1].lastActivity)
+    }
+
+    @Test fun rttColumnHidesWithoutControlRttAndReappearsWithoutInventingMediaRtt() {
+        val base = input().copy(videoQueue = null, audioQueue = null)
+        fun model(rtt: Long?) = PlaybackStatisticsText.display(
+            PlaybackStatisticsSampler().sample(1000, base.copy(rttMs = rtt)), 1, 1)
+        for (rtt in listOf(null, 0L, 78L, null)) {
+            val model = model(rtt)
+            assertEquals(rtt != null, model.rttVisible)
+            assertEquals(rtt != null, model.connectionHeaders.contains("RTT"))
+            assertEquals(if (rtt != null) 6 else 5, model.connections.first().columns(model.rttVisible).size)
+            assertEquals(listOf("—", "—"), model.connections.take(2).map { it.rtt })
+            assertEquals(if (rtt == null) "N/A" else "$rtt ms", model.connections.last().rtt)
+            assertEquals(rtt != null, PlaybackStatisticsText.format(
+                PlaybackStatisticsSampler().sample(1000, base.copy(rttMs = rtt)), 1, 1)
+                .contains(" | RTT"))
+        }
+        assertEquals("N/A", model(null).copy(rttVisible = true).connections.last().rtt)
+    }
+
+    @Test fun sizeUsesTrackedBudgetNotEncodedBytesAndAlwaysShowsEqualPeaks() {
+        val queue = EncodedQueueStatistics(0, 0, 0, null, 512 * 1024, 256, 500_000,
+            peakEntries = 3, peakBytes = 0, peakSpanUs = 11_000,
+            trackedBytes = 0, peakTrackedBytes = 8192)
+        val sample = input().copy(audioQueue = queue)
+        val model = PlaybackStatisticsText.display(PlaybackStatisticsSampler().sample(1000, sample), 1, 1)
+        assertEquals("0 (3) / 256", model.connections[1].queued)
+        assertEquals("0.0 (8.0) / 512.0 KiB", model.connections[1].limits)
+        assertEquals("0.0 (11.0) / 500.0 ms", model.connections[1].span)
+        val equal = PlaybackStatisticsText.display(PlaybackStatisticsSampler().sample(2000,
+            sample.copy(audioQueue = queue.copy(peakEntries = 0, peakTrackedBytes = 0, peakSpanUs = 0))), 1, 1)
+        assertEquals("0 (0) / 256", equal.connections[1].queued)
+        assertEquals("0.0 (0.0) / 512.0 KiB", equal.connections[1].limits)
+        assertEquals("0.0 (0.0) / 500.0 ms", equal.connections[1].span)
     }
 
     @Test fun trackCounterDiscontinuitiesResetOnlyTheirOwnMeasurementBaselines() {

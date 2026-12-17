@@ -246,14 +246,42 @@ Scheduled frames appear in Video stream; Audio instance and Device played appear
 in Audio. Audio instance is the local audio counter, not a protocol generation.
 Device played is the cumulative device duration in seconds (one decimal),
 including device silence rather than only source audio.
+PCM buffer / target shows decoded PCM milliseconds as `current (peak) / target`,
+including equal peaks. The peak covers actual buffer increases during the panel
+sampling interval, including occupancy at its boundaries; the adaptive target is
+not the buffer's hard capacity. On narrow panels the value may show only
+`peak / target`; accessibility retains the complete value.
 Arrival jitter (Jitter in compact panels) shows receiver arrival timing variation
 after accounting for source PTS cadence, in milliseconds (one decimal); missing
 audio statistics or a recent valid pair show N/A; a valid zero measurement shows 0.0 ms.
+Inserted silence and Discarded PCM show cumulative milliseconds plus the last
+positive 1-Hz increase, e.g. `470.0 (last +5.0) ms`. Zero samples retain that
+increase independently for each field; before the first positive increase it is
+`(last N/A)`, and absent/stale audio is N/A. Positive increases below 0.1 ms
+show `+<0.1`. A new session/audio instance/owner/codec or counter regression
+clears the history. Compact panels use their `Silence ms`/`Discard ms` captions
+for the unit and retain a space before `(`. If necessary, they omit `last` while
+retaining both figures; accessibility retains the complete value.
 Each track's counter discontinuity, recovery, or epoch change invalidates only
 that track's rolling measurement baseline. The incoming-session transition
 closes any idle full diagnostics dialog before playback starts.
 Media Last activity is the age of the last received packet, not oldest queue age.
-Queues contain waiting packets only, excluding dequeued codec work.
+Queues contain waiting packets only, excluding dequeued codec work. The table
+title is **CONNECTIONS & QUEUES — current (peak) / ceiling**. Video and Audio
+show `Packets` (waiting encoded packets), `Size` (queued encoded bytes plus
+retained input bytes), and `Span` (waiting packet-start PTS range) over the
+preceding 1-second panel interval. Peaks are always shown, including when equal
+to current; the maxima are independent and include retained reservation/release
+changes. Examples: `0 (3) / 256`, `0.0 (8.0) / 512.0 KiB`, `0.0 (11.0) / 500.0 ms`;
+an empty queue shows `0 (0) / 256`, `0.0 (0.0) / 512.0 KiB`, `0.0 (0.0) / 500.0 ms`.
+Retained decoded recovery bytes are a subset of retained input, not counted twice.
+Audio's temporary reservation conservatively covers up to 120 ms PCM; normal PCM
+output is not part of the cap, and video native decoder buffers are not tracked.
+RTT hides without a control sample and reappears when available; media RTT is
+`—` and Control is `N/A` if the column is visible for another reason.
+Last admission pressure is shown
+separately and distinguishes rejected from transient pressure; an incoming
+packet is never counted as queued unless admitted.
 Android's actual MediaCodec-rendered
 Presented values differ from Windows' accepted presentation API calls; neither
 claims screen scanout. Android does not display Playback epoch or Occluded
@@ -463,8 +491,10 @@ statistics.
   policy; the app does not bypass those protections.
 
 The playback statistics connection/queue table spans the full overlay width,
-including on landscape phones. Shared content-sized columns keep headers and
-live values aligned instead of squeezing five columns into a narrow sidebar.
+including on landscape phones. Shared columns reserve space for headers and
+the current/peak/ceiling format rather than sizing from live values; ordinary
+updates keep column positions stable, while RTT appearance can reflow the table.
+Enlarged fonts can wrap values without clipping.
 
 ### Android media scheduling
 

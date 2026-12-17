@@ -5139,7 +5139,9 @@ class ReceiverServer private constructor(
                 if (active.get() === this && video === players.first && audio === players.second &&
                     videoGeneration == epochs.first && audioEpoch == epochs.second && statisticsRequested() &&
                     statisticsDemand.get() == visibilityEpoch) {
-                    val snapshot = statisticsSampler.sample(time, input, players.first, players.second)
+                    val sampledAudio = players.second?.sampleAudioStatistics(time, visibilityEpoch)
+                    val snapshot = statisticsSampler.sample(time, input.copy(audio = sampledAudio),
+                        players.first, players.second)
                     statisticsPublication = StatisticsPublication(snapshot, players.first, players.second, visibilityEpoch)
                 }
             }

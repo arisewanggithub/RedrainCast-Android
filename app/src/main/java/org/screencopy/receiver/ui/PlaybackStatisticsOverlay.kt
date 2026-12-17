@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.text.Layout
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -31,7 +32,8 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
     val text: String get() = display?.let { model ->
         (listOf(model.header) + (model.kpis + model.totals + model.video + model.audio +
             model.footer).map { "${it.label}: ${it.value}" } +
-            model.connections.map { "${it.channel}: ${it.queued}, ${it.span}, ${it.limits}, ${it.lastActivity}, ${it.rtt}" } +
+            model.connections.map { "${it.channel}: ${it.columns(model.rttVisible).drop(1).joinToString(", ")}" } +
+            model.connections.filter { it.pressure != "—" }.map { "${it.channel}: ${it.pressure}" } +
             model.notes + listOf(model.queueCaption, model.totalsCaption) +
             if (detailed) model.diagnostics.map { "${it.label}: ${it.value}" } else emptyList()).joinToString("\n")
     }.orEmpty()
@@ -60,8 +62,41 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
 
     override fun dispatchTouchEvent(event: MotionEvent?): Boolean = false
 
-    private fun label(value: String, size: Float, numeric: Boolean = false, bold: Boolean = false): TextView =
-        TextView(context).apply {
+    private inner class AdaptiveAudioValue(private val fieldId: String) : TextView(context) {
+        private var fullValue = ""
+
+        fun setValue(value: String, accessibleValue: String) {
+            fullValue = value
+            contentDescription = accessibleValue
+            if (text.toString() != value) text = value
+            requestLayout()
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val candidates = mutableListOf(fullValue)
+            if (fieldId == "pcmBufferTarget") {
+                candidates.add(fullValue.replace(" (", "("))
+                val open = fullValue.indexOf('(')
+                val close = fullValue.indexOf(')', open + 1)
+                val target = if (close >= 0) fullValue.substring(close + 1).trimStart() else ""
+                if (open >= 0 && close > open && target.startsWith('/'))
+                    candidates.add(fullValue.substring(open + 1, close) + " " + target)
+            } else {
+                candidates.add(fullValue.replace(" (last ", " ("))
+            }
+            val available = MeasureSpec.getSize(widthMeasureSpec) - compoundPaddingLeft - compoundPaddingRight
+            val selected = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) fullValue
+                else candidates.firstOrNull {
+                    maxOf(paint.measureText(it), Layout.getDesiredWidth(it, paint)) + 1 <= available
+                } ?: candidates.last()
+            if (text.toString() != selected) text = selected
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        }
+    }
+
+    private fun label(value: String, size: Float, numeric: Boolean = false, bold: Boolean = false,
+        adaptiveAudioId: String? = null): TextView =
+        (adaptiveAudioId?.let { AdaptiveAudioValue(it) } ?: TextView(context)).apply {
             text = value
             textSize = size
             setTextColor(if (numeric) foregroundColor else secondary)
@@ -122,14 +157,20 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
                 orientation = HORIZONTAL
                 isBaselineAligned = false
                 tag = "row:${field.id}"
+                val adaptiveAudio = field.id in setOf("pcmBufferTarget", "insertedSilence", "discardedPcm")
                 addView(captions[index].apply {
                     tag = "label:${field.id}"
                     contentDescription = field.label
                 }, if (size <= 12f && !largeCompactText)
-                    LayoutParams(captionWidth, -2) else LayoutParams(0, -2, labelWeight))
-                val value = label(fieldValue(field, size), size, numeric = true).apply {
+                    LayoutParams(if (adaptiveAudio) kotlin.math.ceil(captions[index].paint.measureText(
+                        captions[index].text.toString())).toInt() + captions[index].compoundPaddingLeft +
+                        captions[index].compoundPaddingRight else captionWidth, -2)
+                    else LayoutParams(0, -2, labelWeight))
+                val value = label(fieldValue(field, size), size, numeric = true,
+                    adaptiveAudioId = field.id.takeIf { adaptiveAudio }).apply {
                     tag = "value:${field.id}"
-                    if (largeCompactText) typeface = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+                    if (largeCompactText || adaptiveAudio && size <= 12f)
+                        typeface = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
                 }
                 values[field.id] = value
                 addView(value, LayoutParams(0, -2, valueWeight))
@@ -176,50 +217,195 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
     }
 
     private fun connections(parent: LinearLayout, model: PlaybackStatisticsDisplay, size: Float) {
-        parent.addView(label("CONNECTIONS & QUEUES", size, bold = true))
-        val table = TableLayout(context).apply {
-            tag = "connectionTable"
-            isStretchAllColumns = true
-            isShrinkAllColumns = true
-        }
-        fun row(id: String?, content: List<String>) = TableRow(context).apply {
+        parent.addView(label(model.connectionTitle, size, bold = true).apply { tag = "connectionTitle" })
+        val table = ConnectionTable(model.connectionHeaders, size).apply { tag = "connectionTable" }
+        fun row(id: String?, content: List<String>) = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            isBaselineAligned = false
             content.forEachIndexed { index, text ->
                 val title = if (size <= 12f) {
                     if (id == null) when (index) {
                         0 -> "Ch."
                         2 -> "Span ms"
-                        3 -> "Caps"
+                        3 -> "Size KiB"
                         4 -> "Last ms"
                         5 -> "RTT ms"
                         else -> text
                     } else if (index == 0 && text == "Control") "Ctrl"
-                    else if (index == 2 || index >= 4) text.removeSuffix(" ms") else text
+                    else if (index == 2 || index >= 4) text.removeSuffix(" ms")
+                    else if (index == 3) text.removeSuffix(" KiB") else text
                 } else text
                 val cell = label(title, size, numeric = id != null && index > 0, bold = id == null).apply {
                     if (size <= 12f) {
                         setPadding(0, 0, 0, 0)
-                        if (id != null && index > 0) typeface = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+                        if (id != null && index > 0) {
+                            typeface = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+                            if (resources.configuration.fontScale in 1.1f..1.2f) textScaleX = 0.85f
+                        }
+                        else if (resources.configuration.fontScale >= 1.1f)
+                            typeface = Typeface.create("sans-serif-condensed",
+                                if (id == null) Typeface.BOLD else Typeface.NORMAL)
+                        if ((id == null || index == 0) && resources.configuration.fontScale in 1.1f..1.2f)
+                            textScaleX = 0.9f
                     }
                     contentDescription = if (id == null || index == 0) text else null
                     if (index > 0) gravity = Gravity.END or Gravity.CENTER_VERTICAL
                     tag = "connection:${id ?: "header"}:$index"
                 }
                 if (id != null && index > 0) values["connection:$id:$index"] = cell
-                // Row weights absorb pixel remainders from TableLayout's column shrinking.
-                addView(cell, TableRow.LayoutParams(-2, -2, 1f))
+                addView(cell, LayoutParams(0, -2))
             }
         }
         table.addView(row(null, model.connectionHeaders), LayoutParams(-1, -2))
         model.connections.forEach { item ->
-            table.addView(row(item.id, listOf(item.channel, queueText(item.queued, size),
-                item.span, queueText(item.limits, size), item.lastActivity, item.rtt)), LayoutParams(-1, -2))
+            table.addView(row(item.id, item.columns(model.rttVisible)), LayoutParams(-1, -2))
         }
         parent.addView(table, LayoutParams(-1, -2))
         if (size > 12f) parent.addView(label(model.queueCaption, size))
+        model.connections.filter { it.id != "control" && it.pressure != "—" }.forEach { item ->
+            parent.addView(label("${item.channel}: ${item.pressure}", size).apply {
+                tag = "pressure:${item.id}"
+            })
+        }
     }
 
-    private fun queueText(value: String, size: Float): String = if (size <= 12f)
-        value.replace(" packets · ", " / ") else value
+    private data class ConnectionColumn(val minimum: Int, val preferred: Int, val wide: Int)
+
+    /** Column widths are reserved from the format, never from a changing cell's native text width. */
+    private inner class ConnectionTable(headers: List<String>, size: Float) : LinearLayout(context) {
+        private val compact = size <= 12f
+        private val columns: List<ConnectionColumn>
+        private var measuredWidths = intArrayOf()
+
+        init {
+            orientation = VERTICAL
+            val header = label("", size, bold = true)
+            val channelLabel = label("", size)
+            val numeric = label("", size, numeric = true)
+            listOf(header, channelLabel, numeric).forEach { it.layoutParams = LayoutParams(-2, -2) }
+            if (compact) {
+                header.setPadding(0, 0, 0, 0)
+                channelLabel.setPadding(0, 0, 0, 0)
+                numeric.setPadding(0, 0, 0, 0)
+                numeric.typeface = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+                if (resources.configuration.fontScale in 1.1f..1.2f) {
+                    numeric.textScaleX = 0.85f
+                    header.textScaleX = 0.9f
+                    channelLabel.textScaleX = 0.9f
+                }
+                if (resources.configuration.fontScale >= 1.1f) {
+                    header.typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+                    channelLabel.typeface = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+                }
+            }
+            fun width(text: String, view: TextView): Int {
+                view.text = text
+                view.measure(MeasureSpec.makeMeasureSpec(100_000, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+                val native = view.layout.getLineWidth(0)
+                return kotlin.math.ceil(maxOf(native, view.paint.measureText(text))).toInt() +
+                    view.compoundPaddingLeft + view.compoundPaddingRight
+            }
+            fun tokenWidth(text: String, view: TextView) = text.split(' ').maxOf { width(it, view) }
+            val formats = listOf(
+                listOf("Control", "Video", "Audio"),
+                listOf("48 (48) / 48"),
+                listOf("888.8 (888.8) / 888.8" + if (compact) "" else " ms"),
+                listOf((if (compact) "8.8 (8.8)" else "8888.8 (8888.8)") +
+                    " / 8888.8" + if (compact) "" else " KiB"),
+                listOf("88888" + if (compact) "" else " ms"),
+                listOf("8888" + if (compact) "" else " ms"))
+            val wideSize = "8192.0 (8192.0) / 8192.0" + if (compact) "" else " KiB"
+            columns = headers.mapIndexed { index, text ->
+                val caption = if (!compact) text else when (index) {
+                    0 -> "Ch."
+                    2 -> "Span ms"
+                    3 -> "Size KiB"
+                    4 -> "Last ms"
+                    5 -> "RTT ms"
+                    else -> text
+                }
+                val channel = if (index == 0) listOf(if (compact) "Ctrl" else "Control", "Video", "Audio") else emptyList()
+                val samples = if (index == 0) emptyList() else formats[index] + listOf("N/A", "—")
+                val sampleView = if (index == 0) header else numeric
+                val minimumHeaderWidth = if (compact && resources.configuration.fontScale in 1.1f..1.2f)
+                    width(caption, header) else tokenWidth(caption, header)
+                val minimumWidth = maxOf(minimumHeaderWidth, channel.maxOfOrNull { tokenWidth(it, channelLabel) + 3 } ?: 0,
+                    samples.maxOfOrNull { tokenWidth(it, sampleView) } ?: 0,
+                    if (index == 3) tokenWidth(wideSize, sampleView) else 0)
+                val preferredWidth = maxOf(width(caption, header), channel.maxOfOrNull { width(it, channelLabel) + 3 } ?: 0,
+                    samples.maxOfOrNull { width(it, sampleView) } ?: 0)
+                ConnectionColumn(minimumWidth, preferredWidth,
+                    if (index == 3) maxOf(preferredWidth, width(wideSize, sampleView) + 3) else preferredWidth)
+            }
+        }
+
+        private fun widths(available: Int): IntArray {
+            val result = IntArray(columns.size)
+            fun grow(target: (ConnectionColumn) -> Int) {
+                var remaining = available - result.sum()
+                if (remaining <= 0) return
+                val gaps = IntArray(columns.size) { (target(columns[it]) - result[it]).coerceAtLeast(0) }
+                val total = gaps.sum()
+                if (total == 0) return
+                var assigned = 0
+                for (index in gaps.indices) {
+                    val share = if (remaining >= total) gaps[index] else gaps[index] * remaining / total
+                    result[index] += share
+                    assigned += share
+                }
+                remaining -= assigned
+                for (index in gaps.indices.sortedByDescending { gaps[it] }) {
+                    if (remaining <= 0) break
+                    if (gaps[index] > 0 && result[index] < target(columns[index])) {
+                        result[index]++
+                        remaining--
+                    }
+                }
+            }
+            if (available < columns.sumOf { it.minimum }) {
+                val total = columns.sumOf { it.minimum }
+                columns.forEachIndexed { index, column -> result[index] = available * column.minimum / total }
+                var remaining = available - result.sum()
+                for (index in columns.indices.sortedByDescending { columns[it].minimum }) {
+                    if (remaining-- <= 0) break
+                    result[index]++
+                }
+            } else {
+                columns.forEachIndexed { index, column -> result[index] = column.minimum }
+                if (compact) {
+                    val sizeColumn = 3
+                    result[sizeColumn] += minOf(
+                        (columns[sizeColumn].wide - result[sizeColumn]).coerceAtLeast(0),
+                        available - result.sum())
+                }
+                grow { it.preferred }
+                grow { it.wide }
+                var remaining = available - result.sum()
+                if (remaining > 0) {
+                    val share = remaining / columns.size
+                    columns.indices.forEach { result[it] += share }
+                    remaining -= share * columns.size
+                    for (index in columns.indices) if (remaining-- > 0) result[index]++
+                }
+            }
+            return result
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val available = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED)
+                columns.sumOf { it.preferred } else MeasureSpec.getSize(widthMeasureSpec)
+            val assignedWidths = widths(available)
+            if (!measuredWidths.contentEquals(assignedWidths)) {
+                measuredWidths = assignedWidths
+                for (row in 0 until childCount) {
+                    val cells = getChildAt(row) as LinearLayout
+                    assignedWidths.forEachIndexed { index, width -> cells.getChildAt(index).layoutParams.width = width }
+                }
+            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        }
+    }
 
     private fun fieldValue(field: StatisticsField, size: Float): String = if (size > 12f) field.value else
         when (field.id) {
@@ -228,8 +414,7 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
             "receiverCanvas" -> field.value.replace(" × ", "×").removeSuffix(" px")
             "renderTarget", "displayOutput" -> field.value.replace(" × ", "×").removeSuffix(" px")
             "rotation" -> field.value.replace(" · ", "/")
-            "pcmBufferTarget" -> field.value.replace(" / ", "/")
-            "insertedSilence", "discardedPcm" -> field.value.replace(" (+", "(+").removeSuffix(" ms")
+            "insertedSilence", "discardedPcm" -> field.value.removeSuffix(" ms")
             else -> field.value
         }
 
@@ -371,7 +556,8 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
         return model.copy(kpis = clear(model.kpis), totals = clear(model.totals),
             video = clear(model.video), audio = clear(model.audio), footer = clear(model.footer),
             diagnostics = clear(model.diagnostics), connections = model.connections.map {
-                it.copy(queued = unknown, span = unknown, limits = unknown, lastActivity = unknown, rtt = unknown)
+                it.copy(queued = unknown, span = unknown, limits = unknown, lastActivity = unknown,
+                    rtt = if (it.id == "control") unknown else "—")
             })
     }
 
@@ -405,25 +591,35 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
         val model = if (snapshot == null) unavailableModel()
             else localizedModel(snapshot, canvasWidth, canvasHeight, measurements)
         if (mode != layoutMode ||
+            display?.rttVisible != model.rttVisible ||
             display?.kpis?.map { it.id } != model.kpis.map { it.id } ||
             display?.totals?.map { it.id } != model.totals.map { it.id } ||
             display?.video?.map { it.id } != model.video.map { it.id } ||
             display?.audio?.map { it.id } != model.audio.map { it.id } ||
-            display?.footer?.map { it.id } != model.footer.map { it.id }) {
+            display?.footer?.map { it.id } != model.footer.map { it.id } ||
+            display?.connections?.map { it.id to (it.pressure != "—") } !=
+                model.connections.map { it.id to (it.pressure != "—") }) {
             mode = layoutMode
             build(model, layoutMode)
         }
         display = model
         (model.kpis + model.totals + model.video + model.audio + model.footer +
             if (detailed) model.diagnostics else emptyList()).forEach {
-            values[it.id]?.text = fieldValue(it, if (mode == 0) 16f else 10f)
+            val value = values[it.id]
+            val formatted = fieldValue(it, if (mode == 0) 16f else 10f)
+            if (value is AdaptiveAudioValue) value.setValue(formatted, it.value) else value?.text = formatted
         }
         model.connections.forEach {
-            listOf(queueText(it.queued, if (mode == 0) 16f else 10f),
-                it.span, queueText(it.limits, if (mode == 0) 16f else 10f),
-                it.lastActivity, it.rtt).forEachIndexed { index, value ->
-                values["connection:${it.id}:${index + 1}"]?.text =
-                    if (mode != 0 && (index == 1 || index >= 3)) value.removeSuffix(" ms") else value
+            it.columns(model.rttVisible).drop(1).forEachIndexed { index, value ->
+                val column = index + 1
+                values["connection:${it.id}:$column"]?.text = if (mode == 0) value else when (column) {
+                    2, 4, 5 -> value.removeSuffix(" ms")
+                    3 -> value.removeSuffix(" KiB")
+                    else -> value
+                }
+            }
+            findViewWithTag<TextView>("pressure:${it.id}")?.apply {
+                text = "${it.channel}: ${it.pressure}"
             }
         }
         model.kpis.take(3).forEach { values[it.id]?.setTextColor(blue) }
