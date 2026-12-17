@@ -2664,6 +2664,74 @@ class SenderSessionTeardownTest {
         }
     }
 
+    @Test(timeout = 10_000) fun receiverFatalSupersedesRetiredReplacementRejection() {
+        replacementRejectionThenTerminal(deliverTerminal = true)
+    }
+
+    @Test(timeout = 10_000) fun replacementRejectionWithoutTerminalRemainsBoundedFailure() {
+        replacementRejectionThenTerminal(deliverTerminal = false)
+    }
+
+    private fun replacementRejectionThenTerminal(deliverTerminal: Boolean) {
+        runSession { server, session, link ->
+            val closeVideo = CountDownLatch(1)
+            val rejectionRecorded = CountDownLatch(1)
+            val allowTerminal = CountDownLatch(1)
+            val releasePeer = CountDownLatch(1)
+            val peer = CompletableFuture.runAsync {
+                attachPeer(server, session) { control, video, audio ->
+                    assertFalse(audio)
+                    assertTrue(closeVideo.await(3, TimeUnit.SECONDS))
+                    video.close()
+                    server.soTimeout = 3000
+                    server.accept().use { retry ->
+                        val hello = Wire.read(retry.inputStream)
+                        assertEquals(2, hello.json().getInt("incarnation"))
+                        Wire.write(retry.outputStream, Wire.control(Wire.ERROR, ID,
+                            Wire.obj("code" to "PROTOCOL", "message" to "Unknown or retired media session",
+                                "fatal" to true)))
+                    }
+                    assertTrue(allowTerminal.await(3, TimeUnit.SECONDS))
+                    if (deliverTerminal) Wire.write(control.outputStream, Wire.control(Wire.ERROR, ID,
+                        Wire.obj("code" to "DECODER_FAILED", "message" to "Receiver output failed", "fatal" to true)))
+                    assertEquals(Wire.ERROR, terminal(control).type)
+                    if (!deliverTerminal) assertTrue(releasePeer.await(6, TimeUnit.SECONDS))
+                }
+            }
+            try {
+                negotiate(link, session, onFailure = {
+                    session.failV4(it)
+                    rejectionRecorded.countDown()
+                })
+                session.prepare(link)
+                session.startWorkers()
+                closeVideo.countDown()
+                assertTrue("Replacement rejection was not recorded", rejectionRecorded.await(3, TimeUnit.SECONDS))
+                val rejection = session.outcome.failure
+                assertTrue(rejection is MediaAdmissionRejection)
+                allowTerminal.countDown()
+                if (deliverTerminal) {
+                    assertTrue(session.receiverReleased.await(3, TimeUnit.SECONDS))
+                    val failure = checkNotNull(session.outcome.failure)
+                    assertTrue(failure is ReceiverReportedFailure)
+                    assertEquals("DECODER_FAILED", SessionOutcome.errorCode(failure))
+                    assertSame(rejection, failure.suppressed.single())
+                }
+                session.sender.retireTransport()
+                if (!deliverTerminal) {
+                    assertSame(rejection, session.outcome.failure)
+                    assertFalse(session.cleanupSucceeded())
+                }
+                releasePeer.countDown()
+                peer.get(3, TimeUnit.SECONDS)
+            } finally {
+                closeVideo.countDown()
+                allowTerminal.countDown()
+                releasePeer.countDown()
+            }
+        }
+    }
+
     @Test(timeout = 10_000) fun missingTerminalResponseTimesOutWithoutAnUnboundedControlWait() {
         for (v2 in listOf(false, true)) runSession { server, session, link ->
             val peer = CompletableFuture.runAsync {
@@ -2935,7 +3003,8 @@ class SenderSessionTeardownTest {
     }
 
     private fun negotiate(link: ReceiverLink, session: Harness, telemetry: Boolean = false,
-                          waitForPeer: Boolean = true, beforeStart: () -> Unit = {}) {
+                          waitForPeer: Boolean = true, beforeStart: () -> Unit = {},
+                          onFailure: (Exception) -> Unit = session::failV4) {
         link.connect()
         val settings = Settings().apply { audio = false }
         val request = settings.request()
@@ -2948,7 +3017,7 @@ class SenderSessionTeardownTest {
         link.send(Wire.control(Wire.SESSION_REQUEST, ID, request))
         val acceptance = link.receive()
         if (telemetry) assertTrue(link.acceptedSessionTelemetry(acceptance.json()))
-        val tracks = installV4Media(link, session, acceptance, start = false)
+        val tracks = installV4Media(link, session, acceptance, start = false, onFailure = onFailure)
         beforeStart()
         tracks.start()
         if (waitForPeer) assertTrue("V4 lane was not admitted", session.laneAttached.await(3, TimeUnit.SECONDS))

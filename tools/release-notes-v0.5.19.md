@@ -11,6 +11,10 @@ Embedded version: `0.5.19` (version code 53).
   distinguishes transient pressure from rejected packets.
 - Statistics layouts keep columns stable during ordinary updates and adapt
   to narrow panels and enlarged text.
+- A valid receiver fatal control error recorded before the sender captures its
+  terminal outcome takes precedence over a preceding, strictly validated
+  replacement-media admission rejection. The rejection remains diagnostic
+  evidence and remains fatal if no control error arrives.
 
 ## Compatibility and limitations
 

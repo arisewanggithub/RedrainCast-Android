@@ -184,6 +184,48 @@ class SenderV4LaneTest {
         }
     }
 
+    @Test fun onlyValidProtocolErrorOnReplacementIsProvisional() {
+        data class Case(val previous: Int, val responseSession: Long, val code: String,
+                        val detail: String, val fatal: Boolean, val provisional: Boolean, val extra: Boolean = false)
+        val retired = "Unknown or retired media session"
+        val cases = listOf(
+            Case(1, session, "PROTOCOL", retired, true, true),
+            Case(0, session, "PROTOCOL", retired, true, false),
+            Case(1, session + 1, "PROTOCOL", retired, true, false),
+            Case(1, session, "PROTOCOL", "Invalid media token", true, true),
+            Case(1, session, "INTERNAL", retired, true, false),
+            Case(1, session, "PROTOCOL", retired, false, false),
+            Case(1, session, "PROTOCOL", "x".repeat(2049), true, false),
+            Case(1, session, "PROTOCOL", retired, true, false, extra = true)
+        )
+        for (case in cases) for (track in 1..2) server().use { server ->
+            val peer = CompletableFuture.runAsync {
+                server.accept().use { socket ->
+                    WireV4.read(socket.inputStream)
+                    val body = Wire.obj("code" to case.code, "message" to case.detail, "fatal" to case.fatal)
+                    if (case.extra) body.put("track", 1)
+                    WireV4.write(socket.outputStream, Message.json(Type.ERROR, body, case.responseSession))
+                }
+            }
+            SenderV4Lane(ReceiverTarget("127.0.0.1", server.localPort), session, track, token,
+                initialIncarnation = case.previous).use { lane ->
+                val error = assertThrows(Exception::class.java) { lane.attach() }
+                if (case.provisional) {
+                    assertTrue(error is MediaAdmissionRejection)
+                    val outcome = SessionOutcome()
+                    assertTrue(outcome.record(error, SessionOutcome.Origin.RECEIVER_WRITE))
+                    assertEquals("PROTOCOL", outcome.terminal(session, false).json().getString("code"))
+                    val stopped = SessionOutcome()
+                    stopped.requestStop()
+                    assertTrue(stopped.record(error, SessionOutcome.Origin.RECEIVER_WRITE))
+                    assertSame(error, stopped.failure)
+                }
+                else assertTrue(error is ProtocolException)
+            }
+            peer.get(3, TimeUnit.SECONDS)
+        }
+    }
+
     @Test fun blockedAudioAcknowledgementDoesNotDelayVideoAndStopClosesOnlyThatLane() {
         server().use { server ->
             val audioEntered = CountDownLatch(1)

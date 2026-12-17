@@ -35,6 +35,8 @@ class SessionOutcomeTest {
         val outcome = SessionOutcome()
         val capture = IOException("CAPTURE_FAILED: fixture encoder failure")
         outcome.record(capture, SessionOutcome.Origin.CAPTURE)
+        assertFalse(outcome.record(MediaAdmissionRejection("Rejected replacement"),
+            SessionOutcome.Origin.RECEIVER_WRITE))
         assertFalse(outcome.record(ReceiverReportedFailure("DECODER_FAILED", "Peer cleanup failed"),
             SessionOutcome.Origin.RECEIVER_READ, closing = true))
         assertSame(capture, outcome.failure)
