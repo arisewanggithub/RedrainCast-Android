@@ -666,8 +666,8 @@ Encoded waiting queues exclude packets already dequeued into codec work.
 Android reports `Packets` (waiting encoded count), `Size` (queued encoded bytes
 plus retained input bytes), and `Span` (waiting packet-start PTS range) for
 Video and Audio over the preceding 1-second panel interval. The title is
-`CONNECTIONS & QUEUES — current (peak) / ceiling`; peaks are omitted when equal
-to current, and the three maxima are independent. Retained decoded recovery
+`CONNECTIONS & QUEUES — current (peak) / ceiling`; peaks are always shown,
+including when equal to current, and the three maxima are independent. Retained decoded recovery
 bytes are a subset of retained input, not counted twice; reservation/release
 changes also update Size and its peak. Audio's temporary reservation conservatively
 covers up to 120 ms PCM. Normal PCM output is not part of the cap, and video
@@ -761,13 +761,16 @@ Compact landscape panel width is capped at 50% of the viewport so the taller
 video metadata group still leaves more than half the player area uncovered.
 Within that panel, video and audio receive column shares of 1.35 and 1.25.
 Connections and queues occupy a full-width table below them rather than a
-narrow third column. Shared content-sized columns align all channel rows and
-headers as live queue sizes change, without reducing text size or removing units.
+narrow third column. Shared columns reserve space for the headers and current/peak/ceiling
+format rather than sizing from live values; headers and channel rows stay aligned
+as queue sizes change, without reducing text size or removing units. RTT availability
+can reflow the columns, but ordinary updates cannot.
 Android shows tracked Size and its ceiling in KiB to one decimal;
 zero is `0.0 KiB`, and positive values below 0.1 KiB are `<0.1 KiB`.
 Compact cells share units in headers (KiB and ms); full cells carry their units.
 Explicit examples are `0 (3) / 256`, `0.0 (8.0) / 512.0 KiB`,
-`0.0 (11.0) / 500.0 ms`. Packets counts waiting encoded packets only; Size
+`0.0 (11.0) / 500.0 ms`, and an empty queue shows `0 (0) / 256`,
+`0.0 (0.0) / 512.0 KiB`, `0.0 (0.0) / 500.0 ms`. Packets counts waiting encoded packets only; Size
 also includes retained input, so it is not necessarily a direct limit on Packets alone.
 When larger accessibility fonts exceed the available width, the shared columns
 shrink and cells wrap rather than clipping the rightmost metrics.

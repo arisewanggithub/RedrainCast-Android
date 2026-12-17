@@ -645,15 +645,15 @@ class PlaybackStatisticsTest {
             return PlaybackStatisticsText.display(PlaybackStatisticsSampler().sample(1000, sample), 1, 1).connections
         }
         val small = display(0, 1, 102, 103)
-        assertEquals("2 / 48", small[0].queued)
-        assertEquals("1 / 256", small[1].queued)
-        assertEquals("0.0 / <0.1 KiB", small[0].limits)
-        assertEquals("<0.1 / 0.1 KiB", small[1].limits)
+        assertEquals("2 (2) / 48", small[0].queued)
+        assertEquals("1 (1) / 256", small[1].queued)
+        assertEquals("0.0 (0.0) / <0.1 KiB", small[0].limits)
+        assertEquals("<0.1 (<0.1) / 0.1 KiB", small[1].limits)
         val typical = display(2_048, 3_840, 8 * 1024 * 1024, 512 * 1024)
-        assertEquals("2 / 48", typical[0].queued)
-        assertEquals("1 / 256", typical[1].queued)
-        assertEquals("2.0 / 8192.0 KiB", typical[0].limits)
-        assertEquals("3.8 / 512.0 KiB", typical[1].limits)
+        assertEquals("2 (2) / 48", typical[0].queued)
+        assertEquals("1 (1) / 256", typical[1].queued)
+        assertEquals("2.0 (2.0) / 8192.0 KiB", typical[0].limits)
+        assertEquals("3.8 (3.8) / 512.0 KiB", typical[1].limits)
     }
 
     @Test fun currentAndIndependentPeaksAndLastPressureAreShownForBothMediaTracks() {
@@ -677,9 +677,9 @@ class PlaybackStatisticsTest {
         assertEquals("CONNECTIONS & QUEUES — current (peak) / ceiling", model.connectionTitle)
         val equal = PlaybackStatisticsText.display(PlaybackStatisticsSampler().sample(2000,
             sample.copy(videoQueue = EncodedQueueStatistics(2, 2048, 20_000, null, 1024))), 800, 900)
-        assertEquals("2 / 48", equal.connections[0].queued)
-        assertEquals("2.0 / 1.0 KiB", equal.connections[0].limits)
-        assertEquals("20.0 / 250.0 ms", equal.connections[0].span)
+        assertEquals("2 (2) / 48", equal.connections[0].queued)
+        assertEquals("2.0 (2.0) / 1.0 KiB", equal.connections[0].limits)
+        assertEquals("20.0 (20.0) / 250.0 ms", equal.connections[0].span)
         assertTrue(PlaybackStatisticsText.format(PlaybackStatisticsSampler().sample(3000, sample), 800, 900)
             .contains("Video: Rejected: PTS"))
     }
@@ -719,7 +719,7 @@ class PlaybackStatisticsTest {
         assertEquals("N/A", model(null).copy(rttVisible = true).connections.last().rtt)
     }
 
-    @Test fun sizeUsesTrackedBudgetNotEncodedBytesAndOmitsEqualPeaks() {
+    @Test fun sizeUsesTrackedBudgetNotEncodedBytesAndAlwaysShowsEqualPeaks() {
         val queue = EncodedQueueStatistics(0, 0, 0, null, 512 * 1024, 256, 500_000,
             peakEntries = 3, peakBytes = 0, peakSpanUs = 11_000,
             trackedBytes = 0, peakTrackedBytes = 8192)
@@ -730,9 +730,9 @@ class PlaybackStatisticsTest {
         assertEquals("0.0 (11.0) / 500.0 ms", model.connections[1].span)
         val equal = PlaybackStatisticsText.display(PlaybackStatisticsSampler().sample(2000,
             sample.copy(audioQueue = queue.copy(peakEntries = 0, peakTrackedBytes = 0, peakSpanUs = 0))), 1, 1)
-        assertEquals("0 / 256", equal.connections[1].queued)
-        assertEquals("0.0 / 512.0 KiB", equal.connections[1].limits)
-        assertEquals("0.0 / 500.0 ms", equal.connections[1].span)
+        assertEquals("0 (0) / 256", equal.connections[1].queued)
+        assertEquals("0.0 (0.0) / 512.0 KiB", equal.connections[1].limits)
+        assertEquals("0.0 (0.0) / 500.0 ms", equal.connections[1].span)
     }
 
     @Test fun trackCounterDiscontinuitiesResetOnlyTheirOwnMeasurementBaselines() {

@@ -243,11 +243,9 @@ object PlaybackStatisticsText {
         }
         fun byteNumber(value: Int): String =
             if (value > 0 && value < 102.4) "<0.1" else number(value / 1024.0)
-        fun peak(current: Int, peak: Int) = if (peak > current) "$current ($peak)" else "$current"
-        fun peakBytes(current: Int, peak: Int): String =
-            if (peak > current) "${byteNumber(current)} (${byteNumber(peak)})" else byteNumber(current)
-        fun peakSpan(current: Long, peak: Long): String =
-            if (peak > current) "${number(current / 1000.0)} (${number(peak / 1000.0)})" else number(current / 1000.0)
+        fun peak(current: Int, peak: Int) = "$current ($peak)"
+        fun peakBytes(current: Int, peak: Int) = "${byteNumber(current)} (${byteNumber(peak)})"
+        fun peakSpan(current: Long, peak: Long) = "${number(current / 1000.0)} (${number(peak / 1000.0)})"
         fun connection(id: String, label: String, queue: EncodedQueueStatistics?, activity: Long?) =
             StatisticsConnection(id, label,
                 queue?.let { "${peak(it.entries, it.peakEntries)} / ${it.maximumEntries}" } ?: "N/A",

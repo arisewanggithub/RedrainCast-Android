@@ -471,21 +471,23 @@ class PlaybackStatisticsOverlayTest {
                 val height = (800 * density).toInt()
                 val first = snapshot()
                 val second = first.copy(input = first.input.copy(
-                    videoQueue = EncodedQueueStatistics(3, 4096, 30_000, 1, 1024 * 1024, 20, 500_000),
-                    audioQueue = EncodedQueueStatistics(4, 512, 40_000, 2, 256 * 1024, 30, 750_000),
+                    videoQueue = EncodedQueueStatistics(3, 4096, 30_000, 1, 1024 * 1024, 20, 500_000,
+                        peakEntries = 20, peakSpanUs = 500_000),
+                    audioQueue = EncodedQueueStatistics(4, 512, 40_000, 2, 256 * 1024, 30, 750_000,
+                        peakEntries = 30, peakSpanUs = 750_000),
                     videoLastPacketAgeMs = 12, audioLastPacketAgeMs = 34, controlAgeMs = 56, rttMs = 99))
                 val small = first.copy(input = first.input.copy(
                     videoQueue = EncodedQueueStatistics(1, 1, 0, null, 102, 48),
                     audioQueue = EncodedQueueStatistics(0, 0, 0, null, 512 * 1024, 256)))
                 val expected = listOf(
-                    mapOf("video" to listOf("Video", "2 / 48", "20.0 / 250.0 ms", "2.0 / 8192.0 KiB", "125 ms", "—"),
-                        "audio" to listOf("Audio", "1 / 48", "20.0 / 250.0 ms", "3.8 / 512.0 KiB", "150 ms", "—"),
+                    mapOf("video" to listOf("Video", "2 (2) / 48", "20.0 (20.0) / 250.0 ms", "2.0 (2.0) / 8192.0 KiB", "125 ms", "—"),
+                        "audio" to listOf("Audio", "1 (1) / 48", "20.0 (20.0) / 250.0 ms", "3.8 (3.8) / 512.0 KiB", "150 ms", "—"),
                         "control" to listOf("Control", "—", "—", "—", "266 ms", "78 ms")),
-                    mapOf("video" to listOf("Video", "3 / 20", "30.0 / 500.0 ms", "4.0 / 1024.0 KiB", "12 ms", "—"),
-                        "audio" to listOf("Audio", "4 / 30", "40.0 / 750.0 ms", "0.5 / 256.0 KiB", "34 ms", "—"),
+                    mapOf("video" to listOf("Video", "3 (20) / 20", "30.0 (500.0) / 500.0 ms", "4.0 (4.0) / 1024.0 KiB", "12 ms", "—"),
+                        "audio" to listOf("Audio", "4 (30) / 30", "40.0 (750.0) / 750.0 ms", "0.5 (0.5) / 256.0 KiB", "34 ms", "—"),
                         "control" to listOf("Control", "—", "—", "—", "56 ms", "99 ms")),
-                    mapOf("video" to listOf("Video", "1 / 48", "0.0 / 250.0 ms", "<0.1 / <0.1 KiB", "125 ms", "—"),
-                        "audio" to listOf("Audio", "0 / 256", "0.0 / 250.0 ms", "0.0 / 512.0 KiB", "150 ms", "—"),
+                    mapOf("video" to listOf("Video", "1 (1) / 48", "0.0 (0.0) / 250.0 ms", "<0.1 (<0.1) / <0.1 KiB", "125 ms", "—"),
+                        "audio" to listOf("Audio", "0 (0) / 256", "0.0 (0.0) / 250.0 ms", "0.0 (0.0) / 512.0 KiB", "150 ms", "—"),
                         "control" to listOf("Control", "—", "—", "—", "266 ms", "78 ms")))
                 listOf(first, second, small).forEachIndexed { index, value ->
                     overlay.show(value, width, height)
@@ -630,6 +632,90 @@ class PlaybackStatisticsOverlayTest {
         } finally { controller.pause().stop().destroy() }
     }
 
+    @Test fun connectionColumnPositionsIgnoreLiveValuesButFollowRttAvailability() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        try {
+            for ((densityDpi, fontScale) in listOf(160 to 1f, 450 to 1.15f, 160 to 2f)) {
+                val configuration = android.content.res.Configuration(activity.resources.configuration).apply {
+                    this.densityDpi = densityDpi
+                    this.fontScale = fontScale
+                }
+                val context = activity.createConfigurationContext(configuration)
+                for ((width, height) in listOf(800 to 800, 360 to 800, 800 to 360)) {
+                    val parent = FrameLayout(context)
+                    val overlay = PlaybackStatisticsOverlay(context)
+                    parent.addView(overlay, FrameLayout.LayoutParams(-1, -2))
+                    activity.setContentView(parent)
+                    val base = snapshot()
+                    fun sample(index: Int, rtt: Long?) = base.copy(input = base.input.copy(
+                        videoQueue = if (index == 1) EncodedQueueStatistics(48, 8388608, 250000, 250, 8388608,
+                            peakEntries = 48, peakBytes = 8388608, peakSpanUs = 250000)
+                            else EncodedQueueStatistics(if (index == 0) 0 else 1, if (index == 0) 0 else 1024,
+                                if (index == 0) 0 else 8000, null, 8388608, peakEntries = if (index == 0) 3 else 4,
+                                peakBytes = if (index == 0) 4096 else 8192, peakSpanUs = if (index == 0) 11000 else 60000),
+                        audioQueue = if (index == 1) EncodedQueueStatistics(48, 524288, 250000, 250, 524288)
+                            else EncodedQueueStatistics(if (index == 0) 0 else 2, if (index == 0) 0 else 2048,
+                                if (index == 0) 0 else 9000, null, 524288, 256, 500000,
+                                peakEntries = if (index == 0) 0 else 3, peakBytes = if (index == 0) 0 else 4096,
+                                peakSpanUs = if (index == 0) 0 else 40000),
+                        videoLastPacketAgeMs = listOf(0L, 10000L, 12L)[index],
+                        audioLastPacketAgeMs = listOf(1L, 10000L, 34L)[index],
+                        controlAgeMs = listOf(2L, 10000L, 56L)[index],
+                        rttMs = rtt))
+                    fun render(value: PlaybackStatisticsSnapshot): Map<String, Pair<Int, Int>> {
+                        overlay.show(value, width, height)
+                        shadowOf(Looper.getMainLooper()).idle()
+                        parent.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+                        parent.layout(0, 0, width, height)
+                        val table = overlay.findViewWithTag<ViewGroup>("connectionTable")
+                        table.measure(View.MeasureSpec.makeMeasureSpec(table.width, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+                        table.layout(table.left, table.top, table.right, table.top + table.measuredHeight)
+                        val columns = if (value.input.rttMs == null) 0..4 else 0..5
+                        return listOf("header", "video", "audio", "control").flatMap { id ->
+                            columns.map { column ->
+                                val cell = checkNotNull(overlay.findViewWithTag<TextView>("connection:$id:$column"))
+                                assertTrue(cell.width > 0)
+                                if (column > 0) assertEquals(Gravity.END or Gravity.CENTER_VERTICAL, cell.gravity)
+                                repeat(cell.lineCount) { line ->
+                                    assertTrue("Connection text clipped: ${cell.text} at $width x $height, $densityDpi/$fontScale",
+                                        cell.layout.getLineLeft(line) >= -1 && cell.layout.getLineRight(line) <=
+                                            cell.width - cell.compoundPaddingLeft - cell.compoundPaddingRight + 1)
+                                    assertEquals(0, cell.layout.getEllipsisCount(line))
+                                }
+                                "$id:$column" to (cell.left to cell.right)
+                            }
+                        }.toMap()
+                    }
+                    val hidden = render(sample(0, null))
+                    assertEquals("0 (0) / 256", overlay.findViewWithTag<TextView>("connection:audio:1").text.toString())
+                    assertEquals(if (minOf(width, height) / context.resources.displayMetrics.density < 600)
+                        "0.0 (0.0) / 500.0" else "0.0 (0.0) / 500.0 ms",
+                        overlay.findViewWithTag<TextView>("connection:audio:2").text.toString())
+                    assertEquals(if (minOf(width, height) / context.resources.displayMetrics.density < 600)
+                        "0.0 (0.0) / 512.0" else "0.0 (0.0) / 512.0 KiB",
+                        overlay.findViewWithTag<TextView>("connection:audio:3").text.toString())
+                    assertNull(overlay.findViewWithTag<View>("connection:header:5"))
+                    assertEquals(hidden, render(sample(1, null)))
+                    assertEquals(hidden, render(sample(2, null)))
+                    val visible = render(sample(0, 0))
+                    assertNotNull(overlay.findViewWithTag<View>("connection:header:5"))
+                    assertEquals(visible, render(sample(1, 9999)))
+                    assertEquals(visible, render(sample(2, 78)))
+                    assertEquals(hidden, render(sample(2, null)))
+                    assertNull(overlay.findViewWithTag<View>("connection:control:5"))
+                    assertEquals(visible, render(sample(1, 9999)))
+                    assertNotNull(overlay.findViewWithTag<View>("connection:control:5"))
+                    for (id in listOf("video", "audio", "control")) for (column in 0..5) {
+                        assertEquals(visible["header:$column"], visible["$id:$column"])
+                    }
+                }
+            }
+        } finally { controller.pause().stop().destroy() }
+    }
+
     @Test fun connectionColumnsWrapWithoutClippingAtAccessibilityFontScale() {
         val controller = Robolectric.buildActivity(Activity::class.java).setup()
         val activity = controller.get()
@@ -696,7 +782,10 @@ class PlaybackStatisticsOverlayTest {
                 val value = overlay.findViewWithTag<TextView>("connection:$id:$column")
                 assertEquals("Column $column must align for $id", header.left, value.left)
                 assertEquals(header.width, value.width)
-                if (!allowWrapping) assertEquals("Connection value must not wrap: ${value.text}", 1, value.lineCount)
+                if (!allowWrapping) assertEquals("Connection value must not wrap: ${value.text}; width=${value.width}, " +
+                    "paint=${value.paint.measureText(value.text.toString())}, scale=${value.textScaleX}, " +
+                    "available=${table.width}, columns=${(0..5).map { overlay.findViewWithTag<TextView>("connection:header:$it").width }}",
+                    1, value.lineCount)
                 assertTrue("Connection cell has no width: ${value.text}", value.width > 0)
                 assertTrue("Connection cell outside table: ${value.text}", value.left >= 0)
                 assertTrue("Connection cell outside table: ${value.text}, left=${value.left}, right=${value.right}, table=${table.width}",

@@ -264,9 +264,10 @@ Queues contain waiting packets only, excluding dequeued codec work. The table
 title is **CONNECTIONS & QUEUES — current (peak) / ceiling**. Video and Audio
 show `Packets` (waiting encoded packets), `Size` (queued encoded bytes plus
 retained input bytes), and `Span` (waiting packet-start PTS range) over the
-preceding 1-second panel interval. Peaks are omitted when equal to current; the
-maxima are independent and include retained reservation/release changes. Examples:
-`0 (3) / 256`, `0.0 (8.0) / 512.0 KiB`, `0.0 (11.0) / 500.0 ms`.
+preceding 1-second panel interval. Peaks are always shown, including when equal
+to current; the maxima are independent and include retained reservation/release
+changes. Examples: `0 (3) / 256`, `0.0 (8.0) / 512.0 KiB`, `0.0 (11.0) / 500.0 ms`;
+an empty queue shows `0 (0) / 256`, `0.0 (0.0) / 512.0 KiB`, `0.0 (0.0) / 500.0 ms`.
 Retained decoded recovery bytes are a subset of retained input, not counted twice.
 Audio's temporary reservation conservatively covers up to 120 ms PCM; normal PCM
 output is not part of the cap, and video native decoder buffers are not tracked.
@@ -484,8 +485,10 @@ statistics.
   policy; the app does not bypass those protections.
 
 The playback statistics connection/queue table spans the full overlay width,
-including on landscape phones. Shared content-sized columns keep headers and
-live values aligned instead of squeezing the columns into a narrow sidebar.
+including on landscape phones. Shared columns reserve space for headers and
+the current/peak/ceiling format rather than sizing from live values; ordinary
+updates keep column positions stable, while RTT appearance can reflow the table.
+Enlarged fonts can wrap values without clipping.
 
 ### Android media scheduling
 

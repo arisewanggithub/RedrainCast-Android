@@ -178,12 +178,10 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
 
     private fun connections(parent: LinearLayout, model: PlaybackStatisticsDisplay, size: Float) {
         parent.addView(label(model.connectionTitle, size, bold = true).apply { tag = "connectionTitle" })
-        val table = TableLayout(context).apply {
-            tag = "connectionTable"
-            isStretchAllColumns = true
-            isShrinkAllColumns = true
-        }
-        fun row(id: String?, content: List<String>) = TableRow(context).apply {
+        val table = ConnectionTable(model.connectionHeaders, size).apply { tag = "connectionTable" }
+        fun row(id: String?, content: List<String>) = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            isBaselineAligned = false
             content.forEachIndexed { index, text ->
                 val title = if (size <= 12f) {
                     if (id == null) when (index) {
@@ -200,15 +198,22 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
                 val cell = label(title, size, numeric = id != null && index > 0, bold = id == null).apply {
                     if (size <= 12f) {
                         setPadding(0, 0, 0, 0)
-                        if (id != null && index > 0) typeface = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+                        if (id != null && index > 0) {
+                            typeface = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+                            if (resources.configuration.fontScale in 1.1f..1.2f) textScaleX = 0.85f
+                        }
+                        else if (resources.configuration.fontScale >= 1.1f)
+                            typeface = Typeface.create("sans-serif-condensed",
+                                if (id == null) Typeface.BOLD else Typeface.NORMAL)
+                        if ((id == null || index == 0) && resources.configuration.fontScale in 1.1f..1.2f)
+                            textScaleX = 0.9f
                     }
                     contentDescription = if (id == null || index == 0) text else null
                     if (index > 0) gravity = Gravity.END or Gravity.CENTER_VERTICAL
                     tag = "connection:${id ?: "header"}:$index"
                 }
                 if (id != null && index > 0) values["connection:$id:$index"] = cell
-                // Row weights absorb pixel remainders from TableLayout's column shrinking.
-                addView(cell, TableRow.LayoutParams(-2, -2, 1f))
+                addView(cell, LayoutParams(0, -2))
             }
         }
         table.addView(row(null, model.connectionHeaders), LayoutParams(-1, -2))
@@ -221,6 +226,144 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
             parent.addView(label("${item.channel}: ${item.pressure}", size).apply {
                 tag = "pressure:${item.id}"
             })
+        }
+    }
+
+    private data class ConnectionColumn(val minimum: Int, val preferred: Int, val wide: Int)
+
+    /** Column widths are reserved from the format, never from a changing cell's native text width. */
+    private inner class ConnectionTable(headers: List<String>, size: Float) : LinearLayout(context) {
+        private val compact = size <= 12f
+        private val columns: List<ConnectionColumn>
+        private var measuredWidths = intArrayOf()
+
+        init {
+            orientation = VERTICAL
+            val header = label("", size, bold = true)
+            val channelLabel = label("", size)
+            val numeric = label("", size, numeric = true)
+            listOf(header, channelLabel, numeric).forEach { it.layoutParams = LayoutParams(-2, -2) }
+            if (compact) {
+                header.setPadding(0, 0, 0, 0)
+                channelLabel.setPadding(0, 0, 0, 0)
+                numeric.setPadding(0, 0, 0, 0)
+                numeric.typeface = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+                if (resources.configuration.fontScale in 1.1f..1.2f) {
+                    numeric.textScaleX = 0.85f
+                    header.textScaleX = 0.9f
+                    channelLabel.textScaleX = 0.9f
+                }
+                if (resources.configuration.fontScale >= 1.1f) {
+                    header.typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+                    channelLabel.typeface = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+                }
+            }
+            fun width(text: String, view: TextView): Int {
+                view.text = text
+                view.measure(MeasureSpec.makeMeasureSpec(100_000, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+                val native = view.layout.getLineWidth(0)
+                return kotlin.math.ceil(maxOf(native, view.paint.measureText(text))).toInt() +
+                    view.compoundPaddingLeft + view.compoundPaddingRight
+            }
+            fun tokenWidth(text: String, view: TextView) = text.split(' ').maxOf { width(it, view) }
+            val formats = listOf(
+                listOf("Control", "Video", "Audio"),
+                listOf("48 (48) / 48"),
+                listOf("888.8 (888.8) / 888.8" + if (compact) "" else " ms"),
+                listOf((if (compact) "8.8 (8.8)" else "8888.8 (8888.8)") +
+                    " / 8888.8" + if (compact) "" else " KiB"),
+                listOf("88888" + if (compact) "" else " ms"),
+                listOf("8888" + if (compact) "" else " ms"))
+            val wideSize = "8192.0 (8192.0) / 8192.0" + if (compact) "" else " KiB"
+            columns = headers.mapIndexed { index, text ->
+                val caption = if (!compact) text else when (index) {
+                    0 -> "Ch."
+                    2 -> "Span ms"
+                    3 -> "Size KiB"
+                    4 -> "Last ms"
+                    5 -> "RTT ms"
+                    else -> text
+                }
+                val channel = if (index == 0) listOf(if (compact) "Ctrl" else "Control", "Video", "Audio") else emptyList()
+                val samples = if (index == 0) emptyList() else formats[index] + listOf("N/A", "—")
+                val sampleView = if (index == 0) header else numeric
+                val minimumHeaderWidth = if (compact && resources.configuration.fontScale in 1.1f..1.2f)
+                    width(caption, header) else tokenWidth(caption, header)
+                val minimumWidth = maxOf(minimumHeaderWidth, channel.maxOfOrNull { tokenWidth(it, channelLabel) + 3 } ?: 0,
+                    samples.maxOfOrNull { tokenWidth(it, sampleView) } ?: 0,
+                    if (index == 3) tokenWidth(wideSize, sampleView) else 0)
+                val preferredWidth = maxOf(width(caption, header), channel.maxOfOrNull { width(it, channelLabel) + 3 } ?: 0,
+                    samples.maxOfOrNull { width(it, sampleView) } ?: 0)
+                ConnectionColumn(minimumWidth, preferredWidth,
+                    if (index == 3) maxOf(preferredWidth, width(wideSize, sampleView) + 3) else preferredWidth)
+            }
+        }
+
+        private fun widths(available: Int): IntArray {
+            val result = IntArray(columns.size)
+            fun grow(target: (ConnectionColumn) -> Int) {
+                var remaining = available - result.sum()
+                if (remaining <= 0) return
+                val gaps = IntArray(columns.size) { (target(columns[it]) - result[it]).coerceAtLeast(0) }
+                val total = gaps.sum()
+                if (total == 0) return
+                var assigned = 0
+                for (index in gaps.indices) {
+                    val share = if (remaining >= total) gaps[index] else gaps[index] * remaining / total
+                    result[index] += share
+                    assigned += share
+                }
+                remaining -= assigned
+                for (index in gaps.indices.sortedByDescending { gaps[it] }) {
+                    if (remaining <= 0) break
+                    if (gaps[index] > 0 && result[index] < target(columns[index])) {
+                        result[index]++
+                        remaining--
+                    }
+                }
+            }
+            if (available < columns.sumOf { it.minimum }) {
+                val total = columns.sumOf { it.minimum }
+                columns.forEachIndexed { index, column -> result[index] = available * column.minimum / total }
+                var remaining = available - result.sum()
+                for (index in columns.indices.sortedByDescending { columns[it].minimum }) {
+                    if (remaining-- <= 0) break
+                    result[index]++
+                }
+            } else {
+                columns.forEachIndexed { index, column -> result[index] = column.minimum }
+                if (compact) {
+                    val sizeColumn = 3
+                    result[sizeColumn] += minOf(
+                        (columns[sizeColumn].wide - result[sizeColumn]).coerceAtLeast(0),
+                        available - result.sum())
+                }
+                grow { it.preferred }
+                grow { it.wide }
+                var remaining = available - result.sum()
+                if (remaining > 0) {
+                    val share = remaining / columns.size
+                    columns.indices.forEach { result[it] += share }
+                    remaining -= share * columns.size
+                    for (index in columns.indices) if (remaining-- > 0) result[index]++
+                }
+            }
+            return result
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val available = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED)
+                columns.sumOf { it.preferred } else MeasureSpec.getSize(widthMeasureSpec)
+            val assignedWidths = widths(available)
+            if (!measuredWidths.contentEquals(assignedWidths)) {
+                measuredWidths = assignedWidths
+                for (row in 0 until childCount) {
+                    val cells = getChildAt(row) as LinearLayout
+                    assignedWidths.forEachIndexed { index, width -> cells.getChildAt(index).layoutParams.width = width }
+                }
+            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
         }
     }
 

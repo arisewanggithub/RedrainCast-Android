@@ -48,6 +48,7 @@
     "rows": ["Video", "Audio", "Control"],
     "mediaQueueScope": "Encoded waiting packets only, excluding dequeued/in-flight codec work. Does not alter media admission limits or inclusive diagnostic counters.",
     "mediaQueued": "Packet count and payload bytes.",
+    "androidQueueFormat": "Packets, Size and Span always show current (peak) / ceiling, including when peak equals current.",
     "mediaSpan": "Actual packet-start PTS range / selected per-track queue maximum, in ms.",
     "safetyCaps": "Additional per-track encoded queue byte and packet caps.",
     "mediaLastActivity": "Monotonic age since the last valid media packet received; not queue oldest-admission age.",

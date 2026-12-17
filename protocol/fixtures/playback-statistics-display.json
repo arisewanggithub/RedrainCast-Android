@@ -57,9 +57,9 @@
   ],
   "semantics": {
     "queues": "Packets and Span describe waiting encoded packets only; excludes dequeued codec work. Size tracks queued encoded bytes plus retained input bytes, including retained decoded recovery bytes as a subset, without double-counting. Audio temporary reservation is conservative up to 120 ms PCM; normal PCM output is not part of the cap; video native decoder buffers are not tracked.",
-    "queuePeaks": "Android shows current (peak) / ceiling packets, tracked size and packet-start PTS span per media track over the preceding 1-second panel interval; omit peak when it equals current. The maxima are independent and include retained reservation/release changes. Pressure is separate from waiting packets and labels rejected versus transient admission pressure.",
+    "queuePeaks": "Android always shows current (peak) / ceiling packets, tracked size and packet-start PTS span per media track over the preceding 1-second panel interval, including when peak equals current. The maxima are independent and include retained reservation/release changes. Pressure is separate from waiting packets and labels rejected versus transient admission pressure.",
     "queueByteDisplay": "One decimal KiB; zero is 0.0 KiB and positive values below 0.1 KiB are <0.1 KiB. Compact cells share the KiB unit in the Size header and omit it from each value.",
-    "queueExamples": ["0 (3) / 256","0.0 (8.0) / 512.0 KiB","0.0 (11.0) / 500.0 ms"],
+    "queueExamples": ["0 (3) / 256","0.0 (8.0) / 512.0 KiB","0.0 (11.0) / 500.0 ms","0 (0) / 256","0.0 (0.0) / 512.0 KiB","0.0 (0.0) / 500.0 ms"],
     "lastActivity": "Monotonic age since last fully received valid media packet; control uses last valid control message, not oldest queue age.",
     "rtt": "Only Control has matching-own-nonce RTT; Video and Audio are not applicable.",
     "skippedRecent": "recent skipped / (recent actual presented + recent skipped); unavailable or empty denominator is N/A.",
