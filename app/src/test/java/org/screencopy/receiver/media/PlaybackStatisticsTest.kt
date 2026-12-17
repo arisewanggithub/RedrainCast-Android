@@ -12,8 +12,8 @@ class PlaybackStatisticsTest {
         fun observation() = (field.get(player) as java.util.concurrent.atomic.AtomicReference<*>).get()
         try {
             player.offer(AccessUnit(0, ByteArray(4)))
-            val initial = checkNotNull(observation())
             assertEquals(1, checkNotNull(player.panelQueueStatistics()).entries)
+            val initial = checkNotNull(observation())
             demand.set(2)
             player.offer(AccessUnit(1000, ByteArray(4)))
             assertSame(initial, observation())
@@ -645,6 +645,31 @@ class PlaybackStatisticsTest {
         assertEquals("1 packets · 3.8 KiB", typical[1].queued)
         assertEquals("48 packets · 8192.0 KiB", typical[0].limits)
         assertEquals("256 packets · 512.0 KiB", typical[1].limits)
+    }
+
+    @Test fun currentAndIndependentPeaksAndLastPressureAreShownForBothMediaTracks() {
+        fun queue(entries: Int, bytes: Int, span: Long, peakEntries: Int, peakBytes: Int, peakSpan: Long,
+                  rejected: Boolean) = EncodedQueueStatistics(entries, bytes, span, null, 1024,
+            peakEntries = peakEntries, peakBytes = peakBytes, peakSpanUs = peakSpan,
+            lastPressure = QueuePressure(0, QueueLimit.PTS, entries, bytes, entries + 1, bytes + 1L,
+                peakSpan, 48, 1024, 250_000, incomingPtsUs = 123), lastRejected = rejected)
+        val sample = input().copy(videoQueue = queue(2, 2048, 20_000, 4, 4096, 60_000, true),
+            audioQueue = queue(1, 1024, 0, 3, 3072, 40_000, false))
+        val model = PlaybackStatisticsText.display(PlaybackStatisticsSampler().sample(1000, sample), 800, 900)
+        assertEquals("2/4 packets · 2.0/4.0 KiB", model.connections[0].queued)
+        assertEquals("20.0/60.0 / 250.0 ms", model.connections[0].span)
+        assertEquals("Rejected: PTS · queued 2 · incoming 123 us", model.connections[0].pressure)
+        assertEquals("1/3 packets · 1.0/3.0 KiB", model.connections[1].queued)
+        assertEquals("0.0/40.0 / 250.0 ms", model.connections[1].span)
+        assertEquals("Pressure: PTS · queued 1 · incoming 123 us", model.connections[1].pressure)
+        assertEquals("—", model.connections[2].pressure)
+        assertEquals("Queue: current/peak (1 s; single = equal)", model.notes.last())
+        val equal = PlaybackStatisticsText.display(PlaybackStatisticsSampler().sample(2000,
+            sample.copy(videoQueue = EncodedQueueStatistics(2, 2048, 20_000, null, 1024))), 800, 900)
+        assertEquals("2 packets · 2.0 KiB", equal.connections[0].queued)
+        assertEquals("20.0 / 250.0 ms", equal.connections[0].span)
+        assertTrue(PlaybackStatisticsText.format(PlaybackStatisticsSampler().sample(3000, sample), 800, 900)
+            .contains("Video: Rejected: PTS"))
     }
 
     @Test fun lastPacketActivityNeverReusesQueueAdmissionAgeAndOnlyControlHasRtt() {

@@ -261,6 +261,11 @@ that track's rolling measurement baseline. The incoming-session transition
 closes any idle full diagnostics dialog before playback starts.
 Media Last activity is the age of the last received packet, not oldest queue age.
 Queues contain waiting packets only, excluding dequeued codec work.
+Video and Audio each show current/peak packets, payload bytes and packet-start PTS
+span over the preceding 1-second panel interval; a single value means current
+equals peak. The maxima are independent. Last admission pressure is shown
+separately and distinguishes rejected from transient pressure; an incoming
+packet is never counted as queued unless admitted.
 Android's actual MediaCodec-rendered
 Presented values differ from Windows' accepted presentation API calls; neither
 claims screen scanout. Android does not display Playback epoch or Occluded

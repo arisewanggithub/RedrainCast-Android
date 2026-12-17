@@ -32,6 +32,7 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
         (listOf(model.header) + (model.kpis + model.totals + model.video + model.audio +
             model.footer).map { "${it.label}: ${it.value}" } +
             model.connections.map { "${it.channel}: ${it.queued}, ${it.span}, ${it.limits}, ${it.lastActivity}, ${it.rtt}" } +
+            model.connections.filter { it.pressure != "—" }.map { "${it.channel}: ${it.pressure}" } +
             model.notes + listOf(model.queueCaption, model.totalsCaption) +
             if (detailed) model.diagnostics.map { "${it.label}: ${it.value}" } else emptyList()).joinToString("\n")
     }.orEmpty()
@@ -216,6 +217,12 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
         }
         parent.addView(table, LayoutParams(-1, -2))
         if (size > 12f) parent.addView(label(model.queueCaption, size))
+        model.connections.filter { it.id != "control" && it.pressure != "—" }.forEach { item ->
+            parent.addView(label("${item.channel}: ${item.pressure}", size).apply {
+                tag = "pressure:${item.id}"
+            })
+        }
+        if (mode == 2) parent.addView(label(model.notes.last(), size))
     }
 
     private fun queueText(value: String, size: Float): String = if (size <= 12f)
@@ -409,7 +416,9 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
             display?.totals?.map { it.id } != model.totals.map { it.id } ||
             display?.video?.map { it.id } != model.video.map { it.id } ||
             display?.audio?.map { it.id } != model.audio.map { it.id } ||
-            display?.footer?.map { it.id } != model.footer.map { it.id }) {
+            display?.footer?.map { it.id } != model.footer.map { it.id } ||
+            display?.connections?.map { it.id to (it.pressure != "—") } !=
+                model.connections.map { it.id to (it.pressure != "—") }) {
             mode = layoutMode
             build(model, layoutMode)
         }
@@ -424,6 +433,9 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
                 it.lastActivity, it.rtt).forEachIndexed { index, value ->
                 values["connection:${it.id}:${index + 1}"]?.text =
                     if (mode != 0 && (index == 1 || index >= 3)) value.removeSuffix(" ms") else value
+            }
+            findViewWithTag<TextView>("pressure:${it.id}")?.apply {
+                text = "${it.channel}: ${it.pressure}"
             }
         }
         model.kpis.take(3).forEach { values[it.id]?.setTextColor(blue) }

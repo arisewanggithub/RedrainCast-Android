@@ -663,6 +663,12 @@ decoded PCM or native output padding.
 Recent renderer skipped percentage is skipped / (actual presented + skipped);
 an empty or unavailable denominator is N/A, not receive-minus-decode loss.
 Encoded waiting queues exclude packets already dequeued into codec work.
+Android reports current/peak packets, payload bytes and packet-start PTS span
+for Video and Audio over the preceding 1-second panel interval; a single value
+means current equals peak, and the three maxima are independent. Each panel
+sample resets that track's window; hiding or a new generation/epoch clears it.
+Last admission pressure is separate from queued data and distinguishes a
+rejected packet from transient pressure; an incoming packet is not queued.
 The connection table's Last activity is cached monotonic age since the last
 fully received valid video/audio packet, or the last valid control message.
 It is N/A before a packet arrives and does not reuse oldest queue admission age.

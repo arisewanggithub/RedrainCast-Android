@@ -3,7 +3,9 @@ package org.screencopy.receiver.media
 import java.util.Locale
 
 data class EncodedQueueStatistics(val entries: Int, val bytes: Int, val spanUs: Long, val oldestAgeMs: Long?,
-    val maximumBytes: Int, val maximumEntries: Int = 48, val maximumSpanUs: Long = 250_000)
+    val maximumBytes: Int, val maximumEntries: Int = 48, val maximumSpanUs: Long = 250_000,
+    val peakEntries: Int = entries, val peakBytes: Int = bytes, val peakSpanUs: Long = spanUs,
+    val lastPressure: QueuePressure? = null, val lastRejected: Boolean = false)
 
 data class VideoStatistics(val decoded: Long, val scheduled: Long, val skipped: Long,
     val rendered: Long?, val renderedPtsUs: Long?, val renderedAtNs: Long? = null)
@@ -159,7 +161,7 @@ class PlaybackStatisticsSampler {
 
 data class StatisticsField(val id: String, val label: String, val value: String)
 data class StatisticsConnection(val id: String, val channel: String, val queued: String,
-    val span: String, val limits: String, val lastActivity: String, val rtt: String)
+    val span: String, val limits: String, val lastActivity: String, val rtt: String, val pressure: String = "—")
 data class PixelDimensions(val width: Int, val height: Int) {
     init { require(width > 0 && height > 0) }
     fun format() = "$width × $height px"
@@ -176,7 +178,8 @@ data class PlaybackStatisticsDisplay(
     val diagnostics: List<StatisticsField> = emptyList()
 ) {
     val connectionHeaders = listOf("Channel", "Queued", "Span", "Safety caps", "Last activity", "RTT")
-    val notes = listOf("Silence/discard: total (last positive increase)", "Queue span is packet-start PTS range")
+    val notes = listOf("Silence/discard: total (last positive increase)", "Queue span is packet-start PTS range",
+        "Queue: current/peak (1 s; single = equal)")
     val queueCaption = "Encoded queues: waiting packets · other limits may also apply"
     val totalsCaption = "Current generation totals · renderer skips, not network loss"
 }
@@ -235,12 +238,19 @@ object PlaybackStatisticsText {
         }
         fun bytes(value: Int): String =
             if (value > 0 && value < 102.4) "<0.1 KiB" else "${number(value / 1024.0)} KiB"
+        fun peak(current: Int, peak: Int) = if (peak > current) "$current/$peak" else "$current"
+        fun peakBytes(current: Int, peak: Int): String =
+            if (peak > current) "${bytes(current).removeSuffix(" KiB")}/${bytes(peak)}" else bytes(current)
+        fun peakSpan(current: Long, peak: Long): String =
+            if (peak > current) "${number(current / 1000.0)}/${number(peak / 1000.0)}" else number(current / 1000.0)
         fun connection(id: String, label: String, queue: EncodedQueueStatistics?, activity: Long?) =
             StatisticsConnection(id, label,
-                queue?.let { "${it.entries} packets · ${bytes(it.bytes)}" } ?: "N/A",
-                queue?.let { "${number(it.spanUs / 1000.0)} / ${number(it.maximumSpanUs / 1000.0)} ms" } ?: "N/A",
+                queue?.let { "${peak(it.entries, it.peakEntries)} packets · ${peakBytes(it.bytes, it.peakBytes)}" } ?: "N/A",
+                queue?.let { "${peakSpan(it.spanUs, it.peakSpanUs)} / ${number(it.maximumSpanUs / 1000.0)} ms" } ?: "N/A",
                 queue?.let { "${it.maximumEntries} packets · ${bytes(it.maximumBytes)}" } ?: "N/A",
-                age(activity), "—")
+                age(activity), "—", queue?.lastPressure?.let {
+                    "${if (queue.lastRejected) "Rejected" else "Pressure"}: ${it.limit} · queued ${it.queuedPackets} · incoming ${it.incomingPtsUs} us"
+                } ?: "—")
         val orientation = s.orientation.replaceFirstChar { it.uppercase() }
         fun videoValue(value: String) = if (s.videoEnabled) value else "N/A"
         return PlaybackStatisticsDisplay("Playback statistics",
@@ -311,6 +321,8 @@ object PlaybackStatisticsText {
             model.notes.joinToString("\n"), "CONNECTIONS & QUEUES",
             model.connectionHeaders.joinToString(" | "), model.connections.joinToString("\n") {
                 "${it.channel} | ${it.queued} | ${it.span} | ${it.limits} | ${it.lastActivity} | ${it.rtt}"
+            } + model.connections.filter { it.pressure != "—" }.joinToString("") {
+                "\n${it.channel}: ${it.pressure}"
             }, model.queueCaption, fields(model.footer),
             "Display diagnostics", fields(model.diagnostics)).joinToString("\n")
     }

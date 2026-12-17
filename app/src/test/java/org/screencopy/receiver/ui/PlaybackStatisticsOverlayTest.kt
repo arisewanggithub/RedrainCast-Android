@@ -517,6 +517,57 @@ class PlaybackStatisticsOverlayTest {
         } finally { controller.pause().stop().destroy() }
     }
 
+    @Test fun bothTracksShowCurrentAndPeakAndSeparatePressureInNormalAndCompactPanels() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        try {
+            val density = activity.resources.displayMetrics.density
+            for ((widthDp, heightDp) in listOf(800 to 800, 400 to 800, 800 to 360)) {
+                val width = (widthDp * density).toInt()
+                val height = (heightDp * density).toInt()
+                val parent = FrameLayout(activity)
+                val overlay = PlaybackStatisticsOverlay(activity)
+                parent.addView(overlay, FrameLayout.LayoutParams(-1, -2))
+                activity.setContentView(parent)
+                val base = snapshot()
+                val pressure = QueuePressure(1, QueueLimit.BYTES, 2, 2048, 3, 4096, 20_000,
+                    48, 8192, 250_000, incomingPtsUs = 123)
+                val changed = base.copy(input = base.input.copy(
+                    videoQueue = EncodedQueueStatistics(2, 2048, 20_000, null, 8192,
+                        peakEntries = 4, peakBytes = 4096, peakSpanUs = 60_000,
+                        lastPressure = pressure, lastRejected = true),
+                    audioQueue = EncodedQueueStatistics(1, 1024, 0, null, 8192,
+                        peakEntries = 3, peakBytes = 3072, peakSpanUs = 40_000, lastPressure = pressure)))
+                for (sample in listOf(base, changed, base)) {
+                    overlay.show(sample, width, height)
+                    parent.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+                    parent.layout(0, 0, width, height)
+                    val compact = minOf(widthDp, heightDp) < 600
+                    val expected = sample === changed
+                    for ((id, entries, span) in listOf(
+                        Triple("video", "2/4", "20.0/60.0"),
+                        Triple("audio", "1/3", "0.0/40.0"))) {
+                        val queued = checkNotNull(overlay.findViewWithTag<TextView>("connection:$id:1"))
+                        assertEquals(expected, queued.text.contains(entries))
+                        assertEquals(expected, checkNotNull(overlay.findViewWithTag<TextView>("connection:$id:2"))
+                            .text.contains(span))
+                        val line = overlay.findViewWithTag<TextView>("pressure:$id")
+                        assertEquals(expected, line != null)
+                        if (expected) {
+                            checkNotNull(line)
+                            assertTrue(line.text.contains(if (id == "video") "Rejected" else "Pressure"))
+                            assertTrue(line.text.contains("queued 2 · incoming 123 us"))
+                            assertEquals(0, line.layout.getEllipsisCount(0))
+                        }
+                        assertTrue(queued.width > 0)
+                        if (!compact) assertTrue(queued.text.contains("packets"))
+                    }
+                }
+            }
+        } finally { controller.pause().stop().destroy() }
+    }
+
     @Test fun connectionColumnsFitLargeLiveValuesAndStayAlignedAfterUpdates() {
         val controller = Robolectric.buildActivity(Activity::class.java).setup()
         val activity = controller.get()

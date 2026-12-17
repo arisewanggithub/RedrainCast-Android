@@ -55,6 +55,7 @@
   ],
   "semantics": {
     "queues": "Encoded queues: waiting packets; excludes dequeued codec work.",
+    "queuePeaks": "Android shows current/peak packets, payload bytes and packet-start PTS span for each media track over the preceding 1-second panel interval; a single value means current equals peak. The maxima are independent. Pressure is separate from waiting packets and labels rejected versus transient admission pressure.",
     "queueByteDisplay": "Android displays queued payload and safety byte caps in KiB with one decimal; zero is 0.0 KiB and positive values below 0.1 KiB are <0.1 KiB. Compact count / size uses spaces around the slash. Caps may also cover retained input or decoded data excluded from Queued.",
     "lastActivity": "Monotonic age since last fully received valid media packet; control uses last valid control message, not oldest queue age.",
     "rtt": "Only Control has matching-own-nonce RTT; Video and Audio are not applicable.",
@@ -70,6 +71,6 @@
     "presentationOutput": "HDR output describes validated BT2020/PQ/limited decoder output rendered to the direct Surface, not physical HDR emission/OEM state. Optional tone-map requests alone do not prove mapping and remain N/A.",
     "displayOutput": "Android's reported active Display.Mode dimensions in its mode orientation; not optical projection resolution or proof of native scanout.",
     "receiverCanvas": "App view coordinates, available only in full display diagnostics. Not physical video-buffer resolution.",
-    "notes": ["Queue span is packet-start PTS range","Silence/discard: total (last positive increase)"]
+    "notes": ["Queue span is packet-start PTS range","Silence/discard: total (last positive increase)","Queue: current/peak (1 s; single = equal)"]
   }
 }

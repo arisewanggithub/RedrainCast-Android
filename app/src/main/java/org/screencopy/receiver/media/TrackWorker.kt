@@ -176,30 +176,45 @@ abstract class TrackWorker(
             reservationPressure = true)
     }
     private data class QueueObservation(val value: EncodedQueueStatistics, val oldestAtNs: Long?,
-                                        val epoch: Long, val sequence: Long)
+        val epoch: Long, val sequence: Long, val window: Long = 0, val session: Long = 0,
+        val generation: Int = 0, val pressureSequence: Long = 0)
     private val queueObservation = AtomicReference(QueueObservation(
         EncodedQueueStatistics(0, 0, 0, null, maxBytes, maxPackets, maxSpanUs), null, 0, 0))
-    internal fun queueStatistics(): EncodedQueueStatistics {
-        val observed = queueObservation.get()
-        return observed.value.copy(oldestAgeMs =
-            observed.oldestAtNs?.let { (System.nanoTime() - it).coerceAtLeast(0) / 1_000_000 })
-    }
+    private val panelWindow = AtomicLong()
+    private fun queueValue(observed: QueueObservation): EncodedQueueStatistics = observed.value.copy(
+        oldestAgeMs = observed.oldestAtNs?.let { (System.nanoTime() - it).coerceAtLeast(0) / 1_000_000 })
+    internal fun queueStatistics(): EncodedQueueStatistics = queueValue(queueObservation.get())
     internal fun panelQueueStatistics(): EncodedQueueStatistics? {
         val epoch = statisticsEpoch()
-        val observed = queueObservation.get()
-        if (epoch == 0L || observed.epoch != epoch) return null
-        return observed.value.copy(oldestAgeMs =
-            observed.oldestAtNs?.let { (System.nanoTime() - it).coerceAtLeast(0) / 1_000_000 })
+        if (epoch == 0L) return null
+        var window = 0L
+        while (true) {
+            val observed = queueObservation.get()
+            if (observed.epoch != epoch || observed.session != diagnosticSession ||
+                observed.generation != diagnosticGeneration) {
+                if (observed.sequence != 0L) return null
+                if (window == 0L) window = panelWindow.incrementAndGet()
+                if (queueObservation.compareAndSet(observed, observed.copy(window = maxOf(observed.window, window)))) return null
+                continue
+            }
+            // A capture already in flight keeps its old window, even if publication follows this reset.
+            if (window == 0L) window = panelWindow.incrementAndGet()
+            val current = observed.value
+            val reset = observed.copy(value = current.copy(peakEntries = current.entries,
+                peakBytes = current.bytes, peakSpanUs = current.spanUs), window = maxOf(observed.window, window))
+            if (queueObservation.compareAndSet(observed, reset)) return queueValue(observed)
+        }
     }
 
     private data class QueueState(val sequence: Long, val session: Long, val generation: Int,
                                   val atNs: Long, val count: Int, val bytes: Int, val spanUs: Long,
                                   val oldestAtNs: Long?, val liveRequest: Long?,
                                   val telemetry: TelemetryRegistry.ReceiverQueuePublisher?,
-                                  val epoch: Long)
+                                  val epoch: Long, val window: Long, val pressure: QueuePressure? = null,
+                                  val rejected: Boolean = false)
     private var queueStateSequence = 0L
     private var lastQueueStateAtNs = Long.MIN_VALUE
-    private fun captureQueueStatistics(): QueueState? {
+    private fun captureQueueStatistics(pressure: QueuePressure? = null, rejected: Boolean = false): QueueState? {
         val request = liveQueue.beginSample()
         val session = diagnosticSession
         val telemetry = if (track in 1..2) TelemetryRegistry.receiverQueuePublisher(session) else null
@@ -209,7 +224,8 @@ abstract class TrackWorker(
         lastQueueStateAtNs = at
         return QueueState(++queueStateSequence, session, diagnosticGeneration, at, queue.size,
             budget.bytesLocked(), budget.spanLocked(),
-            admittedAt.firstOrNull().takeIf { admittedAt.size == queue.size }, request, telemetry, epoch)
+            admittedAt.firstOrNull().takeIf { admittedAt.size == queue.size }, request, telemetry, epoch,
+            panelWindow.get(), pressure, rejected)
     }
 
     private fun publishQueueStatistics(state: QueueState?) {
@@ -221,11 +237,43 @@ abstract class TrackWorker(
         state.telemetry?.publish(track, state.generation, state.count, state.bytes, state.spanUs,
             state.oldestAtNs, maxPackets, maxBytes, state.atNs)
         if (state.epoch == 0L) return
-        val candidate = QueueObservation(EncodedQueueStatistics(state.count, state.bytes, state.spanUs,
-            null, maxBytes, maxPackets, maxSpanUs), state.oldestAtNs, state.epoch, state.sequence)
         while (true) {
             val old = queueObservation.get()
-            if (old.sequence >= state.sequence || queueObservation.compareAndSet(old, candidate)) return
+            val prior = old.value.takeIf {
+                old.epoch == state.epoch && old.session == state.session && old.generation == state.generation
+            }
+            if (old.sequence >= state.sequence) {
+                if (prior == null) return
+                // Delayed publication can still contribute peaks/pressure, but never replace newer queue state.
+                val peaks = old.window == state.window
+                val pressure = state.pressure != null && state.sequence > old.pressureSequence
+                if (!pressure && (!peaks || (state.count <= old.value.peakEntries &&
+                    state.bytes <= old.value.peakBytes && state.spanUs <= old.value.peakSpanUs))) return
+                val updated = old.copy(value = old.value.copy(
+                    peakEntries = if (peaks) maxOf(old.value.peakEntries, state.count) else old.value.peakEntries,
+                    peakBytes = if (peaks) maxOf(old.value.peakBytes, state.bytes) else old.value.peakBytes,
+                    peakSpanUs = if (peaks) maxOf(old.value.peakSpanUs, state.spanUs) else old.value.peakSpanUs,
+                    lastPressure = if (pressure) state.pressure else old.value.lastPressure,
+                    lastRejected = if (pressure) state.rejected else old.value.lastRejected),
+                    pressureSequence = if (pressure) state.sequence else old.pressureSequence)
+                if (queueObservation.compareAndSet(old, updated)) return
+                continue
+            }
+            val sameWindow = prior != null && old.window == state.window
+            val pressure = if (state.pressure != null && state.sequence > old.pressureSequence) state.pressure
+                else prior?.lastPressure
+            val rejected = if (state.pressure != null && state.sequence > old.pressureSequence) state.rejected
+                else prior?.lastRejected == true
+            val candidate = QueueObservation(EncodedQueueStatistics(state.count, state.bytes, state.spanUs,
+                null, maxBytes, maxPackets, maxSpanUs,
+                if (sameWindow) maxOf(state.count, old.value.peakEntries) else state.count,
+                if (sameWindow) maxOf(state.bytes, old.value.peakBytes) else state.bytes,
+                if (sameWindow) maxOf(state.spanUs, old.value.peakSpanUs) else state.spanUs,
+                pressure, rejected), state.oldestAtNs, state.epoch, state.sequence, maxOf(old.window, state.window),
+                state.session, state.generation, if (prior == null) 0 else old.pressureSequence)
+            val withPressure = if (state.pressure != null) candidate.copy(pressureSequence = state.sequence)
+                else candidate
+            if (queueObservation.compareAndSet(old, withPressure)) return
         }
     }
 
@@ -319,6 +367,7 @@ abstract class TrackWorker(
             val at = causalNowNs()
             result = pressure.copy(detectedAtNs = at, incomingPtsUs = packet.ptsUs,
                 encodedBytes = budget.bytesLocked(), retainedDecodedBytes = retainedDecodedBytes)
+            if (statisticsEpoch() != 0L) queueState = captureQueueStatistics(result, true)
             if (activeCapture != null) {
                 val worker = lastDequeueCheckpoint?.takeIf { it.session == session && it.generation == generation }
                 val lastInput = lastInputCheckpoint?.takeIf { it.session == session && it.generation == generation }
@@ -327,6 +376,10 @@ abstract class TrackWorker(
             }
             if (valid && deadline == null)
                 diagnostic = captureDiagnosticQueue(DiagnosticStage.REJECTED, packet, session, generation, token)
+        } else if (statisticsEpoch() != 0L) {
+            queueState = captureQueueStatistics(pressure.copy(detectedAtNs = causalNowNs(),
+                incomingPtsUs = packet.ptsUs, encodedBytes = budget.bytesLocked(),
+                retainedDecodedBytes = retainedDecodedBytes), false)
         }
         AdmissionAttempt(result, rejected, input, event, queueState, diagnostic, freeze, !valid)
     }
