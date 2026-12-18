@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.text.Layout
 import android.view.Gravity
 import android.view.MotionEvent
@@ -588,8 +589,13 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
             panelWidth / density < 600 -> 1
             else -> 0
         }
-        val model = if (snapshot == null) unavailableModel()
+        val base = if (snapshot == null) unavailableModel()
             else localizedModel(snapshot, canvasWidth, canvasHeight, measurements)
+        val model = base.copy(footer = base.footer.map {
+            if (it.id == "state") it.copy(label = context.getString(R.string.rc_stats_state)) else it
+        } + listOf(
+            StatisticsField("androidVersion", context.getString(R.string.rc_stats_android_version),
+                Build.VERSION.RELEASE.takeIf { it.isNotBlank() } ?: context.getString(R.string.rc_stats_unknown))))
         if (mode != layoutMode ||
             display?.rttVisible != model.rttVisible ||
             display?.kpis?.map { it.id } != model.kpis.map { it.id } ||

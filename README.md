@@ -2,6 +2,8 @@
 
 One native Android app for **Send** or **Receive**, with one active role at a time.
 Display name: **RedrainCast**. Application ID: `dev.redrain.cast`.
+Debug builds use the **RedrainCast Debug** label and DEV-badged launcher icon
+and Android TV banner; release launcher artwork is unchanged.
 Android 11/API 30 or later is required for the unified capture/hardware-codec
 policy; there is no migration from the retired applications.
 
@@ -103,6 +105,7 @@ observations older than one second are unavailable, and a snapshot older than
 missing or invalid snapshot, the grid remains visible with
 unavailable values rather than showing the previous session or generation.
 Replaced media workers also start new output-rate baselines.
+The footer shows State and the device's Android release (not its API level).
 Stopping/backgrounding
 the activity or ending/disabling statistics retires rendering and sampling. Android
 still controls surface lifetime, scrolling/dialog controls and window changes;

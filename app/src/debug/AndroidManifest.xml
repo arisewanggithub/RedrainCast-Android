@@ -1,6 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
-    <application android:label="@string/rc_app_name" tools:replace="android:label">
+    <application android:label="@string/rc_app_name" android:icon="@drawable/cast_icon_debug"
+        android:roundIcon="@drawable/cast_icon_debug" android:banner="@drawable/cast_banner_debug"
+        tools:replace="android:label,android:icon,android:banner">
         <provider android:name="org.screencopy.receiver.net.SetupTraceProvider"
             android:authorities="${applicationId}.setup-trace"
             android:exported="true" android:permission="android.permission.DUMP"

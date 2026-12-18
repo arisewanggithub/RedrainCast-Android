@@ -2,6 +2,8 @@ package org.screencopy.receiver.ui
 
 import android.app.Activity
 import android.app.Dialog
+import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -40,6 +42,67 @@ import java.util.concurrent.atomic.AtomicReference
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @ConscryptMode(ConscryptMode.Mode.OFF)
 class StatisticsPanelRendererTest {
+    @Test @Config(sdk = [36])
+    fun renderingDoesNotRequestSystemHealthService() {
+        val controller = protectedActivity()
+        val healthRequests = AtomicInteger()
+        val context = object : ContextWrapper(controller.get()) {
+            override fun getApplicationContext(): Context = this
+            override fun getSystemService(name: String): Any? {
+                if (name == Context.SYSTEM_HEALTH_SERVICE) healthRequests.incrementAndGet()
+                return super.getSystemService(name)
+            }
+        }
+        val targets = BitmapTargets()
+        val view = PlaybackStatisticsSurface(context, false, targets)
+        view.getChildAt(0).visibility = View.GONE
+        controller.get().setContentView(view)
+        view.bindWindow(StatisticsWindowProtection.forWindow(controller.get().window))
+        try {
+            view.start { snapshot() }
+            view.surfaceCreated(view.holder)
+            view.surfaceChanged(view.holder, 0, 800, 900)
+            val worker = renderer(view)
+            shadowOf(worker.looper).idle()
+            shadowOf(worker.looper).idleFor(Duration.ofSeconds(2))
+            assertTrue(targets.outputs.single().presentations > 0)
+            view.stop()
+            assertTrue(targets.outputs.single().released.await(2, TimeUnit.SECONDS))
+            assertEquals(0, healthRequests.get())
+        } finally {
+            view.stop()
+            targets.outputs.forEach { it.bitmap.recycle() }
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test fun framesReadSnapshotsAndStopDrawingAfterRetirement() {
+        val draws = AtomicInteger()
+        val reads = AtomicInteger()
+        val renderer = StatisticsPanelRenderer(
+            snapshot = { reads.incrementAndGet(); snapshot() },
+            draw = { draws.incrementAndGet() })
+        try {
+            repeat(4) { renderer.frame.run() }
+            assertEquals(4, reads.get())
+            assertEquals(4, draws.get())
+            renderer.close()
+            assertFalse(renderer.running)
+            renderer.frame.run()
+            assertEquals(4, draws.get())
+        } finally {
+            renderer.close()
+        }
+    }
+
+    @Test fun disabledPanelDoesNotReadSnapshots() {
+        var reads = 0
+        val renderer = StatisticsPanelRenderer(snapshot = { reads++; snapshot() }, enabled = { false }, draw = {})
+        renderer.frame.run()
+        assertEquals(0, reads)
+        assertFalse(renderer.running)
+    }
+
     private fun protectedActivity() = Robolectric.buildActivity(Activity::class.java).create().apply {
         get().window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         StatisticsWindowProtection.forWindow(get().window)
