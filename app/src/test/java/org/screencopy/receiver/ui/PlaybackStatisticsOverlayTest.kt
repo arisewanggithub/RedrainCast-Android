@@ -28,6 +28,60 @@ import org.screencopy.receiver.media.*
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @ConscryptMode(ConscryptMode.Mode.OFF)
 class PlaybackStatisticsOverlayTest {
+    @Test fun footerHasTwoAdaptiveColumnsAndKeepsDeviceReleaseWithoutPlaybackData() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val originalRelease = android.os.Build.VERSION.RELEASE
+        try {
+            org.robolectric.util.ReflectionHelpers.setStaticField(android.os.Build.VERSION::class.java,
+                "RELEASE", "11.0.1")
+            for (fontScale in listOf(1f, 1.3f)) {
+                val config = android.content.res.Configuration(controller.get().resources.configuration).apply {
+                    this.fontScale = fontScale
+                }
+                val context = controller.get().createConfigurationContext(config)
+                val density = context.resources.displayMetrics.density
+                for ((widthDp, heightDp) in listOf(320 to 800, 400 to 800, 800 to 360, 800 to 900)) {
+                    val width = (widthDp * density).toInt()
+                    val height = (heightDp * density).toInt()
+                    val panel = PlaybackStatisticsOverlay(context).apply {
+                        layoutParams = FrameLayout.LayoutParams(width, -2)
+                    }
+                    for (data in listOf(snapshot(), snapshot().copy(sampledAtMs = 0).forDisplay(10000), null)) {
+                        panel.show(data, width, height, unavailableWhenNull = true)
+                        panel.measure(View.MeasureSpec.makeMeasureSpec(panel.layoutParams.width, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+                        panel.layout(0, 0, panel.measuredWidth, panel.measuredHeight)
+                        val footer = panel.findViewWithTag<TableLayout>("statisticsFooter")
+                        assertEquals(2, (footer.getChildAt(0) as ViewGroup).childCount)
+                        assertEquals(listOf("state", "androidVersion"),
+                            panel.display!!.footer.map { it.id })
+                        assertEquals(data?.input?.state ?: context.getString(dev.redrain.cast.R.string.rc_statistics_data_unavailable),
+                            panel.findViewWithTag<TextView>("value:state").text.toString())
+                        assertEquals("11.0.1", panel.findViewWithTag<TextView>("value:androidVersion").text.toString())
+                        for (row in 0 until footer.childCount) {
+                            val cells = footer.getChildAt(row) as ViewGroup
+                            for (column in 0 until cells.childCount) {
+                                val cell = cells.getChildAt(column) as TextView
+                                assertTrue(cell.width > 0 && cell.height > 0)
+                                assertTrue(cell.layout.height <= cell.height - cell.compoundPaddingTop - cell.compoundPaddingBottom)
+                                repeat(cell.lineCount) { line ->
+                                    assertEquals(0, cell.layout.getEllipsisCount(line))
+                                    assertTrue("Clipped footer at $widthDp/$fontScale: ${cell.text}",
+                                        cell.layout.getLineRight(line) <= cell.width -
+                                            cell.compoundPaddingLeft - cell.compoundPaddingRight + 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            org.robolectric.util.ReflectionHelpers.setStaticField(android.os.Build.VERSION::class.java,
+                "RELEASE", originalRelease)
+            controller.pause().stop().destroy()
+        }
+    }
+
     @Test fun audioRecoveryCauseIsHiddenUntilPresentAndShowsOrigin() {
         val base = snapshot()
         assertNull(PlaybackStatisticsText.display(base, 800, 900).audio
@@ -411,7 +465,7 @@ class PlaybackStatisticsOverlayTest {
             })
             assertNull(overlay.findViewWithTag<View>("connection:header:5"))
             assertEquals(controller.get().getString(dev.redrain.cast.R.string.rc_statistics_data_unavailable),
-                model.footer.single().value)
+                model.footer.single { it.id == "state" }.value)
             overlay.show(snapshot().copy(input = snapshot().input.copy(generation = 9)), 800, 900)
             assertEquals("9", overlay.findViewWithTag<TextView>("value:generation").text.toString())
         } finally { controller.pause().stop().destroy() }
@@ -1056,7 +1110,7 @@ class PlaybackStatisticsOverlayTest {
             assertNull(overlay.findViewWithTag<ViewGroup>("section:VIDEO STREAM").findViewWithTag<View>("row:state"))
             assertNull(overlay.findViewWithTag<ViewGroup>("section:AUDIO").findViewWithTag<View>("row:state"))
         }
-        for ((key, expected) in listOf("statisticsFooter" to listOf("State"))) {
+        for ((key, expected) in listOf("statisticsFooter" to listOf("State", "Android version"))) {
             val grid = overlay.findViewWithTag<ViewGroup>(key)
             val labels = grid.getChildAt(0) as ViewGroup
             val values = grid.getChildAt(1) as ViewGroup
