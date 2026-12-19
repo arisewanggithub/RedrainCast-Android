@@ -624,7 +624,7 @@ the entire member; old senders receive no acknowledgement.
 Playback statistics are optional: only a checked sender preference and mutual
 acknowledgement include `"playbackStats":true` in SESSION_REQUEST. Queue limits
 are required for each enabled track and are selected independently with exact
-integer values 250, 500, 750, or 1000 ms in `videoQueueLimitMs` and
+integer values 250, 500, 750, 1000, or 2000 ms in `videoQueueLimitMs` and
 `audioQueueLimitMs`. SESSION_ACCEPT must echo the exact selected limits for
 enabled tracks and omit disabled-track selections before media sockets attach.
 The limits remain immutable for a session, including native recovery
@@ -632,6 +632,8 @@ reconfiguration. Missing queue-limit support is an explicit upgrade error, not
 a coupled-clock or default-buffer fallback. The per-track settings default to
 250 ms and persist independently; playback statistics remain default-off.
 Selections are per cast and do not change a future session's preferences.
+Older peers may advertise the same option names while rejecting 2000 ms; such
+rejection must not silently change the requested value.
 Panel-specific worker observations and sampling run only while the negotiated
 panel is shown in the foreground. Reopening waits for fresh worker observations;
 playback clocks, safety counters and separately enabled LAN diagnostics continue
@@ -702,7 +704,8 @@ the player/activity view traversal. A stalled track or paused main-thread UI can
 therefore leave stale values visible without blocking redraw; the display marks
 samples stale instead of querying or locking the player.
 The selected input queue limits bound the queued packet-start timestamp span;
-existing byte/packet safety caps also apply. This is separate from audio decoded
+Android also enforces independent safety caps of 512 packets/64 MiB for video
+and 512 packets/1 MiB for audio. This is separate from audio decoded
 PCM and native output buffering. Sender queue caps and normal playback/stale
 output handling are unchanged by the receiver selections.
 The full aligned layout uses four equal KPI cells, generation totals, actual
@@ -820,7 +823,7 @@ display changes.
 | Item | Aligned meaning | Honest platform difference |
 |---|---|---|
 | Presented FPS / Presented | Source-picture presentation progress, separate from decoded/scheduled | Android counts MediaCodec frame-rendered callbacks. Windows counts successful presentation API calls, not physical scanout. |
-| Packets / Span / Size | Waiting encoded packet count and their actual packet-start PTS span, excluding dequeued/in-flight codec work; Android Size includes queued encoded and retained input bytes | Android shows each track's packet, byte and selected timestamp ceilings (250/500/750/1000 ms); retained decoded recovery is a subset, not double-counted. |
+| Packets / Span / Size | Waiting encoded packet count and their actual packet-start PTS span, excluding dequeued/in-flight codec work; Android Size includes queued encoded and retained input bytes | Android shows each track's packet, byte and selected timestamp ceilings (250/500/750/1000/2000 ms); retained decoded recovery is a subset, not double-counted. |
 | Last activity | Age since last received media packet / valid control message | Not oldest queued-packet age, source freshness or a health verdict. |
 | Playback epoch | Equivalent native playback-instance lifetime, if available | Not displayed on Android; Audio instance is not a full playback epoch. |
 | Occluded | Cached platform occlusion status, if available | Not displayed on Android. |
@@ -1082,11 +1085,11 @@ later stale dependency is serviced, so admission never exempts or clamps it.
 Stale dependencies can therefore cause ordinary PTS pressure before safe
 post-decode trimming; they are not silently evicted or reported as admitted.
 Each track's selected limit is immutable for the session, including recovery
-reconfiguration. Audio has 256 packet slots; its 512 KiB shared encoded/reservation
-cap and 120 ms decoded-output bound remain unchanged. A one-second span of 20 ms
+reconfiguration. Android audio has 512 packet slots and a 1 MiB shared
+encoded/reservation cap; its 120 ms decoded-output bound remains unchanged. A one-second span of 20 ms
 48 kHz stereo PCM packet-start timestamps needs 51 slots and 195,840 bytes;
 smaller packets, larger payloads or retained decoded input can hit another cap
-first. Both tracks default to a 250 ms span and support 500, 750 and 1000 ms
+first. Both tracks default to a 250 ms span and support 500, 750, 1000 and 2000 ms
 choices. These are maximum queued timestamp spans, not playback delays; existing
 byte and packet caps still apply. Recovery cutoffs, preservation and READY/COMPLETE
 proofs are unchanged. Queue statistics report the actual queued span; PTS
@@ -1442,7 +1445,7 @@ While a recovery start is future-dated, the Android receiver may retain decoded
 source slices and continue decoding in admission order. Before decoding another
 slice for retention, it reserves room for up to 120 ms of decoded PCM. Encoded
 queue bytes, retained decoded bytes and this temporary reservation share the
-existing 512 KiB audio input cap; the encoded packet-count/PTS limits and the
+1 MiB audio input cap; the encoded packet-count/PTS limits and the
 256 retained-slice limit also remain in force. If there is no room, decoding
 pauses while output and startup/deadline checks continue. Subsequent admission
 pressure requests audio-only recovery rather than failing the session; if an
@@ -1465,7 +1468,7 @@ including after the first source submission. Recovery samples that survive
 source-time trimming are not discarded to enforce the normal FIFO limit, even
 when a single 120 ms packet exceeds that limit. The temporary preserved FIFO is
 bounded separately to the 50 ms target plus at most 120 ms and 256 converted
-frames; input retention remains under the 512 KiB cap. Encoded dependencies and
+frames; input retention remains under the 1 MiB cap. Encoded dependencies and
 retained slices stay in order when the native ring is full. Catch-up ends after
 the encoded queue drains and one target's worth of original source audio has
 actually been presented. At an encoded-queue empty observation under the
@@ -1514,8 +1517,8 @@ audio timing. Neither track's completion changes the other's deadline.
 Native resets are spaced at least one second apart per track;
 sync requests at least 500 ms apart. These are rate limits, not new deadlines.
 Track generation exhaustion at signed-int32 maximum is fatal, never wraparound.
-Sender queue byte limits are track-local: video 8 MiB and audio 512 KiB, matching
-receiver track capacity. Their aggregate queued-media bound is 8.5 MiB; neither
+Sender queue byte limits are track-local: video 8 MiB and audio 512 KiB.
+Their aggregate queued-media bound is 8.5 MiB; neither
 lane borrows the other's capacity. Existing PTS/count caps, independent
 heartbeats and socket deadlines remain. Sender configuration queues also have
 separate per-track limits of 64 records and 256 KiB; the control queue has its

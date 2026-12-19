@@ -357,7 +357,7 @@ statistics.
   bitrate and receiver orientation are grouped under Video; audio codec, source
   and encoded bitrate are grouped under Audio.
   Video and Audio each have an independent receiver input queue limit, defaulting
-  to 250 ms with 500, 750 and 1000 ms alternatives. These limits bound queued
+  to 250 ms with 500, 750, 1000 and 2000 ms alternatives. These limits bound queued
   packet-start timestamp span, not playback delay; byte and packet safety caps
   also apply. Dual-track playback always uses independent video timing. A peer
   without the required capability is rejected with an upgrade error rather than
@@ -582,17 +582,17 @@ recovery accounting. After recovery READY, a future first audible PTS can
 legitimately wait longer than the selected audio input-queue span. The audio
 worker checks that gate in bounded steps while continuing to decode codec
 dependencies. It retains the first slice and following original-source PCM in
-decode order, sharing the existing 512 KiB input byte cap with encoded admission
+decode order, sharing the 1 MiB input byte cap with encoded admission
 (at most 256 retained decoded entries). Once its source deadline arrives, output
 drains those slices through the unchanged resampler and native output regulation;
 it does not replace the first slice with each new arrival, fill the wait with
 silence, or jump the clock to the newest packet.
 
 Video and Audio each select a receiver input-queue timestamp-span limit of
-250/500/750/1000 ms, default 250 ms. The limit covers the raw PTS span of queued
+250/500/750/1000/2000 ms, default 250 ms. The limit covers the raw PTS span of queued
 packets, including reordered and duplicate timestamps; it is not prebuffer delay
 or a latency guarantee. Independent byte and packet safety caps remain, with
-video at 48 packets/8 MiB and audio at 256 packets/512 KiB. Other caps can bind
+video at 512 packets/64 MiB and audio at 512 packets/1 MiB. Other caps can bind
 first, including retained decoded bytes and unusually small or large packets.
 Only decoded video pictures and decoded PCM may be trimmed within a retained
 compressed chain. Safe native played-audio trimming remains post-decode only;
@@ -1064,7 +1064,7 @@ Output servicing and the 250 ms no-progress deadline continue while waiting;
 network admission remains independent and bounded. Packet-local overflow and
 steady-state compensation/overflow retain their existing behavior, including
 bounded decoded trimming to recover low latency after repeated short gaps.
-Recovery is different: its retained source PCM shares the 512 KiB input budget
+Recovery is different: its retained source PCM shares the 1 MiB input budget
 with encoded data and reservations, and its preservation path permits a
 converted FIFO up to the current target plus 120 ms of frames plus 256 frames.
 See [bounded stream recovery](#bounded-stream-recovery) for retention and

@@ -32,7 +32,7 @@ class VideoPipelineTest {
     }
 
     @Test fun configuredVideoQueueLimitsAcceptExactSpanAndRejectOneMicrosecondOver() {
-        for (limitMs in listOf(250L, 500L, 750L, 1000L)) {
+        for (limitMs in listOf(250L, 500L, 750L, 1000L, 2000L)) {
             val spanUs = limitMs * 1000
             val player = VideoPlayer(format, PlaybackClock(), { code, detail ->
                 fail("$code: $detail")
@@ -45,6 +45,24 @@ class VideoPipelineTest {
                 assertEquals(spanUs + 1, pressure.spanUs)
                 assertEquals(spanUs, pressure.maxSpanUs)
             } finally { player.close() }
+        }
+    }
+
+    @Test fun videoQueueIndependentlyEnforcesPacketAndByteCaps() {
+        fun player() = VideoPlayer(format, PlaybackClock(), { code, detail -> fail("$code: $detail") },
+            FakeDecoder(block = false), videoQueueSpanUs = 2_000_000)
+        player().use {
+            repeat(512) { index -> assertNull(it.tryOffer(AccessUnit(index * 3_900L, byteArrayOf(1)))) }
+            val pressure = checkNotNull(it.tryOffer(AccessUnit(1_999_000, byteArrayOf(1))))
+            assertEquals(QueueLimit.PACKETS, pressure.limit)
+            assertEquals(512, pressure.maxPackets)
+        }
+        player().use {
+            val chunk = ByteArray(8 * 1024 * 1024)
+            repeat(8) { _ -> assertNull(it.tryOffer(AccessUnit(0, chunk))) }
+            val pressure = checkNotNull(it.tryOffer(AccessUnit(0, byteArrayOf(1))))
+            assertEquals(QueueLimit.BYTES, pressure.limit)
+            assertEquals(64 * 1024 * 1024, pressure.maxBytes)
         }
     }
 
@@ -182,12 +200,12 @@ class VideoPipelineTest {
             repeat(2) { player.offer(AccessUnit(1_450_000 + it * 1000L, byteArrayOf(1))) }
             await { decoder.inputs.size == 10 || errors.isNotEmpty() }
             var pressure: QueuePressure? = null
-            for (index in 10 until 100) {
+            for (index in 10 until 600) {
                 pressure = player.tryOffer(AccessUnit(1_442_000 + index * 1000L, byteArrayOf(1)))
                 if (pressure != null) break
             }
             assertNotNull("Overload was silently admitted without a bound", pressure)
-            assertTrue(checkNotNull(pressure).queuedPackets <= 48)
+            assertTrue(checkNotNull(pressure).queuedPackets <= 512)
             assertEquals(8, decoder.rendered.size)
             assertTrue(decoder.maximumCodecBuffered.get() <= 2)
             assertTrue(decoder.maximumSurfaceBuffered.get() <= 8)

@@ -31,8 +31,8 @@ class VideoPlayer private constructor(
     prepareThread: () -> Unit = {},
     private val videoTimeline: VideoSchedulingTimeline = VideoSchedulingTimeline(clock::monotonicNs),
     videoQueueSpanUs: Long = 250_000
-) : TrackWorker("ScreenCopy-video", 8 * 1024 * 1024, failure, track = 1, prepareThread = prepareThread,
-    maxSpanUs = videoQueueSpanUs) {
+) : TrackWorker("ScreenCopy-video", 64 * 1024 * 1024, failure, track = 1, prepareThread = prepareThread,
+    maxPackets = 512, maxSpanUs = videoQueueSpanUs) {
     constructor(format: VideoFormat, surface: Surface, clock: PlaybackClock, report: (String) -> Unit,
         failure: (String, String) -> Unit, onPresented: () -> Unit = {}, generation: Long = 1,
         onRotation: (Int) -> Unit = {}, outputAvailable: () -> Boolean = { true },

@@ -978,7 +978,7 @@ class StreamRecoveryPipelineTest {
                 assertEquals((0 until 131).toList(), decoded.toList())
                 await { outputs.last().writtenFrames.get() > 0 || failures.isNotEmpty() }
                 assertTrue(outputs.last().writtenFrames.get() > 0)
-                assertTrue(retained.getInt(player) <= 512 * 1024)
+                assertTrue(retained.getInt(player) <= 1024 * 1024)
                 gatePressureDecode.set(true)
                 try {
                     Wire.write(media.audio.outputStream, Message(Type.AUDIO_PACKET, 41, 2, 2,
@@ -995,7 +995,7 @@ class StreamRecoveryPipelineTest {
                     assertEquals(2, pressure.getInt("generation"))
                     assertEquals(2, pressure.getInt("incarnation"))
                     assertTrue(server.busyForUpdate)
-                    assertTrue(retained.getInt(player) <= 512 * 1024)
+                    assertTrue(retained.getInt(player) <= 1024 * 1024)
                     assertTrue(player.queuedPackets() <= 51)
                     val decodedAtPressure = decoded.toList()
                     assertTrue(decodedAtPressure.size in 131..183)

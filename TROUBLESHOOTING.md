@@ -737,7 +737,7 @@ is no automatic upload. Do not port-forward or scan.
    decode can invalidate proof before a later dependency is processed.
    Post-decode trimming still benefits safely proved samples, but stale encoded
    backlog can hit the selected audio input-queue PTS span (250 ms by default),
-   256-packet limit, or shared 512 KiB encoded/retained-input byte cap first.
+   512-packet limit, or shared 1 MiB encoded/retained-input byte cap first.
    These independent bounds do not guarantee a fixed amount of audio for every
    packetization.
    Negotiated track recovery or legacy wait/congestion semantics handle that
