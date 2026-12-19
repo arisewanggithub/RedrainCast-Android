@@ -631,6 +631,8 @@ class AudioPipelineTest {
         val written = ConcurrentLinkedQueue<Short>()
         val errors = ConcurrentLinkedQueue<String>()
         val proofs = ConcurrentLinkedQueue<Long>()
+        val decodingLastRetained = CountDownLatch(1)
+        val releaseLastRetained = CountDownLatch(1)
         val output = BoundedOutput(time) { samples, offset, count ->
             repeat(count) { written.add(samples[offset + it]) }
         }
@@ -640,6 +642,10 @@ class AudioPipelineTest {
                     override fun decode(packet: ByteArray): ShortArray {
                         val index = packet[0].toInt() and 255
                         decoded.add(index)
+                        if (index == 130) {
+                            decodingLastRetained.countDown()
+                            check(releaseLastRetained.await(3, TimeUnit.SECONDS))
+                        }
                         return ShortArray(1920) { (index + 1).toShort() }
                     }
                     override fun close() {}
@@ -652,14 +658,17 @@ class AudioPipelineTest {
         fun unit(index: Int) = AccessUnit(4_000_000 + index * 20_000L, byteArrayOf(index.toByte()))
         try {
             player.start()
-            repeat(131) { index ->
+            repeat(130) { index ->
                 assertNull(player.tryOffer(unit(index)))
                 await { decoded.size > index || errors.isNotEmpty() }
                 assertTrue(errors.toString(), errors.isEmpty())
             }
-            await { retained.getInt(player) == 131 * 3840 }
+            assertNull(player.tryOffer(unit(130)))
+            assertTrue(decodingLastRetained.await(3, TimeUnit.SECONDS))
             assertNull(player.tryOffer(AccessUnit(4_000_000 + 131 * 20_000L,
                 ByteArray(525_000).apply { this[0] = 131.toByte() })))
+            releaseLastRetained.countDown()
+            await { retained.getInt(player) == 131 * 3840 }
             repeat(50) { assertNull(player.tryOffer(unit(132 + it))) }
             val pressure = checkNotNull(player.tryOffer(unit(182)))
             assertEquals(QueueLimit.PTS, pressure.limit)
@@ -691,7 +700,10 @@ class AudioPipelineTest {
             assertEquals(0, retained.getInt(player))
             assertEquals(0, player.queuedPackets())
             assertTrue(time.get() < 10_000_000_000L)
-        } finally { player.close() }
+        } finally {
+            releaseLastRetained.countDown()
+            player.close()
+        }
     }
 
     @Test fun closingRecoveryWithPendingAndFollowingDecodedSlicesReleasesRetentionWithoutLateStart() {

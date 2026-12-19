@@ -41,8 +41,8 @@ class AudioIsolationTest {
             assertEquals(4L, snapshot.dequeuedBytes)
             assertEquals(1, snapshot.boundaryQueue)
             assertFalse(player.supportsCompressedIsolation())
-            repeat(256) { index -> assertNull(player.tryOffer(AccessUnit(20L + index, ByteArray(4)))) }
-            assertEquals(QueueLimit.PACKETS, checkNotNull(player.tryOffer(AccessUnit(300, ByteArray(4)))).limit)
+            repeat(512) { index -> assertNull(player.tryOffer(AccessUnit(20L + index, ByteArray(4)))) }
+            assertEquals(QueueLimit.PACKETS, checkNotNull(player.tryOffer(AccessUnit(600, ByteArray(4)))).limit)
             assertTrue(player.requestIsolationMode(AudioPlayer.IsolationMode.NORMAL, { true }, 2, { assertTrue(it) }))
             player.start()
             assertTrue(output.closed.await(3, TimeUnit.SECONDS))

@@ -347,12 +347,12 @@ class ReceiverVideoIsolationTest {
                 assertEquals(1, checkNotNull(player.isolationSnapshot()).predecodeDiscards)
                 assertEquals(1, checkNotNull(player.isolationSnapshot()).dequeuedUnits)
                 // The normal packet budget still rejects actual pressure while the cut is active.
-                repeat(48) { index ->
+                repeat(512) { index ->
                     assertNull(player.tryOffer(org.screencopy.receiver.media.AccessUnit(
                         1_033_333L + index, byteArrayOf(1))))
                 }
 
-                assertNotNull(player.tryOffer(org.screencopy.receiver.media.AccessUnit(1_033_400, byteArrayOf(1))))
+                assertNotNull(player.tryOffer(org.screencopy.receiver.media.AccessUnit(1_033_900, byteArrayOf(1))))
                 enabled.set(false)
                 if (cut == "RECEIVE_DROP") {
                     val deadline = controller.status().getString("leaseDeadlineNs").toLong()
