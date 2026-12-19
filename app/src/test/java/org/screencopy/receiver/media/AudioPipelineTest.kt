@@ -126,23 +126,23 @@ class AudioPipelineTest {
             player.offer(AccessUnit(4_000_000, byteArrayOf(0)))
             player.offer(AccessUnit(4_020_000, byteArrayOf(1)))
             assertTrue(decoding.await(3, TimeUnit.SECONDS))
-            val encodedCapacity = 512 * 1024 - 3840 - 23040
+            val encodedCapacity = 1024 * 1024 - 3840 - 23040
             assertNull(player.tryOffer(AccessUnit(4_040_000, ByteArray(encodedCapacity))))
             val pressure = checkNotNull(player.tryOffer(AccessUnit(4_040_001, byteArrayOf(2))))
             assertEquals(QueueLimit.BYTES, pressure.limit)
             assertEquals(encodedCapacity, pressure.encodedBytes)
             assertEquals(3840, pressure.retainedDecodedBytes)
-            assertEquals(512 * 1024, pressure.queuedBytes)
-            assertEquals(512 * 1024 + 1L, pressure.attemptedBytes)
+            assertEquals(1024 * 1024, pressure.queuedBytes)
+            assertEquals(1024 * 1024 + 1L, pressure.attemptedBytes)
             TelemetryRegistry.end("receiver", telemetry)
             val batch = SessionTelemetryProtocol.parse(checkNotNull(
                 telemetry.requestFinal(true, System.nanoTime() + 1_000_000_000L)).payload)
             val row = batch.state.single { it.kind == DiagnosticKind.AUDIO_QUEUE.ordinal + 1 &&
                 it.stage == DiagnosticStage.REJECTED.ordinal }
-            assertEquals(listOf(encodedCapacity.toLong(), 3840L, 1L, 524289L, 1L,
+            assertEquals(listOf(encodedCapacity.toLong(), 3840L, 1L, 1048577L, 1L,
                 QueueLimit.BYTES.ordinal.toLong()), row.detail)
             val metrics = batch.state.single { it.kind == DiagnosticKind.entries.size + 1 && it.track == 2 }
-            assertEquals(256L, metrics.detail[1])
+            assertEquals(512L, metrics.detail[1])
             assertTrue(errors.toString(), errors.isEmpty())
         } finally {
             player.halt()
@@ -177,13 +177,13 @@ class AudioPipelineTest {
             player.offer(AccessUnit(3_900_000, byteArrayOf(0)))
             player.offer(AccessUnit(4_000_000, byteArrayOf(1)))
             assertTrue(decoding.await(3, TimeUnit.SECONDS))
-            val encodedCapacity = 512 * 1024 - 23040
+            val encodedCapacity = 1024 * 1024 - 23040
             assertNull(player.tryOffer(AccessUnit(4_020_000, ByteArray(encodedCapacity))))
             val pressure = checkNotNull(player.tryOffer(AccessUnit(4_020_001, byteArrayOf(2))))
             assertEquals(0, pressure.retainedDecodedBytes)
             assertEquals(encodedCapacity, pressure.encodedBytes)
-            assertEquals(512 * 1024, pressure.queuedBytes)
-            assertEquals(524289L, pressure.attemptedBytes)
+            assertEquals(1024 * 1024, pressure.queuedBytes)
+            assertEquals(1048577L, pressure.attemptedBytes)
             player.halt()
             release.countDown()
             player.close()
@@ -213,11 +213,11 @@ class AudioPipelineTest {
             player.offer(AccessUnit(4_000_000, byteArrayOf(0)))
             assertTrue(failed.await(3, TimeUnit.SECONDS))
             assertTrue(errors.single().contains("decode failed"))
-            assertNull(player.tryOffer(AccessUnit(4_020_000, ByteArray(512 * 1024))))
+            assertNull(player.tryOffer(AccessUnit(4_020_000, ByteArray(1024 * 1024))))
             val pressure = checkNotNull(player.tryOffer(AccessUnit(4_020_001, byteArrayOf(1))))
             assertEquals(0, pressure.retainedDecodedBytes)
-            assertEquals(512 * 1024, pressure.encodedBytes)
-            assertEquals(524289L, pressure.attemptedBytes)
+            assertEquals(1024 * 1024, pressure.encodedBytes)
+            assertEquals(1048577L, pressure.attemptedBytes)
         } finally { player.close() }
     }
 
@@ -526,7 +526,7 @@ class AudioPipelineTest {
             }
             await { retained.getInt(player) >= totalFrames * 4 || errors.isNotEmpty() }
             assertTrue(errors.toString(), errors.isEmpty())
-            assertTrue(retained.getInt(player) <= 512 * 1024)
+            assertTrue(retained.getInt(player) <= 1024 * 1024)
             assertEquals(0, output.samples.get())
             time.set(3_000_000_000)
             await { proofs.isNotEmpty() || errors.isNotEmpty() }
@@ -580,7 +580,7 @@ class AudioPipelineTest {
             await { errors.isNotEmpty() }
             assertEquals(2, decoded.get())
             assertTrue(errors.single(), errors.single().contains("exceeds 120 ms budget"))
-            assertTrue(retained.getInt(player) <= 512 * 1024)
+            assertTrue(retained.getInt(player) <= 1024 * 1024)
         } finally { player.close() }
     }
 
@@ -606,15 +606,15 @@ class AudioPipelineTest {
                 onRecoveryPressure = { pressures.add(it); reported.countDown() }
             }
         try {
-            assertNull(player.tryOffer(AccessUnit(4_000_000, ByteArray(505_000))))
+            assertNull(player.tryOffer(AccessUnit(4_000_000, ByteArray(1_030_000))))
             player.start()
             assertTrue(reported.await(3, TimeUnit.SECONDS))
             val pressure = pressures.single()
             assertEquals(QueueLimit.BYTES, pressure.limit)
-            assertEquals(505_000, pressure.encodedBytes)
+            assertEquals(1_030_000, pressure.encodedBytes)
             assertEquals(0, pressure.retainedDecodedBytes)
-            assertTrue(pressure.attemptedBytes > 512 * 1024)
-            assertEquals(256, pressure.maxPackets)
+            assertTrue(pressure.attemptedBytes > 1024 * 1024)
+            assertEquals(512, pressure.maxPackets)
             assertEquals(DEFAULT_AUDIO_QUEUE_SPAN_US, pressure.maxSpanUs)
             assertEquals(1, player.queuedPackets())
             assertEquals(0, calls.get())
@@ -657,12 +657,15 @@ class AudioPipelineTest {
                 await { decoded.size > index || errors.isNotEmpty() }
                 assertTrue(errors.toString(), errors.isEmpty())
             }
-            repeat(51) { assertNull(player.tryOffer(unit(131 + it))) }
+            await { retained.getInt(player) == 131 * 3840 }
+            assertNull(player.tryOffer(AccessUnit(4_000_000 + 131 * 20_000L,
+                ByteArray(525_000).apply { this[0] = 131.toByte() })))
+            repeat(50) { assertNull(player.tryOffer(unit(132 + it))) }
             val pressure = checkNotNull(player.tryOffer(unit(182)))
             assertEquals(QueueLimit.PTS, pressure.limit)
             assertEquals(2, pressure.track)
             assertEquals(131 * 3840, pressure.retainedDecodedBytes)
-            assertTrue(pressure.queuedBytes <= 512 * 1024)
+            assertTrue(pressure.queuedBytes <= 1024 * 1024)
             assertEquals(51, player.queuedPackets())
             assertEquals((0 until 131).toList(), decoded.toList())
             assertEquals(0, output.samples.get())

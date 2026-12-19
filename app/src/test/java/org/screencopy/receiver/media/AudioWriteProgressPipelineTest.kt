@@ -573,8 +573,8 @@ class AudioWriteProgressPipelineTest {
             } catch (error: QueueCongestionException) {
                 assertEquals(QueueLimit.PTS, error.pressure.limit)
                 assertEquals(DEFAULT_AUDIO_QUEUE_SPAN_US, error.pressure.maxSpanUs)
-                assertEquals(512 * 1024, error.pressure.maxBytes)
-                assertEquals(256, error.pressure.maxPackets)
+                assertEquals(1024 * 1024, error.pressure.maxBytes)
+                assertEquals(512, error.pressure.maxPackets)
             }
             assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) in 240..1000)
             assertEquals(13, it.player.queuedPackets())

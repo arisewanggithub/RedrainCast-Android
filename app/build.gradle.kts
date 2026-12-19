@@ -32,8 +32,8 @@ android {
         applicationId = "dev.redrain.cast"
         minSdk = 30
         targetSdk = 37
-        versionCode = 54
-        versionName = "0.5.20"
+        versionCode = 55
+        versionName = "0.5.21"
         buildConfigField("boolean", "VIRTUAL_AUDIO_EXPERIMENT", "false")
         buildConfigField("boolean", "HYBRID_AUDIO_EXPERIMENT", "false")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

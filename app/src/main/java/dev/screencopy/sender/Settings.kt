@@ -113,7 +113,7 @@ class Settings {
 
     companion object {
         fun audioCodecs(): List<String> = listOf("raw", "opus", "aac")
-        private val queueLimits = setOf(250, 500, 750, 1000)
+        private val queueLimits = setOf(250, 500, 750, 1000, 2000)
 
         private val name = Regex("[A-Za-z0-9._-]{1,160}")
         fun require(valid: Boolean, message: String) { if (!valid) throw IllegalArgumentException(message) }

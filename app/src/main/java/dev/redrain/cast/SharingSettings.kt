@@ -230,8 +230,8 @@ object SharingSettings {
         }
         val videoControls = column()
         videoGroup.addView(videoControls, spacing())
-        val queueLimitValues = listOf(250, 500, 750, 1000).map(Int::toString)
-        val queueLimitLabels = listOf("250 ms", "500 ms", "750 ms", "1 s")
+        val queueLimitValues = listOf(250, 500, 750, 1000, 2000).map(Int::toString)
+        val queueLimitLabels = listOf("250 ms", "500 ms", "750 ms", "1 s", "2 s")
         val videoQueueLimit = choice(videoGroup, R.string.rc_video_queue_limit, queueLimitValues,
             queueLimitLabels, current.videoQueueLimitMs.toString(), "videoQueueLimitMs")
         label(videoGroup, R.string.rc_input_queue_limit_hint)

@@ -16,6 +16,22 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 class ReceiverOptionsPipelineTest {
+    @Test fun twoSecondLimitsRoundTripAndMismatchedAcceptIsRejected() {
+        val options = ReceiverOptions(videoQueueLimitMs = 2000, audioQueueLimitMs = 2000)
+        val request = ReceiverOptionProtocol.apply(Settings().request(), options, true, true)
+        assertEquals(options, ReceiverOptionProtocol.selection(request, ReceiverOptionProtocol.IMPLEMENTED, true, true))
+        val accepted = ReceiverOptionProtocol.apply(JSONObject(), options, true, true)
+        ReceiverOptionProtocol.accepted(accepted, options, true, true)
+        accepted.getJSONObject("receiverOptions").put("audioQueueLimitMs", 1000)
+        assertThrows(ProtocolException::class.java) {
+            ReceiverOptionProtocol.accepted(accepted, options, true, true)
+        }
+        request.getJSONObject("receiverOptions").put("videoQueueLimitMs", 2001)
+        assertThrows(ProtocolException::class.java) {
+            ReceiverOptionProtocol.selection(request, ReceiverOptionProtocol.IMPLEMENTED, true, true)
+        }
+    }
+
     @Test fun newAndroidSenderAndReceiverUseTheSameMutualOnOffRequestAndOnlyEnabledMediaLane() {
         for (enabled in listOf(false, true)) {
             val selected = AtomicReference<Request>()
@@ -25,15 +41,21 @@ class ReceiverOptionsPipelineTest {
                 ReceiverLink(ReceiverTarget("127.0.0.1", server.listeningPort)).use { link ->
                     link.connect()
                     assertTrue(link.receiverOptions.playbackStats)
-                    val settings = Settings().apply { audio = false; showPlaybackStatistics = enabled }
+                    val settings = Settings().apply {
+                        audio = false
+                        videoQueueLimitMs = 2000
+                        showPlaybackStatistics = enabled
+                    }
                     val request = settings.request()
                     link.selectReceiverOptions(request, settings, settings.showPlaybackStatistics)
                     assertTrue(request.has("receiverOptions"))
                     link.send(dev.screencopy.sender.Wire.control(dev.screencopy.sender.Wire.SESSION_REQUEST, 73, request))
                     val accepted = link.receive()
                     assertEquals(dev.screencopy.sender.Wire.SESSION_ACCEPT, accepted.type)
+                    assertEquals(2000, accepted.json().getJSONObject("receiverOptions").getInt("videoQueueLimitMs"))
                     MediaSockets.connect(server, 73, accepted.json().getString("mediaToken"), "video").use {
                     assertEquals(enabled, selected.get().receiverOptions.playbackStats)
+                    assertEquals(2000, selected.get().receiverOptions.videoQueueLimitMs)
                     settings.showPlaybackStatistics = !enabled
                     assertEquals(enabled, selected.get().receiverOptions.playbackStats)
                     link.send(dev.screencopy.sender.Wire.control(dev.screencopy.sender.Wire.STOP, 73,

@@ -461,6 +461,27 @@ class SharingSettingsTest {
         assertEquals(250, Settings.from(saved).audioQueueLimitMs)
     }
 
+    @Test fun twoSecondQueueChoicesPersistForBothTracks() {
+        val controller = activity()
+        var saved: Settings? = null
+        val dialog = show(controller.get(), Settings(), { saved = it }, {})
+        try {
+            choose(dialog, "videoQueueLimitMs", 4)
+            choose(dialog, "audioQueueLimitMs", 4)
+            assertEquals("2 s", field<Button>(dialog, "videoQueueLimitMs").text.toString())
+            assertEquals("2 s", field<Button>(dialog, "audioQueueLimitMs").text.toString())
+            click(dialog, AlertDialog.BUTTON_POSITIVE)
+            assertEquals(2000, checkNotNull(saved).videoQueueLimitMs)
+            assertEquals(2000, checkNotNull(saved).audioQueueLimitMs)
+            val loaded = SharingSettings.load(controller.get()) { throw it }
+            assertEquals(2000, loaded.videoQueueLimitMs)
+            assertEquals(2000, loaded.audioQueueLimitMs)
+        } finally {
+            dialog.dismiss()
+            controller.pause().stop().destroy()
+        }
+    }
+
     class FailedWriteActivity : Activity() {
         var failWrites = false
 

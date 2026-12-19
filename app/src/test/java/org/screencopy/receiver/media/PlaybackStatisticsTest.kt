@@ -75,7 +75,7 @@ class PlaybackStatisticsTest {
                 assertEquals(count + 1, stats.entries)
                 assertEquals(count * packetMs * 1000L, stats.spanUs)
                 assertEquals(250_000L, stats.maximumSpanUs)
-                assertEquals(256, stats.maximumEntries)
+                assertEquals(512, stats.maximumEntries)
                 val overLimitUs = 250_000L + packetMs * 1000L
                 val pressure = checkNotNull(player.tryOffer(AccessUnit(overLimitUs, ByteArray(packetMs * 48 * 4))))
                 assertEquals(QueueLimit.PTS, pressure.limit)
@@ -90,23 +90,38 @@ class PlaybackStatisticsTest {
         fun player(span: Long = DEFAULT_AUDIO_QUEUE_SPAN_US) =
             testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), PlaybackClock(),
                 { _, _ -> fail("not started") }, { Output() }, audioQueueSpanUs = span)
-        player(300_000).use {
+        player(2_000_000).use {
             assertNull(it.tryOffer(AccessUnit(0, ByteArray(1))))
-            assertNull(it.tryOffer(AccessUnit(300_000, ByteArray(1))))
-            assertEquals(300_000L, checkNotNull(it.tryOffer(AccessUnit(300_001, ByteArray(1)))).maxSpanUs)
-            assertEquals(300_000L, it.queueStatistics().maximumSpanUs)
+            assertNull(it.tryOffer(AccessUnit(2_000_000, ByteArray(1))))
+            assertEquals(QueueLimit.PTS, checkNotNull(it.tryOffer(AccessUnit(2_000_001, ByteArray(1)))).limit)
+            assertEquals(2_000_000L, it.queueStatistics().maximumSpanUs)
         }
+
         player().use {
-            repeat(256) { _ -> assertNull(it.tryOffer(AccessUnit(0, ByteArray(1)))) }
+            repeat(512) { _ -> assertNull(it.tryOffer(AccessUnit(0, ByteArray(1)))) }
             val pressure = checkNotNull(it.tryOffer(AccessUnit(0, ByteArray(1))))
             assertEquals(QueueLimit.PACKETS, pressure.limit)
-            assertEquals(256, pressure.maxPackets)
+            assertEquals(512, pressure.maxPackets)
         }
         player().use {
-            repeat(2) { _ -> assertNull(it.tryOffer(AccessUnit(0, ByteArray(256 * 1024)))) }
+            repeat(4) { _ -> assertNull(it.tryOffer(AccessUnit(0, ByteArray(256 * 1024)))) }
             val pressure = checkNotNull(it.tryOffer(AccessUnit(0, ByteArray(1))))
             assertEquals(QueueLimit.BYTES, pressure.limit)
-            assertEquals(512 * 1024, pressure.maxBytes)
+            assertEquals(1024 * 1024, pressure.maxBytes)
+        }
+    }
+
+    @Test fun audioQueueAcceptsTwoSecondsOfRealisticPcmPacketStarts() {
+        for (packetMs in listOf(5, 20)) {
+            testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), PlaybackClock(),
+                { _, _ -> fail("not started") }, { Output() }, audioQueueSpanUs = 2_000_000).use { player ->
+                repeat(2000 / packetMs + 1) { index ->
+                    assertNull(player.tryOffer(AccessUnit(index * packetMs * 1000L,
+                        ByteArray(packetMs * 48 * 4))))
+                }
+                assertEquals(QueueLimit.PTS, checkNotNull(player.tryOffer(
+                    AccessUnit(2_000_001, ByteArray(1)))).limit)
+            }
         }
     }
 

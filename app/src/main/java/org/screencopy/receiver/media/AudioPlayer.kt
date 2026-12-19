@@ -21,7 +21,7 @@ internal fun aacPastRecoveryBoundary(boundaryUs: Long, ptsUs: Long, rate: Int): 
 
 const val DEFAULT_AUDIO_QUEUE_SPAN_US = 250_000L
 // Packet count and byte caps remain independent safety bounds.
-private const val AUDIO_QUEUE_MAX_PACKETS = 256
+private const val AUDIO_QUEUE_MAX_PACKETS = 512
 
 internal class AudioCausalStartGate {
     private val resets = AtomicLong()
@@ -72,7 +72,7 @@ class AudioPlayer(
     prepareThread: () -> Unit = { MediaThreadDiagnostic.report(MediaThreadRole.AUDIO) },
     aacFactory: ((AudioFormat) -> MediaCodec)? = null,
     audioQueueSpanUs: Long = DEFAULT_AUDIO_QUEUE_SPAN_US
-) : TrackWorker("ScreenCopy-audio", 512 * 1024, { code, detail -> failure(if (code == "DECODER_FAILED") "AUDIO_FAILED" else code, detail) },
+) : TrackWorker("ScreenCopy-audio", 1024 * 1024, { code, detail -> failure(if (code == "DECODER_FAILED") "AUDIO_FAILED" else code, detail) },
     track = 2, prepareThread = prepareThread, maxPackets = AUDIO_QUEUE_MAX_PACKETS, maxSpanUs = audioQueueSpanUs) {
     internal enum class IsolationMode { NORMAL, RECEIVE_DROP, QUEUE_DROP, DECODE_DROP, OUTPUT_DROP }
     private data class IsolationRequest(val mode: IsolationMode, val order: Long,

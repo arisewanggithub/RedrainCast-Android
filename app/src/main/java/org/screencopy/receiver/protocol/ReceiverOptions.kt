@@ -120,9 +120,9 @@ object ReceiverOptionProtocol {
 
     private fun queueLimit(value: Int?): Int {
         protocolRequire(value != null && value in QUEUE_LIMITS,
-            "Input queue limit must be one of 250, 500, 750, or 1000 ms")
+            "Input queue limit must be one of 250, 500, 750, 1000, or 2000 ms")
         return checkNotNull(value)
     }
 
-    private val QUEUE_LIMITS = setOf(250, 500, 750, 1000)
+    private val QUEUE_LIMITS = setOf(250, 500, 750, 1000, 2000)
 }

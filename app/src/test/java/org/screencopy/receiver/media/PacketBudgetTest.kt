@@ -95,7 +95,7 @@ class PacketBudgetTest {
         repeat(3) { budget.remove() }
     }
 
-    @Test fun actualVideoBudgetIsEightMiBAnd250Milliseconds() {
+    @Test fun budgetEnforcesIndependentByteAndTimeLimits() {
         val budget = PacketBudget(8 * 1024 * 1024, 250_000)
         budget.add(AccessUnit(0, ByteArray(4 * 1024 * 1024)))
         budget.add(AccessUnit(250_000, ByteArray(4 * 1024 * 1024)))
