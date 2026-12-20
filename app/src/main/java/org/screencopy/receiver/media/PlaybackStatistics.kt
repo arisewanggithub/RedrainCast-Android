@@ -1,5 +1,6 @@
 package org.screencopy.receiver.media
 
+import java.util.ArrayDeque
 import java.util.Locale
 
 data class EncodedQueueStatistics(val entries: Int, val bytes: Int, val spanUs: Long, val oldestAgeMs: Long?,
@@ -40,7 +41,7 @@ data class PlaybackStatisticsInput(
 data class PlaybackStatisticsSnapshot(val input: PlaybackStatisticsInput, val rxFps: Double?,
     val decodedFps: Double?, val presentedFps: Double?, val videoMbps: Double?, val audioMbps: Double?,
     val recentSkippedPercent: Double?, val recentSilenceMs: Double?, val recentDiscardedMs: Double?,
-    val sampledAtMs: Long? = null) {
+    val sampledAtMs: Long? = null, val arrivalJitterMaxMs: Double? = null) {
     fun forDisplay(nowMs: Long): PlaybackStatisticsSnapshot {
         val sampled = sampledAtMs ?: return this
         val age = (nowMs - sampled).coerceAtLeast(0)
@@ -68,6 +69,12 @@ class PlaybackStatisticsSampler {
     private data class AudioIncreases(val epoch: Long, val codec: String?, val owner: Any?,
         val silence: Double? = null, val discarded: Double? = null)
     private var audioIncreases: AudioIncreases? = null
+    private data class JitterSample(val atMs: Long, val value: Double)
+    private data class JitterOwner(val epoch: Long, val codec: String?, val owner: Any?)
+    // Keep only candidates that can still become the maximum as older samples expire.
+    private val jitterMaxima = ArrayDeque<JitterSample>()
+    private var jitterOwner: JitterOwner? = null
+    private var jitterSampledAtMs: Long? = null
     @Synchronized fun reset() {
         session = null
         videoTransport = null
@@ -75,12 +82,29 @@ class PlaybackStatisticsSampler {
         audioTransport = null
         audioOutput = null
         audioIncreases = null
+        jitterMaxima.clear()
+        jitterOwner = null
+        jitterSampledAtMs = null
     }
 
     @Synchronized fun sample(nowMs: Long, input: PlaybackStatisticsInput,
         videoOwner: Any? = null, audioOwner: Any? = null): PlaybackStatisticsSnapshot {
         if (session != input.session) reset()
         session = input.session
+        val previousJitterOwner = jitterOwner
+        if (previousJitterOwner == null || previousJitterOwner.epoch != input.audioEpoch ||
+            previousJitterOwner.codec != input.audioCodec || previousJitterOwner.owner !== audioOwner ||
+            jitterSampledAtMs?.let { nowMs < it } == true) {
+            jitterMaxima.clear()
+        }
+        jitterOwner = JitterOwner(input.audioEpoch, input.audioCodec, audioOwner)
+        jitterSampledAtMs = nowMs
+        while (jitterMaxima.isNotEmpty() && nowMs - jitterMaxima.first.atMs >= 30_000)
+            jitterMaxima.removeFirst()
+        input.audio?.arrivalJitterMs?.takeIf { it.isFinite() && it >= 0 }?.let { jitter ->
+            while (jitterMaxima.isNotEmpty() && jitterMaxima.last.value <= jitter) jitterMaxima.removeLast()
+            jitterMaxima.addLast(JitterSample(nowMs, jitter))
+        }
         fun videoTransportValid(old: PlaybackStatisticsInput): Boolean =
             old.generation == input.generation && old.videoEnabled == input.videoEnabled &&
                 input.receivedVideo >= old.receivedVideo && input.videoBytes >= old.videoBytes
@@ -157,7 +181,8 @@ class PlaybackStatisticsSampler {
                     rendered - previousRendered + discarded else 0
                 if (total > 0) discarded * 100.0 / total else null
             } },
-            input.audio?.let { silenceIncrease }, input.audio?.let { discardIncrease }, nowMs)
+            input.audio?.let { silenceIncrease }, input.audio?.let { discardIncrease }, nowMs,
+            jitterMaxima.peekFirst()?.value)
     }
 }
 
@@ -297,7 +322,10 @@ object PlaybackStatisticsText {
                 field("pcmBufferTarget", "PCM buffer / target", if (audio == null) "N/A"
                     else "${number(audio.bufferedMs)} (${number(audio.bufferedPeakMs)}) / ${number(audio.targetMs)} ms"),
                 field("devicePadding", "Device padding", number(audio?.paddingMs, " ms")),
-                field("arrivalJitterMs", "Arrival jitter", number(audio?.arrivalJitterMs, " ms")),
+                field("arrivalJitterMs", "Arrival jitter",
+                    audio?.arrivalJitterMs?.takeIf { it.isFinite() && it >= 0 }?.let {
+                        "${number(it)} (${number(snapshot.arrivalJitterMaxMs)}) ms"
+                    } ?: "N/A"),
                 field("insertedSilence", "Inserted silence", change(audio?.silenceMs, snapshot.recentSilenceMs)),
                 field("discardedPcm", "Discarded PCM", change(audio?.discardedMs, snapshot.recentDiscardedMs)),
                 field("audioEpoch", "Audio instance", s.audioEpoch.takeIf { it > 0 }?.toString() ?: "N/A"),

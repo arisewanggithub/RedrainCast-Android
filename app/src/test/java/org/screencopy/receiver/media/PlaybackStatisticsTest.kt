@@ -614,13 +614,64 @@ class PlaybackStatisticsTest {
         fun snapshot(audio: AudioStatistics?) = PlaybackStatisticsSampler().sample(1000, source.copy(audio = audio))
         fun field(snapshot: PlaybackStatisticsSnapshot) = PlaybackStatisticsText.display(snapshot, 1, 1)
             .audio.single { it.id == "arrivalJitterMs" }
-        for ((jitter, expected) in listOf(12.34 to "12.3 ms", 0.0 to "0.0 ms", null to "N/A")) {
+        for ((jitter, expected) in listOf(12.34 to "12.3 (12.3) ms", 0.0 to "0.0 (0.0) ms",
+            null to "N/A", Double.NaN to "N/A")) {
             val sample = snapshot(audio.copy(arrivalJitterMs = jitter))
             assertEquals(StatisticsField("arrivalJitterMs", "Arrival jitter", expected), field(sample))
             assertTrue(PlaybackStatisticsText.format(sample, 1, 1).contains("Arrival jitter: $expected"))
         }
         assertEquals(StatisticsField("arrivalJitterMs", "Arrival jitter", "N/A"), field(snapshot(null)))
         assertEquals("N/A", field(snapshot(audio.copy(arrivalJitterMs = 12.34)).forDisplay(3501)).value)
+    }
+
+    @Test fun arrivalJitterMaximumUsesRollingSamplesAndExpiresDuringUnavailablePeriods() {
+        val sampler = PlaybackStatisticsSampler()
+        val source = input()
+        val audio = checkNotNull(source.audio)
+        fun sample(at: Long, jitter: Double?) = sampler.sample(at,
+            source.copy(audio = audio.copy(arrivalJitterMs = jitter)))
+        fun value(sample: PlaybackStatisticsSnapshot) = PlaybackStatisticsText.display(sample, 1, 1)
+            .audio.single { it.id == "arrivalJitterMs" }.value
+        assertEquals("60.3 (60.3) ms", value(sample(1_000, 60.3)))
+        assertEquals("43.2 (60.3) ms", value(sample(2_000, 43.2)))
+        assertEquals("N/A", value(sample(30_000, null)))
+        assertEquals("12.0 (60.3) ms", value(sample(30_999, 12.0)))
+        assertEquals("0.0 (43.2) ms", value(sample(31_000, 0.0)))
+        assertEquals("0.0 (12.0) ms", value(sample(32_000, 0.0)))
+        assertEquals("0.0 (0.0) ms", value(sample(61_000, 0.0)))
+        assertEquals("N/A", value(sample(62_000, Double.POSITIVE_INFINITY)))
+        assertEquals("4.0 (4.0) ms", value(sample(63_000, 4.0)))
+    }
+
+    @Test fun arrivalJitterHistoryResetsForSessionAudioIdentityAndClockChanges() {
+        val source = input()
+        val audio = checkNotNull(source.audio)
+        val owner = Any()
+        val replacement = Any()
+        val transitions = listOf<(PlaybackStatisticsInput) -> PlaybackStatisticsInput>(
+            { it.copy(session = it.session + 1) },
+            { it.copy(audioEpoch = it.audioEpoch + 1) },
+            { it.copy(audioCodec = "opus") })
+        for (transition in transitions) {
+            val sampler = PlaybackStatisticsSampler()
+            sampler.sample(1_000, source.copy(audio = audio.copy(arrivalJitterMs = 90.0)), audioOwner = owner)
+            val absent = transition(source).copy(audio = null)
+            sampler.sample(2_000, absent, audioOwner = owner)
+            val next = sampler.sample(3_000, absent.copy(audio = audio.copy(arrivalJitterMs = 2.0)), audioOwner = owner)
+            assertEquals(2.0, next.arrivalJitterMaxMs!!, 0.0)
+        }
+        val sampler = PlaybackStatisticsSampler()
+        sampler.sample(1_000, source.copy(audio = audio.copy(arrivalJitterMs = 90.0)), audioOwner = owner)
+        sampler.sample(2_000, source.copy(audio = null), audioOwner = replacement)
+        val replaced = sampler.sample(3_000, source.copy(audio = audio.copy(arrivalJitterMs = 3.0)),
+            audioOwner = replacement)
+        assertEquals(3.0, replaced.arrivalJitterMaxMs!!, 0.0)
+        val backwards = sampler.sample(2_500, source.copy(audio = audio.copy(arrivalJitterMs = 1.0)),
+            audioOwner = replacement)
+        assertEquals(1.0, backwards.arrivalJitterMaxMs!!, 0.0)
+        sampler.reset()
+        assertEquals(0.0, sampler.sample(4_000, source.copy(audio = audio.copy(arrivalJitterMs = 0.0)),
+            audioOwner = replacement).arrivalJitterMaxMs!!, 0.0)
     }
 
     @Test fun opusPlayerPublishesUnavailableUntilAPairAndKeepsJitterAcrossValidPtsReordering() {

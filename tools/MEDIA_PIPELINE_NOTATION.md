@@ -85,6 +85,7 @@ Startup trim / recovery trim / A/V start gate
   |
   v
 FFmpeg PCM resampler / drift compensation
+  (staged corrections decided after Q5 refill/trim)
   |
   +-- [ Q4: resampler source/history FIFO and native filter delay ]
   |    maps resampled output back to original source samples
@@ -122,7 +123,10 @@ AudioTrack / device playback
 
 ```text
 [receiver arrival + packet PTS] -.-> [jitter estimator]
-[jitter estimator] -.-> [adaptive target]
+[jitter estimator] -.-> [diagnostics only]
+[Q5 after confirmed native writes] --> [pressure controller]
+[native-head progress + recent PCM activity] -.-> [pressure controller]
+[pressure controller] -.-> [adaptive target]
 [adaptive target] -.-> Q5: decoded PCM FIFO
 ```
 

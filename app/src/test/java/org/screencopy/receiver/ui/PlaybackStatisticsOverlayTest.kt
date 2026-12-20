@@ -162,9 +162,10 @@ class PlaybackStatisticsOverlayTest {
                 activity.setContentView(parent)
                 val original = snapshot()
                 val audio = checkNotNull(original.input.audio)
-                for ((jitter, expected) in listOf(12.34 to "12.3 ms", 0.0 to "0.0 ms", null to "N/A",
-                    3.26 to "3.3 ms")) {
-                    overlay.show(original.copy(input = original.input.copy(audio = audio.copy(arrivalJitterMs = jitter))),
+                for ((jitter, expected) in listOf(12.34 to "12.3 (60.3) ms", 0.0 to "0.0 (60.3) ms", null to "N/A",
+                    3.26 to "3.3 (60.3) ms")) {
+                    overlay.show(original.copy(input = original.input.copy(audio = audio.copy(arrivalJitterMs = jitter)),
+                        arrivalJitterMaxMs = 60.3),
                         width, height)
                     parent.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                         View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
@@ -252,12 +253,13 @@ class PlaybackStatisticsOverlayTest {
                     overlay.show(base.copy(input = base.input.copy(audio = audio.copy(bufferedMs = current,
                         bufferedPeakMs = peak, targetMs = 50.0, silenceMs = 20.0, discardedMs = 131.0),
                         audioRecovery = AudioRecoveryStatistics("Receiver", "q1 pts span")),
-                        recentSilenceMs = 10.0, recentDiscardedMs = 9.8), 2376, 1080)
+                        recentSilenceMs = 10.0, recentDiscardedMs = 9.8, arrivalJitterMaxMs = 60.3), 2376, 1080)
                     parent.measure(View.MeasureSpec.makeMeasureSpec(2376, View.MeasureSpec.EXACTLY),
                         View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY))
                     parent.layout(0, 0, 2376, 1080)
                     val expected = mapOf(
                         "pcmBufferTarget" to "$current ($peak) / 50.0 ms",
+                        "arrivalJitterMs" to "12.3 (60.3) ms",
                         "insertedSilence" to "20.0 (last +10.0) ms",
                         "discardedPcm" to "131.0 (last +9.8) ms")
                     for ((id, full) in expected) {
