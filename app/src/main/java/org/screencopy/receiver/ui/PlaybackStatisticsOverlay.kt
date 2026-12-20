@@ -158,7 +158,7 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
                 orientation = HORIZONTAL
                 isBaselineAligned = false
                 tag = "row:${field.id}"
-                val adaptiveAudio = field.id in setOf("pcmBufferTarget", "insertedSilence", "discardedPcm")
+                val adaptiveAudio = field.id in setOf("pcmBufferTarget", "arrivalJitterMs", "insertedSilence", "discardedPcm")
                 addView(captions[index].apply {
                     tag = "label:${field.id}"
                     contentDescription = field.label

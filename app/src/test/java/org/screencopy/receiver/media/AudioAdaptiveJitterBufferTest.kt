@@ -2,101 +2,295 @@ package org.screencopy.receiver.media
 
 import org.junit.Assert.*
 import org.junit.Test
-import org.screencopy.receiver.media.AudioPtsArrivalJitterEstimator.ObservationResult
 
 class AudioAdaptiveJitterBufferTest {
-    private val rate = 48_000
+    private fun ceiling(rate: Int, ms: Int): Long {
+        val target = rate.toLong() * ms / 1000
+        return target + target / 10 + rate.toLong() * 60 / 1000
+    }
 
-    @Test fun regulationLogDistinguishesUnavailableAndMeasuredZeroJitter() {
-        val fifo = AudioRegulator(rate, 2)
+    private fun reserve(rate: Int, ms: Int) = (rate.toLong() * ms + 999) / 1000
+
+    private class Driver(val rate: Int) {
+        val controller = AudioAdaptiveBufferController(rate)
+        var now = 0L
+        var head = 0L
+        var submitted = rate.toLong()
+
+        fun observation(active: Boolean = true, virtual: Boolean = false, at: Long? = now) {
+            controller.observeHead(now, AudioOutputTiming(rate, rate, submitted, head, head,
+                null, AudioClockSource.HEAD_UNAVAILABLE, positionAtNs = at, virtualDiscard = virtual), active)
+        }
+
+        fun batch(q: Long = 0, output: Boolean = true, active: Boolean = true) =
+            controller.acceptedBatch(now, active, q, output)
+
+        fun tick(q: Long = 0, output: Boolean = true, advance: Boolean = true) {
+            now += 100_000_000L
+            submitted += 480
+            if (advance) head += 480
+            observation()
+            batch(q, output)
+        }
+
+        fun start() {
+            observation()
+            batch(output = false)
+            tick()
+        }
+
+        fun mature() { repeat(301) { tick(output = false) } }
+    }
+
+    @Test fun exactPressureAndDecreaseBoundariesUseFrameRounding() {
+        for (rate in listOf(44_100, 48_000, 96_000)) {
+            val d = Driver(rate)
+            d.start()
+            d.batch(ceiling(rate, 50) - reserve(rate, 25))
+            assertEquals(50, d.controller.diagnostic().targetMs)
+            d.batch(ceiling(rate, 50) - reserve(rate, 25) + 1)
+            assertEquals(50, d.controller.diagnostic().targetMs)
+            d.now += 39_999_999
+            d.observation()
+            d.batch(ceiling(rate, 50) - reserve(rate, 25) + 1)
+            assertEquals(50, d.controller.diagnostic().targetMs)
+            d.now++
+            d.observation()
+            d.batch(ceiling(rate, 50) - reserve(rate, 25) + 1)
+            assertEquals(100, d.controller.diagnostic().targetMs)
+            d.mature()
+            val candidateLimit = ceiling(rate, 75) - reserve(rate, 30)
+            d.tick(candidateLimit + 1)
+            assertEquals(100, d.controller.diagnostic().targetMs)
+            d.tick(candidateLimit)
+            assertEquals(75, d.controller.diagnostic().targetMs)
+        }
+    }
+
+    @Test fun pressureRestoresMarginAndCapPressureRestartsCooldown() {
+        val d = Driver(48_000)
+        d.start()
+        d.batch(7_200)
+        assertEquals(150, d.controller.diagnostic().targetMs)
+        d.mature()
+        d.tick(ceiling(d.rate, 150) - reserve(d.rate, 25) + 1)
+        assertEquals(150, d.controller.diagnostic().targetMs)
+        d.tick(0)
+        repeat(298) { d.tick(output = false) }
+        d.tick(0)
+        assertEquals(150, d.controller.diagnostic().targetMs)
+        d.tick(0)
+        assertEquals(125, d.controller.diagnostic().targetMs)
+    }
+
+    @Test fun hardCeilingEqualityAndOverflowUseFrameDomainBoundaries() {
+        for (rate in listOf(44_100, 48_000, 96_000)) {
+            val d = Driver(rate)
+            d.start()
+            d.batch(ceiling(rate, 50))
+            assertEquals(50, d.controller.diagnostic().targetMs)
+            d.batch(ceiling(rate, 50) + 1)
+            assertEquals(100, d.controller.diagnostic().targetMs)
+        }
+    }
+
+    @Test fun conversionSamplesFifoBeforeRefillForCompensationAverage() {
+        val fifo = AudioRegulator(48_000, 1)
+        fifo.startAfterPreroll()
+        fifo.stageBatch(ShortArray(5760), listOf(MappedPcm(0, 5760, 0, 5_760_000_000, 0)), false)
+        fifo.converted(5760, 5760)
+        fifo.consumed(3921)
+        fifo.finishRefill(0, false)
+        assertEquals(1839, fifo.bufferedFrames)
+        assertEquals(2400.0 + (5760 - 2400) / 128.0, fifo.diagnostic().averageFrames, 0.0)
+    }
+
+    @Test fun frozenHeadStaleObservationAndVirtualOutputCannotAdapt() {
+        val d = Driver(48_000)
+        d.start()
+        repeat(3) { d.tick(advance = false) }
+        d.batch(8_000)
+        assertEquals(50, d.controller.diagnostic().targetMs)
+        d.now += 1
+        d.observation(at = d.now - 100_000_001)
+        d.batch(8_000)
+        assertEquals(50, d.controller.diagnostic().targetMs)
+        d.observation(virtual = true)
+        d.batch(8_000)
+        assertEquals(50, d.controller.diagnostic().targetMs)
+        d.observation()
+        d.tick(8_200)
+        assertEquals(150, d.controller.diagnostic().targetMs)
+    }
+
+    @Test fun nativeProgressFreshnessIncludesTheExact250MillisecondBoundary() {
+        for ((lastStepNs, expected) in listOf(50_000_000L to 100, 51_000_000L to 50)) {
+            val d = Driver(48_000)
+            d.start()
+            d.tick(output = false, advance = false)
+            d.tick(output = false, advance = false)
+            d.now += lastStepNs
+            d.observation()
+            d.batch(6_000)
+            assertEquals(expected, d.controller.diagnostic().targetMs)
+        }
+    }
+
+    @Test fun resumedHeadCannotRestoreCooldownAfterProgressGraceExpired() {
+        for ((lastStepNs, expected) in listOf(50_000_000L to 75, 100_000_000L to 100)) {
+            val d = Driver(48_000)
+            d.start()
+            d.batch(6_000)
+            repeat(299) { d.tick(output = false) }
+            repeat(2) { d.tick(output = false, advance = false) }
+            d.now += lastStepNs
+            d.head += 480
+            d.observation()
+            d.batch(480)
+            assertEquals(expected, d.controller.diagnostic().targetMs)
+            if (expected == 100) {
+                repeat(299) { d.tick(output = false) }
+                d.tick(480)
+                assertEquals(75, d.controller.diagnostic().targetMs)
+            }
+        }
+    }
+
+    @Test fun inactiveSourceExpiresBeforeZeroOutputRefresh() {
+        val d = Driver(48_000)
+        d.start()
+        d.batch(6_000)
+        assertEquals(100, d.controller.diagnostic().targetMs)
+        d.mature()
+        repeat(3) {
+            d.now += 100_000_000
+            d.head += 480
+            d.observation()
+        }
+        d.batch(output = false)
+        d.tick(0)
+        assertEquals(100, d.controller.diagnostic().targetMs)
+        d.mature()
+        d.tick(0)
+        assertEquals(75, d.controller.diagnostic().targetMs)
+    }
+
+    @Test fun sourceActivityGraceIncludesTheExact250MillisecondBoundary() {
+        for ((lastStepNs, expected) in listOf(50_000_000L to 75, 51_000_000L to 100)) {
+            val d = Driver(48_000)
+            d.start()
+            d.batch(6_000)
+            d.mature()
+            for (step in listOf(100_000_000L, 100_000_000L, lastStepNs)) {
+                d.now += step
+                d.head += 480
+                d.observation()
+            }
+            d.batch()
+            assertEquals(expected, d.controller.diagnostic().targetMs)
+        }
+    }
+
+    @Test fun coarseProgressQualifiesButObservationGapAndHeadRegressionResetHistory() {
+        val d = Driver(48_000)
+        d.start()
+        d.tick(advance = false)
+        d.tick(advance = false)
+        d.batch(6_000)
+        assertEquals(100, d.controller.diagnostic().targetMs)
+        d.now += 100_000_001
+        d.head += 480
+        d.observation()
+        d.batch(8_000)
+        assertEquals(100, d.controller.diagnostic().targetMs)
+        d.observation()
+        d.tick(8_200)
+        assertEquals(150, d.controller.diagnostic().targetMs)
+        d.mature()
+        d.head--
+        d.observation()
+        d.batch(0)
+        assertEquals(150, d.controller.diagnostic().targetMs)
+        d.controller.clear()
+        assertEquals(50, d.controller.diagnostic().targetMs)
+    }
+
+    @Test fun clippingAndInactivePlaybackInvalidateMatureCooldown() {
+        val d = Driver(48_000)
+        d.start()
+        d.batch(6_000)
+        d.mature()
+        d.controller.clipped()
+        d.tick()
+        assertEquals(100, d.controller.diagnostic().targetMs)
+        d.mature()
+        d.observation(active = false)
+        d.batch()
+        assertEquals(100, d.controller.diagnostic().targetMs)
+    }
+
+    @Test fun jitterAndStressAreDiagnosticOnly() {
+        val c = AudioAdaptiveBufferController(48_000, allowPtsReordering = true)
+        c.observeArrival(0, 0)
+        repeat(10) {
+            val now = (it + 1) * 600_000_000L
+            c.observeArrival(now, (it + 1) * 20_000L)
+            c.evidence(now, true)
+        }
+        assertTrue(c.diagnostic().arrival.jitterUs > 0)
+        assertTrue(c.diagnostic().stressEpisodes > 0)
+        assertEquals(50, c.diagnostic().targetMs)
+        c.observeArrival(6_010_000_000, 20_000)
+        assertTrue(c.diagnostic().arrival.available)
+    }
+
+    @Test fun arrivalDiagnosticsAgeOutAndRebaselineAfterDiscontinuity() {
+        val e = AudioPtsArrivalJitterEstimator()
+        assertFalse(e.diagnostic().available)
+        assertEquals(AudioPtsArrivalJitterEstimator.ObservationResult.BASELINE, e.observe(1_000_000_000, 1_000_000))
+        assertEquals(AudioPtsArrivalJitterEstimator.ObservationResult.SAMPLE, e.observe(1_070_000_000, 1_020_000))
+        assertEquals(25_000L, e.diagnostic().jitterUs)
+        e.ageOut(3_070_000_001)
+        assertFalse(e.diagnostic().available)
+        assertEquals(AudioPtsArrivalJitterEstimator.ObservationResult.DISCONTINUITY, e.observe(3_080_000_000, 1_020_000))
+        assertEquals(AudioPtsArrivalJitterEstimator.ObservationResult.BASELINE, e.observe(3_100_000_000, 2_000_000))
+        assertEquals(AudioPtsArrivalJitterEstimator.ObservationResult.SAMPLE, e.observe(3_120_000_000, 2_020_000))
+        assertEquals(0L, e.diagnostic().jitterUs)
+    }
+
+    @Test fun diagnosticLogDistinguishesUnavailableAndMeasuredZeroJitter() {
+        val fifo = AudioRegulator(48_000, 2)
         assertTrue(fifo.diagnostic().logMessage().contains("arrival_jitter_us=0 arrival_jitter_available=false"))
         fifo.observeArrival(1_000_000_000, 1_000_000)
-        assertTrue(fifo.diagnostic().logMessage().contains("arrival_jitter_us=0 arrival_jitter_available=false"))
         fifo.observeArrival(1_020_000_000, 1_020_000)
         assertTrue(fifo.diagnostic().logMessage().contains("arrival_jitter_us=0 arrival_jitter_available=true"))
         fifo.clear()
         assertTrue(fifo.diagnostic().logMessage().contains("arrival_jitter_us=0 arrival_jitter_available=false"))
     }
 
-    @Test fun jitterIsUnavailableUntilAValidPairAndAfterItsRecentWindowExpires() {
-        val estimator = AudioPtsArrivalJitterEstimator()
-        assertFalse(estimator.diagnostic().available)
-        assertEquals(ObservationResult.BASELINE, estimator.observe(1_000_000_000, 1_000_000))
-        assertFalse(estimator.diagnostic().available)
-        assertEquals(ObservationResult.SAMPLE, estimator.observe(1_020_000_000, 1_020_000))
-        assertTrue(estimator.diagnostic().available)
-        assertEquals(0L, estimator.diagnostic().jitterUs)
-        estimator.ageOut(3_020_000_000)
-        assertTrue(estimator.diagnostic().available)
-        estimator.ageOut(3_020_000_001)
-        assertFalse(estimator.diagnostic().available)
-        assertEquals(1, estimator.diagnostic().samples)
-        assertEquals(ObservationResult.DISCONTINUITY, estimator.observe(3_040_000_000, 1_020_000))
-        assertFalse(estimator.diagnostic().available)
-        assertEquals(ObservationResult.BASELINE, estimator.observe(3_060_000_000, 2_000_000))
-        assertFalse(estimator.diagnostic().available)
-        assertEquals(ObservationResult.SAMPLE, estimator.observe(3_080_000_000, 2_020_000))
-        assertTrue(estimator.diagnostic().available)
-        assertEquals(0L, estimator.diagnostic().jitterUs)
-    }
-
-    @Test fun validOpusReorderingPreservesJitterAndStressAndRebasesTheNextPair() {
-        val controller = AudioAdaptiveBufferController(rate, allowPtsReordering = true)
-        controller.observeArrival(1_000_000_000, 1_000_000)
+    @Test fun opusReorderingPreservesJitterAndRebasesTheNextPair() {
+        val estimator = AudioPtsArrivalJitterEstimator(allowPtsReordering = true)
+        estimator.observe(1_000_000_000, 1_000_000)
         repeat(3) { index ->
-            controller.observeArrival(1_000_000_000 + (index + 1) * 220_000_000L,
+            estimator.observe(1_000_000_000 + (index + 1) * 220_000_000L,
                 1_000_000 + (index + 1) * 20_000L)
         }
-        controller.evidence(1_660_000_000, stress = true)
-        controller.evidence(2_160_000_000, stress = true)
-        val before = controller.diagnostic()
-        assertTrue(before.arrival.available)
-        assertTrue(before.arrival.jitterUs > 0)
-        assertEquals(2, before.stressEpisodes)
-        controller.observeArrival(2_170_000_000, 1_040_000)
-        controller.observeArrival(2_180_000_000, 1_040_000)
-        controller.observeArrival(2_190_000_000, 700_000)
-        assertEquals(before, controller.diagnostic())
-        controller.observeArrival(2_210_000_000, 720_000)
-        assertEquals(4, controller.diagnostic().arrival.samples)
-        assertEquals(0, controller.diagnostic().arrival.ignored)
-        assertTrue(controller.diagnostic().arrival.available)
-        controller.observeArrival(2_410_000_000, 740_000)
-        controller.observeArrival(2_610_000_000, 760_000)
-        controller.evidence(2_660_000_000, stress = true)
-        assertEquals(3, controller.diagnostic().stressEpisodes)
-        assertEquals(75, controller.diagnostic().targetMs)
-        controller.observeArrival(2_600_000_000, 780_000)
-        assertEquals(0, controller.diagnostic().stressEpisodes)
-        assertFalse(controller.diagnostic().arrival.available)
-        assertEquals(1, controller.diagnostic().arrival.ignored)
-    }
-
-    @Test fun estimatorUsesMonotonicArrivalAndPtsAndIgnoresInvalidGaps() {
-        val estimator = AudioPtsArrivalJitterEstimator()
-        estimator.observe(1_000_000_000, 1_000_000)
-        assertEquals(ObservationResult.SAMPLE, estimator.observe(1_070_000_000, 1_020_000))
-        assertEquals(25_000, estimator.diagnostic().jitterUs)
-        assertEquals(ObservationResult.DISCONTINUITY, estimator.observe(1_060_000_000, 1_040_000))
-        assertEquals(ObservationResult.BASELINE, estimator.observe(11_000_000_000, 1_030_000))
-        assertEquals(ObservationResult.DISCONTINUITY, estimator.observe(11_000_000_000, 1_900_000))
-        assertEquals(ObservationResult.BASELINE, estimator.observe(1_150_000_000, 1_050_000))
-        assertEquals(ObservationResult.SAMPLE, estimator.observe(1_175_000_000, 1_070_000))
-        val diagnostic = estimator.diagnostic()
-        assertEquals(2, diagnostic.samples)
-        assertEquals(2, diagnostic.ignored)
+        val before = estimator.diagnostic()
+        estimator.observe(1_670_000_000, 1_040_000)
+        estimator.observe(1_680_000_000, 1_040_000)
+        estimator.observe(1_690_000_000, 700_000)
+        assertEquals(before, estimator.diagnostic())
+        estimator.observe(1_710_000_000, 720_000)
+        assertEquals(4, estimator.diagnostic().samples)
+        assertEquals(0, estimator.diagnostic().ignored)
     }
 
     @Test fun invalidTimelineSamplesDiscardRecentJitterBeforeRebaselining() {
         val invalidSamples = listOf(
-            -1L to 1_080_000L,
-            1_680_000_000L to -1L,
-            1_660_000_000L to 1_080_000L,
-            1_650_000_000L to 1_080_000L,
-            1_680_000_000L to 1_060_000L,
-            1_680_000_000L to 1_040_000L,
-            1_680_000_000L to 1_560_001L,
-            3_660_001_000L to 1_080_000L
+            -1L to 1_080_000L, 1_680_000_000L to -1L,
+            1_660_000_000L to 1_080_000L, 1_650_000_000L to 1_080_000L,
+            1_680_000_000L to 1_060_000L, 1_680_000_000L to 1_040_000L,
+            1_680_000_000L to 1_560_001L, 3_660_001_000L to 1_080_000L
         )
         for ((arrival, pts) in invalidSamples) {
             val estimator = AudioPtsArrivalJitterEstimator()
@@ -105,212 +299,120 @@ class AudioAdaptiveJitterBufferTest {
                 estimator.observe(1_000_000_000 + (index + 1) * 220_000_000L,
                     1_000_000 + (index + 1) * 20_000L)
             }
-            assertNotNull(estimator.correlatedJitterUs(1_660_000_000))
-            assertEquals(ObservationResult.DISCONTINUITY, estimator.observe(arrival, pts))
+            assertTrue(estimator.diagnostic().available)
+            assertEquals(AudioPtsArrivalJitterEstimator.ObservationResult.DISCONTINUITY, estimator.observe(arrival, pts))
             assertEquals(0L, estimator.diagnostic().jitterUs)
             assertEquals(0L, estimator.diagnostic().peakUs)
-            assertNull(estimator.correlatedJitterUs(1_700_000_000))
+            assertFalse(estimator.diagnostic().available)
             assertEquals(3, estimator.diagnostic().samples)
             assertEquals(1, estimator.diagnostic().ignored)
-            assertEquals(ObservationResult.BASELINE, estimator.observe(4_000_000_000, 2_000_000))
-            assertEquals(ObservationResult.SAMPLE, estimator.observe(4_020_000_000, 2_020_000))
+            assertEquals(AudioPtsArrivalJitterEstimator.ObservationResult.BASELINE, estimator.observe(4_000_000_000, 2_000_000))
+            assertEquals(AudioPtsArrivalJitterEstimator.ObservationResult.SAMPLE, estimator.observe(4_020_000_000, 2_020_000))
             assertEquals(0L, estimator.diagnostic().jitterUs)
         }
     }
 
-    @Test fun validBaselinePreservesStressFromTheNewTimeline() {
-        val controller = AudioAdaptiveBufferController(rate)
-        controller.observeArrival(1_000_000_000, 1_000_000)
-        controller.evidence(1_010_000_000, stress = true)
-        controller.observeArrival(1_020_000_000, -1)
-        assertEquals(0, controller.diagnostic().stressEpisodes)
-        controller.evidence(1_030_000_000, stress = true)
-        controller.observeArrival(1_040_000_000, 2_000_000)
-        assertEquals(1, controller.diagnostic().stressEpisodes)
-        controller.evidence(1_050_000_000, stress = true)
-        assertEquals("The new timeline keeps its own episode debounce", 1,
-            controller.diagnostic().stressEpisodes)
-    }
-
-    @Test fun timelineDiscontinuityRequiresFreshJitterAndFreshStressEpisodes() {
-        val controller = AudioAdaptiveBufferController(rate)
-        controller.observeArrival(1_000_000_000, 1_000_000)
-        repeat(3) { index ->
-            controller.observeArrival(1_000_000_000 + (index + 1) * 220_000_000L,
-                1_000_000 + (index + 1) * 20_000L)
-        }
-        controller.evidence(1_660_000_000, stress = true)
-        controller.evidence(2_160_000_000, stress = true)
-        assertEquals(2, controller.diagnostic().stressEpisodes)
-        controller.observeArrival(2_170_000_000, 1_040_000)
-        assertEquals(0, controller.diagnostic().stressEpisodes)
-        assertEquals(0L, controller.diagnostic().arrival.jitterUs)
-        controller.observeArrival(2_180_000_000, 2_000_000)
-        repeat(3) { index ->
-            controller.observeArrival(2_180_000_000 + (index + 1) * 220_000_000L,
-                2_000_000 + (index + 1) * 20_000L)
-        }
-        controller.evidence(2_840_000_000, stress = true)
-        assertEquals(50, controller.diagnostic().targetMs)
-        assertEquals(1, controller.diagnostic().stressEpisodes)
-        controller.evidence(3_340_000_000, stress = true)
-        assertEquals(50, controller.diagnostic().targetMs)
-        controller.observeArrival(3_440_000_000, 2_080_000)
-        controller.evidence(3_840_000_000, stress = true)
-        assertEquals(75, controller.diagnostic().targetMs)
-    }
-
-    @Test fun overlappingStressEpisodesUseTheLatestTwoSecondWindow() {
-        val controller = AudioAdaptiveBufferController(rate)
-        controller.observeArrival(0, 0)
-        controller.evidence(0, stress = true)
-        for (index in 1..4) {
-            controller.observeArrival(index * 600_000_000L, index * 20_000L)
-            if (index == 1) controller.evidence(1_100_000_000, stress = true)
-        }
-        controller.evidence(2_200_000_000, stress = true)
-        assertEquals(50, controller.diagnostic().targetMs)
-        controller.evidence(2_400_000_000, stress = true)
-        assertEquals(50, controller.diagnostic().targetMs)
-        controller.observeArrival(2_700_000_000, 100_000)
-        controller.evidence(2_700_000_000, stress = true)
-        assertEquals(75, controller.diagnostic().targetMs)
-        assertEquals(3, controller.diagnostic().stressEpisodes)
-        controller.evidence(2_700_000_000, stress = true)
-        assertEquals(75, controller.diagnostic().targetMs)
-    }
-
-    @Test fun stressWindowAgesOutWithoutResettingOverlappingEvidence() {
-        val controller = AudioAdaptiveBufferController(rate)
-        controller.observeArrival(0, 0)
-        controller.evidence(0, stress = true)
-        controller.observeArrival(300_000_000, 10_000)
-        controller.observeArrival(600_000_000, 20_000)
-        controller.evidence(600_000_000, stress = true)
-        controller.observeArrival(900_000_000, 30_000)
-        controller.observeArrival(1_200_000_000, 40_000)
-        controller.evidence(1_200_000_000, stress = true)
-        assertEquals(75, controller.diagnostic().targetMs)
-        controller.observeArrival(1_800_000_000, 60_000)
-        controller.evidence(1_800_000_000, stress = true)
-        assertEquals(100, controller.diagnostic().targetMs)
-        controller.evidence(4_000_000_000, stress = false)
-        assertEquals(0, controller.diagnostic().stressEpisodes)
-    }
-
-    @Test fun localStallsDoNotReuseHistoricalJitterAndRecentEvidenceIsBounded() {
-        val controller = AudioAdaptiveBufferController(rate)
-        controller.observeArrival(1_000_000_000, 1_000_000)
-        repeat(4) { index ->
-            controller.observeArrival(1_000_000_000 + (index + 1) * 220_000_000L,
-                1_000_000 + (index + 1) * 20_000L)
-        }
-        repeat(3) { episode ->
-            controller.evidence(4_000_000_000L + episode * 600_000_000L, stress = true)
-        }
-        assertEquals(50, controller.diagnostic().targetMs)
-        assertEquals(0, controller.diagnostic().arrival.peakUs)
-
-        var arrival = 4_000_000_000L
-        var pts = 2_000_000L
-        controller.observeArrival(arrival, pts)
-        repeat(16) { episode ->
-            arrival += 600_000_000
-            pts += 20_000
-            controller.observeArrival(arrival, pts)
-            controller.evidence(arrival + 1_000_000, stress = true)
-        }
-        assertEquals(150, controller.diagnostic().targetMs)
-        assertEquals(10800, controller.limitFrames)
-        assertTrue(controller.limitFrames in controller.targetFrames + 1..rate * 230 / 1000)
-
-        repeat(240) {
-            controller.observeArrival(arrival, pts)
-            arrival += 20_000_000
-            pts += 20_000
-        }
-        repeat(2) { controller.evidence(arrival + (it + 1) * 16_000_000_000L, stress = false) }
-        assertEquals(100, controller.diagnostic().targetMs)
-    }
-
-    @Test fun adaptiveOverflowKeepsNewestFramesAtItsDynamicLimit() {
-        val fifo = adaptiveRegulatorAtMaximum()
+    @Test fun refillAndSilenceStressCannotChangeTarget() {
+        val fifo = AudioRegulator(48_000, 2)
         fifo.startAfterPreroll()
-        fifo.offer(ShortArray(12_000 * 2) { (it / 2).toShort() },
-            TrimmedAudio(0, 12_000, 1_000_000), sourceUnits = 12_000 * 500_000L,
-            originalStartUnits = 48_000_000_000L)
-        assertEquals(fifo.diagnostic().limitFrames, fifo.bufferedFrames)
-        assertEquals(1200L, fifo.diagnostic().droppedFrames)
-        val first = checkNotNull(fifo.peek(37))
-        assertEquals(1200.toShort(), first.samples[first.offset])
-        assertEquals(1_012_500L, first.ptsUs)
-        assertEquals(18_500_000L, fifo.sourceUnits(37))
-        assertEquals(48_600_000_000L, fifo.originalSourceStartUnits())
-        fifo.consumed(fifo.bufferedFrames)
+        repeat(8) {
+            val now = it * 600_000_000L
+            fifo.observeArrival(now, it * 20_000L)
+            fifo.observeRefill(now, 0, 0, q1Busy = true)
+            fifo.observeUnderrun(now)
+            fifo.insertedSilence(240, now)
+        }
+        assertEquals(2_400, fifo.targetFrames)
+        assertTrue(fifo.diagnostic().stressEpisodes > 0)
+        assertTrue(fifo.diagnostic().silenceFrames > 0)
+    }
+
+    @Test fun completeMappedBatchAdaptsBeforeAnyTrimAndPreservesMapping() {
+        val rate = 48_000
+        val fifo = AudioRegulator(rate, 1)
+        fifo.startAfterPreroll()
+        fun head(now: Long, frames: Long) = fifo.observeHead(now,
+            AudioOutputTiming(rate, rate, 10_000, frames, frames, null,
+                AudioClockSource.HEAD_UNAVAILABLE, positionAtNs = now), true)
+        head(0, 0)
+        fifo.offerBatch(ShortArray(0), emptyList(), 0, true, false)
+        head(100_000_000, 480)
+        val samples = ShortArray(7_200) { it.toShort() }
+        val spans = listOf(MappedPcm(0, 3_600, 1_000_000, 1_800_000_000, 48_000_000_000),
+            MappedPcm(3_600, 3_600, 1_037_500, 3_600_000_000, 49_800_000_000))
+        fifo.offerBatch(samples, spans, 100_000_000, true, false)
+        assertEquals(7_200, fifo.targetFrames)
+        assertEquals(7_200, fifo.bufferedFrames)
+        assertEquals(0L, fifo.discardedFrames)
+        val more = ShortArray(5_000) { 9 }
+        fifo.offerBatch(more, listOf(MappedPcm(0, 5_000, 2_000_000, 5_000_000_000, 96_000_000_000)),
+            100_000_000, true, false)
+        assertEquals(10_800, fifo.bufferedFrames)
+        assertEquals(1_400L, fifo.discardedFrames)
+        assertEquals(1_400.toShort(), checkNotNull(fifo.peek(1)).samples[1_400])
+        assertEquals(48_700_000_000L, fifo.originalSourceStartUnits())
+        assertEquals(500_000L, fifo.sourceUnits(1))
+        fifo.clear()
+        assertEquals(2_400, fifo.targetFrames)
         assertEquals(0, fifo.bufferedFrames)
     }
 
-    @Test fun bufferedPcmDuringRefillStallsIsNotNetworkStarvation() {
-        val fifo = AudioRegulator(rate, 2)
+    @Test fun stagedMappedSpansKeepFractionalSourcesAcrossWritesAndCapTrim() {
+        val fifo = AudioRegulator(48_000, 1)
         fifo.startAfterPreroll()
-        fifo.offer(ShortArray(960 * 2), TrimmedAudio(0, 960, 1_000_000))
-        fifo.observeArrival(1_000_000_000, 1_000_000)
-        repeat(5) { index ->
-            val now = 1_000_000_000 + (index + 1) * 600_000_000L
-            fifo.observeArrival(now, 1_000_000 + (index + 1) * 20_000L)
-            fifo.observeRefill(now, 0, fifo.bufferedFrames, q1Busy = true)
-            fifo.observeUnderrun(now)
+        fun head(now: Long, frames: Long) = fifo.observeHead(now,
+            AudioOutputTiming(48_000, 48_000, 20_000, frames, frames, null,
+                AudioClockSource.HEAD_UNAVAILABLE, positionAtNs = now), true)
+        head(0, 0)
+        fifo.offerBatch(ShortArray(0), emptyList(), 0, true, false)
+        head(100_000_000, 480)
+        val samples = ShortArray(6000) { it.toShort() }
+        fifo.stageBatch(samples, listOf(
+            MappedPcm(0, 3000, 1_000_000, 1_500_000_000, 48_000_000_000),
+            MappedPcm(3000, 3000, 1_031_250, 3_000_000_000, 49_500_000_000)), true)
+        assertEquals(500_000_000L, fifo.sourceUnits(1000))
+        fifo.consumed(1000)
+        fifo.finishRefill(100_000_000, true)
+        assertEquals(5000, fifo.bufferedFrames)
+        assertEquals(48_500_000_000L, fifo.originalSourceStartUnits())
+        repeat(2) { index ->
+            fifo.stageBatch(ShortArray(4000), listOf(
+                MappedPcm(0, 4000, 2_000_000L + index * 100_000L, 4_000_000_000, null)), true)
+            fifo.finishRefill(100_000_000, true)
         }
-        assertTrue(fifo.diagnostic().arrivalJitterUs > 0)
-        assertEquals(2400, fifo.targetFrames)
-        assertEquals(0, fifo.diagnostic().stressEpisodes)
-    }
-
-    @Test fun audioRegulatorsHaveIndependentAdaptiveTargetsAndNoCrossTrackState() {
-        val audio = adaptiveRegulatorAtMaximum()
-        val independentTrack = AudioRegulator(rate, 2)
-        assertEquals(rate * 150 / 1000, audio.targetFrames)
-        assertEquals(rate * 50 / 1000, independentTrack.targetFrames)
-    }
-
-    @Test fun clearResetsAverageAfterAdaptiveTarget() {
-        val fifo = adaptiveRegulatorAtMaximum()
-        fifo.startAfterPreroll()
-        fifo.insertedSilence(rate / 10, 20_000_000_000)
-        fifo.clear()
-        assertEquals(rate * 50 / 1000, fifo.targetFrames)
-        assertEquals(rate * 50.0 / 1000, fifo.diagnostic().averageFrames, 0.0)
-    }
-
-    @Test fun timelineResetClearsOldStressButPreservesTargetDecayHysteresis() {
-        var latestChange = Long.MIN_VALUE
-        val fifo = adaptiveRegulatorAtMaximum { latestChange = it }
-        assertTrue(latestChange > 0)
-        fifo.observeArrival(10_000_000_000, -1)
-        fifo.observeArrival(10_020_000_000, 2_000_000)
         assertEquals(7200, fifo.targetFrames)
-        fifo.observeRefill(latestChange + 15_000_000_000 - 1, 480, 3600, q1Busy = false)
-        assertEquals("The learned target retains its change-time hysteresis", 7200, fifo.targetFrames)
-        fifo.observeRefill(latestChange + 15_000_000_000, 480, 3600, q1Busy = false)
-        assertEquals("Incompatible old stress must not postpone healthy decay", 6000, fifo.targetFrames)
+        assertEquals(10_800, fifo.bufferedFrames)
+        assertEquals(2200L, fifo.discardedFrames)
+        assertEquals(3200.toShort(), checkNotNull(fifo.peek(1)).samples[3200])
+        assertEquals(49_700_000_000L, fifo.originalSourceStartUnits())
+        assertEquals(1_000_000L, fifo.sourceUnits(1))
     }
 
-    private fun adaptiveRegulatorAtMaximum(onTargetChange: (Long) -> Unit = {}): AudioRegulator {
-        val fifo = AudioRegulator(rate, 2)
-        var arrival = 0L
-        var pts = 0L
-        fifo.observeArrival(arrival, pts)
-        repeat(16) {
-            arrival += 600_000_000L
-            pts += 20_000
-            val before = fifo.targetFrames
-            fifo.observeArrival(arrival, pts)
-            fifo.insertedSilence(240, arrival)
-            fifo.observeUnderrun(arrival)
-            fifo.observeRefill(arrival + 1_000_000, 0, 0, q1Busy = true)
-            if (fifo.targetFrames != before) onTargetChange(arrival)
+    @Test fun decreaseTestsTheWholeMultiSpanBatchNotOnlyTheFirstSpan() {
+        val fifo = AudioRegulator(48_000, 1)
+        fifo.startAfterPreroll()
+        fun head(now: Long, frames: Long) = fifo.observeHead(now,
+            AudioOutputTiming(48_000, 48_000, 500_000, frames, frames, null,
+                AudioClockSource.HEAD_UNAVAILABLE, positionAtNs = now), true)
+        head(0, 0)
+        fifo.offerBatch(ShortArray(0), emptyList(), 0, true, false)
+        head(100_000_000, 480)
+        fifo.offerBatch(ShortArray(6000), listOf(MappedPcm(0, 6000, 0, 6_000_000_000, 0)),
+            100_000_000, true, false)
+        assertEquals(4_800, fifo.targetFrames)
+        fifo.consumed(6000)
+        repeat(301) { index ->
+            val now = (index + 2) * 100_000_000L
+            head(now, (index + 2) * 480L)
+            fifo.offerBatch(ShortArray(0), emptyList(), now, true, false)
         }
-        assertEquals(rate * 150 / 1000, fifo.targetFrames)
-        return fifo
+        val now = 30_300_000_000L
+        head(now, 145_440)
+        val spans = listOf(MappedPcm(0, 1000, 0, 1_000_000_000, 0),
+            MappedPcm(1000, 4401, 20_833, 4_401_000_000, 1_000_000_000))
+        fifo.offerBatch(ShortArray(5401), spans, now, true, false)
+        assertEquals(4_800, fifo.targetFrames)
+        assertEquals(5401, fifo.bufferedFrames)
+        assertEquals(0L, fifo.discardedFrames)
     }
 }

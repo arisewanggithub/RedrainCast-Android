@@ -183,6 +183,7 @@ class AudioPlayer(
                 return
             }
             if (request.mode != IsolationMode.NORMAL) {
+                regulator.resetAdaptation()
                 if (request.fenceBeforeCut) {
                     try {
                         check(dev.redrain.cast.BuildConfig.DEBUG)
@@ -727,7 +728,9 @@ class AudioPlayer(
             queueRecoveryPcm(decoded.samples, decoded.slice, decoded.rawPtsUs)
         }
         recoveryQueueEmpty()
-        if ((startupCatchup || preservingRecovery) && regulator.bufferedFrames >= regulator.targetFrames) {
+        if (regulator.hasStagedBatch) {
+            // The post-decode refill must settle this bounded batch before another conversion.
+        } else if ((startupCatchup || preservingRecovery) && regulator.bufferedFrames >= regulator.targetFrames) {
             stage = "STARTUP_OUTPUT_WAIT"
             Thread.sleep(2)
         } else {
@@ -1137,7 +1140,10 @@ class AudioPlayer(
         if (timing.submittedFrames - timing.consumedFrames !in 0..timing.bufferFrames.toLong())
             throw AudioClockException(AudioClockDiagnostic(AudioClockFault.CLIENT_BUFFER, timing))
         val now = clock.monotonicNs()
-        timedAudioWork(DiagnosticAudioTiming.CALLBACK) { observePresentation(timing, now) }
+        val playbackActive = timedAudioWork(DiagnosticAudioTiming.CALLBACK) { observePresentation(timing, now) }
+        val adaptationActive = !startupCatchup && !preservingRecovery &&
+            !isolationActive() && playbackActive == true
+        regulator.observeHead(now, timing, adaptationActive)
         eventHistory?.refill(now, timing.bufferedUs, regulator.bufferedFrames)
         serviceDiagnostic.beforeRefill(now,
             (timing.submittedFrames - timing.consumedFrames) * 1_000_000 / format.sampleRate,
@@ -1240,11 +1246,15 @@ class AudioPlayer(
             // A source gap keeps the existing small silence cushion, never fills the route.
             if (chunk == null) break
         }
+        val finished = clock.monotonicNs()
+        val beforeDiscarded = regulator.discardedFrames
+        val compensation = regulator.finishRefill(finished, adaptationActive)
+        if (regulator.discardedFrames != beforeDiscarded) recordRegulatorDiscard(beforeDiscarded)
+        compensation?.let(::applyCompensation)
         // Admission locking must not precede writable output servicing.
         if (startupCatchup &&
             presentation.presentedUs(timing.presentedFrames) >= regulator.targetFrames * 1_000_000L / format.sampleRate)
             startupCatchup = false
-        val finished = clock.monotonicNs()
         if (finished - lastOutputProgressNs > 250_000_000L && pendingOutput) {
             stage = "OUTPUT_WRITE"
             throw PlaybackException("Audio output stalled for 250 ms without observed write progress;" +
@@ -1274,16 +1284,36 @@ class AudioPlayer(
         resampledTimeline.offer(slice.frames, slice.audiblePtsUs, startUnits)
         val converted = resamplePcm(samples, slice)
         val frames = converted.size / format.channels
-        val timing = RemoteDiagnostics.recorder.audioTiming(diagnosticSession)
         val beforeDiscarded = regulator.discardedFrames
-        var audibleFrames = 0
-        for (span in resampledTimeline.output(frames, resampler.delayFrames)) {
-            audibleFrames += span.frames
-            regulator.offer(converted, TrimmedAudio(span.offsetFrames, span.frames, span.ptsUs), span.sourceUnits,
-                observe = false, preserve = preservingRecovery, originalStartUnits = span.originalStartUnits)
-        }
+        val spans = resampledTimeline.output(frames, resampler.delayFrames)
+        val audibleFrames = spans.sumOf { it.frames }
+        val adaptationActive = !startupCatchup && !preservingRecovery && !isolationActive()
+        if (adaptationActive && regulator.started && regulator.canStageBatch)
+            regulator.stageBatch(converted, spans, adaptationActive)
+        else regulator.offerBatch(converted, spans, clock.monotonicNs(), adaptationActive, preservingRecovery)
         processedSourceFrames = Math.addExact(processedSourceFrames, slice.frames.toLong())
         finishRecoveryPreservation()
+        recordRegulatorDiscard(beforeDiscarded)
+        regulator.converted(slice.frames, audibleFrames, deferCompensation = regulator.hasStagedBatch)
+            ?.let(::applyCompensation)
+    }
+
+    private fun applyCompensation(compensation: AudioCompensation) {
+        stage = "PCM_COMPENSATION"
+        timedAudioWork(DiagnosticAudioTiming.COMPENSATION) {
+            diagnosticCall(DiagnosticPoint.COMPENSATE, count = compensation.distance.toLong()) {
+                resampler.compensate(compensation.samples, compensation.distance)
+            }
+        }
+        val observed = readOutputTiming()
+        if (output !is VirtualDiscardAudioOutput) {
+            reportDiagnostic(observed, onOutputTiming)
+            reportDiagnostic(regulator.diagnostic(), onRegulation)
+        }
+    }
+
+    private fun recordRegulatorDiscard(beforeDiscarded: Long) {
+        val timing = RemoteDiagnostics.recorder.audioTiming(diagnosticSession)
         if (regulator.discardedFrames >= beforeDiscarded)
             cumulativeAudio.discarded(regulator.discardedFrames - beforeDiscarded)
         else cumulativeAudio.discardedCounterDiscontinuity()
@@ -1295,19 +1325,6 @@ class AudioPlayer(
         if (timing != null && regulator.discardedFrames > beforeDiscarded)
             timing.record(clock.monotonicNs(), diagnosticGeneration, 0, DiagnosticAudioTiming.REGULATOR_DROP,
                 regulator.discardedFrames - beforeDiscarded, regulator.bufferedFrames.toLong())
-        regulator.converted(slice.frames, audibleFrames)?.let { compensation ->
-            stage = "PCM_COMPENSATION"
-            timedAudioWork(DiagnosticAudioTiming.COMPENSATION) {
-                diagnosticCall(DiagnosticPoint.COMPENSATE, count = compensation.distance.toLong()) {
-                    resampler.compensate(compensation.samples, compensation.distance)
-                }
-            }
-            val observed = readOutputTiming()
-            if (output !is VirtualDiscardAudioOutput) {
-                reportDiagnostic(observed, onOutputTiming)
-                reportDiagnostic(regulator.diagnostic(), onRegulation)
-            }
-        }
     }
 
     private fun resamplePcm(samples: ShortArray, slice: TrimmedAudio): ShortArray {
@@ -1407,24 +1424,31 @@ class AudioPlayer(
         }
     }
 
-    private fun observePresentation(timing: AudioOutputTiming, observedAtNs: Long) {
+    private fun observePresentation(timing: AudioOutputTiming, observedAtNs: Long): Boolean? {
         val coverage = presentation.discardCoverage(timing)
         discardCoverage = coverage?.first
-        if (!isolationOutputFenced && !audibleSourceReported && running.get() && output.playbackActive == true) {
-            val proof = presentation.presentedSourceProof(timing, observedAtNs)
-            proof?.let {
-                audibleSourceReported = true
-                onAudibleSource(it)
+        var playbackActive: Boolean? = null
+        var playbackStateObserved = false
+        if (!isolationOutputFenced && !audibleSourceReported && running.get()) {
+            playbackActive = output.playbackActive
+            playbackStateObserved = true
+            if (playbackActive == true) {
+                val proof = presentation.presentedSourceProof(timing, observedAtNs)
+                proof?.let {
+                    audibleSourceReported = true
+                    onAudibleSource(it)
+                }
             }
         }
         val discardCutoffUs = coverage?.takeIf { it.second }?.first?.endUnits?.div(format.sampleRate)
         val sampleUs = presentation.presentedUs(timing.presentedFrames)
         presentedSourceUs = sampleUs
         sourceClock?.let {
+            if (!playbackStateObserved) playbackActive = output.playbackActive
             clock.observeAudio(it, sampleUs, observedAtNs, timing,
                 retainEvidence = RemoteDiagnostics.recorder.collecting,
                 presentedSourceAtFrame =
-                    if (output.playbackActive == true && timing.clockSource == AudioClockSource.TIMESTAMP)
+                    if (playbackActive == true && timing.clockSource == AudioClockSource.TIMESTAMP)
                         presentation.projection() else null,
                 presentedSourceCutoffUs = discardCutoffUs,
                 playedCoverage = coverage?.first?.let {
@@ -1433,6 +1457,7 @@ class AudioPlayer(
                 RemoteDiagnostics.recorder.audioClockObservation(diagnosticSession, diagnosticGeneration, observation)
             }
         }
+        return playbackActive
     }
 
     private fun pcm16(bytes: ByteArray): ShortArray {

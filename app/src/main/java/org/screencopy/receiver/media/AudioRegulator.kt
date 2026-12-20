@@ -34,8 +34,6 @@ internal class AudioPtsArrivalJitterEstimator(private val allowPtsReordering: Bo
 
     companion object {
         private const val WINDOW_NS = 2_000_000_000L
-        private const val CORRELATED_NS = 750_000_000L
-        private const val REQUIRED_RECENT_JITTER_SAMPLES = 3
     }
     private data class Observation(val arrivalNs: Long, val lateUs: Long)
     private var previousArrivalNs: Long? = null
@@ -82,15 +80,6 @@ internal class AudioPtsArrivalJitterEstimator(private val allowPtsReordering: Bo
         kotlin.math.ceil(maxOf(envelopeUs, recent.maxOfOrNull { it.lateUs }?.times(0.5) ?: 0.0)).toLong(),
         recent.maxOfOrNull { it.lateUs } ?: 0, samples, ignored, recent.isNotEmpty())
 
-    fun correlatedJitterUs(nowNs: Long): Long? {
-        ageOut(nowNs)
-        val latest = recent.lastOrNull { it.lateUs > 0 } ?: return null
-        if (nowNs - latest.arrivalNs > CORRELATED_NS) return null
-        if (recent.count { it.lateUs > 0 && nowNs - it.arrivalNs <= WINDOW_NS } <
-            REQUIRED_RECENT_JITTER_SAMPLES) return null
-        return diagnostic().jitterUs.takeIf { it > 0 }
-    }
-
     fun clear() {
         resetBaseline()
         samples = 0
@@ -114,7 +103,7 @@ internal class AudioPtsArrivalJitterEstimator(private val allowPtsReordering: Bo
 data class AudioAdaptiveBufferDiagnostic(val enabled: Boolean, val targetMs: Int, val limitMs: Int,
     val arrival: AudioArrivalJitterDiagnostic, val stressEpisodes: Int)
 
-/** Hysteresis controller: unrelated tracks never read or update this worker-local state. */
+/** Worker-local pressure control and independent arrival/stress diagnostics. */
 internal class AudioAdaptiveBufferController(private val rate: Int, allowPtsReordering: Boolean = false) {
     companion object {
         const val MIN_TARGET_MS = 50
@@ -123,57 +112,141 @@ internal class AudioAdaptiveBufferController(private val rate: Int, allowPtsReor
         private const val EPISODE_DEBOUNCE_NS = 500_000_000L
         private const val EPISODE_WINDOW_NS = 2_000_000_000L
         private const val REQUIRED_EPISODES = 3
-        private const val DECAY_NS = 15_000_000_000L
+        private const val COOLDOWN_NS = 30_000_000_000L
+        private const val OBSERVATION_NS = 100_000_000L
+        private const val PROGRESS_NS = 250_000_000L
+        private const val ACTIVITY_NS = 250_000_000L
+        private const val SOFT_PRESSURE_NS = 40_000_000L
     }
     private val estimator = AudioPtsArrivalJitterEstimator(allowPtsReordering)
     private var targetMs = MIN_TARGET_MS
     private val stressEpisodes = ArrayDeque<Long>()
     private var lastStressNs = Long.MIN_VALUE
-    private var lastBadNs = Long.MIN_VALUE
-    private var lastChangeNs = Long.MIN_VALUE
+    private var eligibleSince: Long? = null
+    private var headAtNs: Long? = null
+    private var headFrames: Long? = null
+    private var advancedAtNs: Long? = null
+    private var activityAtNs: Long? = null
+    private var softPressureSince: Long? = null
 
-    val targetFrames get() = rate * targetMs / 1000
-    val limitFrames get() = targetFrames + targetFrames / 10 + rate * 60 / 1000
+    val targetFrames get() = frames(targetMs)
+    val limitFrames get() = ceiling(targetMs)
+
+    private fun frames(ms: Int) = (rate.toLong() * ms / 1000).toInt()
+    private fun ceiling(ms: Int): Int {
+        val target = frames(ms)
+        return target + target / 10 + frames(60)
+    }
+    private fun reserve(ms: Int) = (rate.toLong() * ms + 999) / 1000
 
     fun observeArrival(arrivalNs: Long, ptsUs: Long) {
         if (estimator.observe(arrivalNs, ptsUs) == AudioPtsArrivalJitterEstimator.ObservationResult.DISCONTINUITY) {
             stressEpisodes.clear()
             lastStressNs = Long.MIN_VALUE
-            lastBadNs = Long.MIN_VALUE
         }
     }
 
-    fun evidence(nowNs: Long, stress: Boolean, healthy: Boolean = !stress) {
+    fun evidence(nowNs: Long, stress: Boolean) {
         estimator.ageOut(nowNs)
         while (stressEpisodes.isNotEmpty() && nowNs - stressEpisodes.first() > EPISODE_WINDOW_NS)
             stressEpisodes.removeFirst()
         if (stress) {
-            lastBadNs = nowNs
             if (lastStressNs == Long.MIN_VALUE || nowNs - lastStressNs >= EPISODE_DEBOUNCE_NS) {
                 lastStressNs = nowNs
                 if (stressEpisodes.size == REQUIRED_EPISODES) stressEpisodes.removeFirst()
                 stressEpisodes.addLast(nowNs)
-                if (stressEpisodes.size == REQUIRED_EPISODES) {
-                    val jitterUs = estimator.correlatedJitterUs(nowNs)
-                    if (jitterUs != null) {
-                        val desired = minOf(MAX_TARGET_MS,
-                            maxOf(MIN_TARGET_MS + STEP_MS, MIN_TARGET_MS + (jitterUs / 1000).toInt()))
-                        if (desired >= targetMs + STEP_MS && targetMs < MAX_TARGET_MS) {
-                            targetMs = minOf(MAX_TARGET_MS, minOf(desired, targetMs + STEP_MS))
-                            lastChangeNs = nowNs
-                        }
-                    }
-                }
-            }
-        } else if (healthy && lastChangeNs != Long.MIN_VALUE && nowNs - lastChangeNs >= DECAY_NS &&
-            (lastBadNs == Long.MIN_VALUE || nowNs - lastBadNs >= DECAY_NS)) {
-            val jitter = estimator.diagnostic().jitterUs / 1000
-            if (targetMs > MIN_TARGET_MS && jitter + 25 < targetMs) {
-                targetMs = maxOf(MIN_TARGET_MS, targetMs - STEP_MS)
-                lastChangeNs = nowNs
-                stressEpisodes.clear()
             }
         }
+    }
+
+    private fun recent(nowNs: Long, atNs: Long?, maxAgeNs: Long) =
+        atNs != null && nowNs >= atNs && nowNs - atNs <= maxAgeNs
+
+    private fun expireActivity(nowNs: Long) {
+        if (!recent(nowNs, activityAtNs, ACTIVITY_NS)) eligibleSince = null
+    }
+
+    private fun qualified(nowNs: Long, active: Boolean): Boolean =
+        active && recent(nowNs, headAtNs, OBSERVATION_NS) &&
+            recent(nowNs, advancedAtNs, PROGRESS_NS) && recent(nowNs, activityAtNs, ACTIVITY_NS)
+
+    fun observeHead(nowNs: Long, timing: AudioOutputTiming, active: Boolean) {
+        expireActivity(nowNs)
+        val at = timing.positionAtNs
+        val previousAt = headAtNs
+        val previousHead = headFrames
+        if (!active || timing.virtualDiscard) {
+            resetObservations()
+            return
+        }
+        if (timing.consumedFrames < 0 || timing.consumedFrames > timing.submittedFrames ||
+            at == null || !recent(nowNs, at, OBSERVATION_NS)) {
+            resetHead()
+            return
+        }
+        val discontinuity = previousAt != null && (at < previousAt || at - previousAt > OBSERVATION_NS) ||
+            previousHead != null && timing.consumedFrames < previousHead
+        if (discontinuity) resetHead()
+        else {
+            if (!recent(nowNs, advancedAtNs, PROGRESS_NS)) eligibleSince = null
+            if (previousHead != null && timing.consumedFrames > previousHead) advancedAtNs = at
+        }
+        headAtNs = at
+        headFrames = timing.consumedFrames
+        if (!qualified(nowNs, active))
+            eligibleSince = null
+        else if (eligibleSince == null) eligibleSince = nowNs
+    }
+
+    fun acceptedBatch(nowNs: Long, active: Boolean, projectedFrames: Long, hasOutput: Boolean) {
+        expireActivity(nowNs)
+        activityAtNs = nowNs
+        observeResidual(nowNs, active, projectedFrames, canIncrease = hasOutput, canDecrease = hasOutput)
+    }
+
+    fun observeResidual(nowNs: Long, active: Boolean, frames: Long,
+        canIncrease: Boolean = false, canDecrease: Boolean = false) {
+        expireActivity(nowNs)
+        if (!qualified(nowNs, active)) {
+            eligibleSince = null
+            softPressureSince = null
+            return
+        }
+        if (frames + reserve(25) > limitFrames) {
+            eligibleSince = null
+            val since = softPressureSince ?: nowNs.also { softPressureSince = it }
+            if (canIncrease && (frames > limitFrames || nowNs - since >= SOFT_PRESSURE_NS)) {
+                while (targetMs < MAX_TARGET_MS && frames + reserve(25) > limitFrames)
+                    targetMs = minOf(MAX_TARGET_MS, targetMs * 2)
+                softPressureSince = null
+            }
+            return
+        }
+        softPressureSince = null
+        val since = eligibleSince
+        if (since == null) eligibleSince = nowNs
+        else if (canDecrease && targetMs > MIN_TARGET_MS && nowNs - since >= COOLDOWN_NS) {
+            val candidate = maxOf(MIN_TARGET_MS, targetMs - STEP_MS)
+            if (frames + reserve(30) <= ceiling(candidate)) {
+                targetMs = candidate
+                eligibleSince = null
+            }
+        }
+    }
+
+    fun clipped() { eligibleSince = null; softPressureSince = null }
+
+    private fun resetHead() {
+        eligibleSince = null
+        headAtNs = null
+        headFrames = null
+        advancedAtNs = null
+        softPressureSince = null
+    }
+
+    fun resetObservations() {
+        resetHead()
+        activityAtNs = null
     }
 
     fun diagnostic() = AudioAdaptiveBufferDiagnostic(true, targetMs, limitFrames * 1000 / rate,
@@ -184,8 +257,7 @@ internal class AudioAdaptiveBufferController(private val rate: Int, allowPtsReor
         estimator.clear()
         stressEpisodes.clear()
         lastStressNs = Long.MIN_VALUE
-        lastBadNs = Long.MIN_VALUE
-        lastChangeNs = Long.MIN_VALUE
+        resetObservations()
     }
 }
 
@@ -245,6 +317,12 @@ internal class AudioRegulator(private val rate: Int, private val channels: Int, 
     private var lastCompensation = AudioCompensation(0, 0)
     private var previousRefillNs = Long.MIN_VALUE
     private var previousPaddingFrames = 0L
+    private data class StagedBatch(val active: Boolean, val hasOutput: Boolean)
+    private var stagedBatch: StagedBatch? = null
+    val hasStagedBatch get() = stagedBatch != null
+    private val conversionBound = rate * 120L / 1000 + 256
+    private val preservedLimit get() = targetFrames + conversionBound
+    val canStageBatch get() = bufferedFrames <= maxOf(limit().toLong(), preservedLimit)
 
     init { require(rate in 1..96000 && channels in 1..2) }
     fun observeArrival(arrivalNs: Long, ptsUs: Long) {
@@ -256,36 +334,77 @@ internal class AudioRegulator(private val rate: Int, private val channels: Int, 
             val lowPadding = paddingFrames < rate * 5L / 1000
             val refillGap = gap >= 20_000_000 && previousPaddingFrames <= rate * 10L / 1000 &&
                 lowPadding && pcmFrames == 0
-            adaptive.evidence(nowNs, refillGap || lowPadding && pcmFrames == 0 && q1Busy,
-                healthy = !refillGap && paddingFrames >= rate * 10L / 1000 && pcmFrames >= targetFrames / 2)
+            adaptive.evidence(nowNs, refillGap || lowPadding && pcmFrames == 0 && q1Busy)
         }
         previousRefillNs = nowNs
         previousPaddingFrames = paddingFrames
-        updateTarget()
     }
     fun observeUnderrun(nowNs: Long) {
         if (bufferedFrames == 0) adaptive.evidence(nowNs, stress = true)
-        updateTarget()
     }
     private fun updateTarget() { targetFrames = adaptive.targetFrames }
+    fun observeHead(nowNs: Long, timing: AudioOutputTiming, active: Boolean) =
+        adaptive.observeHead(nowNs, timing, active)
+
+    fun stageBatch(samples: ShortArray, spans: List<MappedPcm>, active: Boolean) {
+        check(stagedBatch == null) { "A converted audio batch is already staged" }
+        val total = spans.sumOf { it.frames.toLong() }
+        check(total <= conversionBound) { "Converted audio batch exceeded its bound" }
+        check(canStageBatch) { "Audio backlog exceeded its bounded window" }
+        // Recovery can end with a live suffix above the steady ceiling. Retain only
+        // that bounded remainder plus one conversion until native refill settles it.
+        val maximum = maxOf(limit().toLong(), bufferedFrames.toLong()) + conversionBound
+        check(bufferedFrames.toLong() + total <= maximum) { "Staged audio exceeded its bounded window" }
+        stagedBatch = StagedBatch(active, total > 0)
+        for (span in spans) {
+            offer(samples, TrimmedAudio(span.offsetFrames, span.frames, span.ptsUs), span.sourceUnits,
+                observe = false, stage = true, originalStartUnits = span.originalStartUnits)
+        }
+    }
+
+    fun finishRefill(nowNs: Long, active: Boolean): AudioCompensation? {
+        val batch = stagedBatch
+        stagedBatch = null
+        if (batch != null)
+            adaptive.acceptedBatch(nowNs, batch.active && active, bufferedFrames.toLong(), batch.hasOutput)
+        else adaptive.observeResidual(nowNs, active, bufferedFrames.toLong())
+        updateTarget()
+        val excess = (bufferedFrames - limit()).coerceAtLeast(0)
+        if (batch?.hasOutput == true && excess > 0) trimExcess(excess)
+        return if (batch != null) compensationIfDue() else null
+    }
+
+    fun offerBatch(samples: ShortArray, spans: List<MappedPcm>, nowNs: Long, active: Boolean,
+        preserve: Boolean) {
+        val total = spans.sumOf { it.frames.toLong() }
+        adaptive.acceptedBatch(nowNs, active && started && !preserve,
+            bufferedFrames.toLong() + total, total > 0)
+        updateTarget()
+        for (span in spans) {
+            offer(samples, TrimmedAudio(span.offsetFrames, span.frames, span.ptsUs), span.sourceUnits,
+                observe = false, preserve = preserve, originalStartUnits = span.originalStartUnits)
+        }
+    }
+
+    fun resetAdaptation() {
+        adaptive.clear()
+        updateTarget()
+    }
     fun offer(samples: ShortArray, slice: TrimmedAudio,
         sourceUnits: Long = slice.frames * 1_000_000L, observe: Boolean = true, preserve: Boolean = false,
-        originalStartUnits: Long? = Math.multiplyExact(slice.audiblePtsUs, rate.toLong())) {
+        originalStartUnits: Long? = Math.multiplyExact(slice.audiblePtsUs, rate.toLong()),
+        stage: Boolean = false) {
         require(slice.skipFrames >= 0 && slice.frames > 0 &&
             (slice.skipFrames.toLong() + slice.frames) * channels <= samples.size)
         require(sourceUnits >= 0)
-        if (preserve) check(bufferedFrames + slice.frames <= targetFrames + rate * 120 / 1000 + 256) {
+        if (preserve) check(bufferedFrames.toLong() + slice.frames <= preservedLimit) {
             "Preserved audio exceeded its bounded converted-frame window"
         }
         queue.addLast(Entry(samples, slice, sourceUnits, originalStartUnits))
         bufferedFrames += slice.frames
         pcmBufferPeak.record(statisticsEpoch(), bufferedFrames)
-        val excess = if (preserve) 0 else (bufferedFrames - limit()).coerceAtLeast(0)
-        if (excess > 0) {
-            discard(excess)
-            dropped += excess
-            average = (average - excess).coerceAtLeast(0.0)
-        }
+        val excess = if (preserve || stage) 0 else (bufferedFrames - limit()).coerceAtLeast(0)
+        if (excess > 0) trimExcess(excess)
         if (!started && bufferedFrames >= targetFrames) started = true
         if (observe && started) average += (bufferedFrames - average) / 128
     }
@@ -329,13 +448,16 @@ internal class AudioRegulator(private val rate: Int, private val channels: Int, 
             average += frames
         }
         adaptive.evidence(nowNs, stress = true)
-        updateTarget()
     }
-    fun converted(inputFrames: Int, outputFrames: Int): AudioCompensation? {
+    fun converted(inputFrames: Int, outputFrames: Int, deferCompensation: Boolean = false): AudioCompensation? {
         require(inputFrames > 0 && outputFrames >= 0)
         average = (average + outputFrames - inputFrames).coerceAtLeast(0.0)
         if (started) average += (bufferedFrames - average) / 128
         convertedSinceCorrection += outputFrames
+        return if (deferCompensation) null else compensationIfDue()
+    }
+
+    private fun compensationIfDue(): AudioCompensation? {
         if (convertedSinceCorrection < rate || !started) return null
         convertedSinceCorrection %= rate
         var difference = targetFrames - average
@@ -374,6 +496,13 @@ internal class AudioRegulator(private val rate: Int, private val channels: Int, 
         lastCompensation = AudioCompensation(0, 0)
         previousRefillNs = Long.MIN_VALUE
         previousPaddingFrames = 0
+        stagedBatch = null
+    }
+    private fun trimExcess(excess: Int) {
+        adaptive.clipped()
+        discard(excess)
+        dropped += excess
+        average = (average - excess).coerceAtLeast(0.0)
     }
     private fun limit() = if (started) adaptive.limitFrames else startupLimit + (targetFrames - rate * 50 / 1000)
     private fun discard(frames: Int) {

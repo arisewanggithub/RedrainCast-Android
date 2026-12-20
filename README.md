@@ -255,8 +255,13 @@ sampling interval, including occupancy at its boundaries; the adaptive target is
 not the buffer's hard capacity. On narrow panels the value may show only
 `peak / target`; accessibility retains the complete value.
 Arrival jitter (Jitter in compact panels) shows receiver arrival timing variation
-after accounting for source PTS cadence, in milliseconds (one decimal); missing
-audio statistics or a recent valid pair show N/A; a valid zero measurement shows 0.0 ms.
+after accounting for source PTS cadence, in milliseconds (one decimal), as
+`current (maximum) ms`. The maximum covers up to the preceding 30 seconds of
+once-per-second statistics samples collected while the panel is visible, not
+subsecond peaks. Opening or reopening the panel starts a new history; earlier
+samples are not available. Missing audio statistics or a recent valid pair show
+N/A; a valid zero measurement shows `0.0 (0.0) ms`. The history also resets with
+a new session, audio instance, codec or player.
 Inserted silence and Discarded PCM show cumulative milliseconds plus the last
 positive 1-Hz increase, e.g. `470.0 (last +5.0) ms`. Zero samples retain that
 increase independently for each field; before the first positive increase it is
@@ -1058,8 +1063,17 @@ During startup catch-up, decoding pauses whenever the FIFO reaches its current
 target, including after the first actual source-sample write. This keeps
 a held startup burst from discarding source samples while the native ring is
 temporarily full. Additional source packets stay in the existing bounded encoded
-queue. Startup catch-up ends only after that queue drains and at least one
-target's worth of original source audio has actually been presented.
+queue. At refill completion, startup catch-up checks mapped presentation using
+the output-timing snapshot taken before that refill; progress during the refill
+can be noticed on a later refill. The initial target is 50 ms. It does not wait
+for the encoded queue to drain or an arbitrary measurement interval. Before the
+initial FIFO starts, its separate non-recovery admission bound is 60 ms, so a
+large first conversion can be trimmed before the first AudioTrack write.
+Subsequent adaptation still requires fresh native-head progress and recent
+conversion activity; zero-output conversions can refresh activity but cannot
+change the target. A temporary burst after catch-up can grow the FIFO within
+existing bounds and is not by itself evidence of false accounting; no five-second
+startup freeze is justified without a reproduced false-growth path.
 Output servicing and the 250 ms no-progress deadline continue while waiting;
 network admission remains independent and bounded. Packet-local overflow and
 steady-state compensation/overflow retain their existing behavior, including
@@ -1085,6 +1099,10 @@ changes its output sample count instead of repeatedly reconfiguring AudioTrack.
 AudioTrack is prepared once at nominal rate and stays at that rate. Hardware
 video encoding, audio codec choices, wire PTS and all existing queue/buffer
 ceilings remain unchanged; there is no native-failure identity fallback.
+For a staged Q5 batch, compensation is decided after the post-conversion refill
+has updated the target and applied any actual trim. Production accounting still
+updates once per conversion, and the decision affects future resampler output,
+not the already-converted batch.
 
 Original source spans survive filter lookahead, packet boundaries and changing
 conversion ratios. Presentation maps accepted output frames back to fractional
@@ -1094,22 +1112,22 @@ state, and every new audio epoch gets a fresh resampler. Source frames retained
 in the filter are accounted for rather than mislabeled as packet loss.
 
 The audio worker always enables bounded adaptive decoded-PCM buffering; there is
-no build property or user switch. Its 50 ms target can rise in 25 ms steps to
-150 ms only after three stress episodes, debounced by 500 ms, within a two-second
-rolling window with at least three recent receiver-arrival/PTS jitter samples.
-Overlapping qualifying episodes remain eligible; repeated evidence for the same
-episode does not count again. Source
-shortages, accepted silence and native underruns can supply stress; zero native
-writes are local output failures, not network evidence. Invalid or discontinuous
-arrival/PTS samples clear recent jitter and pending stress, without discarding an
-already learned bounded target. Valid equal or decreasing Opus PTS observations
-skip that cadence comparison without clearing recent jitter or stress. Healthy
-playback permits slow 25 ms decay after
-15 seconds. The steady-state FIFO ceiling is 110% of its target plus 60 ms;
-encoded admission and native output capacities do not grow. Playback already in
-progress resumes with available source PCM rather than waiting to refill a new
-target. This state is worker-local and never gates video or adds diagnostic
-locks.
+no build property or user switch. Its 50 ms target doubles as needed up to
+150 ms immediately when qualified residual Q5 exceeds the ceiling, or after
+40 ms of qualified residual pressure within 25 ms of it. The worker first
+attempts native writes and counts only accepted frames.
+After 30 seconds of qualified, pressure-free active playback, it can decrease by
+25 ms when residual Q5 fits with 30 ms of headroom. The
+steady-state FIFO ceiling remains 110% of its target plus 60 ms; encoded
+admission and native output capacities do not grow. Native-head progress and
+recent accepted PCM qualify adaptation, with freshness evaluated at refill
+completion using existing observations; arrival jitter, shortages, silence and
+underruns remain diagnostic only. Playback already in progress resumes with
+available source PCM rather than waiting to refill a new target. This
+worker-local state never gates video or adds diagnostic locks.
+
+The policy and its validation limits are described in
+[Pressure-only Q5 audio buffering](tools/AUDIO_Q5_PRESSURE_DESIGN.md).
 
 ### Investigation leading to the new audio path
 

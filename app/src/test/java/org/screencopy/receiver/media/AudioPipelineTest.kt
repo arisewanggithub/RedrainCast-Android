@@ -393,7 +393,24 @@ class AudioPipelineTest {
             if (!continuous) time.addAndGet(20_000_000)
             await { !catchup.getBoolean(player) || errors.isNotEmpty() }
             offer(3, if (continuous) 4_260_000 else 4_160_000)
-            await { (regulator.get(player) as AudioRegulator).discardedFrames > 0 || errors.isNotEmpty() }
+            await {
+                (if (continuous) (regulator.get(player) as AudioRegulator).discardedFrames > 0
+                else {
+                    val fifo = regulator.get(player) as AudioRegulator
+                    player.processedSourceFrames >= 13440 &&
+                        player.sourceSubmittedFrames >= 8640 &&
+                        player.sourceSubmittedFrames + fifo.bufferedFrames + player.retainedSourceFrames ==
+                        player.processedSourceFrames
+                }) || errors.isNotEmpty()
+            }
+            if (!continuous) {
+                assertEquals(0L, (regulator.get(player) as AudioRegulator).discardedFrames)
+                val continued = written.filter { it != 0.toShort() }
+                assertTrue(continued.size >= 8640 * 2)
+                continued.take(8640 * 2).forEachIndexed { index, sample ->
+                    assertEquals("continued recovery sample $index", (index / 2 + 1).toShort(), sample)
+                }
+            }
             repeat(14) { index ->
                 offer(index + 4, (if (continuous) 4_380_000 else 4_280_000) + index * 20_000L)
                 await { player.processedSourceFrames >= (if (continuous) 18240 else 13440) +
