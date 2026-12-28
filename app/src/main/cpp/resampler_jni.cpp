@@ -25,15 +25,23 @@ void ffmpegError(JNIEnv* env, int code) {
     av_strerror(code, message, sizeof(message));
     fail(env, "java/lang/IllegalStateException", message);
 }
+// At 1:1, SWR 7.1.3's estimate adds 16 frames of default filter lookahead,
+// four guard frames and up to one frame of rounding to
+// input plus source delay. Maximum positive compensation expands by 50/49.
+// Keep this bound aligned with maxConvertedPcmFrames in ResampledAudio.kt.
+constexpr int estimateHeadroom = 16 + 4 + 1;
+
 struct Session {
     std::mutex mutex;
     SwrContext* context = nullptr;
     int rate;
     int channels;
     int maxInput;
+    int maxSourceBatch;
     int maxOutput;
     Session(int r, int c) : rate(r), channels(c), maxInput(r * 120 / 1000),
-                          maxOutput(maxInput + 256) {}
+                          maxSourceBatch(maxInput + 256),
+                          maxOutput(((maxSourceBatch + estimateHeadroom) * 50 + 48) / 49) {}
     ~Session() { swr_free(&context); }
 };
 // The registry only owns IDs and lifetime references; never wait for a session while holding it.
@@ -107,13 +115,18 @@ static jshortArray convertPcm(
     if (frames == 0) {
         return env->NewShortArray(0);
     }
+    const int64_t delay = swr_get_delay(session->context, session->rate);
+    if (delay < 0 || delay > session->maxInput || delay > session->maxSourceBatch - frames) {
+        fail(env, "java/lang/IllegalStateException", "PCM input and retained source exceed the bounded conversion");
+        return nullptr;
+    }
     const int capacity = swr_get_out_samples(session->context, frames);
     if (capacity < 0) {
         ffmpegError(env, capacity);
         return nullptr;
     }
     if (capacity > session->maxOutput) {
-        fail(env, "java/lang/IllegalStateException", "PCM output estimate exceeds 120 ms plus 256 frames");
+        fail(env, "java/lang/IllegalStateException", "PCM output estimate exceeds the bounded SWR allocation");
         return nullptr;
     }
     try {

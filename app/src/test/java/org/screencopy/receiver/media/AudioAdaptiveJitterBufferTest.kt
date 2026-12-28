@@ -71,16 +71,50 @@ class AudioAdaptiveJitterBufferTest {
         val d = Driver(48_000)
         d.start()
         d.batch(7_200)
-        assertEquals(150, d.controller.diagnostic().targetMs)
+        assertEquals(200, d.controller.diagnostic().targetMs)
+        d.batch(29_280)
+        assertEquals(500, d.controller.diagnostic().targetMs)
+        assertEquals(610, d.controller.diagnostic().limitMs)
         d.mature()
-        d.tick(ceiling(d.rate, 150) - reserve(d.rate, 25) + 1)
-        assertEquals(150, d.controller.diagnostic().targetMs)
+        d.tick(29_280 - reserve(d.rate, 25) + 1)
+        assertEquals(500, d.controller.diagnostic().targetMs)
         d.tick(0)
         repeat(298) { d.tick(output = false) }
         d.tick(0)
+        assertEquals(500, d.controller.diagnostic().targetMs)
+        d.tick(0)
+        assertEquals(400, d.controller.diagnostic().targetMs)
+    }
+
+    @Test fun highTargetDecreaseClampsAt150AndThenUses25MillisecondSteps() {
+        val d = Driver(48_000)
+        d.start()
+        d.batch(7_200)
+        assertEquals(200, d.controller.diagnostic().targetMs)
+        d.mature()
+        val floorLimit = ceiling(d.rate, 150) - reserve(d.rate, 30)
+        d.tick(floorLimit + 1)
+        assertEquals(175, d.controller.diagnostic().targetMs)
+        d.tick(0)
+        assertEquals(175, d.controller.diagnostic().targetMs)
+        d.mature()
+        d.tick(floorLimit)
         assertEquals(150, d.controller.diagnostic().targetMs)
+        d.mature()
         d.tick(0)
         assertEquals(125, d.controller.diagnostic().targetMs)
+    }
+
+    @Test fun highTargetWaitsOrUsesLargestDecreaseWith30MillisecondsOfHeadroom() {
+        val d = Driver(48_000)
+        d.start()
+        d.batch(29_280)
+        d.mature()
+        d.tick(ceiling(d.rate, 475) - reserve(d.rate, 30) + 1)
+        assertEquals(500, d.controller.diagnostic().targetMs)
+        val limit400 = ceiling(d.rate, 400) - reserve(d.rate, 30)
+        d.tick(limit400 + 1)
+        assertEquals(425, d.controller.diagnostic().targetMs)
     }
 
     @Test fun hardCeilingEqualityAndOverflowUseFrameDomainBoundaries() {
@@ -120,7 +154,7 @@ class AudioAdaptiveJitterBufferTest {
         assertEquals(50, d.controller.diagnostic().targetMs)
         d.observation()
         d.tick(8_200)
-        assertEquals(150, d.controller.diagnostic().targetMs)
+        assertEquals(200, d.controller.diagnostic().targetMs)
     }
 
     @Test fun nativeProgressFreshnessIncludesTheExact250MillisecondBoundary() {
@@ -205,12 +239,12 @@ class AudioAdaptiveJitterBufferTest {
         assertEquals(100, d.controller.diagnostic().targetMs)
         d.observation()
         d.tick(8_200)
-        assertEquals(150, d.controller.diagnostic().targetMs)
+        assertEquals(200, d.controller.diagnostic().targetMs)
         d.mature()
         d.head--
         d.observation()
         d.batch(0)
-        assertEquals(150, d.controller.diagnostic().targetMs)
+        assertEquals(200, d.controller.diagnostic().targetMs)
         d.controller.clear()
         assertEquals(50, d.controller.diagnostic().targetMs)
     }
@@ -341,16 +375,16 @@ class AudioAdaptiveJitterBufferTest {
         val spans = listOf(MappedPcm(0, 3_600, 1_000_000, 1_800_000_000, 48_000_000_000),
             MappedPcm(3_600, 3_600, 1_037_500, 3_600_000_000, 49_800_000_000))
         fifo.offerBatch(samples, spans, 100_000_000, true, false)
-        assertEquals(7_200, fifo.targetFrames)
+        assertEquals(9_600, fifo.targetFrames)
         assertEquals(7_200, fifo.bufferedFrames)
         assertEquals(0L, fifo.discardedFrames)
         val more = ShortArray(5_000) { 9 }
         fifo.offerBatch(more, listOf(MappedPcm(0, 5_000, 2_000_000, 5_000_000_000, 96_000_000_000)),
             100_000_000, true, false)
-        assertEquals(10_800, fifo.bufferedFrames)
-        assertEquals(1_400L, fifo.discardedFrames)
-        assertEquals(1_400.toShort(), checkNotNull(fifo.peek(1)).samples[1_400])
-        assertEquals(48_700_000_000L, fifo.originalSourceStartUnits())
+        assertEquals(12_200, fifo.bufferedFrames)
+        assertEquals(0L, fifo.discardedFrames)
+        assertEquals(0, checkNotNull(fifo.peek(1)).offset)
+        assertEquals(48_000_000_000L, fifo.originalSourceStartUnits())
         assertEquals(500_000L, fifo.sourceUnits(1))
         fifo.clear()
         assertEquals(2_400, fifo.targetFrames)
@@ -375,16 +409,16 @@ class AudioAdaptiveJitterBufferTest {
         fifo.finishRefill(100_000_000, true)
         assertEquals(5000, fifo.bufferedFrames)
         assertEquals(48_500_000_000L, fifo.originalSourceStartUnits())
-        repeat(2) { index ->
+        repeat(7) { index ->
             fifo.stageBatch(ShortArray(4000), listOf(
                 MappedPcm(0, 4000, 2_000_000L + index * 100_000L, 4_000_000_000, null)), true)
             fifo.finishRefill(100_000_000, true)
         }
-        assertEquals(7200, fifo.targetFrames)
-        assertEquals(10_800, fifo.bufferedFrames)
-        assertEquals(2200L, fifo.discardedFrames)
-        assertEquals(3200.toShort(), checkNotNull(fifo.peek(1)).samples[3200])
-        assertEquals(49_700_000_000L, fifo.originalSourceStartUnits())
+        assertEquals(24_000, fifo.targetFrames)
+        assertEquals(29_280, fifo.bufferedFrames)
+        assertEquals(3_720L, fifo.discardedFrames)
+        assertEquals(4_720, checkNotNull(fifo.peek(1)).offset)
+        assertEquals(51_220_000_000L, fifo.originalSourceStartUnits())
         assertEquals(1_000_000L, fifo.sourceUnits(1))
     }
 

@@ -19,9 +19,10 @@ guarantee against every playback interruption.
 ## Target, ceiling, and frame arithmetic
 
 - Start each audio epoch at a 50 ms target.
-- Maximum target: 150 ms.
-- Increase by doubling, capped at 150 ms.
-- Decrease by 25 ms, never below 50 ms.
+- Maximum target: 500 ms.
+- Increase by doubling, capped at 500 ms.
+- Above 150 ms, decrease by up to 100 ms without crossing 150 ms.
+- At or below 150 ms, decrease by 25 ms, never below 50 ms.
 
 Preserve the existing steady-state ceiling calculation. For sample rate `rate`
 and integer target `T` in milliseconds:
@@ -34,8 +35,8 @@ D = ceil(rate * 30 / 1000)
 ```
 
 `C` is approximately 110% of the target plus 60 ms. At 48 kHz, targets of
-50, 100, and 150 ms have ceilings of 115, 170, and 225 ms respectively.
-The 150 ms cap applies to the target, not instantaneous FIFO occupancy.
+50, 100, 150, and 500 ms have ceilings of 115, 170, 225, and 610 ms respectively.
+The 500 ms cap applies to the target, not instantaneous FIFO occupancy.
 
 Use wide intermediates and frame-domain comparisons. Round the combined
 30 ms downward reserve once; do not separately round 25 ms and 5 ms.
@@ -46,7 +47,7 @@ For each nonzero-output resampler conversion:
 
 1. Stage all mapped spans without copying their PCM, bounded by
    `max(current remainder, steady ceiling) + one converted batch` (at most
-   120 ms plus 256 frames for the batch). An above-ceiling remainder is allowed
+   6,161 converted frames for the batch at 48 kHz). An above-ceiling remainder is allowed
    only for the bounded recovery exception described below.
 2. Update production/average accounting once for the conversion, before native
    refill. Non-staged conversions retain their existing immediate compensation
@@ -75,7 +76,7 @@ started, so an oversized first span can be trimmed before the first AudioTrack
 write.
 Once recovery ends, its live suffix can remain above the steady ceiling.
 Allow that remainder, bounded by the larger of the steady ceiling and the
-unchanged preservation limit (target plus 120 ms plus 256 frames), to stage
+preservation limit (target plus one bounded resampler output batch), to stage
 one conversion. Its transient bound is the larger of the current remainder
 and steady ceiling plus one converted-batch bound. The existing post-conversion
 refill settles the residual and trims under the resulting ceiling before any
@@ -148,19 +149,19 @@ decrease, after actual write attempts:
 pressure = q + U > C(T)
 ```
 
-Pressure resets decrease qualification even when the target is already 150 ms.
+Pressure resets decrease qualification even when the target is already 500 ms.
 Head qualification and discontinuities are checked before refill, but occupancy
 does not invalidate cooldown until the post-refill residual is known.
 
 With qualified output, a residual above `C(T)` immediately doubles `T` as
-needed, capped at 150 ms, until `q + U <= C(T)` or the cap is reached. For
+needed, capped at 500 ms, until `q + U <= C(T)` or the cap is reached. For
 soft pressure (`q <= C(T)` but `q + U > C(T)`), require 40 ms of observed
 residual pressure before increasing on a nonzero batch. Falling below the
 threshold or losing qualification resets that interval. This prevents a
 normal 20 ms batch from undoing a decrease just before a coarse 40 ms head
 update. The interval measures residual pressure: it neither proves native
 capacity was free nor requires a head advance after pressure began. Recent head
-progress is still required for qualification. From 50 ms, at most two increases
+progress is still required for qualification. From 50 ms, at most four increases
 are needed in one decision.
 
 For example, at 48 kHz a decrease to 75 ms with 4,699 residual frames can be
@@ -170,7 +171,7 @@ A subsequent 1,920-frame native-head advance can clear the pressure before
 the 40 ms interval expires. Only successful writes reduce Q5 in this example.
 
 The increase restores the 25 ms margin, not merely batch fit. For example,
-at 48 kHz a residual 150 ms FIFO sustained for 40 ms needs a 150 ms target:
+at 48 kHz a residual 150 ms FIFO sustained for 40 ms moves a 100 ms target to 200 ms:
 the 100 ms target's 170 ms ceiling leaves only 20 ms headroom.
 
 The triggering residual fits the new margin unless capped; a later pressured
@@ -190,10 +191,12 @@ Maintain a nullable worker-local `eligibleSince` monotonic timestamp.
   unknown/stopped output, inactivity, or lifecycle transitions.
 - Evaluate elapsed time only while eligibility remains valid.
 
-After 30 consecutive eligible, pressure-free seconds, consider `candidate = T - 25`
-after a nonzero converted batch and its refill, provided `T > 50`.
+After 30 consecutive eligible, pressure-free seconds, consider a decrease after
+a nonzero converted batch and its refill, provided `T > 50`. Above 150 ms,
+try cuts of 100, 75, 50, then 25 ms, clamped to a minimum candidate of 150 ms.
+At or below 150 ms, try only a 25 ms cut, clamped to 50 ms.
 
-Commit only when:
+Commit the first candidate that satisfies:
 
 ```text
 q + D <= C(candidate)
