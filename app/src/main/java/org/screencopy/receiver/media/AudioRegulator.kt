@@ -107,8 +107,10 @@ data class AudioAdaptiveBufferDiagnostic(val enabled: Boolean, val targetMs: Int
 internal class AudioAdaptiveBufferController(private val rate: Int, allowPtsReordering: Boolean = false) {
     companion object {
         const val MIN_TARGET_MS = 50
-        const val MAX_TARGET_MS = 150
+        const val MAX_TARGET_MS = 500
         private const val STEP_MS = 25
+        private const val FAST_STEP_MS = 100
+        private const val FAST_STEP_FLOOR_MS = 150
         private const val EPISODE_DEBOUNCE_NS = 500_000_000L
         private const val EPISODE_WINDOW_NS = 2_000_000_000L
         private const val REQUIRED_EPISODES = 3
@@ -226,10 +228,17 @@ internal class AudioAdaptiveBufferController(private val rate: Int, allowPtsReor
         val since = eligibleSince
         if (since == null) eligibleSince = nowNs
         else if (canDecrease && targetMs > MIN_TARGET_MS && nowNs - since >= COOLDOWN_NS) {
-            val candidate = maxOf(MIN_TARGET_MS, targetMs - STEP_MS)
-            if (frames + reserve(30) <= ceiling(candidate)) {
-                targetMs = candidate
-                eligibleSince = null
+            val fast = targetMs > FAST_STEP_FLOOR_MS
+            val floor = if (fast) FAST_STEP_FLOOR_MS else MIN_TARGET_MS
+            val maxStep = if (fast) FAST_STEP_MS else STEP_MS
+            val requiredFrames = frames + reserve(30)
+            for (decrement in maxStep downTo STEP_MS step STEP_MS) {
+                val candidate = maxOf(floor, targetMs - decrement)
+                if (requiredFrames <= ceiling(candidate)) {
+                    targetMs = candidate
+                    eligibleSince = null
+                    break
+                }
             }
         }
     }
@@ -320,7 +329,7 @@ internal class AudioRegulator(private val rate: Int, private val channels: Int, 
     private data class StagedBatch(val active: Boolean, val hasOutput: Boolean)
     private var stagedBatch: StagedBatch? = null
     val hasStagedBatch get() = stagedBatch != null
-    private val conversionBound = rate * 120L / 1000 + 256
+    private val conversionBound = maxConvertedPcmFrames(rate).toLong()
     private val preservedLimit get() = targetFrames + conversionBound
     val canStageBatch get() = bufferedFrames <= maxOf(limit().toLong(), preservedLimit)
 

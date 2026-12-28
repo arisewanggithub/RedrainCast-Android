@@ -1,5 +1,10 @@
 package org.screencopy.receiver.media
 
+private fun maxSourcePcmFrames(rate: Int) = rate * 120 / 1000 + 256
+
+// Same bounded source window, SWR estimate allowance and 2% expansion as JNI.
+internal fun maxConvertedPcmFrames(rate: Int) = ((maxSourcePcmFrames(rate) + 21) * 50 + 48) / 49
+
 /** sourceUnits are millionths of an original source sample, independent of output sample count. */
 internal data class MappedPcm(val offsetFrames: Int, val frames: Int, val ptsUs: Long, val sourceUnits: Long,
     val originalStartUnits: Long?)
@@ -29,7 +34,7 @@ internal class ResampledAudioTimeline(private val rate: Int) {
             throw PlaybackException("Resampler filter delay exceeded 120 ms", "CONGESTION")
         if (frames == 0) return emptyList()
         val released = accepted - delayFrames - mapped
-        if (released <= 0 || released > rate * 120 / 1000 + 256)
+        if (released <= 0 || released > maxSourcePcmFrames(rate))
             throw PlaybackException("Resampler returned invalid source/output accounting")
         val result = mutableListOf<MappedPcm>()
         var consumed = 0L

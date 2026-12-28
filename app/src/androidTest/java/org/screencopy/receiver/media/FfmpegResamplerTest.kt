@@ -80,6 +80,53 @@ class FfmpegResamplerTest {
         }
     }
 
+    @Test fun full96kHzBatchFitsAtMaximumPositiveCompensationAfterShortStartupInput() {
+        val frames = 11_520
+        val samples = ShortArray((frames + 1) * 2) { if (it % 2 == 0) 1234 else -1234 }
+        FfmpegPcmResampler(96_000, 2).use { converter ->
+            converter.compensate(7_680, 384_000)
+            assertEquals(0, converter.convert(samples, 0, 34).size)
+            repeat(3) {
+                val pcm = converter.convert(samples, 0, frames)
+                assertTrue("Expected extra PCM while compensating", pcm.size / 2 > frames)
+                assertTrue("Converted batch exceeds the managed bound", pcm.size / 2 <= frames + 256)
+                assertTrue(pcm.indices.all { i ->
+                    val expected = if (i % 2 == 0) 1234 else -1234
+                    abs(pcm[i] - expected) <= 2
+                })
+            }
+            assertThrows(IllegalArgumentException::class.java) { converter.convert(samples, 0, frames + 1) }
+        }
+    }
+
+    @Test fun full96kHzBatchFitsAndMapsSourceRetainedAtCompensationExpiry() {
+        val rate = 96_000
+        val frames = 11_520
+        val samples = ShortArray(frames * 2) { if (it % 2 == 0) 1234 else -1234 }
+        val timeline = ResampledAudioTimeline(rate)
+        val fifo = AudioRegulator(rate, 2).apply { startAfterPreroll() }
+        FfmpegPcmResampler(rate, 2).use { converter ->
+            fun convert(input: Int): Pair<ShortArray, List<MappedPcm>> {
+                val start = timeline.acceptedFrames
+                timeline.offer(input, start * 1_000_000L / rate, start * 1_000_000L)
+                val pcm = converter.convert(samples, 0, input)
+                return pcm to timeline.output(pcm.size / 2, converter.delayFrames)
+            }
+            convert(100)
+            converter.compensate(1, 50)
+            convert(48)
+            convert(35)
+            val retained = timeline.retainedFrames
+            converter.compensate(7_680, 384_000)
+            val (pcm, spans) = convert(frames)
+            assertTrue("Expiry history should push converted PCM past the old bound", pcm.size / 2 > 11_776)
+            assertEquals((frames + retained - converter.delayFrames) * 1_000_000L, spans.sumOf { it.sourceUnits })
+            assertEquals((timeline.acceptedFrames - frames - retained) * 1_000_000L, spans.first().originalStartUnits)
+            fifo.stageBatch(pcm, spans, active = true)
+            assertEquals(pcm.size / 2, fifo.bufferedFrames)
+        }
+    }
+
     @Test fun invalidInputAndRetiredResamplerFailInsteadOfReturningIdentityPcm() {
         val converter = FfmpegPcmResampler(48000, 2)
         try {

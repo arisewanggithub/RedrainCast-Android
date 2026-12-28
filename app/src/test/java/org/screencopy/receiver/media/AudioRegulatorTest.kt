@@ -40,18 +40,19 @@ class AudioRegulatorTest {
 
     @Test fun preservedRecoveryOutputIsOrderedAndHasAHardConvertedFrameBound() {
         val fifo = AudioRegulator(rate, 2)
+        val batchBound = maxConvertedPcmFrames(rate)
         fifo.offer(ShortArray(2399 * 2) { 1 }, TrimmedAudio(0, 2399, 0), preserve = true)
-        fifo.offer(ShortArray(6016 * 2) { 2 }, TrimmedAudio(0, 6016, 50_000), preserve = true)
-        assertEquals(8415, fifo.bufferedFrames)
+        fifo.offer(ShortArray(batchBound * 2) { 2 }, TrimmedAudio(0, batchBound, 50_000), preserve = true)
+        assertEquals(2399 + batchBound, fifo.bufferedFrames)
         assertEquals(0L, fifo.diagnostic().droppedFrames)
         assertThrows(IllegalStateException::class.java) {
             fifo.offer(ShortArray(4), TrimmedAudio(0, 2, 200_000), preserve = true)
         }
-        assertEquals(8415, fifo.bufferedFrames)
+        assertEquals(2399 + batchBound, fifo.bufferedFrames)
         assertEquals(1.toShort(), checkNotNull(fifo.peek(2399)).samples[0])
         fifo.consumed(2399)
-        assertEquals(2.toShort(), checkNotNull(fifo.peek(6016)).samples[0])
-        fifo.consumed(6016)
+        assertEquals(2.toShort(), checkNotNull(fifo.peek(batchBound)).samples[0])
+        fifo.consumed(batchBound)
         assertEquals(0, fifo.bufferedFrames)
     }
 

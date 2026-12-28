@@ -1080,7 +1080,7 @@ steady-state compensation/overflow retain their existing behavior, including
 bounded decoded trimming to recover low latency after repeated short gaps.
 Recovery is different: its retained source PCM shares the 1 MiB input budget
 with encoded data and reservations, and its preservation path permits a
-converted FIFO up to the current target plus 120 ms of frames plus 256 frames.
+converted FIFO up to the current target plus one bounded resampler output batch.
 See [bounded stream recovery](#bounded-stream-recovery) for retention and
 admission limits; this is not an increase to the encoded queue budget.
 Regression tests exercise a 3921-frame native ring with a 1920-frame mixer
@@ -1113,12 +1113,13 @@ in the filter are accounted for rather than mislabeled as packet loss.
 
 The audio worker always enables bounded adaptive decoded-PCM buffering; there is
 no build property or user switch. Its 50 ms target doubles as needed up to
-150 ms immediately when qualified residual Q5 exceeds the ceiling, or after
+500 ms immediately when qualified residual Q5 exceeds the ceiling, or after
 40 ms of qualified residual pressure within 25 ms of it. The worker first
 attempts native writes and counts only accepted frames.
 After 30 seconds of qualified, pressure-free active playback, it can decrease by
-25 ms when residual Q5 fits with 30 ms of headroom. The
-steady-state FIFO ceiling remains 110% of its target plus 60 ms; encoded
+up to 100 ms above 150 ms (without crossing 150 ms), or by 25 ms at or below
+150 ms, when residual Q5 fits with 30 ms of headroom. The steady-state FIFO
+ceiling remains 110% of its target plus 60 ms (610 ms at 500 ms); encoded
 admission and native output capacities do not grow. Native-head progress and
 recent accepted PCM qualify adaptation, with freshness evaluated at refill
 completion using existing observations; arrival jitter, shortages, silence and

@@ -255,17 +255,20 @@ class AudioRefillPipelineTest {
             f.step()
             assertEquals(4800, f.regulation().targetFrames)
             assertEquals(5760, f.regulation().bufferedFrames)
-            f.advance(20_000_000)
-            f.packet(5760, 1_281_687, 27042)
-            f.step()
-            assertEquals(7200, f.regulation().targetFrames)
-            assertEquals(10_800, f.regulation().bufferedFrames)
-            assertEquals(720L, f.regulation().droppedFrames)
+            repeat(5) { index ->
+                f.advance(20_000_000)
+                f.packet(5760, 1_281_687L + index * 120_000L, 27042 + index * 11520)
+                f.step()
+            }
+            assertEquals(24_000, f.regulation().targetFrames)
+            assertEquals(29_280, f.regulation().limitFrames)
+            assertEquals(29_280, f.regulation().bufferedFrames)
+            assertEquals(5_280L, f.regulation().droppedFrames)
             f.output.mix(1920)
             f.advance(20_000_000)
             f.pump()
-            assertEquals(8880, f.regulation().bufferedFrames)
-            assertEquals((16962 until 16962 + 3840).map(Int::toShort), f.output.samples.drop(15522))
+            assertEquals(27_360, f.regulation().bufferedFrames)
+            assertEquals((26082 until 26082 + 3840).map(Int::toShort), f.output.samples.drop(15522))
             assertEquals(0, f.output.underrunCount)
         }
     }

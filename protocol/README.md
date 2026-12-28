@@ -1467,8 +1467,8 @@ decoded-FIFO target while continuing output servicing and the no-progress check,
 including after the first source submission. Recovery samples that survive
 source-time trimming are not discarded to enforce the normal FIFO limit, even
 when a single 120 ms packet exceeds that limit. The temporary preserved FIFO is
-bounded separately to the 50 ms target plus at most 120 ms and 256 converted
-frames; input retention remains under the 1 MiB cap. Encoded dependencies and
+bounded separately to the 50 ms target plus one bounded resampler output batch
+(6,161 frames at 48 kHz); input retention remains under the 1 MiB cap. Encoded dependencies and
 retained slices stay in order when the native ring is full. Catch-up ends after
 the encoded queue drains and one target's worth of original source audio has
 actually been presented. At an encoded-queue empty observation under the

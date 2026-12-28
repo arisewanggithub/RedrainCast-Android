@@ -1333,7 +1333,7 @@ class AudioPlayer(
         }
         if (converted.size % format.channels != 0)
             throw PlaybackException("Resampler returned unaligned PCM")
-        if (converted.size / format.channels > format.sampleRate * 120 / 1000 + 256)
+        if (converted.size / format.channels > maxConvertedPcmFrames(format.sampleRate))
             throw PlaybackException("Resampler output exceeded its converted-frame bound", "CONGESTION")
         return converted
     }

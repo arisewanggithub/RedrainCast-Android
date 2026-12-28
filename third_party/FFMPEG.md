@@ -62,13 +62,15 @@ channel count. Supported rates are 8000..96000 Hz, mono or stereo. Wire format
 remains 48000 Hz mono/stereo. Offset and count are **frames**, not shorts.
 
 Each conversion admits at most `floor(rate * 120 / 1000)` input frames.
-Immediately before conversion, `swr_get_out_samples` must fit within that
-maximum plus **256 frames** (filter and compensation headroom). An estimate
-that does not fit is a visible error before consuming input, never truncation.
-At high non-wire rates, a full 120 ms input with maximum positive compensation
-can exceed the fixed headroom; callers must use smaller input blocks or handle
-the error. Positive compensation adds output frames; negative compensation
-removes them. Distance must be positive, and `abs(delta) * 50 <= distance`
+SWR may keep source frames past the end of a compensation interval. Before
+consuming input, JNI caps existing source delay at 120 ms and input plus
+retained source at the input maximum plus 256 frames, the source mapping
+budget. JNI scratch and managed converted PCM use the same output bound:
+`ceil((source budget + 21) * 50 / 49)`, covering SWR's 1:1 estimate guards and
+maximum compensation. Excess history or an estimate outside this bound fails
+before consuming input, rather than truncating or flushing PCM. Positive
+compensation adds output frames; negative compensation removes them.
+Distance must be positive, and `abs(delta) * 50 <= distance`
 (maximum 2%), except exactly `(0, 0)` cancels compensation without resetting
 filter history. The normal distance is `rate * 4`, four seconds.
 
