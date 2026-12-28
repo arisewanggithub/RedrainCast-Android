@@ -24,9 +24,11 @@ class ResamplerFailureTest {
     @Test fun malformedNativePcmIsRejected() = failure("AUDIO_FAILED", "PCM_RESAMPLE") { ShortArray(3) }
 
     @Test fun oversizedNativePcmIsRejectedWithoutGrowingTheConvertedBufferBudget() =
-        failure("CONGESTION", "PCM_RESAMPLE") { ShortArray((5760 + 257) * 2) }
+        failure("CONGESTION", "PCM_RESAMPLE", "Resampler output exceeded its converted-frame bound") { rate ->
+            ShortArray((maxConvertedPcmFrames(rate) + 1) * 2)
+        }
 
-    private fun failure(code: String, stage: String, convert: () -> ShortArray) {
+    private fun failure(code: String, stage: String, expectedDetail: String? = null, convert: (Int) -> ShortArray) {
         val time = AtomicLong(1_000_000_000)
         val clock = PlaybackClock(time::get) { time.addAndGet(it * 1_000_000) }
             .apply { audioExpected = true }
@@ -35,9 +37,9 @@ class ResamplerFailureTest {
         var closed = false
         val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), clock,
             { actual, detail -> errors.add("$actual:$detail") }, { output },
-            resamplerFactory = { _, _ -> object : PcmResampler {
+            resamplerFactory = { rate, _ -> object : PcmResampler {
                 override val delayFrames = 0
-                override fun convert(samples: ShortArray, offsetFrames: Int, frames: Int) = convert()
+                override fun convert(samples: ShortArray, offsetFrames: Int, frames: Int) = convert(rate)
                 override fun compensate(deltaFrames: Int, distanceFrames: Int) {}
                 override fun close() { closed = true }
             } })
@@ -47,8 +49,10 @@ class ResamplerFailureTest {
             val deadline = System.nanoTime() + 2_000_000_000
             while (errors.isEmpty() && System.nanoTime() < deadline) Thread.sleep(1)
             assertEquals(1, errors.size)
-            assertTrue(errors.toString(), errors.single().startsWith("$code:"))
-            assertTrue(errors.toString(), errors.single().contains("stage=$stage"))
+            val error = errors.single()
+            assertTrue(error, error.startsWith("$code:"))
+            assertTrue(error, error.contains("stage=$stage"))
+            if (expectedDetail != null) assertTrue(error, error.contains(expectedDetail))
             assertEquals(0, output.submitted)
         } finally { player.close() }
         assertTrue(closed)
