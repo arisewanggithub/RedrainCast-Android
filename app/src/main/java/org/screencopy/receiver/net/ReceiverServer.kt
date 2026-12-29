@@ -2975,6 +2975,9 @@ class ReceiverServer private constructor(
         private fun createControlWriter(observeWrites: Boolean = true) = ControlWriter(socket, { message ->
                     lastWrite = now()
                     if (message.type == Type.SESSION_ACCEPT) {
+                        // The first passive snapshot needs a current session, even before media attaches.
+                        if (OptionalFeatureProtocol.DIAGNOSTIC_ISOLATION_INSPECT in sessionOptionalFeatures)
+                            inspectionPublication.start()
                         registerLiveCastAfterAccept()
                         registerDelegatedDiagnostics()
                     }
@@ -3376,10 +3379,6 @@ class ReceiverServer private constructor(
                         if (!running.get() || active.get() !== this || stopping.get() || terminalError) return
                         accepted = true
                     }
-                }
-                if (OptionalFeatureProtocol.DIAGNOSTIC_ISOLATION_INSPECT in sessionOptionalFeatures) {
-                    inspectionPublication.start()
-                    isolationChanged()
                 }
                 controlEvidence?.handshake("sessionRequest", "accepted", negotiation, telemetryNegotiated)
                 if (livePrearmBound) try {

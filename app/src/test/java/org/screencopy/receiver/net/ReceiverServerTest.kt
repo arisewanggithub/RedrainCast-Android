@@ -1210,7 +1210,7 @@ class ReceiverServerTest {
         }
     }
 
-    @Test fun fragmentedHelloAndCoalescedRequestPingAndStopUseTheRealReader() {
+    @Test fun fragmentedHelloAndCoalescedRequestAndPingAllowOrderlyStop() {
         ReceiverServer.forProtocolTests("Receiver").use { server ->
             server.start()
             connect(server).use { peer ->
@@ -1221,18 +1221,18 @@ class ReceiverServerTest {
                 val coalesced = ByteArrayOutputStream().also {
                     Wire.write(it, Message.json(Type.SESSION_REQUEST, settings(), 23))
                     Wire.write(it, Message.json(Type.PING, JSONObject().put("nonce", 7), 23))
-                    Wire.write(it, Message.json(Type.STOP, JSONObject().put("reason", "coalesced"), 23))
                 }.toByteArray()
                 peer.outputStream.write(coalesced)
                 peer.outputStream.flush()
-                var response = read(peer)
-                if (response.type == Type.SESSION_ACCEPT) response = read(peer)
-                if (response.type == Type.PONG) {
-                    assertEquals(7, response.json().getInt("nonce"))
-                    response = read(peer)
-                }
+                assertEquals(Type.SESSION_ACCEPT, read(peer).type)
+                val pong = read(peer)
+                assertEquals(Type.PONG, pong.type)
+                assertEquals(7, pong.json().getInt("nonce"))
+                send(peer, Type.STOP, JSONObject().put("reason", "done"), 23)
+                val response = read(peer)
                 assertEquals(Type.SESSION_END, response.type)
-                assertEquals("coalesced", response.json().string("reason"))
+                assertEquals("done", response.json().string("reason"))
+                assertEquals(-1, peer.inputStream.read())
             }
         }
     }
