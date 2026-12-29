@@ -108,11 +108,12 @@ class OrderlyStopReceiverTest {
                 val clock = VideoSchedulingClock(-1, 100_000_000, 0, 21)
                 val fatal = owner.javaClass.getDeclaredMethod("terminateMediaFailure", Exception::class.java,
                     String::class.java, Int::class.javaPrimitiveType, Long::class.javaObjectType,
-                    Long::class.javaObjectType, Boolean::class.javaPrimitiveType).apply { isAccessible = true }
+                    Long::class.javaObjectType, Boolean::class.javaPrimitiveType,
+                    Function0::class.java).apply { isAccessible = true }
                 assertNull(presentation.admit(worker, 20, AudioLedPresentation.Mode.RECOVERY, true, false,
                     clock, { true }) {
                     val task = java.util.concurrent.FutureTask {
-                        fatal.invoke(owner, ProtocolException("TIMEOUT", "test"), null, 0, null, null, true)
+                        fatal.invoke(owner, ProtocolException("TIMEOUT", "test"), null, 0, null, null, true, null)
                     }
                     val thread = Thread(task, "fatal-media-test").also(failureThread::set)
                     synchronized(checkNotNull(field(server, "active"))) {
