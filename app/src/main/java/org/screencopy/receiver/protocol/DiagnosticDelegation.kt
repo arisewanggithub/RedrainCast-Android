@@ -58,6 +58,9 @@ object DiagnosticDelegation {
 }
 
 interface DiagnosticSessionAccess {
+    /** Fence retrieval for the previous cast without blocking the writer; ignore older acceptance orders. */
+    fun supersedePrevious(acceptanceOrder: Long) {}
+    /** Check ownerActive within the diagnostic lifecycle boundary before replacing an existing capture. */
     fun admitted(session: Long, requested: Boolean, ownerActive: () -> Boolean, report: (String) -> Unit)
     fun ended(session: Long)
     fun revoked(session: Long)

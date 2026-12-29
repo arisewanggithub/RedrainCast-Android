@@ -7,6 +7,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import org.screencopy.receiver.media.AudioLedPresentation
+import org.screencopy.receiver.media.PlayedSourcePoint
+import org.screencopy.receiver.media.VideoSchedulingClock
 import org.screencopy.receiver.protocol.Message
 import org.screencopy.receiver.protocol.ProtocolException
 import org.screencopy.receiver.protocol.Type
@@ -23,6 +26,22 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 class ReceiverV4LanesTest {
+    @Test fun audioCatchupRejectsExpiredObservationAndRetirementBeforeDropClaim() {
+        val presentation = AudioLedPresentation()
+        val audio = Any()
+        val video = Any()
+        presentation.install(1, video)
+        presentation.install(2, audio)
+        val now = 1_000_000_000L
+        val independent = VideoSchedulingClock(-600_000, now, 0, 1_200_000, 100_000_000)
+        presentation.publish(audio, PlayedSourcePoint(1_200_000, now))
+        fun claim(nanoTime: () -> Long) = presentation.admitCatchup(video, 600_000, 980_000,
+            independent, AudioLedPresentation.Mode.AUDIO, false, { true }, nanoTime)
+        assertTrue(claim { now })
+        assertFalse(claim { now + 100_000_001 })
+        assertFalse(claim { presentation.retire(1, video); now })
+    }
+
     private val session = 19L
     private val token = "a".repeat(64)
     private fun hello(track: Int, incarnation: Int, claimToken: String = token, owner: Long = session) =
@@ -45,6 +64,88 @@ class ReceiverV4LanesTest {
     private fun frame(track: Int, generation: Long) = Message(
         if (track == 1) Type.VIDEO_FRAME else Type.AUDIO_PACKET,
         session, track, generation, 10, if (track == 1) 1 else 0, byteArrayOf(1, 2))
+
+    @Test fun audioSkewUsesNativeSampleInstantButDueUsesConfirmedPts() {
+        val presentation = AudioLedPresentation()
+        val audio = Any()
+        val video = Any()
+        presentation.install(1, video)
+        presentation.install(2, audio)
+        val now = 1_025_000_000L
+        val sample = PlayedSourcePoint(970_000, 1_000_000_000)
+        presentation.publish(audio, sample)
+        val picture = 980_000L
+        val independent = VideoSchedulingClock(-45_000, now, 0, 1_025_000, 900_000_000)
+        val scheduled = presentation.schedule(picture, independent, recovery = false, first = false)
+        assertEquals(AudioLedPresentation.Mode.AUDIO, scheduled.mode)
+        assertEquals(10_000L, scheduled.delayUs)
+        assertNull(presentation.admit(video, picture, scheduled.mode, false, false, independent, { true }) {
+            now + 20_000_000
+        })
+        assertEquals(AudioLedPresentation.Mode.INDEPENDENT, presentation.schedule(picture,
+            independent.copy(delayUs = null, positionUs = null, anchorAtNs = null), false, false).mode)
+        assertEquals(AudioLedPresentation.Mode.INDEPENDENT, presentation.schedule(picture,
+            independent.copy(anchorAtNs = now), false, false).mode)
+    }
+
+    @Test fun presentationAdmissionChecksFreshnessAndRetirementInTheSameAtomicOrder() {
+        val presentation = AudioLedPresentation()
+        val registry = ReceiverV4Lanes(session, token, setOf(1, 2), presentation = presentation)
+        val video = Any()
+        val audio = Any()
+        val v = configured(registry, 1, 1, 1)
+        val a = configured(registry, 2, 1, 1)
+        ready(registry, v, 1, video)
+        ready(registry, a, 1, audio)
+        val independent = VideoSchedulingClock(0, 100_000_000, 0, 1_000_000)
+        val pts = 1_000_000L
+        val source = PlayedSourcePoint(pts, 50_000_000)
+        presentation.publish(audio, source)
+        fun mode() = presentation.schedule(pts, independent, recovery = false, first = false).mode
+        assertEquals(AudioLedPresentation.Mode.AUDIO, mode())
+        assertNull(presentation.admit(video, pts, mode(), false, false, independent, { true }) { 150_000_001 })
+        assertNull(presentation.admit(video, pts, mode(), false, false, independent, { true }) {
+            registry.retire(a)
+            independent.readAtNs
+        })
+        presentation.publish(audio, source.copy(ptsUs = pts + 1))
+        assertEquals(AudioLedPresentation.Mode.INDEPENDENT, mode())
+        assertEquals(independent.readAtNs, presentation.admit(video, pts, mode(), false, false,
+            independent, { true }) { independent.readAtNs })
+        assertNull(presentation.admit(video, pts, AudioLedPresentation.Mode.RECOVERY, true, false, independent, { true }) {
+            registry.retire(v)
+            independent.readAtNs
+        })
+    }
+
+    @Test fun surfaceCloseBetweenOwnerCheckAndAdmissionCasFencesCurrentAndLateInstall() {
+        val presentation = AudioLedPresentation()
+        val registry = ReceiverV4Lanes(session, token, setOf(1), presentation = presentation)
+        val surface = org.screencopy.receiver.lifecycle.ResourceSlot<AutoCloseable>()
+        val worker = checkNotNull(surface.replaceIfOpen({
+            assertFalse(surface.isClosed)
+            presentation.closeVideo()
+        }) { AutoCloseable {} })
+        val lease = configured(registry, 1, 1, 1)
+        ready(registry, lease, 1, worker)
+        val clock = VideoSchedulingClock(-1, 1_000_000, 0, 21)
+        fun admit(owner: Any, current: () -> Boolean, onClock: () -> Long) =
+            presentation.admit(owner, 20, AudioLedPresentation.Mode.RECOVERY, true, false, clock, current, onClock)
+
+        assertEquals(clock.readAtNs, admit(worker, { !surface.isClosed && registry.current(lease, 1, worker) }) {
+            clock.readAtNs
+        })
+        assertNull(admit(worker, { !surface.isClosed && registry.current(lease, 1, worker) }) {
+            surface.close()
+            assertTrue(surface.isClosed)
+            assertTrue("Surface close need not wait for lane retirement", registry.current(lease, 1, worker))
+            clock.readAtNs
+        })
+        val replacement = configured(registry, 1, 2, 1)
+        val late = Any()
+        ready(registry, replacement, 1, late)
+        assertNull(admit(late, { true }) { clock.readAtNs })
+    }
 
     @Test fun videoKeyStatusIncludesRequiredMessageWithoutChangingProofFields() {
         assertProofStatus(ReceiverV4Lanes.Proof.KEY, 1, 123, "stream-recovery-key")
@@ -752,8 +853,46 @@ class ReceiverV4LanesTest {
                 assertNull(registry.videoProofWritten(complete))
                 continue
             }
+
             assertTrue(registry.expiredVideo(now))
             assertNull(registry.videoProofWritten(complete))
+        }
+    }
+
+    @Test fun terminalVideoExpiryFencesPresentationButTimelyCompleteLeavesOwnerAdmissible() {
+        for (completeInTime in listOf(false, true)) {
+            var now = 0L
+            val presentation = AudioLedPresentation()
+            val registry = ReceiverV4Lanes(session, token, setOf(1), clock = { now }, presentation = presentation)
+            val original = configured(registry, 1, 1, 1)
+            val old = Any()
+            ready(registry, original, 1, old)
+            registry.decodedRecoveryKey(original, 1, old, 10, 10, true)
+            assertSame(original, registry.videoProofWritten(registry.presented(original, 1, old, 10).single().message()))
+            assertTrue(registry.recoveryStarted(original))
+            val replacement = configured(registry, 1, 2, 1)
+            val worker = Any()
+            ready(registry, replacement, 1, worker)
+            registry.decodedRecoveryKey(replacement, 1, worker, 20, 20, true)
+            val complete = registry.presented(replacement, 1, worker, 20).single().message()
+            val prepared = checkNotNull(registry.prepareVideoWrite(replacement, 1, worker, complete))
+            if (completeInTime) registry.videoWriteCompleted(prepared, 9_999)
+
+            val clock = VideoSchedulingClock(-1, 10_000_000_000, 0, 21)
+            val admitted = presentation.admit(worker, 20, AudioLedPresentation.Mode.RECOVERY, true, false,
+                clock, { registry.current(replacement, 1, worker) }) {
+                now = 10_000
+                assertEquals(!completeInTime, registry.expiredVideo(now))
+                clock.readAtNs
+            }
+            if (completeInTime) {
+                assertEquals(clock.readAtNs, admitted)
+                assertSame(replacement, registry.videoProofWritten(complete))
+            } else {
+                assertNull(admitted)
+                registry.videoWriteCompleted(prepared, 9_999)
+                assertNull(registry.videoProofWritten(complete))
+            }
         }
     }
 

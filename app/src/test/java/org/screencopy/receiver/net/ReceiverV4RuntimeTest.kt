@@ -1,5 +1,6 @@
 package org.screencopy.receiver.net
 
+import dev.redrain.cast.diagnostics.RemoteDiagnostics
 import dev.redrain.cast.diagnostics.SessionTelemetryProtocol
 import org.json.JSONArray
 import org.json.JSONObject
@@ -22,10 +23,98 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 class ReceiverV4RuntimeTest {
+    @Test(timeout = 20000) fun manualVideoRecoveryFencesDependentsUntilFreshConfigurationAndKey() =
+        exerciseManualVideoRecovery()
+
+    @Test(timeout = 20000) fun manualVideoRecoveryRejectsMediaFromAnUnconfiguredGeneration() =
+        exerciseManualVideoRecovery(unconfiguredGeneration = true)
+
+    private fun exerciseManualVideoRecovery(unconfiguredGeneration: Boolean = false) {
+        val session = 486L
+        val probingRetiredInput = AtomicBoolean()
+        val sawRetiredInput = AtomicBoolean()
+        ReceiverServer.forProtocolTests("Receiver", bindAddress = InetAddress.getLoopbackAddress(),
+            discoveryEnabled = false,
+            beforeMediaValidation = { track ->
+                if (track == 1 && probingRetiredInput.get()) sawRetiredInput.set(true)
+            },
+            videoFactoryWithQueueLimit = { format, clock, failed, generation, queueLimit ->
+                val decoder = RenderDecoder()
+                VideoPlayer(format, clock, failed, object : VideoDecoder by decoder {
+                    override fun dequeueInput() = if (generation == 1L) -1 else decoder.dequeueInput()
+                }, generation, videoQueueSpanUs = queueLimit)
+            }).use { server ->
+            server.start()
+            Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { control ->
+                control.soTimeout = 5000
+                val hello = V4Fixtures.hello("sender", "test").also(VideoClockProtocol::offerEstimatedAudioLed)
+                WireV4.write(control.outputStream, Message.json(Type.HELLO, hello))
+                assertTrue(VideoClockProtocol.estimatedAudioLedSupported(V4Fixtures.expect(control, Type.HELLO).json()))
+                val request = dev.screencopy.sender.Settings().request()
+                ReceiverOptionProtocol.apply(request, ReceiverOptions(videoQueueLimitMs = 250, audioQueueLimitMs = 250),
+                    videoEnabled = true, audioEnabled = true)
+                VideoClockProtocol.apply(request, true, true, true, audioLed = true, estimated = true)
+                WireV4.write(control.outputStream, Message.json(Type.SESSION_REQUEST, request, session))
+                val token = V4Fixtures.expect(control, Type.SESSION_ACCEPT).json().getString("mediaToken")
+                Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { video ->
+                    video.soTimeout = 5000
+                    fun send(message: Message) = WireV4.write(video.outputStream, message)
+                    send(Message.json(Type.HELLO, JSONObject().put("role", "media").put("channel", "video")
+                        .put("token", token).put("incarnation", 1), session))
+                    V4Fixtures.expect(video, Type.HELLO)
+                    fun configure(generation: Long) = send(Message.json(Type.STREAM_CONFIG, JSONObject()
+                        .put("codec", "h264").put("width", 640).put("height", 360)
+                        .put("csd", JSONArray().put("AAAAAWdkACg=")).put("incarnation", 1), session, 1, generation))
+                    fun frame(generation: Long, pts: Long, key: Boolean) = send(Message(Type.VIDEO_FRAME, session, 1,
+                        generation, pts, if (key) 1 else 0, byteArrayOf(0, 0, 0, 1, if (key) 0x65 else 0x41)))
+                    configure(1)
+                    assertEquals(1L, V4Fixtures.expect(control, Type.STREAM_READY).generation)
+                    repeat(5) { frame(1, 1_000_000L + it * 150_000L, key = it == 0) }
+                    val pressure = V4Fixtures.expect(control, Type.STATUS).json()
+                    assertEquals(StreamRecoveryProtocol.REQUEST, pressure.getString("state"))
+                    assertEquals(1, pressure.getInt("incarnation"))
+                    if (unconfiguredGeneration) {
+                        frame(2, 2_000_000L, key = true)
+                        assertEquals("PROTOCOL", V4Fixtures.expect(control, Type.ERROR).json().getString("code"))
+                        return
+                    }
+                    val recorder = RemoteDiagnostics.recorder
+                    recorder.grantConsent()
+                    try {
+                        val capture = recorder.start("receiver", session, setOf("video.progress"), 10_000, 100)
+                            .getString("captureId")
+                        probingRetiredInput.set(true)
+                        frame(1, 2_000_000L, key = false)
+                        configure(2)
+                        assertEquals(2L, V4Fixtures.expect(control, Type.STREAM_READY).generation)
+                        assertFalse("In-flight media after the missing AU reached old admission", sawRetiredInput.get())
+                        probingRetiredInput.set(false)
+                        recorder.end(capture)
+                        val records = recorder.fetch(capture, 0, 32).getJSONArray("records")
+                        val videoStages = (0 until records.length()).mapNotNull { i ->
+                            val metrics = records.getJSONObject(i).optJSONObject("data")?.optJSONObject("metrics")
+                            metrics?.takeIf { it.optString("lastPtsUs") == "2000000" }
+                        }.associateBy { it.getString("videoStage") }
+                        assertTrue(videoStages.getValue("received").getString("count").toLong() > 0)
+                        assertEquals("stale", videoStages.getValue("rejected").getString("lastReason"))
+                    } finally {
+                        recorder.revoke()
+                    }
+                    frame(2, 3_000_000L, key = true)
+                    assertEquals(StreamRecoveryProtocol.KEY, V4Fixtures.expect(control, Type.STATUS).json().getString("state"))
+                    val complete = V4Fixtures.expect(control, Type.STATUS).json()
+                    assertEquals(StreamRecoveryProtocol.COMPLETE, complete.getString("state"))
+                    assertEquals(2, complete.getInt("generation"))
+                }
+            }
+        }
+    }
+
     @Test(timeout = 20000) fun pendingAudioCommitDoesNotBlockQueuedPongBeforeReadyWriteSettlement() {
         exercisePendingAudioCommit(false)
     }

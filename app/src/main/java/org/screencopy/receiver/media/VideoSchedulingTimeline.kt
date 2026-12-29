@@ -20,7 +20,7 @@ internal class VideoSchedulingTimeline(private val nanoTime: () -> Long = System
         val raw = basePtsUs?.let { it + (now - baseNs) / 1000 }
         val position = raw?.let { maxOf(it, lastPositionUs ?: it) }
         if (position != null) lastPositionUs = position
-        return VideoSchedulingClock(position?.let { ptsUs - it }, now, 0L, position)
+        return VideoSchedulingClock(position?.let { ptsUs - it }, now, 0L, position, baseNs.takeIf { position != null })
     }
 
     fun revision(): Long = 0L

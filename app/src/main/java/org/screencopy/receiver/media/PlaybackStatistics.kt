@@ -22,6 +22,12 @@ data class AudioRecoveryStatistics(val origin: String, val cause: String)
 
 data class SourceTimestampObservation(val ptsUs: Long, val observedAtNs: Long)
 
+enum class VideoClockStatus(val label: String) {
+    FOLLOWING_AUDIO("Following audio"), WAITING_FOR_AUDIO("Waiting for audio"),
+    AUDIO_TIMING_UNAVAILABLE("Audio timing unavailable — video paused"),
+    AUDIO_LOST("Audio lost — video paused"), FALLBACK("Independent (fallback)"), INDEPENDENT("Independent")
+}
+
 data class PlaybackStatisticsInput(
     val session: Long, val generation: Long, val audioEpoch: Long, val state: String,
     val videoCodec: String, val audioCodec: String?, val encodedWidth: Int?, val encodedHeight: Int?,
@@ -35,7 +41,8 @@ data class PlaybackStatisticsInput(
     val decodedVideo: DecodedVideoStatistics? = null,
     val presentation: VideoPresentationStatistics? = null,
     val videoEnabled: Boolean = true,
-    val audioRecovery: AudioRecoveryStatistics? = null
+    val audioRecovery: AudioRecoveryStatistics? = null,
+    val videoClock: VideoClockStatus? = null
 )
 
 data class PlaybackStatisticsSnapshot(val input: PlaybackStatisticsInput, val rxFps: Double?,
@@ -47,7 +54,7 @@ data class PlaybackStatisticsSnapshot(val input: PlaybackStatisticsInput, val rx
         val age = (nowMs - sampled).coerceAtLeast(0)
         if (age <= 2500) return this
         return copy(input = input.copy(state = "Statistics stale (${age} ms)",
-            audio = null, videoQueue = null, audioQueue = null, rttMs = null,
+            audio = null, videoQueue = null, audioQueue = null, rttMs = null, videoClock = null,
             controlAgeMs = input.controlAgeMs + age,
             videoLastPacketAgeMs = input.videoLastPacketAgeMs?.plus(age),
             audioLastPacketAgeMs = input.audioLastPacketAgeMs?.plus(age)),
@@ -291,8 +298,9 @@ object PlaybackStatisticsText {
             listOf(field("decoded", "Decoded", videoValue(total(video?.decoded))),
                 field("presented", "Presented", videoValue(total(video?.rendered))),
                 field("skipped", "Skipped", videoValue(total(video?.skipped)))),
-            listOf(
+            listOfNotNull(
                 field("videoCodec", "Codec", if (s.videoEnabled) codec(s.videoCodec) else "N/A"),
+                s.videoClock?.let { field("videoClock", "Video clock", it.label) },
                 field("videoDynamicRange", "Stream range", if (s.videoEnabled) streamRange(s.decodedVideo) else "N/A"),
                 field("videoDecodeFormat", "Profile / depth", if (s.videoEnabled) decodeFormat(s.decodedVideo) else "N/A"),
                 field("presentationOutput", "Output", if (s.videoEnabled) presentationOutput(s.presentation) else "N/A"),

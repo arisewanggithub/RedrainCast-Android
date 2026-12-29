@@ -253,8 +253,9 @@ class AudioStartupTimingTest {
         fun now() = wall
         fun write(packet: Long) {
             AudioPlayer::class.java.getDeclaredMethod("write", ShortArray::class.java,
-                Long::class.javaPrimitiveType, DiagnosticAudioTiming::class.java, Long::class.javaPrimitiveType)
-                .apply { isAccessible = true }.invoke(player, ShortArray(1920), 1_000_000L, timing, packet)
+                Long::class.javaPrimitiveType, DiagnosticAudioTiming::class.java, Long::class.javaPrimitiveType,
+                Int::class.javaObjectType).apply { isAccessible = true }
+                .invoke(player, ShortArray(1920), 1_000_000L, timing, packet, null)
         }
         fun pump() {
             AudioPlayer::class.java.getDeclaredMethod("pumpOutput", Boolean::class.javaPrimitiveType)

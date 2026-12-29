@@ -60,6 +60,17 @@ class DelegatedDiagnosticsTest {
         } finally { f.manager.reset() }
     }
 
+    @Test fun staleAdmissionCannotResetNewerDelegation() {
+        val f = Fixture()
+        try {
+            f.admit(78)
+            val capture = f.start(78).getString("captureId")
+            f.manager.admitted(77, false, { false }) { fail("Stale admission reported status") }
+            assertTrue(f.recorder.collecting)
+            assertTrue(f.recorder.fetch(capture, 0, 1).has("records"))
+        } finally { f.manager.reset() }
+    }
+
     @Test fun scopeRejectsSenderOtherSessionAndNextSessionAndFiltersStatusAndHello() {
         val f = Fixture()
         try {
@@ -75,6 +86,61 @@ class DelegatedDiagnosticsTest {
                 """{"v":1,"id":"hello","op":"HELLO","args":{}}""".toByteArray())
             assertEquals("UNSUPPORTED_VERSION", hello.getJSONObject("error").getString("code"))
         } finally { f.manager.reset() }
+    }
+
+    @Test fun supersedingAcceptRevokesFrozenScopeWithoutAReplacementStart() {
+        val f = Fixture()
+        try {
+            f.admit()
+            val capture = f.start().getString("captureId")
+            f.manager.ended(77)
+            assertNotNull(f.lastListener?.discovery)
+            f.manager.supersedePrevious(1)
+            assertNull(f.lastListener?.discovery)
+            assertNull(f.manager.discovery)
+            assertThrows(DiagnosticError::class.java) { f.recorder.fetch(capture, 0, 1) }
+        } finally { f.manager.reset() }
+    }
+
+    @Test fun delayedPreviousAcceptanceCannotRevokeNewerFrozenCapture() {
+        val f = Fixture()
+        try {
+            f.manager.supersedePrevious(2)
+            f.admit()
+            val capture = f.start().getString("captureId")
+            f.manager.ended(77)
+            f.manager.supersedePrevious(1)
+            assertNotNull(f.manager.discovery)
+            assertTrue(f.recorder.fetch(capture, 0, 1).has("records"))
+        } finally { f.manager.reset() }
+    }
+
+    @Test fun frozenFetchResponseMustStillOwnAccessWhenWriteIsAdmitted() {
+        for (supersedeBeforeWrite in listOf(true, false)) {
+            val f = Fixture()
+            try {
+                f.admit()
+                val capture = f.start().getString("captureId")
+                f.manager.ended(77)
+                val listener = checkNotNull(f.lastListener)
+                val allowed = { listener.discovery != null }
+                assertTrue(allowed())
+                val response = JSONObject().put("op", "FETCH").put("ok", true)
+                    .put("result", f.recorder.fetch(capture, 0, 1))
+                val protocol = DiagnosticProtocol(f.recorder)
+                assertTrue(protocol.beforeWrite(response))
+                if (supersedeBeforeWrite) f.manager.supersedePrevious(1)
+                var wrote = false
+                val completed = writeDiagnosticResponse(response, protocol, allowed) { bytes ->
+                    f.manager.supersedePrevious(1)
+                    assertEquals("FETCH", JSONObject(bytes.toString(Charsets.UTF_8)).getString("op"))
+                    wrote = true
+                }
+                assertEquals(!supersedeBeforeWrite, wrote)
+                assertEquals(wrote, completed)
+                assertFalse(allowed())
+            } finally { f.manager.reset() }
+        }
     }
 
     @Test fun teardownImmediatelyFreezesAndGraceClosesAt120SecondsWithoutRenewal() {

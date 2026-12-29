@@ -230,6 +230,12 @@ object SharingSettings {
         }
         val videoControls = column()
         videoGroup.addView(videoControls, spacing())
+        val syncVideoToAudio = CheckBox(activity).apply {
+            tag = "syncVideoToAudio"
+            setText(R.string.rc_sync_video_to_audio)
+            isChecked = current.syncVideoToAudio
+            videoControls.addView(this, spacing())
+        }
         val queueLimitValues = listOf(250, 500, 750, 1000, 2000).map(Int::toString)
         val queueLimitLabels = listOf("250 ms", "500 ms", "750 ms", "1 s", "2 s")
         val videoQueueLimit = choice(videoGroup, R.string.rc_video_queue_limit, queueLimitValues,
@@ -517,6 +523,7 @@ object SharingSettings {
             val videoOn = videoEnabled.isChecked
             val audioOn = audio.isChecked
             videoControls.visibility = if (videoOn) View.VISIBLE else View.GONE
+            syncVideoToAudio.isEnabled = videoOn && audioOn
             videoGroup.findViewWithTag<Button>("videoQueueLimitMs").isEnabled = videoOn
             videoAdvanced.visibility = if (videoOn) View.VISIBLE else View.GONE
             audioControls.visibility = if (audioOn) View.VISIBLE else View.GONE
@@ -723,6 +730,7 @@ object SharingSettings {
                     // Clone the entire request so hidden options and capture orientation survive edits.
                     next = Settings.from(current.saved(), validate = false).apply {
                         showPlaybackStatistics = playbackStatistics.isChecked
+                        this.syncVideoToAudio = syncVideoToAudio.isChecked
                         this.video = videoEnabled.isChecked
                         this.videoQueueLimitMs = videoQueueLimit.value!!.toInt()
                         this.audioQueueLimitMs = audioQueueLimit.value!!.toInt()

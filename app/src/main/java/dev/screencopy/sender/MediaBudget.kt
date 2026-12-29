@@ -455,7 +455,7 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
         check(v4Mode && recoveryAudioHeld)
         while (true) {
             val first = audio.firstOrNull { it.message.type == Wire.AUDIO_PACKET } ?: break
-            if (timing.endPts(first.message.pts, first.message.payload) > startPtsUs) break
+            if (timing.recoverySelectionEndPts(first.message.pts, first.message.payload) > startPtsUs) break
             audio.remove(first)
             removeMedia(first)
         }

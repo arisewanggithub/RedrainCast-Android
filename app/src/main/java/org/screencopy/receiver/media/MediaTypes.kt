@@ -17,7 +17,10 @@ data class AudioFormat(
     val channels: Int,
     val configuration: ByteArray,
     val preSkip: Int = 0,
-    val outputGainQ8: Int = 0
+    val outputGainQ8: Int = 0,
+    val sourceClockQualified: Boolean = false,
+    val sourcePcmOriginUs: Long? = null,
+    val estimatedSourceClock: Boolean = false
 )
 
 data class AccessUnit(val ptsUs: Long, val bytes: ByteArray, val keyFrame: Boolean = false, val rotation: Int = 0) {
@@ -57,8 +60,10 @@ data class QueuePressure(
         " max_packets=$maxPackets max_bytes=$maxBytes max_span_us=$maxSpanUs wait_ms=$waitedMs"
 }
 
-class QueueCongestionException(val pressure: QueuePressure) :
-    PlaybackException("Playback admission stalled: ${pressure.logMessage()}", "CONGESTION")
+class QueueCongestionException internal constructor(val pressure: QueuePressure, internal val expiredIntentionalHold: Boolean) :
+    PlaybackException("Playback admission stalled: ${pressure.logMessage()}", "CONGESTION") {
+    constructor(pressure: QueuePressure) : this(pressure, false)
+}
 
 /** Original source units are microseconds multiplied by the source sample rate. */
 data class PlayedAudioCoverage(val startUnits: Long, val endUnits: Long, val sampleRate: Int) {

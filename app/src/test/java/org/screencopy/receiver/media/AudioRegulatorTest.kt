@@ -4,6 +4,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AudioRegulatorTest {
+    @Test fun qualifiedFrameInUnmappableSourceSpanInvalidatesButMissingTimestampDoesNot() {
+        val timeline = AudioPresentationTimeline(48000, trackPlayedSource = true)
+        timeline.write(true, 2, 480, originalSourceStartUnits = 48_000_000_000L) { 960 }
+        // Resampler output spanning more than one input can be real PCM without a single original anchor.
+        timeline.write(true, 2, 480, originalSourceStartUnits = null) { 960 }
+        val now = 1_000_000_000L
+        val timing = AudioOutputTiming(48000, 5760, 960, 481, 481, 0, AudioClockSource.TIMESTAMP,
+            timestampAtNs = now, qualifiedTimestampFrames = 481)
+        val boundary = timeline.observeSource(timing.copy(qualifiedTimestampFrames = 480), now)
+        assertEquals(PlayedSourcePoint(1_010_000, now), boundary.point)
+        val unmapped = timeline.observeSource(timing, now)
+        assertNull(unmapped.point)
+        assertTrue(unmapped.unmapped)
+        assertFalse(timeline.observeSource(timing.copy(qualifiedTimestampFrames = null), now).unmapped)
+    }
+
     private val rate = 48000
     @Test fun pcmPeakTracksRealOffersAndRollsOverWithCurrentOccupancy() {
         var epoch = 1L
@@ -157,6 +173,33 @@ class AudioRegulatorTest {
         timeline.clear()
     }
 
+    @Test fun playedSourceUsesNativeFrameRatherThanExtrapolatedHeadAndIgnoresPadding() {
+        val timeline = AudioPresentationTimeline(rate, trackPlayedSource = true)
+        val nativeNs = 900_000_000L
+        val source = 2_000_000L
+        timeline.write(true, 2, 480, originalSourceStartUnits = source * rate) { 960 }
+        timeline.write(false, 2, 480) { 960 }
+        val timing = AudioOutputTiming(rate, 4000, 960, 960, 960, 0, AudioClockSource.TIMESTAMP,
+            timestampAtNs = nativeNs, qualifiedTimestampFrames = 240)
+        timeline.presentedUs(timing.presentedFrames)
+        val observation = timeline.observeSource(timing, nativeNs)
+        assertEquals(PlayedSourcePoint(source + 5_000, nativeNs), observation.point)
+        assertEquals(AudioPresentationTimeline.Coverage(source * rate, (source + 5_000) * rate) to true,
+            observation.coverage)
+        timeline.disableDiscardMapping()
+        val boundary = timeline.observeSource(timing.copy(qualifiedTimestampFrames = 480), nativeNs)
+        assertEquals(PlayedSourcePoint(source + 10_000, nativeNs), boundary.point)
+        assertFalse(boundary.unmapped)
+        assertNull(boundary.coverage)
+        val paddingTiming = timing.copy(qualifiedTimestampFrames = 481)
+        val padding = timeline.observeSource(paddingTiming, nativeNs)
+        assertNull(padding.point)
+        assertTrue(padding.unmapped)
+        assertFalse(timeline.observeSource(paddingTiming, nativeNs + 100_000_001).unmapped)
+        assertFalse(timeline.observeSource(paddingTiming.copy(timestampAtNs = null), nativeNs).unmapped)
+        assertFalse(timeline.observeSource(paddingTiming.copy(qualifiedTimestampFrames = null), nativeNs).unmapped)
+    }
+
     @Test fun sourceProofSurvivesDiscardMappingLossAndGapsButNotSilenceOrStaleTiming() {
         val timeline = AudioPresentationTimeline(rate)
         fun timing(frame: Long, source: AudioClockSource = AudioClockSource.TIMESTAMP,
@@ -176,6 +219,26 @@ class AudioRegulatorTest {
             observedAtNs = 100_000_002))
         assertEquals(2_000_000L, timeline.presentedSourceProof(timing(481)))
         assertNull(timeline.presentedSourceProof(timing(960)))
+    }
+
+    @Test fun permanentPlayedSourceDisqualificationDoesNotRebuildHistoryOrDiscardProof() {
+        val timeline = AudioPresentationTimeline(rate, trackPlayedSource = true)
+        val source = 2_000_000L
+        val now = 1_000_000_000L
+        fun timing(frame: Long) = AudioOutputTiming(rate, 4000, 960, frame, frame, 0,
+            AudioClockSource.TIMESTAMP, timestampAtNs = now, qualifiedTimestampFrames = frame)
+        timeline.write(true, 2, 480, originalSourceStartUnits = source * rate) { 960 }
+        assertNotNull(timeline.observeSource(timing(480), now).point)
+
+        timeline.discardCoverage(timing(480), disablePlayedSource = true)
+        assertNull(timeline.observeSource(timing(480), now).point)
+        timeline.write(true, 2, 480, originalSourceStartUnits = (source + 10_000) * rate) { 960 }
+
+        val observation = timeline.observeSource(timing(960), now)
+        assertNull(observation.point)
+        assertEquals(AudioPresentationTimeline.Coverage(source * rate, (source + 20_000) * rate) to true,
+            observation.coverage)
+        assertEquals(source, timeline.presentedSourceProof(timing(960), now))
     }
 
     @Test fun laterSourceGapDoesNotPreventIndependentPresentedProof() {

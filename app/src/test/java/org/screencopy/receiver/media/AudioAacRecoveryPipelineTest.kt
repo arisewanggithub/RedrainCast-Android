@@ -10,9 +10,12 @@ import org.mockito.ArgumentMatchers.anyInt
 import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.verify
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.screencopy.receiver.net.ReceiverAudioIsolation
+import org.screencopy.receiver.protocol.AudioRecoveryCommit
+import java.lang.reflect.InvocationTargetException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -26,6 +29,94 @@ import java.util.concurrent.atomic.AtomicLong
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [31])
 class AudioAacRecoveryPipelineTest {
+    @Test fun aacRecoveryWarmupOverlapsSourcePrimingOnDecodedFrames() = exerciseAttestedAacRecovery()
+
+    @Test fun aacRecoveryRejectsUnmatchedPrimingOutputAfterWarmupWithoutProof() =
+        exerciseAttestedAacRecovery(mismatch = true)
+
+    private fun exerciseAttestedAacRecovery(mismatch: Boolean = false) {
+        val origin = 3_000_000L
+        val pts = listOf(origin - 22_667, origin - 1_334, origin + 20_000)
+        val codec = mock(MediaCodec::class.java)
+        val decoded = ArrayDeque<Long>()
+        doAnswer { 0 }.`when`(codec).dequeueInputBuffer(anyLong())
+        doAnswer { ByteBuffer.allocate(1) }.`when`(codec).getInputBuffer(anyInt())
+        doAnswer { call -> decoded.addLast(call.getArgument<Long>(3)); null }.`when`(codec)
+            .queueInputBuffer(anyInt(), anyInt(), anyInt(), anyLong(), anyInt())
+        doAnswer { call ->
+            val timestamp = decoded.removeFirst()
+            val index = pts.indexOf(timestamp) + 1
+            val decodedPts = if (mismatch && index == 2) timestamp + 1 else timestamp
+            call.getArgument<MediaCodec.BufferInfo>(0).set(0, 1024 * 4, decodedPts, 0)
+            index
+        }.`when`(codec).dequeueOutputBuffer(any(MediaCodec.BufferInfo::class.java), anyLong())
+        doAnswer { call ->
+            val index = call.getArgument<Int>(0)
+            ByteBuffer.allocate(1024 * 4).order(ByteOrder.LITTLE_ENDIAN).apply {
+                repeat(1024 * 2) { putShort((index * 1024 + it / 2).toShort()) }
+                flip()
+            }
+        }.`when`(codec).getOutputBuffer(anyInt())
+        val written = mutableListOf<Short>()
+        val output = object : AudioOutput {
+            override val underrunCount = 0
+            override val playbackActive = true
+            override fun play() {}
+            override fun pause() {}
+            override fun write(samples: ShortArray, offset: Int, count: Int): Int {
+                for (i in offset until offset + count) written.add(samples[i])
+                return count
+            }
+            override fun timing(): AudioOutputTiming {
+                val frames = written.size / 2L
+                return AudioOutputTiming(48000, 5760, frames, frames, frames, 0, AudioClockSource.TIMESTAMP,
+                    timestampAtNs = 1_000_000_000L, qualifiedTimestampFrames = frames.takeIf { it > 0 })
+            }
+            override fun setSpeed(speed: Float) {}
+            override fun close() {}
+        }
+        val clock = PlaybackClock({ 1_000_000_000L }).apply {
+            audioExpected = true
+            audioOwnsPlayback = true
+            beginAudioRecovery()
+        }
+        val format = AudioFormat("aac", 48000, 2, byteArrayOf(0x11, 0x90.toByte()), preSkip = 2112,
+            sourceClockQualified = true, sourcePcmOriginUs = origin)
+        testAudioPlayer(format, clock, { code, detail -> fail("$code: $detail") }, { output },
+            aacFactory = { codec }).use { player ->
+            var firstPtsUs: Long? = null
+            var proof: Long? = null
+            player.onFirstSubmitted = { firstPtsUs = it }
+            player.onAudibleSource = { proof = it }
+            player.armDeferredCommit(10_000)
+            assertTrue(player.applyAudioCommit(AudioRecoveryCommit.Commit(1, "0".repeat(32), pts.first(),
+                AudioRecoveryCommit.Bootstrap.MIDSTREAM)))
+            val step = AudioPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
+            val pump = AudioPlayer::class.java.getDeclaredMethod("pumpOutput", Boolean::class.javaPrimitiveType)
+                .apply { isAccessible = true }
+            for ((index, timestamp) in pts.withIndex()) {
+                assertNull(player.tryOffer(AccessUnit(timestamp, byteArrayOf(1))))
+                if (mismatch && index == 1) {
+                    val error = assertThrows(InvocationTargetException::class.java) { step.invoke(player) }
+                    assertEquals("AUDIO_FAILED", (error.cause as PlaybackException).code)
+                    verify(codec).releaseOutputBuffer(2, false)
+                    pump.invoke(player, false)
+                    assertEquals(0L, player.sourceSubmittedFrames)
+                    assertTrue(written.isEmpty())
+                    assertNull(firstPtsUs)
+                    assertNull(proof)
+                    return
+                }
+                step.invoke(player)
+                assertEquals(listOf(0L, 960L, 1984L)[index], player.sourceSubmittedFrames)
+            }
+            assertEquals(origin, firstPtsUs)
+            assertEquals((2112 until 4096).flatMap { listOf(it.toShort(), it.toShort()) }, written)
+            pump.invoke(player, false)
+            assertEquals(origin, proof)
+        }
+    }
+
     @Test fun decodeDropReleasesEachAacOutputOnceAndReportsReleaseFailure() {
         for (failRelease in listOf(false, true)) {
             val codec = mock(MediaCodec::class.java)

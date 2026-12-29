@@ -21,6 +21,380 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicBoolean
 
 class OrderlyStopReceiverTest {
+    @Test(timeout = 10_000) fun acceptedPeerFatalWinsOverLocalStopWhileFailureCallbackIsBlocked() {
+        val failed = CountDownLatch(1)
+        val releaseFailure = CountDownLatch(1)
+        val wroteStop = AtomicBoolean()
+        val failures = ConcurrentLinkedQueue<String>()
+        ReceiverServer.forProtocolTests("Receiver", onFailure = {
+            failures.add(it.code)
+            failed.countDown()
+            check(releaseFailure.await(5, TimeUnit.SECONDS))
+        }, v4ControlWriteForTests = { socket, message ->
+            if (message.type == Type.STOP) wroteStop.set(true)
+            WireV4.write(socket.outputStream, message)
+        }).use { server ->
+            server.start()
+            control(server).use { peer ->
+                negotiate(peer, withAudio = true, audioLed = true)
+                val owner = owner(server)
+                try {
+                    send(peer, Type.ERROR, JSONObject().put("code", "PROTOCOL").put("message", "test").put("fatal", true))
+                    assertTrue(failed.await(3, TimeUnit.SECONDS))
+                    server.disconnect("test")
+                    assertFalse((field(owner, "stopping") as AtomicBoolean).get())
+                } finally { releaseFailure.countDown() }
+                await { !server.busyForUpdate }
+                assertFalse(wroteStop.get())
+                assertEquals(listOf("PROTOCOL"), failures.toList())
+            }
+        }
+    }
+
+    @Test(timeout = 15_000) fun peerFatalBeforeAcceptClaimCancelsAcceptanceWhileFailureCallbackIsBlocked() {
+        val atClaim = CountDownLatch(1)
+        val releaseClaim = CountDownLatch(1)
+        val atFailure = CountDownLatch(1)
+        val releaseFailure = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+        val failures = ConcurrentLinkedQueue<String>()
+        ReceiverServer.forProtocolTests("Receiver", beforeSessionAcceptClaimForTests = {
+            atClaim.countDown()
+            check(releaseClaim.await(5, TimeUnit.SECONDS))
+        }, controlObservedForTests = { message, boundary ->
+            if (message.type == Type.SESSION_ACCEPT && boundary == "CANCELLED") cancelled.countDown()
+        }, onFailure = {
+            failures.add(it.code)
+            atFailure.countDown()
+            check(releaseFailure.await(5, TimeUnit.SECONDS))
+        }).use { server ->
+            server.start()
+            control(server).use { peer ->
+                sendNegotiation(peer, withAudio = true, audioLed = true)
+                try {
+                    assertTrue(atClaim.await(3, TimeUnit.SECONDS))
+                    val owner = owner(server)
+                    send(peer, Type.ERROR, JSONObject().put("code", "PROTOCOL").put("message", "test").put("fatal", true))
+                    assertTrue(atFailure.await(3, TimeUnit.SECONDS))
+                    releaseClaim.countDown()
+                    assertTrue(cancelled.await(3, TimeUnit.SECONDS))
+                    assertFalse(field(owner, "sessionAccepted") as Boolean)
+                } finally {
+                    releaseClaim.countDown()
+                    releaseFailure.countDown()
+                }
+                await { !server.busyForUpdate }
+                assertEquals(listOf("PROTOCOL"), failures.toList())
+            }
+        }
+    }
+
+    @Test(timeout = 10_000) fun fatalMediaFailureFencesBeforePublishingErrorAndRejectsPendingAdmission() {
+        val probe = AtomicReference<(() -> Unit)?>(null)
+        val failureThread = AtomicReference<Thread>()
+        val failures = ConcurrentLinkedQueue<String>()
+        ReceiverServer.forProtocolTests("Receiver", onFailure = { failures.add(it.code) }, timeMilliseconds = {
+            if (Thread.currentThread() === failureThread.get()) probe.getAndSet(null)?.invoke()
+            100_000L
+        }).use { server ->
+            server.start()
+            control(server).use { peer ->
+                negotiate(peer, withAudio = true, audioLed = true)
+                val owner = owner(server)
+                val error = field(owner, "connectionError") as AtomicReference<*>
+                val presentation = checkNotNull((field(owner, "v4Lanes") as ReceiverV4Lanes).presentation)
+                val worker = Any()
+                presentation.install(1, worker)
+                val clock = VideoSchedulingClock(-1, 100_000_000, 0, 21)
+                val fatal = owner.javaClass.getDeclaredMethod("terminateMediaFailure", Exception::class.java,
+                    String::class.java, Int::class.javaPrimitiveType, Long::class.javaObjectType,
+                    Long::class.javaObjectType, Boolean::class.javaPrimitiveType,
+                    Function0::class.java).apply { isAccessible = true }
+                assertNull(presentation.admit(worker, 20, AudioLedPresentation.Mode.RECOVERY, true, false,
+                    clock, { true }) {
+                    val task = java.util.concurrent.FutureTask {
+                        fatal.invoke(owner, ProtocolException("TIMEOUT", "test"), null, 0, null, null, true, null)
+                    }
+                    val thread = Thread(task, "fatal-media-test").also(failureThread::set)
+                    synchronized(checkNotNull(field(server, "active"))) {
+                        probe.set {
+                            assertEquals("TIMEOUT", (error.get() as Pair<*, *>).first)
+                            assertNull(presentation.admit(worker, 20, AudioLedPresentation.Mode.RECOVERY, true, false,
+                                clock, { true }) { clock.readAtNs })
+                        }
+                        thread.start()
+                        await { thread.state == Thread.State.BLOCKED || task.isDone }
+                        assertNull(error.get())
+                    }
+                    assertEquals(true, task.get(3, TimeUnit.SECONDS))
+                    clock.readAtNs
+                })
+                assertNull(probe.get())
+                assertEquals(listOf("TIMEOUT"), failures.toList())
+            }
+        }
+    }
+
+    @Test(timeout = 15_000) fun preAcceptWatchdogAndStopKeepTheFirstOutcomeWithoutLiveDiagnostics() {
+        for (stopFirst in listOf(false, true)) {
+            val now = AtomicLong(1_000_000_000)
+            val atWriter = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            val failures = ConcurrentLinkedQueue<String>()
+            val stopOnTimeout = AtomicReference<(() -> Unit)?>(null)
+            ReceiverServer.forProtocolTests("Receiver", v4ControlTimeForTests = now::get,
+                onFailure = { failures.add(it.code) },
+                onStatus = { title, _ -> if (title == "Session timed out") stopOnTimeout.get()?.invoke() },
+                beforeSessionAcceptClaimForTests = {
+                    atWriter.countDown()
+                    check(resume.await(5, TimeUnit.SECONDS))
+                }).use { server ->
+                server.start()
+                control(server).use { peer ->
+                    sendNegotiation(peer, withAudio = true, audioLed = true)
+                    try {
+                        assertTrue(atWriter.await(3, TimeUnit.SECONDS))
+                        val owner = owner(server)
+                        if (stopFirst) server.disconnect("test")
+                        else stopOnTimeout.set { server.disconnect("test") }
+                        now.addAndGet(10_000_000_000)
+                        tick(owner)
+                        assertEquals(-1, peer.inputStream.read())
+                    } finally { resume.countDown() }
+                    await { !server.busyForUpdate }
+                    assertEquals(if (stopFirst) emptyList<String>() else listOf("TIMEOUT"), failures.toList())
+                }
+            }
+        }
+    }
+
+    @Test(timeout = 15_000) fun localStopBeforeSessionAcceptClaimClosesWithoutTerminalFrame() {
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        ReceiverServer.forProtocolTests("Receiver", beforeSessionAcceptClaimForTests = {
+            entered.countDown()
+            check(resume.await(5, TimeUnit.SECONDS))
+        }).use { server ->
+            server.start()
+            control(server).use { peer ->
+                sendNegotiation(peer, withAudio = true, audioLed = true)
+                try {
+                    assertTrue(entered.await(3, TimeUnit.SECONDS))
+                    assertFalse(field(owner(server), "sessionAccepted") as Boolean)
+                    server.disconnect("test")
+                    assertEquals(-1, peer.inputStream.read())
+                } finally { resume.countDown() }
+                await { !server.busyForUpdate }
+            }
+        }
+    }
+
+    @Test(timeout = 15_000) fun localStopAfterSessionAcceptClaimWritesAcceptBeforeStop() {
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val failed = ConcurrentLinkedQueue<FailureDiagnostic>()
+        ReceiverServer.forProtocolTests("Receiver", onFailure = failed::add, v4ControlWriteForTests = { socket, message ->
+            if (message.type == Type.SESSION_ACCEPT) {
+                entered.countDown()
+                check(resume.await(5, TimeUnit.SECONDS))
+            }
+            WireV4.write(socket.outputStream, message)
+        }).use { server ->
+            server.start()
+            control(server).use { peer ->
+                sendNegotiation(peer, withAudio = true, audioLed = true)
+                val stop = Thread { server.disconnect("test") }
+                try {
+                    assertTrue(entered.await(3, TimeUnit.SECONDS))
+                    val owner = owner(server)
+                    assertTrue(field(owner, "sessionAccepted") as Boolean)
+                    stop.start()
+                    await { (field(owner, "stopping") as AtomicBoolean).get() }
+                } finally { resume.countDown() }
+                expect(peer, Type.SESSION_ACCEPT)
+                expect(peer, Type.STOP)
+                send(peer, Type.SESSION_END, JSONObject().put("reason", "Stopped"))
+                stop.join(3_000)
+                assertFalse(stop.isAlive)
+                await { !server.busyForUpdate }
+                assertTrue(failed.toString(), failed.isEmpty())
+            }
+        }
+    }
+
+    @Test(timeout = 15_000) fun listenerCloseCancelsSessionAcceptWaitingForWriterAdmission() {
+        val queuedAtWriter = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val written = AtomicBoolean()
+        ReceiverServer.forProtocolTests("Receiver", beforeSessionAcceptClaimForTests = {
+            queuedAtWriter.countDown()
+            check(resume.await(5, TimeUnit.SECONDS))
+
+        }, v4ControlWriteForTests = { socket, message ->
+            if (message.type == Type.SESSION_ACCEPT) written.set(true)
+            WireV4.write(socket.outputStream, message)
+        }).use { server ->
+            server.start()
+            control(server).use { peer ->
+                sendNegotiation(peer, withAudio = true, audioLed = true)
+                assertTrue(queuedAtWriter.await(3, TimeUnit.SECONDS))
+                val failure = AtomicReference<Throwable?>()
+                val closer = Thread { try { server.close() } catch (e: Throwable) { failure.set(e) } }.apply { start() }
+                try { await { !(field(server, "running") as AtomicBoolean).get() } }
+                finally { resume.countDown(); closer.join(7_000) }
+                assertFalse(closer.isAlive)
+                assertNull(failure.get())
+                assertFalse(written.get())
+            }
+        }
+    }
+
+    @Test(timeout = 15_000) fun listenerCloseDoesNotWaitForSessionAcceptIoBeforePublishingShutdown() {
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        ReceiverServer.forProtocolTests("Receiver", v4ControlWriteForTests = { socket, message ->
+            if (message.type == Type.SESSION_ACCEPT) {
+                entered.countDown()
+                check(resume.await(5, TimeUnit.SECONDS))
+            }
+            WireV4.write(socket.outputStream, message)
+        }).use { server ->
+            server.start()
+            control(server).use { peer ->
+                sendNegotiation(peer, withAudio = true, audioLed = true)
+                val failure = AtomicReference<Throwable?>()
+                val closer = Thread { try { server.close() } catch (e: Throwable) { failure.set(e) } }
+                try {
+                    assertTrue(entered.await(3, TimeUnit.SECONDS))
+                    assertTrue(field(owner(server), "sessionAccepted") as Boolean)
+                    closer.start()
+                    await { !(field(server, "running") as AtomicBoolean).get() }
+                } finally { resume.countDown(); closer.join(7_000) }
+                assertFalse(closer.isAlive)
+                assertNull(failure.get())
+                assertFalse(server.busyForUpdate)
+            }
+        }
+    }
+
+    @Test(timeout = 10_000) fun controlWatchdogsFenceAdmissionBeforeStatusCallback() {
+        for (write in listOf(false, true)) {
+            val now = AtomicLong(100_000)
+            val readNs = AtomicLong(1_000_000_000)
+            val probe = AtomicReference<(() -> Long?)?>(null)
+            val rejected = AtomicBoolean()
+            val reported = CountDownLatch(1)
+            val writeEntered = CountDownLatch(1)
+            val releaseWrite = CountDownLatch(1)
+            val failureCode = AtomicReference<String>()
+            val failed = CountDownLatch(1)
+            ReceiverServer.forProtocolTests("Receiver", timeMilliseconds = now::get, v4ControlTimeForTests = readNs::get,
+                onFailure = { failureCode.set(it.code); failed.countDown() },
+                v4ControlWriteForTests = { socket, message ->
+                    if (write && message.type == Type.PONG) {
+                        writeEntered.countDown()
+                        check(releaseWrite.await(5, TimeUnit.SECONDS))
+                    }
+                    WireV4.write(socket.outputStream, message)
+                },
+                onStatus = { title, _ ->
+                    if (title == if (write) "Connection stalled" else "Session timed out") {
+                        rejected.set(probe.get()?.invoke() == null)
+                        reported.countDown()
+                    }
+                }).use { server ->
+                server.start()
+                control(server).use { peer ->
+                    negotiate(peer, withAudio = true, audioLed = true)
+                    val owner = owner(server)
+                    val presentation = checkNotNull((field(owner, "v4Lanes") as ReceiverV4Lanes).presentation)
+                    val worker = Any()
+                    presentation.install(1, worker)
+                    val clock = VideoSchedulingClock(-1, 100_000_000, 0, 21)
+                    val admit = {
+                        presentation.admit(worker, 20, AudioLedPresentation.Mode.RECOVERY, true, false,
+                            clock, { true }) { clock.readAtNs }
+                    }
+                    assertEquals(clock.readAtNs, admit())
+                    probe.set(admit)
+                    try {
+                        if (write) {
+                            send(peer, Type.PING, JSONObject().put("nonce", 42))
+                            assertTrue(writeEntered.await(3, TimeUnit.SECONDS))
+                            now.addAndGet(10_000)
+                        } else readNs.addAndGet(10_000_000_000)
+                        tick(owner)
+                        assertTrue(reported.await(2, TimeUnit.SECONDS))
+                        assertTrue(rejected.get())
+                        assertTrue(failed.await(2, TimeUnit.SECONDS))
+                        assertEquals("TIMEOUT", failureCode.get())
+                    } finally { releaseWrite.countDown() }
+                }
+            }
+        }
+    }
+
+    @Test(timeout = 10_000) fun peerFatalFencesPresentationBeforeReportingFailure() {
+        val probe = AtomicReference<(() -> Long?)?>(null)
+        val rejected = AtomicBoolean()
+        val reported = CountDownLatch(1)
+        ReceiverServer.forProtocolTests("Receiver", onFailure = {
+            rejected.set(probe.get()?.invoke() == null)
+            reported.countDown()
+        }).use { server ->
+            server.start()
+            control(server).use { peer ->
+                negotiate(peer, withAudio = true, audioLed = true)
+                val presentation = checkNotNull((field(owner(server), "v4Lanes") as ReceiverV4Lanes).presentation)
+                val worker = Any()
+                presentation.install(1, worker)
+                val clock = VideoSchedulingClock(-1, 100_000_000, 0, 21)
+                val admit = {
+                    presentation.admit(worker, 20, AudioLedPresentation.Mode.RECOVERY, true, false,
+                        clock, { true }) { clock.readAtNs }
+                }
+                assertEquals(clock.readAtNs, admit())
+                probe.set(admit)
+                send(peer, Type.ERROR, JSONObject().put("code", "PROTOCOL").put("message", "test").put("fatal", true))
+                assertTrue(reported.await(3, TimeUnit.SECONDS))
+                assertTrue(rejected.get())
+            }
+        }
+    }
+
+    @Test(timeout = 10_000) fun localStopFencesPresentationBeforePublishingStopping() {
+        val probe = AtomicReference<(() -> Unit)?>(null)
+        val atFence = CountDownLatch(1)
+        val stopThread = Thread.currentThread()
+        ReceiverServer.forProtocolTests("Receiver", timeMilliseconds = {
+            if (Thread.currentThread() === stopThread) probe.getAndSet(null)?.invoke()
+            100_000L
+        }).use { server ->
+            server.start()
+            control(server).use { peer ->
+                negotiate(peer, withAudio = true, audioLed = true)
+                val owner = owner(server)
+                val presentation = checkNotNull((field(owner, "v4Lanes") as ReceiverV4Lanes).presentation)
+                val worker = Any()
+                presentation.install(1, worker)
+                val clock = VideoSchedulingClock(-1, 100_000_000, 0, 21)
+                fun admit() = presentation.admit(worker, 20, AudioLedPresentation.Mode.RECOVERY, true, false,
+                    clock, { true }) { clock.readAtNs }
+                assertEquals(clock.readAtNs, admit())
+                probe.set {
+                    assertFalse((field(owner, "stopping") as AtomicBoolean).get())
+                    assertNull(admit())
+                    atFence.countDown()
+                }
+                server.disconnect("test")
+                assertEquals(0L, atFence.count)
+                expect(peer, Type.STOP)
+                send(peer, Type.SESSION_END, JSONObject().put("reason", "Stopped"))
+                await { !server.busyForUpdate }
+            }
+        }
+    }
+
     @Test(timeout = 15_000) fun stopHaltsHealthyOutputBeforeRecoveryRetirementAndRejectsLateReplacement() {
         for (duringCreation in listOf(false, true)) {
             val clock = AtomicLong(100_000)
@@ -535,21 +909,27 @@ class OrderlyStopReceiverTest {
     }
 
     private fun control(server: ReceiverServer) = Socket("127.0.0.1", server.listeningPort).apply { soTimeout = 3000 }
-    private fun negotiate(peer: Socket, withAudio: Boolean = false): Message {
-        Wire.write(peer.outputStream, Message.json(Type.HELLO, V4Fixtures.hello("sender", "Fixture")))
+    private fun negotiate(peer: Socket, withAudio: Boolean = false, audioLed: Boolean = false): Message {
+        sendNegotiation(peer, withAudio, audioLed)
+        return Wire.read(peer.inputStream).also { assertEquals(Type.SESSION_ACCEPT, it.type) }
+    }
+
+    private fun sendNegotiation(peer: Socket, withAudio: Boolean, audioLed: Boolean) {
+        val hello = V4Fixtures.hello("sender", "Fixture")
+        if (audioLed) VideoClockProtocol.offerAudioLed(hello)
+        Wire.write(peer.outputStream, Message.json(Type.HELLO, hello))
         assertEquals(Type.HELLO, Wire.read(peer.inputStream).type)
         val settings = dev.screencopy.sender.Settings().apply {
             audio = withAudio
-            if (withAudio) { videoCodec = "h265"; audioCodec = "opus" }
+            if (withAudio) { videoCodec = "h265"; audioCodec = if (audioLed) "raw" else "opus" }
         }
         val request = settings.request()
         ReceiverOptionProtocol.apply(request, ReceiverOptions(
             videoQueueLimitMs = settings.videoQueueLimitMs,
             audioQueueLimitMs = settings.audioQueueLimitMs.takeIf { withAudio }),
             videoEnabled = true, audioEnabled = withAudio)
-        if (withAudio) VideoClockProtocol.apply(request, true, true, true)
+        if (withAudio) VideoClockProtocol.apply(request, true, true, true, audioLed = audioLed)
         send(peer, Type.SESSION_REQUEST, request)
-        return Wire.read(peer.inputStream).also { assertEquals(Type.SESSION_ACCEPT, it.type) }
     }
 
     private fun send(peer: Socket, type: Type, json: JSONObject) = Wire.write(peer.outputStream, Message.json(type, json, ID))

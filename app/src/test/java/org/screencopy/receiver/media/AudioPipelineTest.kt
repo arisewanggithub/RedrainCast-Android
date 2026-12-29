@@ -14,6 +14,45 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 class AudioPipelineTest {
+    @Test fun attestedOpusDuplicatePrimingCannotSubmitPreOriginPcmOrProveRecovery() {
+        val origin = 3_000_000L
+        val firstPts = origin - 6_500
+        val output = BoundedOutput(AtomicLong(1_000_000_000L))
+        val clock = PlaybackClock({ 1_000_000_000L }).apply {
+            audioExpected = true
+            audioOwnsPlayback = true
+        }
+        val format = AudioFormat("opus", 48000, 2, byteArrayOf(), preSkip = 312,
+            sourceClockQualified = true, sourcePcmOriginUs = origin)
+        testAudioPlayer(format, clock, { code, detail -> fail("$code: $detail") }, { output },
+            opusFactory = { object : OpusPacketDecoder {
+                override fun decode(packet: ByteArray) = ShortArray(240) { 1 }
+                override fun close() {}
+            } }).use { player ->
+            var submitted = false
+            var audible = false
+            player.onFirstSubmitted = { submitted = true }
+            player.onAudibleSource = { audible = true }
+            player.armDeferredCommit(10_000)
+            assertTrue(player.applyAudioCommit(org.screencopy.receiver.protocol.AudioRecoveryCommit.Commit(
+                1, "0".repeat(32), firstPts, org.screencopy.receiver.protocol.AudioRecoveryCommit.Bootstrap.INITIAL)))
+            val step = AudioPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
+            fun offer(ptsUs: Long) {
+                // TOC config 16, one 2.5 ms/120-frame packet.
+                assertNull(player.tryOffer(AccessUnit(ptsUs, byteArrayOf(0x80.toByte(), 0))))
+            }
+            offer(firstPts)
+            step.invoke(player)
+            offer(firstPts)
+            val failure = assertThrows(java.lang.reflect.InvocationTargetException::class.java) { step.invoke(player) }
+            assertEquals("AUDIO_FAILED", (failure.cause as PlaybackException).code)
+            assertEquals(0, output.samples.get())
+            assertEquals(0L, player.sourceSubmittedFrames)
+            assertFalse(submitted)
+            assertFalse(audible)
+        }
+    }
+
     @Test fun retainedPacketLimitClaimsFirstAudioTimingMarker() {
         val diagnostics = RemoteDiagnostics.recorder
         val clock = PlaybackClock({ System.nanoTime() }).apply { audioExpected = true }

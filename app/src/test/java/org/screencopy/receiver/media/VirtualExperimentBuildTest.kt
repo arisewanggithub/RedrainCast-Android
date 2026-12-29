@@ -24,6 +24,7 @@ import org.screencopy.receiver.protocol.ReceiverOptions
 import org.screencopy.receiver.protocol.StreamRecoveryProtocol
 import org.screencopy.receiver.protocol.Type
 import org.screencopy.receiver.protocol.V4Fixtures
+import org.screencopy.receiver.protocol.VideoClockProtocol
 import org.screencopy.receiver.protocol.WireV4
 import org.screencopy.receiver.protocol.ReceiverOptionCapabilities
 import java.net.InetAddress
@@ -52,6 +53,21 @@ class VirtualExperimentBuildTest {
     @Test fun hybridUsesPhysicalOutput() {
         assumeTrue(BuildConfig.DEBUG && BuildConfig.HYBRID_AUDIO_EXPERIMENT)
         assertPlatformOutput()
+    }
+
+    @Test fun estimatedAudioLedIsNegotiatedOnlyOnTheOrdinaryReceiverRoute() {
+        ReceiverServer.forProtocolTests("Receiver").use { server ->
+            server.start()
+            Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { socket ->
+                socket.soTimeout = 3000
+                val hello = V4Fixtures.hello("sender", "test")
+                VideoClockProtocol.offerEstimatedAudioLed(hello)
+                WireV4.write(socket.outputStream, Message.json(Type.HELLO, hello))
+                val response = V4Fixtures.expect(socket, Type.HELLO)
+                assertEquals(!BuildConfig.VIRTUAL_AUDIO_EXPERIMENT && !BuildConfig.HYBRID_AUDIO_EXPERIMENT,
+                    VideoClockProtocol.estimatedAudioLedSupported(response.json()))
+            }
+        }
     }
 
     private fun assertPlatformOutput() {

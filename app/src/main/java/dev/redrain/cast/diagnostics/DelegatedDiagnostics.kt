@@ -16,6 +16,11 @@ internal class DelegatedDiagnostics(
     private val localReady: () -> Boolean = { true },
     private val localGeneration: () -> Long = { 0 }
 ) : DiagnosticSessionAccess {
+    private val acceptedEpoch = java.util.concurrent.atomic.AtomicLong()
+    private var admittedEpoch = 0L
+    override fun supersedePrevious(acceptanceOrder: Long) {
+        acceptedEpoch.updateAndGet { maxOf(it, acceptanceOrder) }
+    }
     private var generation = 0L
     private var session: Long? = null
     private var active = false
@@ -49,7 +54,10 @@ internal class DelegatedDiagnostics(
 
     override fun admitted(session: Long, requested: Boolean, ownerActive: () -> Boolean, report: (String) -> Unit) {
         val epoch = synchronized(this) {
+            val acceptance = acceptedEpoch.get()
+            if (!ownerActive()) return
             reset()
+            admittedEpoch = acceptance
             if (localMode()) {
                 if (requested) localReport = LocalReport(session, localGeneration(), ownerActive, report)
                 null
@@ -115,7 +123,7 @@ internal class DelegatedDiagnostics(
         val retired = synchronized(this) { session?.takeIf { active && !ownerActive() } }
         retired?.let { ended(it) }
         return synchronized(this) {
-            epoch == generation && session != null && !localMode() && permitted() &&
+            epoch == generation && admittedEpoch == acceptedEpoch.get() && session != null && !localMode() && permitted() &&
                 (active || deadline?.let { clock() < it } == true)
         }
     }
@@ -150,7 +158,10 @@ internal class DelegatedDiagnostics(
         if (!permitted()) { fail(epoch); return }
         synchronized(this) {
             if (epoch != generation) return
-            if (deadline?.let { clock() >= it } == true) { reset(); return }
+            if (admittedEpoch != acceptedEpoch.get() || deadline?.let { clock() >= it } == true) {
+                reset()
+                return
+            }
         }
         if (bound != null && bound.discovery == null) fail(epoch)
     }

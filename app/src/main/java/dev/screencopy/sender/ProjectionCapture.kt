@@ -24,6 +24,7 @@ import dev.redrain.cast.MediaThreadRole
 import dev.redrain.cast.BuildConfig
 import dev.redrain.cast.capture.GeometryTrace
 import org.json.JSONObject
+import org.screencopy.receiver.protocol.Configuration
 import java.io.Closeable
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -164,13 +165,16 @@ internal class ProjectionCapture(
         keyFrameRequested.set(true)
     }
 
-    fun start(settings: Settings, session: Long, sink: ScrcpyAdapter.Sink) {
+    fun start(settings: Settings, session: Long, sink: ScrcpyAdapter.Sink) =
+        start(settings, session, sink, estimatedAudioLed = false)
+
+    fun start(settings: Settings, session: Long, sink: ScrcpyAdapter.Sink, estimatedAudioLed: Boolean) {
         if (closed.get()) throw SessionCancelledException()
         check(started.compareAndSet(false, true)) { "Capture already started" }
         val videoOutput = if (settings.video) EncodedOutput(1, settings.videoCodec, session, sink,
             rotations::at, frameTrace, ::checkOpen, ::progress, trackFailed != null) else null
         val audioOutput = if (settings.audio) EncodedOutput(2, settings.audioCodec, session, sink,
-            active = ::checkOpen, progress = ::progress) else null
+            active = ::checkOpen, progress = ::progress, estimatedAudioLed = estimatedAudioLed) else null
         if (settings.video) worker("projection-video", MediaThreadRole.VIDEO, ::closeVideo) {
             val testStarter = videoStartForTests
             if (testStarter != null) {
@@ -493,14 +497,15 @@ internal class ProjectionCapture(
                 }
                 if (count % 4 != 0) throw IOException("AUDIO_FAILED: unaligned stereo PCM")
                 if (origin == null) {
-                    val time = AudioTimestamp()
-                    val available = record.getTimestamp(time, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS
+                    val stamp = AudioTimestamp()
+                    val available = record.getTimestamp(stamp, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS
                     origin = if (available)
-                        time.nanoTime / 1000 - time.framePosition * 1_000_000L / 48000 else start
+                        stamp.nanoTime / 1000 - stamp.framePosition * 1_000_000L / 48000 else start
+                    output.captureOriginUs = origin
                     if (RemoteDiagnostics.recorder.enabled("sender", session, DiagnosticKind.AUDIO_CAPTURE))
                         RemoteDiagnostics.recorder.observe("sender", session, DiagnosticKind.AUDIO_CAPTURE,
                             DiagnosticStage.CONFIG, 2, pts = checkNotNull(origin),
-                            metadata = DiagnosticCaptureTimestamp(available, time.framePosition, time.nanoTime))
+                            metadata = DiagnosticCaptureTimestamp(available, stamp.framePosition, stamp.nanoTime))
                 }
                 if (codec == null) {
                     if (rawPackets == null) rawPackets = RawPcmPackets(checkNotNull(origin)) { data, pts -> output.packet(data, pts, false) }
@@ -518,6 +523,7 @@ internal class ProjectionCapture(
                             codec.queueInputBuffer(slot, 0, length,
                                 checkNotNull(origin) + (frames + offset / 4) * 1_000_000 / 48000, 0)
                             offset += length
+                            if (output.estimatedAudioLed) output.submittedAudioFrames = frames + offset / 4
                         }
                         output.drain(codec, 0)
                     }
@@ -832,23 +838,40 @@ internal class EncodedOutput(
     private val frameTrace: VideoFrameTrace? = null,
     private val active: () -> Unit = {},
     private val progress: () -> Unit = {},
-    private val preserveConfiguration: Boolean = false
+    private val preserveConfiguration: Boolean = false,
+    val estimatedAudioLed: Boolean = false
 ) {
     private var previous: ByteArray? = null
     private var videoFrameProduced = false
     private var audioFirstPacket = true
+    var captureOriginUs: Long? = null
+    var submittedAudioFrames = 0L
+    private var pendingCodedConfig: ByteArray? = null
+    private var codedTiming: EstimatedCodedTiming? = null
+    private var aacPrimingFrames = 0
     var generation = 0
         private set
     fun restart() {
         if (!preserveConfiguration) previous = null
         videoFrameProduced = false
         audioFirstPacket = true
+        captureOriginUs = null
+        submittedAudioFrames = 0
+        pendingCodedConfig = null
+        codedTiming = null
+        aacPrimingFrames = 0
     }
     fun drain(encoder: MediaCodec, timeout: Long) {
         val info = MediaCodec.BufferInfo()
         val index = encoder.dequeueOutputBuffer(info, timeout)
         if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
             val format = encoder.outputFormat
+            if (estimatedAudioLed && codec == "aac") {
+                val delay = if (format.containsKey(MediaFormat.KEY_ENCODER_DELAY))
+                    format.getInteger(MediaFormat.KEY_ENCODER_DELAY) else 0
+                if (delay != aacPrimingFrames && codedTiming != null) previous = null
+                aacPrimingFrames = delay
+            }
             val keys = if (track == 1) listOf("csd-0", "csd-1") else listOf("csd-0")
             val bytes = keys.fold(byteArrayOf()) { data, key ->
                 val buffer = format.getByteBuffer(key)?.duplicate()
@@ -861,8 +884,11 @@ internal class EncodedOutput(
                     val buffer = checkNotNull(encoder.getOutputBuffer(index)).duplicate()
                     buffer.position(info.offset); buffer.limit(info.offset + info.size)
                     val bytes = ByteArray(info.size).also(buffer::get)
-                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) configure(bytes)
-                    else packet(bytes, info.presentationTimeUs, info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0)
+                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                        configure(bytes)
+                    } else {
+                        packet(bytes, info.presentationTimeUs, info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0)
+                    }
                 }
                 if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0)
                     throw IOException("CAPTURE_FAILED: Android encoder ended unexpectedly")
@@ -876,7 +902,16 @@ internal class EncodedOutput(
         active()
         val bytes = if (codec == "opus") ProjectionPackets.opusHead(raw) else raw
         if (previous?.contentEquals(bytes) == true) { progress(); return }
+        if (estimatedAudioLed && codec != "raw") {
+            pendingCodedConfig = bytes
+            progress()
+            return
+        }
         val configuration = if (track == 1) CodecConfig.video(codec, bytes) else CodecConfig.audio(codec, bytes)
+        publishConfiguration(configuration, bytes)
+    }
+
+    private fun publishConfiguration(configuration: JSONObject, bytes: ByteArray) {
         if (generation == Int.MAX_VALUE) throw IOException("CAPTURE_FAILED: source generation exhausted")
         val next = generation + 1
         sink.config(track, next, configuration)
@@ -884,8 +919,30 @@ internal class EncodedOutput(
         previous = bytes.copyOf()
         progress()
     }
-    fun packet(bytes: ByteArray, pts: Long, key: Boolean) {
+    fun packet(bytes: ByteArray, encoderPts: Long, key: Boolean) {
         active()
+        var pts = encoderPts
+        val pending = pendingCodedConfig
+        if (pending != null) {
+            val config = CodecConfig.audio(codec, pending)
+            val origin = captureOriginUs
+            val priming = if (codec == "opus") Configuration.opusHead(pending, config.getInt("channels")).first
+                else aacPrimingFrames
+            codedTiming = if (audioFirstPacket && origin != null && priming in 0..8192)
+                EstimatedCodedTiming(codec, origin, config, priming) else null
+            val mappedPts = codedTiming?.packet(config, bytes, encoderPts, submittedAudioFrames)
+            if (mappedPts == null) codedTiming = null else pts = mappedPts
+            publishConfiguration(config, pending)
+            pendingCodedConfig = null
+        } else if (codedTiming != null) {
+            val mappedPts = checkNotNull(codedTiming).packet(null, bytes, encoderPts, submittedAudioFrames)
+            if (mappedPts == null) {
+                // Retire the timed generation before sending any AU without a usable PCM mapping.
+                codedTiming = null
+                val config = checkNotNull(previous)
+                publishConfiguration(CodecConfig.audio(codec, config), config)
+            } else pts = mappedPts
+        }
         if (track == 1) frameTrace?.record(VideoFrameStage.ENCODED, pts, generation)
         if (generation == 0) throw IOException("CAPTURE_FAILED: encoder output preceded initialization")
         if (pts < 0 || bytes.isEmpty() || bytes.size > if (track == 1) Wire.MAX_VIDEO else Wire.MAX_AUDIO)

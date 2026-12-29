@@ -358,7 +358,7 @@ class ControlWriterEvidenceTest {
                 if (it.type == Type.STOP) stopped.countDown()
             }, { fail(it) }, writeFrame = { _, _ -> },
                 beforeTrackPoll = if (trackQueue) pause else ({}),
-                beforeOrdinaryWrite = if (trackQueue) ({}) else pause)
+                beforeOrdinaryWrite = { if (!trackQueue) pause() })
             try {
                 val ready = Message.json(Type.STREAM_READY, JSONObject().put("ok", true), session, 1, 1)
                 if (trackQueue) writer.offerTrack(1, ready, { true }) else writer.offer(ready)

@@ -673,6 +673,7 @@ class ReceiverLink internal constructor(
     var streamRecovery: Boolean = false
         private set
     internal var videoClock: Boolean = false
+    internal var estimatedAudioLedNegotiated = false
         private set
     var uncappedFps: Boolean = false
         private set
@@ -975,6 +976,7 @@ class ReceiverLink internal constructor(
                     senderHello.put("liveDiagnosticArm", JSONObject().put("id", it.id))
                 }
                 VideoClockProtocol.offer(senderHello)
+                VideoClockProtocol.offerEstimatedAudioLed(senderHello)
                 if (!senderVideoEnabled) senderHello.put("audioOnlyVersion", 1)
                 sendHello(senderHello, liveHelloDeadlineNs)
                 val hello = receive()
@@ -1053,7 +1055,9 @@ class ReceiverLink internal constructor(
                 if (streamRecovery && recoveryVersion != StreamRecoveryProtocol.VERSION)
                     throw IOException("UNSUPPORTED_CONFIG: incompatible stream recovery protocol; update the receiver")
                 videoClock = try {
-                    VideoClockProtocol.acknowledge(json, VideoClockProtocol.IMPLEMENTED, streamRecovery)
+                    VideoClockProtocol.acknowledge(json, VideoClockProtocol.IMPLEMENTED, streamRecovery).also { clock ->
+                        estimatedAudioLedNegotiated = clock && VideoClockProtocol.estimatedAudioLedSupported(json)
+                    }
                 } catch (error: org.screencopy.receiver.protocol.ProtocolException) {
                     throw IOException("${error.code}: ${error.message}", error)
                 }
@@ -1075,17 +1079,24 @@ class ReceiverLink internal constructor(
         }
     }
 
-    internal fun requireVideoClock(settings: Settings) {
+    internal fun requireVideoClock(settings: Settings): Boolean {
+        val estimated = VideoClockProtocol.useEstimatedAudioLed(settings.syncVideoToAudio, estimatedAudioLedNegotiated,
+            settings.video, settings.audio, settings.audioSource)
+        if (settings.syncVideoToAudio && settings.video && settings.audio && !estimated)
+            throw IOException("UNSUPPORTED_CONFIG: Sync video to audio is unavailable. Use playback capture and a compatible receiver, or turn off Sync video to audio.")
         try {
             VideoClockProtocol.requireSelection(videoClock, settings.video, settings.audio)
         } catch (error: org.screencopy.receiver.protocol.ProtocolException) {
             throw IOException("${error.code}: ${error.message}", error)
         }
+        return estimated
     }
 
-    internal fun selectVideoClock(request: JSONObject, settings: Settings) {
-        requireVideoClock(settings)
-        VideoClockProtocol.apply(request, videoClock, settings.video, settings.audio)
+    internal fun selectVideoClock(request: JSONObject, settings: Settings): Boolean {
+        val estimated = requireVideoClock(settings)
+        VideoClockProtocol.apply(request, videoClock, settings.video, settings.audio,
+            audioLed = estimated, estimated = estimated)
+        return estimated
     }
 
     internal fun requireQueueLimits(settings: Settings) {

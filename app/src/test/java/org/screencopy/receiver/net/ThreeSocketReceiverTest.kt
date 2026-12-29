@@ -1619,9 +1619,9 @@ class ThreeSocketReceiverTest {
                             val terminate = connection.javaClass.getDeclaredMethod("terminateMediaFailure",
                                 Exception::class.java, String::class.java, Int::class.javaPrimitiveType,
                                 java.lang.Long::class.java, java.lang.Long::class.java,
-                                Boolean::class.javaPrimitiveType).apply { isAccessible = true }
+                                Boolean::class.javaPrimitiveType, Function0::class.java).apply { isAccessible = true }
                             assertEquals(false, terminate.invoke(connection, IllegalStateException("retired"),
-                                null, 1, 1L, 1L, true))
+                                null, 1, 1L, 1L, true, null))
                             assertTrue(failures.isEmpty())
                         }
                         val generation = if (case in 2..3) 3L else 2L

@@ -50,6 +50,8 @@ class SenderV4RuntimeTest {
                 object : ScrcpyAdapter.Sink {
                     override fun config(track: Int, generation: Int, config: org.json.JSONObject) {
                         if (!nativeStarted.get()) failure.set(java.io.IOException("Configuration preceded native source start"))
+                        if (config.has("sourceClockQualified"))
+                            failure.set(java.io.IOException("AudioRecord does not prove capture continuity"))
                         configured.countDown()
                     }
                     override fun packet(packet: Wire.Message) { }
@@ -72,32 +74,54 @@ class SenderV4RuntimeTest {
         runRuntime(blockAudioAcknowledgement = true)
     }
 
-    private fun runRuntime(blockAudioAcknowledgement: Boolean) {
+    @Test fun rawConfigStaysUnattestedOverV4EvenWithAudioLedCapablePeer() {
+        runRuntime(blockAudioAcknowledgement = false, audioCodec = "raw")
+    }
+
+    @Test fun opusConfigStaysUnattestedOverV4EvenWithAudioLedCapablePeer() {
+        runRuntime(blockAudioAcknowledgement = false, audioCodec = "opus")
+    }
+
+    @Test fun aacConfigStaysUnattestedOverV4EvenWithAudioLedCapablePeer() {
+        runRuntime(blockAudioAcknowledgement = false, audioCodec = "aac")
+    }
+
+    private fun runRuntime(blockAudioAcknowledgement: Boolean, audioCodec: String? = null) {
+        val withAudio = blockAudioAcknowledgement || audioCodec != null
         ServerSocket(0, 50, InetAddress.getLoopbackAddress()).use { server ->
             val sockets = ConcurrentLinkedQueue<Socket>()
             val media = ConcurrentLinkedQueue<CompletableFuture<Void>>()
             val controlWrite = Any()
             val audioHelloReceived = CountDownLatch(if (blockAudioAcknowledgement) 1 else 0)
+            val audioConfigReceived = CountDownLatch(if (audioCodec != null) 1 else 0)
             val peer = CompletableFuture.runAsync {
                 server.accept().use { control ->
                     sockets.add(control)
                     control.soTimeout = 5000
-                    assertEquals("[4]", WireV4.read(control.inputStream).json().getJSONArray("versions").toString())
+                    val helloOffer = WireV4.read(control.inputStream).json()
+                    assertEquals("[4]", helloOffer.getJSONArray("versions").toString())
+                    assertFalse(helloOffer.has("audioLedPresentationVersion"))
+                    assertFalse(helloOffer.has("compressedAudioLedPresentationVersion"))
                     WireV4.write(control.outputStream, Message.json(Type.HELLO,
                         Wire.obj("role" to "receiver", "name" to "Fixture", "versions" to JSONArray().put(4),
                             "videoRotation" to true, "uncappedFps" to true,
                             "streamRecovery" to true, "streamRecoveryVersion" to 2,
                             "audioRecoveryCommitRevision" to org.screencopy.receiver.protocol.AudioRecoveryCommit.REVISION,
                             "videoClockVersion" to 1,
+                            "audioLedPresentationVersion" to 1, "compressedAudioLedPresentationVersion" to 1,
                             "receiverOptions" to ReceiverOptionProtocol.IMPLEMENTED.wireValue())))
                     val request = WireV4.read(control.inputStream)
                     assertEquals(Type.SESSION_REQUEST, request.type)
+                    if (withAudio)
+                        assertEquals("independent", request.json().getJSONObject("videoClock").getString("mode"))
+                    else assertFalse(request.json().has("videoClock"))
+                    if (audioCodec != null) assertEquals(audioCodec, request.json().getJSONObject("audio").getString("codec"))
                     val session = request.session
                     WireV4.write(control.outputStream, Message.json(Type.SESSION_ACCEPT,
-                        Wire.obj("tracks" to if (blockAudioAcknowledgement) JSONArray().put(1).put(2) else JSONArray().put(1),
+                        Wire.obj("tracks" to if (withAudio) JSONArray().put(1).put(2) else JSONArray().put(1),
                             "mediaToken" to "a".repeat(64),
                             "receiverOptions" to request.json().getJSONObject("receiverOptions")), session))
-                    repeat(if (blockAudioAcknowledgement) 2 else 1) {
+                    repeat(if (withAudio) 2 else 1) {
                         val socket = server.accept()
                         sockets.add(socket)
                         socket.soTimeout = 5000
@@ -128,7 +152,20 @@ class SenderV4RuntimeTest {
                                                     "generation" to 1, "keyPtsUs" to key.ptsUs.toString()), session))
                                         }
                                     }
-                                } else assertEquals("audio", channel)
+                                } else {
+                                    assertEquals("audio", channel)
+                                    if (audioCodec != null) {
+                                        WireV4.write(socket.outputStream, Message.json(Type.HELLO,
+                                            Wire.obj("channel" to channel, "incarnation" to incarnation), session))
+                                        val config = WireV4.read(socket.inputStream)
+                                        assertEquals(Type.STREAM_CONFIG, config.type)
+                                        assertEquals(audioCodec, config.json().getString("codec"))
+                                        assertFalse(config.json().has("sourceClockQualified"))
+                                        assertFalse(config.json().has("sourcePcmOriginUs"))
+                                        assertFalse(config.json().has("sourcePrimingFrames"))
+                                        audioConfigReceived.countDown()
+                                    }
+                                }
                                 while (socket.inputStream.read() != -1) { }
                             }
                         })
@@ -160,6 +197,15 @@ class SenderV4RuntimeTest {
                 session.set(it.getArgument(1))
                 sink.set(it.getArgument(2))
                 sink.get().config(1, 1, CodecConfig.video("h264", BackendTest().sps(640, 480)))
+                if (audioCodec != null) {
+                    val csd = when (audioCodec) {
+                        "opus" -> "OpusHead".toByteArray() +
+                            byteArrayOf(1, 2, 0x38, 1, 0x80.toByte(), 0xbb.toByte(), 0, 0, 0, 0, 0)
+                        "aac" -> byteArrayOf(0x11, 0x90.toByte())
+                        else -> byteArrayOf()
+                    }
+                    sink.get().config(2, 1, CodecConfig.audio(audioCodec, csd))
+                }
                 null
             }.`when`(backend).start(Mockito.any(Settings::class.java) ?: Settings(), Mockito.anyLong(),
                 Mockito.any(ScrcpyAdapter.Sink::class.java) ?: unusedSink)
@@ -174,7 +220,10 @@ class SenderV4RuntimeTest {
             val statuses = ConcurrentLinkedQueue<String>()
             val diagnostics = ConcurrentLinkedQueue<String>()
             val sender = SenderSession(RuntimeEnvironment.getApplication(),
-                Settings().apply { audio = blockAudioAcknowledgement },
+                Settings().apply {
+                    audio = withAudio
+                    if (audioCodec != null) this.audioCodec = audioCodec
+                },
                 ReceiverTarget("127.0.0.1", server.localPort),
                 status = { statuses.add(it); if (it == "Streaming") streaming.countDown() },
                 finished = { finished.countDown() }, diagnostic = { diagnostics.add(it) },
@@ -188,6 +237,8 @@ class SenderV4RuntimeTest {
                     "stack=${worker.stackTrace.joinToString(" <- ")}", streamingStarted)
                 assertTrue("The fixture must withhold an actual audio HELLO acknowledgement before Stop",
                     audioHelloReceived.await(4, TimeUnit.SECONDS))
+                assertTrue("The peer must receive an independent, unattested audio CONFIG",
+                    audioConfigReceived.await(4, TimeUnit.SECONDS))
                 sender.stop()
                 assertTrue(finished.await(4, TimeUnit.SECONDS))
                 peer.get(3, TimeUnit.SECONDS)

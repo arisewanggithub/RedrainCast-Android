@@ -24,7 +24,7 @@ internal class DiagnosticVideoTiming(val generation: Int) {
                            val hasAvailability: Boolean, val mapping: Long) : Event
         data class Begin(val token: Token, val pts: Long, val deadline: Long?, val supplied: Long,
                          val mapping: Long, val mappingStable: Boolean, val clock: VideoSchedulingClock?,
-                         val scheduleAtNs: Long) : Event
+                         val scheduleAtNs: Long, val independent: Boolean) : Event
         data class Finish(val token: Token, val success: Boolean) : Event
         data class Callback(val pts: Long, val supplied: Long, val observed: Long, val mapping: Long) : Event
     }
@@ -101,10 +101,10 @@ internal class DiagnosticVideoTiming(val generation: Int) {
 
     fun begin(pts: Long, deadline: Long?, supplied: Long, mapping: Long,
               mappingStable: Boolean = true, clock: VideoSchedulingClock? = null,
-              scheduleAtNs: Long = supplied): Any? {
+              scheduleAtNs: Long = supplied, independent: Boolean = true): Any? {
         val token = Token()
         return token.takeIf {
-            publish(Event.Begin(token, pts, deadline, supplied, mapping, mappingStable, clock, scheduleAtNs))
+            publish(Event.Begin(token, pts, deadline, supplied, mapping, mappingStable, clock, scheduleAtNs, independent))
         }
     }
 
@@ -197,7 +197,7 @@ internal class DiagnosticVideoTiming(val generation: Int) {
                 is Event.Decoded -> recordDecoded(event.pts, event.delayUs, event.mappingStable,
                     event.hasAvailability, event.mapping)
                 is Event.Begin -> event.token.group = recordBegin(event.pts, event.deadline, event.supplied,
-                    event.mapping, event.mappingStable, event.clock, event.scheduleAtNs)
+                    event.mapping, event.mappingStable, event.clock, event.scheduleAtNs, event.independent)
                 is Event.Finish -> recordFinish(event.token.group, event.success)
                 is Event.Callback -> recordCallback(event.pts, event.supplied, event.observed, event.mapping)
             }
@@ -321,21 +321,23 @@ internal class DiagnosticVideoTiming(val generation: Int) {
 
     private fun recordBegin(pts: Long, deadline: Long?, supplied: Long, mapping: Long,
                             mappingStable: Boolean, clock: VideoSchedulingClock?,
-                            scheduleAtNs: Long): Group? {
+                            scheduleAtNs: Long, independent: Boolean): Group? {
         if (closed) return null
         val group = find(pts) ?: add(pts).also { it.unsafe = true }
         group.releases++
         group.pending = true
         group.deadline = if (mappingStable) deadline else null
-        if (!mappingStable) mappingChanged++
-        else if (deadline == null) noClock++
+        if (independent) {
+            if (!mappingStable) mappingChanged++
+            else if (deadline == null) noClock++
+        }
         group.supplied = supplied
         group.mapping = mapping
         group.mappingStable = mappingStable
         group.clock = clock
         group.scheduleAtNs = scheduleAtNs
-        group.scheduleSequence = ++scheduleSequence
-        if (group.releases == 1) {
+        group.scheduleSequence = if (independent) ++scheduleSequence else 0
+        if (independent && group.releases == 1) {
             val occurrence = Occurrence(pts, group.deadline, scheduleAtNs, mapping,
                 group.scheduleSequence, example(group))
             group.schedulingOccurrence = occurrence

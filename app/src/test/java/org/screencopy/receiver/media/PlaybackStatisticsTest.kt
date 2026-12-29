@@ -587,6 +587,19 @@ class PlaybackStatisticsTest {
             assertEquals("N/A", value(rate))
     }
 
+    @Test fun experimentalVideoClockRowDistinguishesSchedulingFromNegotiation() {
+        fun value(state: VideoClockStatus?) = PlaybackStatisticsText.display(
+            PlaybackStatisticsSampler().sample(1000, input().copy(videoClock = state)), 1, 1)
+            .video.singleOrNull { it.id == "videoClock" }?.value
+        assertEquals("Following audio", value(VideoClockStatus.FOLLOWING_AUDIO))
+        assertEquals("Waiting for audio", value(VideoClockStatus.WAITING_FOR_AUDIO))
+        assertEquals("Audio timing unavailable — video paused", value(VideoClockStatus.AUDIO_TIMING_UNAVAILABLE))
+        assertEquals("Audio lost — video paused", value(VideoClockStatus.AUDIO_LOST))
+        assertEquals("Independent (fallback)", value(VideoClockStatus.FALLBACK))
+        assertEquals("Independent", value(VideoClockStatus.INDEPENDENT))
+        assertNull(value(null))
+    }
+
     @Test fun devicePlayedDisplaysCumulativeSecondsAndUnknownRemainsUnavailable() {
         fun value(source: PlaybackStatisticsInput) = PlaybackStatisticsText.display(
             PlaybackStatisticsSampler().sample(1000, source), 1, 1).audio.first { it.id == "devicePlayed" }.value

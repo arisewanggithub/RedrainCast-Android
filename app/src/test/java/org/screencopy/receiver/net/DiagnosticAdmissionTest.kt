@@ -201,6 +201,8 @@ class DiagnosticAdmissionTest {
     }
 
     private class Access : DiagnosticSessionAccess {
+        val superseded = java.util.concurrent.atomic.AtomicInteger()
+        override fun supersedePrevious(acceptanceOrder: Long) { superseded.incrementAndGet() }
         val admissions = mutableListOf<Pair<Long, Boolean>>()
         val admitted = CountDownLatch(1)
         val revoked = CountDownLatch(1)
@@ -252,6 +254,7 @@ class DiagnosticAdmissionTest {
                 val enabled = read(peer)
                 assertEquals(Type.STATUS, enabled.type)
                 assertEquals("enabled", DiagnosticDelegation.state(enabled.json()))
+                assertEquals(1, access.superseded.get())
                 assertEquals(listOf(77L to true), access.admissions)
                 assertFalse(server.playbackStatisticsRequested)
                 send(peer, Type.STATUS, JSONObject().put("state", "diagnostics").put("message", "disabled")
@@ -262,6 +265,122 @@ class DiagnosticAdmissionTest {
                 assertTrue(access.ended.await(2, TimeUnit.SECONDS))
             }
 
+
+        }
+    }
+
+    @Test(timeout = 10_000) fun cancelledAcceptDoesNotResetPreviousDelegatedCapture() {
+        val atClaim = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val capture = java.util.concurrent.atomic.AtomicLong(76)
+        val superseded = java.util.concurrent.atomic.AtomicInteger()
+        val admitted = java.util.concurrent.atomic.AtomicInteger()
+        val access = object : DiagnosticSessionAccess {
+            override fun supersedePrevious(acceptanceOrder: Long) {
+                superseded.incrementAndGet()
+                capture.set(0)
+            }
+            override fun admitted(session: Long, requested: Boolean, ownerActive: () -> Boolean, report: (String) -> Unit) {
+                admitted.incrementAndGet()
+                capture.set(session)
+            }
+            override fun ended(session: Long) {}
+            override fun revoked(session: Long) {}
+        }
+        ReceiverServer.forProtocolTests("Receiver", diagnosticSessionAccess = access,
+            beforeSessionAcceptClaimForTests = {
+                atClaim.countDown()
+                check(resume.await(5, TimeUnit.SECONDS))
+            }).use { server ->
+            server.start()
+            connect(server).use { peer ->
+                hello(peer)
+                send(peer, Type.SESSION_REQUEST, settings(null), 77)
+                try {
+                    assertTrue(atClaim.await(3, TimeUnit.SECONDS))
+                    server.disconnect("cancel")
+                    assertEquals(-1, peer.inputStream.read())
+                } finally { resume.countDown() }
+            }
+        }
+        assertEquals(76L, capture.get())
+        assertEquals(0, superseded.get())
+        assertEquals(0, admitted.get())
+    }
+
+    @Test(timeout = 10_000) fun saturatedRegistrationQueueReportsUnavailableAfterAccept() {
+        val dispatcher = ReceiverDiagnosticReports.dispatcher
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val access = Access()
+        assertTrue(dispatcher.publishStartup("") { entered.countDown(); resume.await(5, TimeUnit.SECONDS) })
+        try {
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            repeat(64) { assertTrue(dispatcher.publishStartup("") {}) }
+            ReceiverServer.forProtocolTests("Receiver", diagnosticSessionAccess = access).use { server ->
+                server.start()
+                connect(server).use { peer ->
+                    assertTrue(DiagnosticDelegation.supported(hello(peer).json()))
+                    send(peer, Type.SESSION_REQUEST, settings(), 77)
+                    val accepted = read(peer)
+                    assertEquals(Type.SESSION_ACCEPT, accepted.type)
+                    assertEquals("starting", DiagnosticDelegation.state(accepted.json()))
+                    val unavailable = read(peer)
+                    assertEquals(Type.STATUS, unavailable.type)
+                    assertEquals("unavailable", DiagnosticDelegation.state(unavailable.json()))
+                    assertEquals(1, access.superseded.get())
+                    assertTrue(access.admissions.isEmpty())
+                    send(peer, Type.STOP, JSONObject().put("reason", "done"), 77)
+                    assertEquals(Type.SESSION_END, read(peer).type)
+                    assertTrue(access.ended.await(2, TimeUnit.SECONDS))
+                }
+            }
+        } finally { resume.countDown() }
+    }
+
+    @Test(timeout = 10_000) fun peerStopWritesSessionEndBeforeBlockingDelegatedCleanup() {
+        val admitted = CountDownLatch(1)
+        val ending = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val released = CountDownLatch(1)
+        val writingEnd = CountDownLatch(1)
+        val allowWrite = CountDownLatch(1)
+        val access = object : DiagnosticSessionAccess {
+            override fun admitted(session: Long, requested: Boolean, ownerActive: () -> Boolean, report: (String) -> Unit) {
+                admitted.countDown()
+            }
+            override fun ended(session: Long) {
+                ending.countDown()
+                check(resume.await(5, TimeUnit.SECONDS))
+            }
+            override fun revoked(session: Long) {}
+        }
+        ReceiverServer.forProtocolTests("Receiver", diagnosticSessionAccess = access,
+            v4ControlWriteForTests = { socket, message ->
+                if (message.type == Type.SESSION_END) {
+                    writingEnd.countDown()
+                    check(allowWrite.await(2, TimeUnit.SECONDS))
+                }
+                org.screencopy.receiver.protocol.WireV4.write(socket.outputStream, message)
+            },
+            acquireSession = { AutoCloseable { released.countDown() } }).use { server ->
+            server.start()
+            connect(server).use { peer ->
+                hello(peer)
+                send(peer, Type.SESSION_REQUEST, settings(null), 77)
+                assertEquals(Type.SESSION_ACCEPT, read(peer).type)
+                assertTrue(admitted.await(2, TimeUnit.SECONDS))
+                try {
+                    send(peer, Type.STOP, JSONObject().put("reason", "done"), 77)
+                    assertTrue(writingEnd.await(2, TimeUnit.SECONDS))
+                    assertFalse(ending.await(100, TimeUnit.MILLISECONDS))
+                    allowWrite.countDown()
+                    assertTrue(ending.await(2, TimeUnit.SECONDS))
+                    assertEquals(Type.SESSION_END, read(peer).type)
+                    assertEquals(1L, released.count)
+                } finally { allowWrite.countDown(); resume.countDown() }
+                assertTrue(released.await(2, TimeUnit.SECONDS))
+            }
         }
     }
 

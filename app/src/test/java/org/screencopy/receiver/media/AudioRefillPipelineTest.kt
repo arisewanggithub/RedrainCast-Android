@@ -11,6 +11,49 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 class AudioRefillPipelineTest {
+    @Test fun qualifiedGeneratedPaddingRevokesVideoClockButSilentSourceKeepsIt() {
+        Fixture(sourceClockQualified = true).use { f ->
+            val pts = 1_000_000L
+            val sourceEnd = pts + 10_000
+            val led = AudioLedPresentation().apply { install(2, f.player) }
+            f.player.audioLedPresentation = led
+            val proofs = mutableListOf<Long>()
+            f.player.onAudibleSource = { proofs.add(it) }
+            fun mode() = led.schedule(sourceEnd, VideoSchedulingClock(0, f.now(), 0, sourceEnd),
+                recovery = false, first = false).mode
+
+            f.player.offer(AccessUnit(pts, ByteArray(480 * 4)))
+            f.step()
+            assertEquals(480L, f.player.sourceSubmittedFrames)
+            f.output.mix(480)
+            f.advance(10_000_000)
+            f.output.provideAudibleProof = true
+            f.pump(allowSilence = true)
+            assertEquals(720L, f.output.submitted)
+            assertEquals(AudioLedPresentation.Mode.AUDIO, mode())
+            assertEquals(listOf(pts), proofs)
+
+            f.output.mix(1)
+            f.advance(20_834)
+            f.output.provideAudibleProof = false
+            f.pump()
+            assertEquals(AudioLedPresentation.Mode.AUDIO, mode())
+
+            f.output.provideAudibleProof = true
+            f.pump()
+            assertEquals(AudioLedPresentation.Mode.INDEPENDENT, mode())
+            assertEquals(sourceEnd, f.clock.cachedAudioDiscardCutoffUs())
+            assertEquals(listOf(pts), proofs)
+
+            f.player.offer(AccessUnit(sourceEnd, ByteArray(480 * 4)))
+            f.step()
+            f.output.mix(240)
+            f.advance(5_000_000)
+            f.pump()
+            assertEquals(AudioLedPresentation.Mode.AUDIO, mode())
+        }
+    }
+
     @Test fun recoveryExitBacklogUsesCapacityFreedDuringConversionNotProjectedPressure() {
         val cases = listOf(0 to false, 96 to false, 3000 to false, 0 to true)
         for ((drained, zeroOutput) in cases) Fixture(recovering = true).use { f ->
@@ -775,18 +818,20 @@ class AudioRefillPipelineTest {
 
     private class Fixture(maximumWrite: Int = Int.MAX_VALUE, zeroAfter: Int = Int.MAX_VALUE,
         recovering: Boolean = false,
-        diagnostic: ((String) -> Unit)? = null) : AutoCloseable {
+        diagnostic: ((String) -> Unit)? = null,
+        sourceClockQualified: Boolean = false) : AutoCloseable {
         private val time = AtomicLong(1_000_000_000)
         val output = QuantumOutput(maximumWrite, zeroAfter, time::get) { time.addAndGet(it) }
         val resampler = IdentityPcmResampler(2)
         var duringConversion: (() -> Unit)? = null
         var zeroNextConversion = false
-        private val clock = PlaybackClock(time::get) { time.addAndGet(it * 1_000_000) }
+        val clock = PlaybackClock(time::get) { time.addAndGet(it * 1_000_000) }
             .apply {
                 audioExpected = true
                 if (recovering) { audioOwnsPlayback = true; beginAudioRecovery() }
             }
-        val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), clock,
+        val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf(),
+            sourceClockQualified = sourceClockQualified), clock,
             { code, detail -> fail("$code: $detail") }, { output },
             resamplerFactory = { _, _ -> object : PcmResampler {
                 override val delayFrames get() = resampler.delayFrames
@@ -816,7 +861,7 @@ class AudioRefillPipelineTest {
             player.offer(AccessUnit(pts, bytes.array()))
         }
         fun step() { step.invoke(player) }
-        fun pump() { pump.invoke(player, false) }
+        fun pump(allowSilence: Boolean = false) { pump.invoke(player, allowSilence) }
         fun regulator() = regulator.get(player) as AudioRegulator
         fun regulation() = regulator().diagnostic()
         fun skipStartupCatchup() { startupCatchup.setBoolean(player, false) }
@@ -864,6 +909,7 @@ class AudioRefillPipelineTest {
         }
         override fun timing() = AudioOutputTiming(48000, 3921, submitted, consumed, consumed,
             0, AudioClockSource.TIMESTAMP, positionAtNs = now() - positionAgeNs,
+            timestampAtNs = (now() - positionAgeNs).takeIf { provideAudibleProof },
             qualifiedTimestampFrames = consumed.takeIf { provideAudibleProof && it > 0 })
         override fun setSpeed(speed: Float) { speedChanges.add(speed) }
         override fun close() {}
