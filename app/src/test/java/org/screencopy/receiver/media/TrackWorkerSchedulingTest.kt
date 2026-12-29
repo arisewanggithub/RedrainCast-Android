@@ -166,6 +166,116 @@ class TrackWorkerSchedulingTest {
         } finally { worker.close() }
     }
 
+    @Test fun holdStartingAtFirstPressureRetainsAndAdmitsTheSameAccessUnitOnce() {
+        val admissions = mutableListOf<AccessUnit>()
+        val worker = object : TrackWorker("manual-hold-race", 3, { _, _ -> fail("not started") }, 1) {
+            fun dequeue() = next()
+            override fun packetEvent(kind: String, packet: AccessUnit, queued: Int, sequence: Long, atNs: Long) {
+                if (kind == "admit") admissions.add(packet)
+            }
+            override fun step() {}
+            override fun release() {}
+        }.also { it.statisticsEnabled = true }
+        try {
+            val queued = AccessUnit(10, ByteArray(3))
+            val pending = AccessUnit(11, ByteArray(2))
+            var held = false
+            var checks = 0
+            assertNull(worker.tryOfferWaitingOnPressure(queued, -1) { _, _ ->
+                checks++
+                held
+            })
+            assertEquals(0, checks)
+            worker.afterAdmissionPressureForTest = { au ->
+                assertSame(pending, au)
+                assertFalse(checkNotNull(worker.panelQueueStatistics()).lastRejected)
+                assertSame(queued, worker.dequeue())
+            }
+            assertFalse(held)
+            assertNull(worker.tryOfferWaitingOnPressure(pending, -1) { _, _ ->
+                assertEquals(1, ++checks)
+                held = true // The presentation worker enters its hold as the reader finds pressure.
+                held
+            })
+            assertSame(pending, worker.dequeue())
+            assertNull(worker.dequeue())
+            assertEquals(listOf(queued, pending), admissions)
+            assertEquals(1, checks)
+        } finally { worker.close() }
+    }
+
+    @Test fun heldAdmissionDoesNotRetryAfterItsOriginalDeadlineEvenIfCapacityClears() {
+        var hold = true
+        var checks = 0
+        var now = 0L
+        val worker = object : TrackWorker("expired-hold", 3, { _, _ -> fail("not started") }, 1) {
+            fun dequeue() = next()
+            override fun step() {}
+            override fun release() {}
+            override fun admissionNowNs() = now
+            override fun causalNowNs(): Long {
+                // Audio resumes just after the deadline decision but before the rejection is returned.
+                if (checks == 2) hold = false
+                return super.causalNowNs()
+            }
+        }
+        try {
+            val queued = AccessUnit(1, ByteArray(3))
+            val pending = AccessUnit(2, ByteArray(1))
+            assertNull(worker.tryOffer(queued))
+            var pressureChecks = 0
+            worker.afterAdmissionPressureForTest = { au ->
+                assertSame(pending, au)
+                if (++pressureChecks == 1) now = TimeUnit.MILLISECONDS.toNanos(249)
+                else {
+                    assertEquals(2, pressureChecks)
+                    now = TimeUnit.MILLISECONDS.toNanos(250)
+                    assertSame(queued, worker.dequeue())
+                }
+            }
+            val error = assertThrows(QueueCongestionException::class.java) {
+                worker.tryOfferWaitingOnPressure(pending, -1) { deadline, expired ->
+                    assertEquals(TimeUnit.MILLISECONDS.toNanos(250), deadline)
+                    assertEquals(++checks == 2, expired)
+                    hold
+                }
+            }
+            assertEquals(2, checks)
+            assertEquals(2, pressureChecks)
+            assertFalse(hold)
+            assertTrue(error.expiredIntentionalHold)
+            assertEquals(250L, error.pressure.waitedMs)
+            assertEquals(QueueLimit.BYTES, error.pressure.limit)
+            assertEquals(3, error.pressure.queuedBytes)
+            assertEquals(3, error.pressure.encodedBytes)
+            assertNull(worker.dequeue())
+        } finally { worker.close() }
+    }
+
+    @Test fun delayedRetryAdmitsTheSameAuAfterTheHoldAndPressureClear() {
+        val worker = object : TrackWorker("resolved-hold", 3, { _, _ -> fail("not started") }, 1) {
+            fun dequeue() = next()
+            override fun step() {}
+            override fun release() {}
+        }
+        try {
+            val admission = ManualAudioAdmission()
+            val queued = AccessUnit(1, ByteArray(3))
+            val pending = AccessUnit(2, ByteArray(1))
+            admission.publish(AudioLedPresentation.Mode.WAIT_AUDIO)
+            assertNull(worker.tryOffer(queued))
+            worker.afterAdmissionPressureForTest = { au ->
+                assertSame(pending, au)
+                assertSame(queued, worker.dequeue())
+                admission.publish(null)
+                assertFalse(CountDownLatch(1).await(275, TimeUnit.MILLISECONDS))
+            }
+            assertNull(worker.tryOfferWaitingOnPressure(pending, -1, admission::holdAtPressure))
+            assertSame(pending, worker.dequeue())
+            assertNull(worker.dequeue())
+        } finally { worker.close() }
+    }
+
     @Test fun inFlightPublicationCannotRegressPanelWindowOrOldPeaks() {
         for (initialAdmission in listOf(false, true)) {
             val session = if (initialAdmission) 142L else 141L

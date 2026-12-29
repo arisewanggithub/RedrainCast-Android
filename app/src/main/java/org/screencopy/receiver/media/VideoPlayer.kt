@@ -69,6 +69,22 @@ class VideoPlayer private constructor(
     internal var onPresentationBasis: (AudioLedPresentation.Mode) -> Unit = {}
     private var lastPresentationMode: AudioLedPresentation.Mode? = null
     private var lastPresentationModeLogAtNs: Long? = null
+    private var presentationModeReportPending = false
+    private val manualAudioAdmission = ManualAudioAdmission()
+    internal var manualAudioHold: AudioLedPresentation.Mode?
+        get() = manualAudioAdmission.mode
+        private set(value) { manualAudioAdmission.publish(value) }
+    @Volatile private var followingAudio = false
+
+    internal fun offerWithManualAudioHold(packet: AccessUnit, durationUs: Long): QueuePressure? =
+        try {
+            tryOfferWaitingOnPressure(packet, durationUs, manualAudioAdmission::holdAtPressure)
+        } finally {
+            manualAudioAdmission.finish()
+        }
+
+    internal fun followingAudio(): Boolean =
+        followingAudio && audioLedPresentation?.sourceAvailable(this, clock.monotonicNs()) == true
     private var heldPtsUs = 0L
     private var heldRotation = 0
     private var heldPath = VideoPathStatistics(null, null)
@@ -556,6 +572,19 @@ class VideoPlayer private constructor(
     private fun schedulingClock(ptsUs: Long): VideoSchedulingClock = videoTimeline.schedule(ptsUs)
     private fun mappingRevision(): Long = videoTimeline.revision()
 
+    private fun reportPresentationBasis(mode: AudioLedPresentation.Mode, nowNs: Long) {
+        if (mode == AudioLedPresentation.Mode.RECOVERY) return
+        if (lastPresentationMode != mode) {
+            lastPresentationMode = mode
+            presentationModeReportPending = true
+        }
+        if (!presentationModeReportPending ||
+            lastPresentationModeLogAtNs?.let { nowNs - it < 1_000_000_000L } == true) return
+        presentationModeReportPending = false
+        lastPresentationModeLogAtNs = nowNs
+        onPresentationBasis(mode)
+    }
+
     init {
         require(format.width in 1..8192 && format.height in 1..8192 && format.frameRate in 0..240 &&
             format.rotation in listOf(0, 90, 180, 270) && generation > 0) { "Invalid video output format" }
@@ -615,6 +644,7 @@ class VideoPlayer private constructor(
             return
         }
         if (isolationAwaitingKey) {
+            manualAudioHold = null
             val packet = waiting ?: nextVideoPacket()
             waiting = null
             if (packet == null) return
@@ -635,6 +665,7 @@ class VideoPlayer private constructor(
             waitingAtNs = clock.monotonicNs()
         }
         if (predecodeIsolation()) {
+            manualAudioHold = null
             onPlaybackStep()
             val boundaryWaiting = waiting != null
             val packet = waiting ?: nextVideoPacket()
@@ -666,8 +697,34 @@ class VideoPlayer private constructor(
                 stage = VideoStage.CLOCK
                 val independent = schedulingClock(heldPtsUs)
                 delayUs = independent.delayUs
-                if (protectedRecoveryPictureIndex == heldOutput) break
+                if (protectedRecoveryPictureIndex == heldOutput) {
+                    if (manualAudioHold != null) manualAudioHold = null
+                    break
+                }
                 val decision = audioLed?.schedule(heldPtsUs, independent, recovery = false, first = firstPicture)
+                val hold = decision?.mode.takeIf { audioLed?.estimated == true && decision?.due == false }
+                    ?: successorAudioHold(audioLed, independent, firstPicture)
+                if (manualAudioHold != hold) manualAudioHold = hold
+                if (audioLed?.estimated == true && decision?.due == false) {
+                    if (!presentationOwnerCurrent()) break
+                    // Park one successor without draining early pictures. Let codec backpressure bound the rest.
+                    val newer = catchupSuccessor ?: dequeuePicture()
+                    if (!running.get()) {
+                        manualAudioHold = null
+                        return
+                    }
+                    if (newer == null) break
+                    catchupSuccessor = newer
+                    if (protectedRecoveryPictureIndex == newer.index) {
+                        manualAudioHold = null
+                        stage = VideoStage.OUTPUT_RELEASE
+                        releaseWithoutRender(heldOutput)
+                        diagnosticVideo(DiagnosticVideoStage.SKIPPED, heldPtsUs, reason = DiagnosticReason.REPLACED)
+                        decodedSkipped++
+                        promoteCatchupSuccessor()
+                    }
+                    break
+                }
                 if ((decision?.delayUs ?: delayUs)?.let { it < 0 } != true ||
                     heldForAudio && decision?.mode != AudioLedPresentation.Mode.AUDIO) break
                 if (audioLed != null && !presentationOwnerCurrent()) break
@@ -701,15 +758,17 @@ class VideoPlayer private constructor(
             val recoveryPicture = protectedRecoveryPictureIndex == heldOutput
             val presentation = audioLed?.schedule(heldPtsUs, schedulingClock, recoveryPicture, firstPicture)
             holdingFutureOutput = presentation?.due == false
+            val hold = presentation?.mode.takeIf { audioLed?.estimated == true && holdingFutureOutput }
+                ?: successorAudioHold(audioLed, schedulingClock, firstPicture || recoveryPicture)
+            if (manualAudioHold != hold) manualAudioHold = hold
             if (holdingFutureOutput) heldForFuture = true
             if (presentation?.mode == AudioLedPresentation.Mode.AUDIO) heldForAudio = true
-            if (presentation != null && presentation.mode != AudioLedPresentation.Mode.RECOVERY &&
-                presentation.mode != lastPresentationMode &&
-                lastPresentationModeLogAtNs?.let { schedulingClock.readAtNs - it >= 1_000_000_000L } != false) {
-                lastPresentationMode = presentation.mode
-                lastPresentationModeLogAtNs = schedulingClock.readAtNs
-                onPresentationBasis(presentation.mode)
+            if (presentation?.mode == AudioLedPresentation.Mode.WAIT_AUDIO) {
+                if (followingAudio) followingAudio = false
+                reportPresentationBasis(presentation.mode, schedulingClock.readAtNs)
             }
+            if (presentation != null && audioLed?.estimated != true)
+                reportPresentationBasis(presentation.mode, schedulingClock.readAtNs)
             // Sustained lateness permits immediate output, not a shifted timeline that retains delay.
             val stalePolicy = dropStaleOutput && !recoveryPicture && !heldForAudio && catchupSuccessor == null &&
                 (presentation == null || presentation.mode == AudioLedPresentation.Mode.INDEPENDENT)
@@ -766,6 +825,12 @@ class VideoPlayer private constructor(
                     audioLed.admit(this, heldPtsUs, checkNotNull(presentation).mode, recoveryPicture, firstPicture,
                         schedulingClock, { running.get() && presentationOwnerCurrent() }, clock::monotonicNs)
                 if (admittedAtNs != null) {
+                    if (audioLed != null) {
+                        val follows = presentation?.mode == AudioLedPresentation.Mode.AUDIO
+                        if (followingAudio != follows) followingAudio = follows
+                    }
+                    if (audioLed?.estimated == true)
+                        reportPresentationBasis(checkNotNull(presentation).mode, admittedAtNs)
                     val statisticsEpoch = statisticsEpoch()
                     if (statisticsEpoch != 0L) pathStatistics.scheduled(heldPtsUs, heldPath, statisticsEpoch)
                     val token = timing?.begin(heldPtsUs, intendedNs, admittedAtNs, mappingAfter,
@@ -801,7 +866,7 @@ class VideoPlayer private constructor(
                     promoteCatchupSuccessor()
                 }
             }
-        }
+        } else if (manualAudioHold != null) manualAudioHold = null
 
         if (waiting == null) {
             waiting = nextVideoPacket()
@@ -856,8 +921,8 @@ class VideoPlayer private constructor(
             } else if (clock.monotonicNs() - waitingAtNs > 3_000_000_000L) fail(VideoFault.INPUT_STALL)
         }
         if (heldOutput < 0) dequeuePicture()?.let(::hold)
-        // A future picture is not stale. Retain one output and let the codec's
-        // bounded buffers backpressure compressed admission until it can be scheduled.
+        // Future pictures are not stale. Retain the held picture and at most one
+        // successor; bounded codec buffers backpressure further admission.
         if (heldOutput < 0 && pendingOutputAtNs?.let { clock.monotonicNs() - it > 3_000_000_000L } == true)
             fail(VideoFault.OUTPUT_STALL)
     }
@@ -969,12 +1034,29 @@ class VideoPlayer private constructor(
         heldAtNs = clock.monotonicNs()
         outputBytes = output.size
         outputFlags = output.flags
+        val audioLed = audioLedPresentation
+        if (audioLed?.estimated == true && isolationMode == IsolationMode.NORMAL) {
+            val presentation = audioLed.schedule(heldPtsUs, schedulingClock(heldPtsUs),
+                recovery = protectedRecoveryPictureIndex == heldOutput, first = renderSubmitted == 0L)
+            val hold = presentation.mode.takeUnless { presentation.due }
+            if (manualAudioHold != hold) manualAudioHold = hold
+        }
     }
 
     private fun promoteCatchupSuccessor() {
         val successor = catchupSuccessor ?: return
         catchupSuccessor = null
         hold(successor)
+    }
+
+    private fun successorAudioHold(audioLed: AudioLedPresentation?, clock: VideoSchedulingClock,
+                                   recovery: Boolean): AudioLedPresentation.Mode? {
+        if (audioLed?.estimated != true || recovery) return null
+        val successor = catchupSuccessor ?: return null
+        // Keep the hold visible while releasing a due predecessor of an early successor.
+        val presentation = audioLed.schedule(successor.ptsUs, clock,
+            recovery = protectedRecoveryPictureIndex == successor.index, first = false)
+        return presentation.mode.takeUnless { presentation.due }
     }
 
     private fun reportPresentation() {

@@ -8,6 +8,223 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 class VideoCatchupTest {
+    @Test fun delayedAdmissionUsesHoldAtDeadlineNotAtRetry() {
+        var now = 100L
+        val admission = ManualAudioAdmission { now }
+        val waiting = AudioLedPresentation.Mode.WAIT_AUDIO
+        admission.publish(waiting)
+        assertTrue(admission.holdAtPressure(200, expired = false))
+        now = 201L
+        admission.publish(null)
+        assertTrue(admission.holdAtPressure(200, expired = true))
+        admission.finish()
+
+        admission.publish(waiting)
+        assertTrue(admission.holdAtPressure(300, expired = false))
+        now = 299L
+        admission.publish(null)
+        now = 301L
+        admission.publish(waiting)
+        assertFalse(admission.holdAtPressure(300, expired = true))
+        admission.finish()
+
+        assertFalse(admission.holdAtPressure(300, expired = false))
+        assertFalse(admission.holdAtPressure(300, expired = true))
+    }
+
+    @Test fun estimatedPresentationRequiresLiveSourceAndFreshOwnerAfterLoss() {
+        val presentation = AudioLedPresentation(estimated = true)
+        val first = Any()
+        val fresh = Any()
+        val start = 3_000_000_000L
+        val pts = 3_000_000L
+        fun decision(at: Long = start, recovery: Boolean = false, firstPicture: Boolean = false) =
+            presentation.schedule(pts, VideoSchedulingClock(0, at, 0, pts), recovery, firstPicture).mode
+        presentation.install(2, first)
+        assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO, decision())
+        presentation.publish(first, PlayedSourcePoint(pts, start))
+        assertEquals(AudioLedPresentation.Mode.AUDIO, decision())
+        assertEquals(AudioLedPresentation.Mode.RECOVERY, decision(firstPicture = true))
+        assertEquals(AudioLedPresentation.Mode.RECOVERY, decision(recovery = true))
+        val later = start + AudioPosition.TIMESTAMP_VALID_NS + 1
+        assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO, decision(later))
+        presentation.install(2, fresh)
+        presentation.publish(first, PlayedSourcePoint(pts, later))
+        assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO, decision(later))
+        presentation.publish(fresh, PlayedSourcePoint(pts, later))
+        assertEquals(AudioLedPresentation.Mode.AUDIO, decision(later))
+    }
+
+    @Test fun manualSyncFreezesAndResumesOnPlayedAudioDespiteLargeIndependentSkew() {
+        Fixture(listOf(0L, 20_000L, 40_000L)).use { fixture ->
+            val audio = Any()
+            val presentation = AudioLedPresentation(estimated = true).apply {
+                install(1, fixture.player)
+                install(2, audio)
+            }
+            fixture.player.audioLedPresentation = presentation
+            fixture.decode()
+            fixture.step()
+            fixture.now.addAndGet(400_000_000L)
+            fixture.step()
+            assertEquals(listOf(0), fixture.decoder.rendered)
+            assertTrue(fixture.decoder.skipped.isEmpty())
+            assertFalse(fixture.player.followingAudio())
+            presentation.publish(audio, PlayedSourcePoint(8_000_019_999L, fixture.now.get()))
+            fixture.step()
+            assertEquals(listOf(0), fixture.decoder.rendered)
+            val now = fixture.now.incrementAndGet()
+            presentation.publish(audio, PlayedSourcePoint(8_000_020_000L, now))
+            fixture.step()
+            assertEquals(listOf(0, 1), fixture.decoder.rendered)
+            assertTrue(fixture.player.followingAudio())
+            presentation.publish(audio, PlayedSourcePoint(8_000_040_000L, fixture.now.incrementAndGet()))
+            fixture.step()
+            assertEquals(listOf(0, 1, 2), fixture.decoder.rendered)
+        }
+    }
+
+    @Test fun manualAudioHoldRetainsRegularCadenceWithVideoAheadOfAudio() {
+        Fixture(listOf(0L)).use { fixture ->
+            val basePts = 8_000_000_000L
+            val frames = 60
+            val audio = Any()
+            val presentation = AudioLedPresentation(estimated = true).apply {
+                install(1, fixture.player)
+                install(2, audio)
+            }
+
+            fixture.player.audioLedPresentation = presentation
+            fixture.decoder.bufferCapacity = 4
+            fixture.decode()
+            fixture.step()
+            for (tick in 1..((frames - 1) * 4 + 20)) {
+                val now = fixture.now.addAndGet(5_000_000L)
+                val played = basePts + (tick - 20) * 5_000L
+                presentation.publish(audio, PlayedSourcePoint(played, now))
+                if (tick % 4 == 0 && tick / 4 < frames)
+                    fixture.offerAndDecode(basePts + tick * 5_000L)
+                else fixture.step()
+                assertTrue("Ordinary video cannot render ahead of played audio",
+                    fixture.decoder.renderedPts.last() <= maxOf(basePts, played))
+            }
+            assertEquals("No skips merely because video starts 100 ms ahead", emptyList<Int>(), fixture.decoder.skipped)
+            assertEquals((0 until frames).map { basePts + it * 20_000L }, fixture.decoder.renderedPts)
+            assertTrue("Steady 50 FPS after startup",
+                fixture.decoder.renderTimes.drop(1).zipWithNext().all { (a, b) -> b - a == 20_000_000L })
+            assertTrue(fixture.decoder.maximumOutstanding <= 2)
+        }
+    }
+
+    @Test fun manualPauseAndResumeRemainObservableInsideTheLogThrottle() {
+        Fixture(listOf(0L, 20_000L, 40_000L)).use { fixture ->
+            val audio = Any()
+            val modes = mutableListOf<AudioLedPresentation.Mode>()
+            val presentation = AudioLedPresentation(estimated = true).apply {
+                install(1, fixture.player)
+                install(2, audio)
+            }
+            fixture.player.audioLedPresentation = presentation
+            fixture.player.onPresentationBasis = { modes.add(it) }
+            fixture.decode()
+            fixture.step()
+            fixture.step()
+            val waiting = AudioLedPresentation.Mode.WAIT_AUDIO
+            assertEquals(waiting, fixture.player.manualAudioHold)
+            presentation.publish(audio, PlayedSourcePoint(8_000_020_000L, fixture.now.addAndGet(5_000_000L)))
+            fixture.step()
+            assertEquals(listOf(0, 1), fixture.decoder.rendered)
+            assertTrue(fixture.player.followingAudio())
+            presentation.invalidate(audio)
+            fixture.step()
+            assertEquals(waiting, fixture.player.manualAudioHold)
+            assertFalse(fixture.player.followingAudio())
+            assertEquals(listOf(0, 1), fixture.decoder.rendered)
+            assertEquals(listOf(waiting), modes)
+            fixture.now.addAndGet(1_000_000_000L)
+            fixture.step()
+            assertEquals(listOf(waiting, waiting), modes)
+            presentation.publish(audio, PlayedSourcePoint(8_000_040_000L, fixture.now.get()))
+            fixture.step()
+            assertEquals(listOf(0, 1, 2), fixture.decoder.rendered)
+        }
+    }
+
+    @Test fun manualAudioCatchupReplacesOnlyPicturesAlreadyDue() {
+        Fixture(listOf(0L, 20_000L, 40_000L, 60_000L, 80_000L, 100_000L)).use { fixture ->
+            val audio = Any()
+            val presentation = AudioLedPresentation(estimated = true).apply {
+                install(1, fixture.player)
+                install(2, audio)
+            }
+            fixture.player.audioLedPresentation = presentation
+            fixture.decode()
+            fixture.step()
+            presentation.publish(audio, PlayedSourcePoint(8_000_075_000L, fixture.now.addAndGet(5_000_000L)))
+            fixture.step()
+            fixture.step()
+            assertEquals(listOf(0, 3), fixture.decoder.rendered)
+            assertEquals(listOf(1, 2), fixture.decoder.skipped)
+            presentation.publish(audio, PlayedSourcePoint(8_000_080_000L, fixture.now.addAndGet(5_000_000L)))
+            fixture.step()
+            assertEquals(listOf(0, 3, 4), fixture.decoder.rendered)
+            assertEquals(listOf(1, 2), fixture.decoder.skipped)
+        }
+    }
+
+    @Test fun manualWaitDoesNotSuppressAnAlreadyDecodedRecoveryProof() {
+        Fixture(listOf(0L, 20_000L, 40_000L, 60_000L)).use { fixture ->
+            fixture.player.audioLedPresentation = AudioLedPresentation(estimated = true).apply {
+                install(1, fixture.player)
+            }
+            fixture.player.onDecoded = {
+                if (it == 8_000_040_000L) {
+                    assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO, fixture.player.manualAudioHold)
+                    assertTrue(fixture.player.protectRecoveryPicture(it))
+                }
+            }
+            fixture.decoder.onNonRenderRelease = { assertNull(fixture.player.manualAudioHold) }
+            fixture.decode()
+            fixture.step()
+            fixture.step()
+            fixture.step()
+            assertEquals(listOf(0, 2), fixture.decoder.rendered)
+            assertEquals(listOf(1), fixture.decoder.skipped)
+            assertFalse(fixture.player.followingAudio())
+        }
+    }
+
+    @Test fun audioAheadHoldIsVisibleBeforePollingAndAfterPromotingItsSuccessor() {
+        Fixture(listOf(0L, 20_000L, 40_000L)).use { fixture ->
+            val audio = Any()
+            val presentation = AudioLedPresentation(estimated = true).apply {
+                install(1, fixture.player)
+                install(2, audio)
+            }
+            fixture.player.audioLedPresentation = presentation
+            fixture.decode()
+            fixture.step()
+            assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO, fixture.player.manualAudioHold)
+            presentation.publish(audio, PlayedSourcePoint(8_000_000_000L, fixture.now.get()))
+            fixture.decoder.onOutputPoll = {
+                assertEquals(AudioLedPresentation.Mode.AUDIO, fixture.player.manualAudioHold)
+            }
+            fixture.step()
+            assertEquals(listOf(0), fixture.decoder.rendered)
+            fixture.decoder.onRenderRelease = {
+                assertEquals(AudioLedPresentation.Mode.AUDIO, fixture.player.manualAudioHold)
+            }
+            presentation.publish(audio, PlayedSourcePoint(8_000_020_000L, fixture.now.incrementAndGet()))
+            fixture.step()
+            assertEquals(AudioLedPresentation.Mode.AUDIO, fixture.player.manualAudioHold)
+            assertEquals(listOf(0, 1), fixture.decoder.rendered)
+            fixture.decoder.onOutputPoll = { assertNull(fixture.player.manualAudioHold) }
+            fixture.decoder.onRenderRelease = { assertNull(fixture.player.manualAudioHold) }
+            presentation.publish(audio, PlayedSourcePoint(8_000_040_000L, fixture.now.incrementAndGet()))
+            fixture.step()
+            assertEquals(listOf(0, 1, 2), fixture.decoder.rendered)
+        }
+    }
     @Test fun replacementAudioDuringCatchupCannotMakeClaimedSuccessorEarly() {
         Fixture(listOf(0L, 600_000L, 820_000L, 980_000L)).use { fixture ->
             val audio = Any()
@@ -889,12 +1106,15 @@ class VideoCatchupTest {
         var closed = false
         var pictureSize: (Int) -> Int = { 1 }
         var inputAvailable = true
+        var bufferCapacity = Int.MAX_VALUE
         var onInputPoll: () -> Unit = {}
+        var onOutputPoll: () -> Unit = {}
         var onNonRenderRelease: () -> Unit = {}
+        var onRenderRelease: () -> Unit = {}
         var outputAvailable = true
         override fun dequeueInput(): Int {
             onInputPoll()
-            return if (inputAvailable) 0 else -1
+            return if (inputAvailable && outputs.size + outstanding < bufferCapacity) 0 else -1
         }
         override fun input(index: Int): ByteBuffer = ByteBuffer.allocate(1)
         override fun queueInput(index: Int, size: Int, ptsUs: Long, keyFrame: Boolean) {
@@ -905,9 +1125,12 @@ class VideoCatchupTest {
                 labelsByBuffer[bufferIndex] = indices[picture] to (ptsUs + offset)
             }
         }
-        override fun dequeueOutput(): VideoOutput? = (if (outputAvailable) outputs.removeFirstOrNull() else null)?.also {
-            outstanding++
-            maximumOutstanding = maxOf(maximumOutstanding, outstanding)
+        override fun dequeueOutput(): VideoOutput? {
+            onOutputPoll()
+            return (if (outputAvailable) outputs.removeFirstOrNull() else null)?.also {
+                outstanding++
+                maximumOutstanding = maxOf(maximumOutstanding, outstanding)
+            }
         }
         override fun releaseOutput(index: Int, renderAtNs: Long?) {
             val (label, pts) = checkNotNull(labelsByBuffer.remove(index))
@@ -915,6 +1138,7 @@ class VideoCatchupTest {
                 skipped.add(label)
                 onNonRenderRelease()
             } else {
+                onRenderRelease()
                 rendered.add(label)
                 renderedPts.add(pts)
                 renderTimes.add(renderAtNs)

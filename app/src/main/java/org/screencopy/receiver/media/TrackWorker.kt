@@ -43,6 +43,7 @@ abstract class TrackWorker(
         if (causalEnabled()) workerProgress.interval(begin, end, cpu, kind)
     }
     protected open fun causalNowNs(): Long = System.nanoTime()
+    protected open fun admissionNowNs(): Long = System.nanoTime()
     @Volatile protected var lastAudioAdmissionNs: Long? = null
         private set
     private data class QueueDiagnostic(val stage: DiagnosticStage, val session: Long, val generation: Int,
@@ -309,9 +310,10 @@ abstract class TrackWorker(
     private data class AdmissionAttempt(val pressure: QueuePressure?, val rejected: Boolean,
                                         val input: List<InputCheckpoint>, val event: PacketEvent?,
                                         val queueState: QueueState?, val diagnostic: QueueDiagnostic?,
-                                        val freeze: CausalEvidence.Cache.Frozen?, val stale: Boolean)
+                                        val freeze: CausalEvidence.Cache.Frozen?, val stale: Boolean,
+                                        val mayWait: Boolean, val expiredIntentionalHold: Boolean)
     internal var afterRejectionReservationForTest: (() -> Unit)? = null
-    internal var afterAdmissionPressureForTest: (() -> Unit)? = null
+    internal var afterAdmissionPressureForTest: ((AccessUnit) -> Unit)? = null
 
     private fun reserveTiming(events: MutableList<TimingReservation>, timing: DiagnosticAudioTiming?,
                               at: Long, generation: Int, packet: AccessUnit, type: Int, a: Long, b: Long) {
@@ -332,7 +334,8 @@ abstract class TrackWorker(
                         arrival: Boolean, session: Long, generation: Int,
                         capture: TelemetryRegistry.ReceiverQueueCapture?,
                         token: DiagnosticRecorder.ReceiverQueueToken?,
-                        events: MutableList<TimingReservation>): AdmissionAttempt = synchronized(monitor) {
+                        events: MutableList<TimingReservation>, waitOnPressure: ((Long, Boolean) -> Boolean)? = null,
+                        previousBoundedPressure: QueuePressure? = null): AdmissionAttempt = synchronized(monitor) {
         if (!running.get()) throw TrackStoppedException()
         val valid = diagnosticSession == session && diagnosticGeneration == generation &&
             (capture == null || capture.current())
@@ -348,8 +351,17 @@ abstract class TrackWorker(
         val timing = packet.diagnosticAudioTiming
         if (timing != null) reserveTiming(events, timing, causalNowNs(), generation, packet,
             DiagnosticAudioTiming.ADMISSION_CHECK, queue.size.toLong(), retainedInputBytes.toLong())
-        val pressure = budget.pressureLocked(packet, track, maxPackets,
-            if (deadline == null) 0 else TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), retainedInputBytes)
+        val now = admissionNowNs()
+        val waitedMs = if (deadline == null) 0 else TimeUnit.NANOSECONDS.toMillis(now - started)
+        val expired = deadline != null && now - deadline >= 0
+        val heldAtDeadline = !arrival && expired && waitOnPressure?.invoke(checkNotNull(deadline), true) == true
+        val measuredPressure = budget.pressureLocked(packet, track, maxPackets, waitedMs, retainedInputBytes)?.copy(
+            encodedBytes = budget.bytesLocked(), retainedDecodedBytes = retainedDecodedBytes)
+            ?: previousBoundedPressure?.takeIf { heldAtDeadline }?.copy(waitedMs = waitedMs)
+        val mayWait = deadline != null &&
+            (measuredPressure == null || !arrival || waitOnPressure == null ||
+                !expired && waitOnPressure(deadline, false))
+        val pressure = if (mayWait || deadline == null) measuredPressure else measuredPressure?.copy(waitedMs = 0)
         if (timing != null) {
             val now = causalNowNs()
             if (pressure != null) timing.pressure(now, session, generation, pressure.limit.ordinal)
@@ -360,8 +372,9 @@ abstract class TrackWorker(
                 DiagnosticAudioTiming.QUEUE_DETAIL, budget.spanLocked(),
                 admittedAt.firstOrNull()?.let { (now - it).coerceAtLeast(0) } ?: -1)
         }
-        val rejected = pressure != null && (deadline == null ||
-            deadline - System.nanoTime() <= 0 || packet.bytes.size > pressure.maxBytes)
+        val oversized = pressure != null && packet.bytes.size > pressure.maxBytes
+        val rejected = pressure != null && (!mayWait || expired || oversized)
+        val expiredIntentionalHold = rejected && heldAtDeadline && !oversized
         var result = pressure
         var freeze: CausalEvidence.Cache.Frozen? = null
         var event: PacketEvent? = null
@@ -386,8 +399,7 @@ abstract class TrackWorker(
             monitor.notifyAll()
         } else if (rejected) {
             val at = causalNowNs()
-            result = pressure.copy(detectedAtNs = at, incomingPtsUs = packet.ptsUs,
-                encodedBytes = budget.bytesLocked(), retainedDecodedBytes = retainedDecodedBytes)
+            result = pressure.copy(detectedAtNs = at, incomingPtsUs = packet.ptsUs)
             if (statisticsEpoch() != 0L) queueState = captureQueueStatistics(result, true)
             if (activeCapture != null) {
                 val worker = lastDequeueCheckpoint?.takeIf { it.session == session && it.generation == generation }
@@ -395,18 +407,18 @@ abstract class TrackWorker(
                 freeze = activeCapture.reserve(generation, result, lastInput?.atNs,
                     lastInput?.sequence ?: 0, lastInput?.values, worker?.atNs, worker?.sequence ?: 0, worker?.values)
             }
-            if (valid && deadline == null)
+            if (valid && !mayWait)
                 diagnostic = captureDiagnosticQueue(DiagnosticStage.REJECTED, packet, session, generation, token)
         } else if (statisticsEpoch() != 0L) {
             queueState = captureQueueStatistics(pressure.copy(detectedAtNs = causalNowNs(),
-                incomingPtsUs = packet.ptsUs, encodedBytes = budget.bytesLocked(),
-                retainedDecodedBytes = retainedDecodedBytes), false)
+                incomingPtsUs = packet.ptsUs), false)
         }
-        AdmissionAttempt(result, rejected, input, event, queueState, diagnostic, freeze, !valid)
+        AdmissionAttempt(result, rejected, input, event, queueState, diagnostic, freeze, !valid, mayWait,
+            expiredIntentionalHold)
     }
 
     private fun publishAttempt(capture: TelemetryRegistry.ReceiverQueueCapture?,
-                               token: DiagnosticRecorder.ReceiverQueueToken?, generation: Int,
+                               token: DiagnosticRecorder.ReceiverQueueToken?, generation: Int, packet: AccessUnit,
                                attempt: AdmissionAttempt) {
         if (attempt.freeze != null && capture != null) {
             afterRejectionReservationForTest?.invoke()
@@ -419,20 +431,22 @@ abstract class TrackWorker(
         attempt.input.forEach { capture?.progress(CausalEvidence.Stage.INPUT, generation, it.atNs, it.values, it.sequence) }
         publishQueueStatistics(attempt.queueState)
         diagnosticQueue(attempt.diagnostic, capture)
-        if (attempt.pressure != null && !attempt.rejected) afterAdmissionPressureForTest?.invoke()
+        if (attempt.pressure != null && !attempt.rejected) afterAdmissionPressureForTest?.invoke(packet)
     }
 
     private fun admission(packet: AccessUnit, durationUs: Long, started: Long, deadline: Long?,
-                          arrival: Boolean): AdmissionAttempt {
+                          arrival: Boolean, waitOnPressure: ((Long, Boolean) -> Boolean)? = null,
+                          previousBoundedPressure: QueuePressure? = null): AdmissionAttempt {
         val session = diagnosticSession
         val generation = diagnosticGeneration
         val capture = if (track == 2) TelemetryRegistry.beginReceiverQueueCapture(session) else null
         val token = if (track == 2) RemoteDiagnostics.recorder.receiverQueueToken(session) else null
         val events = ArrayList<TimingReservation>(3)
         val result = try {
-            val value = attempt(packet, durationUs, started, deadline, arrival, session, generation, capture, token, events)
+            val value = attempt(packet, durationUs, started, deadline, arrival, session, generation, capture, token,
+                events, waitOnPressure, previousBoundedPressure)
             publishTiming(events)
-            publishAttempt(capture, token, generation, value)
+            publishAttempt(capture, token, generation, packet, value)
             value
         } finally {
             try { publishTiming(events) } finally { capture?.close() }
@@ -445,18 +459,31 @@ abstract class TrackWorker(
         admission(packet.also { it.markReceiverArrival(causalNowNs()) }, durationUs, 0, null, true).pressure
 
     fun offer(packet: AccessUnit, durationUs: Long = -1) {
+        boundedOffer(packet, durationUs, waitOnPressure = null)
+    }
+
+    internal fun tryOfferWaitingOnPressure(packet: AccessUnit, durationUs: Long,
+                                           waitOnPressure: (deadlineNs: Long, expired: Boolean) -> Boolean): QueuePressure? =
+        boundedOffer(packet, durationUs, waitOnPressure)
+
+    private fun boundedOffer(packet: AccessUnit, durationUs: Long,
+                             waitOnPressure: ((Long, Boolean) -> Boolean)?): QueuePressure? {
         packet.markReceiverArrival(causalNowNs())
-        val started = System.nanoTime()
+        val started = admissionNowNs()
         val deadline = started + TimeUnit.MILLISECONDS.toNanos(250)
         var arrival = true
+        var previousBoundedPressure: QueuePressure? = null
         while (true) {
-            val result = admission(packet, durationUs, started, deadline, arrival)
+            val result = admission(packet, durationUs, started, deadline, arrival,
+                waitOnPressure, previousBoundedPressure)
             arrival = false
-            if (result.pressure == null) return
-            if (result.rejected) throw QueueCongestionException(result.pressure)
+            if (result.pressure == null) return null
+            if (!result.mayWait) return result.pressure
+            if (result.rejected) throw QueueCongestionException(result.pressure, result.expiredIntentionalHold)
+            if (waitOnPressure != null) previousBoundedPressure = result.pressure
             synchronized(monitor) {
                 if (!running.get()) throw TrackStoppedException()
-                val remaining = deadline - System.nanoTime()
+                val remaining = deadline - admissionNowNs()
                 if (remaining > 0 && budget.pressureLocked(packet, track, maxPackets,
                         retainedBytes = retainedInputBytes) != null)
                     TimeUnit.NANOSECONDS.timedWait(monitor, remaining)

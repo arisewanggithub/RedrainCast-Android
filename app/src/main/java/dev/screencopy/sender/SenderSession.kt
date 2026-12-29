@@ -928,7 +928,7 @@ class SenderSession internal constructor(
                 diagnostic("event=RECEIVER_OPTION_UNAVAILABLE option=playbackStats nonfatal=true")
             val request = settings.request()
             connected.selectReceiverOptions(request, settings, options.playbackStats)
-            connected.selectVideoClock(request, settings)
+            val estimatedAudioLed = connected.selectVideoClock(request, settings)
             connected.selectSessionTelemetry(request)
             if (armed != null) connected.selectDiagnosticProxy(request, armed)
             val proxyDeadline = if (armed != null) minOf(now() + diagnosticSetupTimeoutNs, phaseDeadline, armed.expiresNs) else 0
@@ -1075,7 +1075,8 @@ class SenderSession internal constructor(
                 phaseDeadline = 0
                 checkNotNull(v4Tracks).start()
             }
-            capture.start(settings, session, this)
+            if (estimatedAudioLed) capture.start(settings, session, this, estimatedAudioLed = true)
+            else capture.start(settings, session, this)
             while (!stopping && outcome.failure == null) {
                 sessionStopped.await()
             }

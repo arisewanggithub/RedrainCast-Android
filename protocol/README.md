@@ -48,8 +48,8 @@ generation; omit the flag when evidence is unavailable. RAW packet PTS
 identifies its first PCM frame directly, so RAW omits both
 `sourcePcmOriginUs` and `sourcePrimingFrames`.
 
-The Android MediaProjection sender does not offer these capabilities, and sends
-ordinary independent timing for RAW, AAC and Opus. `AudioRecord.getTimestamp()`
+The Android MediaProjection sender does not offer these **qualified** capabilities,
+and by default it sends independent timing for RAW, AAC and Opus. `AudioRecord.getTimestamp()`
 does not identify the first source frame of a `read()` or expose a dropped-frame
 counter. In AOSP, [RecordTrack timestamps][record-track-timestamps] translate
 capture timing to the track's released-frame count, while the
@@ -58,6 +58,16 @@ The [JNI buffer size][record-buffer-size] is the track's `frameCount()`, not
 a bound on that upstream queue. A scheduling or timestamp watchdog could flag
 some stalls, but passing one cannot prove continuity. An ordinary timestamp is
 not clock attestation.
+
+Android's public [playback-capture guide][android-playback-capture] routes
+other-app playback through this `AudioRecord` path. AAudio's capture policy
+controls whether an output stream can be captured; its xrun counter measures
+its own stream, not losses upstream of MediaProjection's playback mix.
+Changing encoders cannot establish that missing provenance. A narrower
+candidate is an app-owned source that supplies timestamped PCM blocks and
+discontinuities before the platform mixer, together with video timestamps in
+the same timebase. This is not a substitute for general screen casting and is
+not implemented here.
 
 Compressed playback has a separate V4 HELLO capability,
 `compressedAudioLedPresentationVersion:1`, and uses
@@ -104,6 +114,7 @@ ordinary timing. The profile does not apply to RTP; the Android
 production wire accepts only custom TCP media.
 
 [record-track-timestamps]: https://android.googlesource.com/platform/frameworks/av/+/refs/tags/android-15.0.0_r1/services/audioflinger/Tracks.cpp#3022
+[android-playback-capture]: https://developer.android.com/media/platform/av-capture#capture-audio
 [record-thread-overrun]: https://android.googlesource.com/platform/frameworks/av/+/refs/tags/android-15.0.0_r1/services/audioflinger/Threads.cpp#9502
 [record-buffer-size]: https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-15.0.0_r1/core/jni/android_media_AudioRecord.cpp#480
 
@@ -117,6 +128,69 @@ or more than 50 ms from the independent video position, video uses its existing
 anchor without declaring sync. Negotiated video is submitted to the Surface
 only when due; independent casts retain their existing scheduling. Track
 recovery, signaling, queue limits and deadlines are unchanged.
+
+#### Opt-in estimated audio-led sync on Android
+
+In the sender's Video settings, check **Sync video to audio** (off by default;
+applies to the next cast). This setting is available in ordinary debug and
+release builds. For A/V playback capture, capable peers exchange
+`estimatedAudioLedPresentationVersion:2` and select
+`mode:"audio-led", sourceTiming:"android-projection-estimated-pcm"` for RAW,
+Opus or AAC. Unchecked and single-track casts remain independent. A checked
+dual-track cast fails explicitly if the receiver lacks this revision or the
+source is not playback capture. Receivers using the virtual or hybrid audio
+experiment do not negotiate this profile. It never sends `sourceClockQualified`.
+
+The sender uses its existing initial `AudioRecord` origin (or monotonic start
+time if unavailable) and advances PCM input PTS by read frame count. There is
+no sender timestamp watchdog or packet heartbeat in this profile. Unchecked
+capture timing can drift and cannot detect frames dropped invisibly upstream
+of `AudioRecord`.
+
+RAW uses the existing first-PCM-frame PTS. Opus checks the encoder's start- or
+end-of-packet PTS cadence against the submitted frames and uses OpusHead pre-skip.
+AAC with a compatible start-of-AU PTS and positive reported delay uses that
+delay. When AAC reports no delay, alignment uses the observed first AU time and
+validated cadence, with **unknown priming** and possibly a residual offset.
+It never assumes a fixed AAC delay. Coded configurations use
+`estimatedSourcePcmOriginUs` when this mapping is available. If the sender later
+cannot map an AU (including one whose duration exceeds submitted PCM even though
+its timestamp is on cadence), it uses a fresh audio configuration without the
+estimated origin before sending subsequent AUs at ordinary encoder PTS. Audio
+continues after the usual decoder recovery; video waits without sync authority.
+A receiver-side decoded frame count/PTS mismatch also prevents audio-led presentation.
+For AAC with reported priming, the sender compares the end of each queued AU
+with the freshness cutoff on the capture frame timeline, including on lane
+replacement. COMMIT still identifies the selected AU by its exact wire PTS.
+
+The receiver uses its existing native played-PCM mapping. Ordinary video
+waits when that mapping or a fresh native output timestamp is unavailable,
+and follows usable audio regardless of its skew from the independent video
+clock. Only the first picture and protected recovery pictures may bypass
+audio timing to prove startup or recovery. Audio continues while video waits;
+early video keeps one held picture and at most one parked successor, using
+bounded codec backpressure rather than skipping future pictures. Catch-up
+can replace a late picture only with another already due on the audio clock.
+If the video queue fills during a manual audio hold, its lane uses the existing
+bounded admission wait without dropping the pending AU. If the wait expires
+while still held, the cast ends with a visible congestion error rather
+than cycling recovery pictures. Other queue failures keep their normal recovery;
+after a rejected video AU, in-flight dependents stay out of the old manual-sync
+decoder until a fresh configuration and recovery key.
+Recovery must establish fresh decoder and output evidence. The strict profile
+retains its own 50 ms independent-fallback safeguard.
+
+Before casting, enable **Show playback statistics on receiver (next cast)** in
+sender settings. The receiver's **Video clock** row shows **Following audio**
+when the latest admitted video used fresh played-audio timing,
+**Waiting for audio** when selected but not in use, **Audio timing unavailable —
+video paused** when an audio configuration cannot provide a mapping, **Audio lost — video paused**
+for terminal audio failure, or **Independent** when not selected. For transitions without the panel, filter receiver logcat
+on `ScreenCopyReceiver`: `VIDEO_PRESENTATION_SELECTED` reports selection,
+`AUDIO_PRESENTATION_MAPPING` reports the mapping (including unknown AAC
+priming), and rate-limited `VIDEO_PRESENTATION_BASIS profile=estimated` events
+report `basis=AUDIO` on actual video admission or `basis=WAIT_AUDIO` when ordinary video is held.
+Neither the panel nor these logs measure physical display/speaker alignment.
 
 ### Ordinary compressed-audio recovery revision 2
 

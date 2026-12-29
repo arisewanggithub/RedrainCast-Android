@@ -11,17 +11,25 @@ object VideoClockProtocol {
     private const val ANDROID_PCM = "android-projection-monotonic-pcm"
     private const val ANDROID_COMPRESSED = "android-projection-monotonic-coded-pcm"
     private const val COMPRESSED_AUDIO_LED_CAPABILITY = "compressedAudioLedPresentationVersion"
+    private const val ESTIMATED_AUDIO_LED_CAPABILITY = "estimatedAudioLedPresentationVersion"
+    private const val ANDROID_ESTIMATED = "android-projection-estimated-pcm"
+    private const val ESTIMATED_AUDIO_LED_VERSION = 2
 
     fun offerAudioLed(root: JSONObject) { root.put(AUDIO_LED_CAPABILITY, VERSION) }
     fun offerCompressedAudioLed(root: JSONObject) { root.put(COMPRESSED_AUDIO_LED_CAPABILITY, VERSION) }
+    fun offerEstimatedAudioLed(root: JSONObject) { root.put(ESTIMATED_AUDIO_LED_CAPABILITY, ESTIMATED_AUDIO_LED_VERSION) }
 
     fun audioLedSupported(root: JSONObject): Boolean = supported(root, AUDIO_LED_CAPABILITY)
     fun compressedAudioLedSupported(root: JSONObject): Boolean = supported(root, COMPRESSED_AUDIO_LED_CAPABILITY)
+    fun estimatedAudioLedSupported(root: JSONObject): Boolean =
+        supported(root, ESTIMATED_AUDIO_LED_CAPABILITY, ESTIMATED_AUDIO_LED_VERSION)
+    fun estimatedAudioLedSelected(root: JSONObject): Boolean =
+        root.optJSONObject(SELECTION)?.opt("sourceTiming") == ANDROID_ESTIMATED
 
-    private fun supported(root: JSONObject, capability: String): Boolean =
+    private fun supported(root: JSONObject, capability: String, expected: Int = VERSION): Boolean =
         root.has(capability) && root.integer(capability).also {
             protocolRequire(it > 0, "Invalid $capability")
-        } == VERSION
+        } == expected
 
     fun offer(root: JSONObject, implemented: Boolean = IMPLEMENTED) {
         if (implemented) root.put(CAPABILITY, VERSION)
@@ -51,14 +59,19 @@ object VideoClockProtocol {
     }
 
     fun apply(root: JSONObject, negotiated: Boolean, video: Boolean, audio: Boolean,
-              audioLed: Boolean = false, compressed: Boolean = false): JSONObject {
+              audioLed: Boolean = false, compressed: Boolean = false, estimated: Boolean = false): JSONObject {
         requireSelection(negotiated, video, audio)
+        require(!estimated || audioLed && !compressed)
         protocolRequire(!audioLed || negotiated && video && audio, "Audio-led selection requires A/V negotiation",
             "UNSUPPORTED_CONFIG")
         if (negotiated && video && audio)
             root.put(SELECTION, JSONObject().put("version", VERSION).apply {
                 put("mode", if (audioLed) "audio-led" else "independent")
-                if (audioLed) put("sourceTiming", if (compressed) ANDROID_COMPRESSED else ANDROID_PCM)
+                if (audioLed) put("sourceTiming", when {
+                    estimated -> ANDROID_ESTIMATED
+                    compressed -> ANDROID_COMPRESSED
+                    else -> ANDROID_PCM
+                })
             })
         return root
     }
@@ -66,7 +79,8 @@ object VideoClockProtocol {
     fun selection(root: JSONObject, negotiated: Boolean, video: Boolean, audio: Boolean,
                   audioLedNegotiated: Boolean = false, audioCodec: String? = null,
                   audioSource: String? = null, compressedAudioLedNegotiated: Boolean = false,
-                  audioEncoder: String? = null, audioOptions: String? = null): Boolean {
+                  audioEncoder: String? = null, audioOptions: String? = null,
+                  estimatedAudioLedNegotiated: Boolean = false): Boolean {
         if (!root.has(SELECTION)) {
             requireSelection(negotiated, video, audio)
             protocolRequire(!video || !audio, "Negotiated independent videoClock selection is missing",
@@ -85,6 +99,8 @@ object VideoClockProtocol {
             return false
         }
         val sourceTiming = when {
+            estimatedAudioLedSelected(root) && estimatedAudioLedNegotiated &&
+                audioCodec in setOf("raw", "aac", "opus") -> ANDROID_ESTIMATED
             audioCodec == "raw" && audioLedNegotiated -> ANDROID_PCM
             audioCodec == "aac" && compressedAudioLedNegotiated -> ANDROID_COMPRESSED
             audioCodec == "opus" && compressedAudioLedNegotiated &&
@@ -97,4 +113,8 @@ object VideoClockProtocol {
             "Unsupported audio-led presentation profile", "UNSUPPORTED_CONFIG")
         return true
     }
+
+    internal fun useEstimatedAudioLed(enabled: Boolean, mutual: Boolean, video: Boolean, audio: Boolean,
+                                      source: String): Boolean =
+        enabled && mutual && video && audio && source in setOf("playback", "output")
 }

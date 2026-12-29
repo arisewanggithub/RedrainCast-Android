@@ -579,7 +579,7 @@ class AudioPlayer(
         require(format.codec != "opus" || format.sampleRate == 48000) { "Opus output clock must be 48000 Hz" }
         output = outputFactory()
         presentation = AudioPresentationTimeline(format.sampleRate,
-            format.sourceClockQualified && output !is VirtualDiscardAudioOutput)
+            (format.sourceClockQualified || format.estimatedSourceClock) && output !is VirtualDiscardAudioOutput)
         cumulativeAudio = AudioCumulativeObservation(output !is VirtualDiscardAudioOutput, format.sampleRate)
         if (output is VirtualDiscardAudioOutput)
             android.util.Log.w("ScreenCopyReceiver", "event=VIRTUAL_AUDIO_EXPERIMENT mode=2 physical_playback=false pcm=discarded")
@@ -784,7 +784,7 @@ class AudioPlayer(
                                 packet.ptsUs, samples.size.toLong())
                             val priming = codedPcmEvidence?.opusOutput(packet.ptsUs,
                                 samples.size / format.channels, packet.bytes, audioCommit.get()?.bootstrap)
-                            requireAttestedPcmTiming(priming)
+                            validateCodedPcmTiming(priming)
                             write(samples, packet.ptsUs, packet.diagnosticAudioTiming, packet.diagnosticPacketId, priming)
                             eventHistory?.record(clock.monotonicNs(), "decode_end", packet.ptsUs, regulator.bufferedFrames.toLong())
                         }
@@ -875,7 +875,7 @@ class AudioPlayer(
                     validatePcmLength(info.size)
                     val priming = codedPcmEvidence?.aacOutput(info.presentationTimeUs,
                         info.size / (format.channels * 2), audioCommit.get()?.bootstrap)
-                    requireAttestedPcmTiming(priming)
+                    validateCodedPcmTiming(priming)
                     val boundary = aacRecoveryInputBoundaryUs
                     // A later input AND later output are required: TRY_AGAIN_LATER
                     // says nothing about buffers held by MediaCodec. AAC-LC input
@@ -914,9 +914,10 @@ class AudioPlayer(
         }
     }
 
-    private fun requireAttestedPcmTiming(priming: Int?) {
+    private fun validateCodedPcmTiming(priming: Int?) {
         if (codedPcmEvidence == null || priming != null) return
         audioLedPresentation?.invalidate(this)
+        if (format.estimatedSourceClock) return
         // An unmatched buffer cannot establish where real PCM starts or prove recovery.
         throw PlaybackException("${format.codec.uppercase()} decoder output does not match attested PCM timing", "AUDIO_FAILED")
     }
@@ -943,6 +944,7 @@ class AudioPlayer(
             warmed.copy(skipFrames = defaultTrim.skipFrames + warmed.skipFrames)
         } else {
             // Both trims are prefixes of the decoded PCM; priming also warms the decoder.
+            if (format.estimatedSourceClock) startup.apply(frames, ptsUs)
             val skip = maxOf(sourcePriming, codecWarmup.apply(frames, ptsUs).skipFrames)
             TrimmedAudio(skip, frames - skip, originalSourceUnits(ptsUs, skip) / format.sampleRate)
         }
@@ -1307,6 +1309,7 @@ class AudioPlayer(
         // A point in a gapped/overlapping FIFO is not proof that every earlier PTS was played.
         val startUnits = originalSourceUnits(rawPtsUs, slice.skipFrames)
         if (contiguousSourceEndUnits?.let { abs(it - startUnits) >= format.sampleRate } == true) {
+            if (format.estimatedSourceClock) audioLedPresentation?.invalidate(this)
             presentation.disableDiscardMapping()
             discardCoverage = null
             sourceClock?.let { clock.invalidateAudioDiscardCutoff(it) }

@@ -3,8 +3,10 @@ package org.screencopy.receiver.media
 import java.util.concurrent.atomic.AtomicReference
 
 /** One session-wide publication. Lane install/retirement and render admission share this order. */
-internal class AudioLedPresentation {
-    private companion object { const val MAX_SKEW_US = 50_000L }
+internal class AudioLedPresentation(val estimated: Boolean = false) {
+    private companion object {
+        const val MAX_SKEW_US = 50_000L
+    }
     private data class State(val video: Any? = null, val audio: Any? = null,
                              val source: PlayedSourcePoint? = null, val progress: PlayedSourcePoint? = null,
                              val stopped: Boolean = false, val videoClosed: Boolean = false)
@@ -49,15 +51,24 @@ internal class AudioLedPresentation {
         }
     }
 
-    enum class Mode { AUDIO, INDEPENDENT, RECOVERY }
+    enum class Mode { AUDIO, WAIT_AUDIO, INDEPENDENT, RECOVERY }
     data class Decision(val mode: Mode, val delayUs: Long) {
-        val due: Boolean get() = delayUs <= 0
+        val due: Boolean get() = mode != Mode.WAIT_AUDIO && delayUs <= 0
     }
+
+    private fun freshSource(current: State, now: Long) = current.source?.takeIf {
+        now - it.timestampNs in 0..AudioPosition.TIMESTAMP_VALID_NS
+    }
+
+    fun sourceAvailable(video: Any, now: Long): Boolean =
+        state.get().let { it.video === video && freshSource(it, now) != null }
 
     private fun decide(current: State, ptsUs: Long, independent: VideoSchedulingClock, now: Long, recovery: Boolean,
                        first: Boolean): Decision {
-        if (recovery) return Decision(Mode.RECOVERY, 0)
-        val source = current.source?.takeIf { now - it.timestampNs in 0..AudioPosition.TIMESTAMP_VALID_NS }
+        if (recovery || estimated && first) return Decision(Mode.RECOVERY, 0)
+        val source = freshSource(current, now)
+        if (estimated) return if (source == null) Decision(Mode.WAIT_AUDIO, 0)
+            else Decision(Mode.AUDIO, ptsUs - source.ptsUs)
         val position = independent.positionUs
         if (!first && source != null && position != null &&
             independent.anchorAtNs?.let { source.timestampNs < it } != true) {
@@ -80,7 +91,7 @@ internal class AudioLedPresentation {
         val advanceUs = nextPtsUs - heldPtsUs
         val fallbackLatenessUs = independent.delayUs?.let { (now - independent.readAtNs) / 1000 - it - advanceUs }
         // A replacement may immediately publish a sample up to the native freshness limit behind video.
-        if (!first && (fallbackLatenessUs ?: Long.MIN_VALUE) <
+        if (!estimated && !first && (fallbackLatenessUs ?: Long.MIN_VALUE) <
             MAX_SKEW_US + AudioPosition.TIMESTAMP_VALID_NS / 1000) return false
         // Both pictures are measured against the same clock observation.
         return decision.mode == mode && decision.delayUs < 0 && nextPtsUs > heldPtsUs &&
@@ -101,3 +112,35 @@ internal class AudioLedPresentation {
 }
 
 internal data class PlayedSourcePoint(val ptsUs: Long, val timestampNs: Long)
+
+/** The video lane can wait on one AU at a time; freeze its deadline outcome across later clock changes. */
+internal class ManualAudioAdmission(private val nanoTime: () -> Long = System::nanoTime) {
+    private data class State(val mode: AudioLedPresentation.Mode? = null, val deadlineNs: Long? = null,
+                             val heldAtDeadline: Boolean? = null)
+    private val state = AtomicReference(State())
+    val mode: AudioLedPresentation.Mode? get() = state.get().mode
+
+    fun publish(mode: AudioLedPresentation.Mode?) {
+        state.updateAndGet {
+            if (it.mode == mode) it else {
+                val held = it.heldAtDeadline ?: it.deadlineNs?.takeIf { end -> nanoTime() - end >= 0 }
+                    ?.let { _ -> it.mode != null }
+                it.copy(mode = mode, heldAtDeadline = held)
+            }
+        }
+    }
+
+    fun holdAtPressure(deadlineNs: Long, expired: Boolean): Boolean {
+        if (expired) return state.get().let {
+            it.deadlineNs == deadlineNs && (it.heldAtDeadline ?: (it.mode != null))
+        }
+        return state.updateAndGet {
+            if (it.mode == null || nanoTime() - deadlineNs >= 0) it
+            else it.copy(deadlineNs = deadlineNs, heldAtDeadline = null)
+        }.deadlineNs == deadlineNs
+    }
+
+    fun finish() {
+        state.updateAndGet { if (it.deadlineNs == null) it else it.copy(deadlineNs = null, heldAtDeadline = null) }
+    }
+}

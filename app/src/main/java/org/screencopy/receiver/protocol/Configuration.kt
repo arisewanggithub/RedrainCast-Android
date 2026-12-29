@@ -12,14 +12,16 @@ data class Request(val videoCodec: String, val audioCodec: String?, val fps: Int
     val receiverOptions: ReceiverOptions = ReceiverOptions(),
     val videoBitrate: Int = 0, val audioBitrate: Int? = null,
     val videoColor: HdrVideoColor? = null, val diagnosticRequested: Boolean = false,
-    val videoEnabled: Boolean = true, val audioLedPresentation: Boolean = false) {
+    val videoEnabled: Boolean = true, val audioLedPresentation: Boolean = false,
+    val estimatedAudioLed: Boolean = false) {
     val tracks: List<Int> get() = listOfNotNull(1.takeIf { videoEnabled }, 2.takeIf { audioCodec != null })
 
     companion object {
         fun parse(json: JSONObject, negotiated: ReceiverOptionCapabilities = ReceiverOptionCapabilities(),
             hdrNegotiated: Boolean = false, receiveCapabilities: ReceiveCapabilities = ReceiveCapabilities(),
             audioOnlyNegotiated: Boolean = false, videoClockNegotiated: Boolean = false,
-            audioLedNegotiated: Boolean = false, compressedAudioLedNegotiated: Boolean = false): Request {
+            audioLedNegotiated: Boolean = false, compressedAudioLedNegotiated: Boolean = false,
+            estimatedAudioLedNegotiated: Boolean = false): Request {
             val diagnosticRequested = DiagnosticDelegation.requested(json)
             protocolRequire(!json.has("mediaTransport"),
                 "Only custom TCP media is supported; omit mediaTransport", "UNSUPPORTED_CONFIG")
@@ -60,7 +62,8 @@ data class Request(val videoCodec: String, val audioCodec: String?, val fps: Int
             val audioSource = audio.string("source", 80)
             val audioOptions = audio.string("codecOptions", 8192)
             val audioLed = VideoClockProtocol.selection(json, videoClockNegotiated, videoEnabled, enabled,
-                audioLedNegotiated, audioCodec, audioSource, compressedAudioLedNegotiated, audioEncoder, audioOptions)
+                audioLedNegotiated, audioCodec, audioSource, compressedAudioLedNegotiated, audioEncoder, audioOptions,
+                estimatedAudioLedNegotiated)
             protocolRequire(!audio.has("audioOrigin"), "Retired audio origin profile", "UNSUPPORTED_CONFIG")
             return Request(codec, if (enabled) audioCodec else null, fps,
                 (if (videoEnabled) "Requested $codec ${video.integer("bitrate")} bps, max ${video.integer("maxSize")} px, " +
@@ -68,7 +71,7 @@ data class Request(val videoCodec: String, val audioCodec: String?, val fps: Int
                     (if (enabled) "audio $audioCodec ${audio.integer("bitrate")} bps" else "audio disabled"),
                 receiverOrientation, options, video.integer("bitrate"),
                 if (enabled && audioCodec != "raw") audio.integer("bitrate") else null, color, diagnosticRequested,
-                videoEnabled, audioLed)
+                videoEnabled, audioLed, audioLed && VideoClockProtocol.estimatedAudioLedSelected(json))
         }
     }
 }
@@ -98,12 +101,16 @@ object Configuration {
         protocolRequire(!json.has("audioOrigin") && !json.has("audioOriginEpoch"),
             "Retired audio origin profile", "UNSUPPORTED_CONFIG")
         val sourceClockQualified = json.has("sourceClockQualified")
-        protocolRequire(!sourceClockQualified || requested.audioLedPresentation &&
+        protocolRequire(!sourceClockQualified || requested.audioLedPresentation && !requested.estimatedAudioLed &&
             json.opt("sourceClockQualified") == true, "Unsupported audio source clock", "UNSUPPORTED_CONFIG")
-        val sourcePcmOriginUs = if (json.has("sourcePcmOriginUs")) {
-            protocolRequire(sourceClockQualified && codec in setOf("aac", "opus"),
-                "Unexpected coded PCM origin", "UNSUPPORTED_CONFIG")
-            StreamRecoveryProtocol.timestamp(json, "sourcePcmOriginUs").also {
+        val estimated = if (codec == "raw") requested.estimatedAudioLed else json.has("estimatedSourcePcmOriginUs")
+        protocolRequire(!json.has("estimatedSourcePcmOriginUs") || requested.estimatedAudioLed && codec != "raw",
+            "Unexpected estimated PCM origin", "UNSUPPORTED_CONFIG")
+        val originField = if (estimated && codec != "raw") "estimatedSourcePcmOriginUs" else "sourcePcmOriginUs"
+        protocolRequire(!json.has("sourcePcmOriginUs") || sourceClockQualified && codec in setOf("aac", "opus"),
+            "Unexpected coded PCM origin", "UNSUPPORTED_CONFIG")
+        val sourcePcmOriginUs = if (json.has(originField)) {
+            StreamRecoveryProtocol.timestamp(json, originField).also {
                 protocolRequire(it in 1..Long.MAX_VALUE / 48000, "Invalid coded PCM origin")
             }
         } else null
@@ -128,18 +135,19 @@ object Configuration {
                 protocolRequire(json.integer("codecDelayNs").toLong() == header.first * 1_000_000_000L / 48000, "Opus delay does not match pre-skip")
                 protocolRequire(json.integer("seekPrerollNs") == 80_000_000, "Invalid Opus seek preroll")
                 AudioFormat(codec, rate, channels, csd[0], header.first, header.second,
-                    sourceClockQualified, sourcePcmOriginUs)
+                    sourceClockQualified, sourcePcmOriginUs, estimated)
             }
             "aac" -> {
                 protocolRequire(channels == 2 && csd.size == 1 && csd[0].isNotEmpty(), "AAC requires stereo and AudioSpecificConfig", "UNSUPPORTED_CONFIG")
                 val actual = AacSpecificConfig.parse(csd[0])
                 protocolRequire(actual.sampleRate == rate && actual.channels == channels, "AAC ASC differs from actual metadata", "UNSUPPORTED_CONFIG")
                 AudioFormat(codec, rate, channels, csd[0], preSkip = aacPriming ?: 0, sourceClockQualified = sourceClockQualified,
-                    sourcePcmOriginUs = sourcePcmOriginUs)
+                    sourcePcmOriginUs = sourcePcmOriginUs, estimatedSourceClock = estimated)
             }
             "raw" -> {
                 protocolRequire(channels == 2 && csd.isEmpty() && json.string("sampleFormat") == "s16le", "Raw audio requires stereo s16le", "UNSUPPORTED_CONFIG")
-                AudioFormat("pcm", rate, channels, ByteArray(0), sourceClockQualified = sourceClockQualified)
+                AudioFormat("pcm", rate, channels, ByteArray(0), sourceClockQualified = sourceClockQualified,
+                    estimatedSourceClock = estimated)
             }
             else -> throw ProtocolException("UNSUPPORTED_CONFIG", "Unsupported audio codec")
         }

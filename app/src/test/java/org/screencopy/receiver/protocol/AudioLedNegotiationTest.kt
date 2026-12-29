@@ -7,6 +7,45 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AudioLedNegotiationTest {
+    @Test fun experimentCannotSubstituteForMutualSupportOrStrictAttestation() {
+        val hello = JSONObject().also(VideoClockProtocol::offerEstimatedAudioLed)
+        assertTrue(VideoClockProtocol.estimatedAudioLedSupported(hello))
+        assertFalse(VideoClockProtocol.estimatedAudioLedSupported(JSONObject().put("estimatedAudioLedPresentationVersion", 1)))
+        assertFalse(VideoClockProtocol.audioLedSupported(hello))
+        assertFalse(VideoClockProtocol.compressedAudioLedSupported(hello))
+        for (codec in listOf("raw", "opus", "aac")) {
+            val request = VideoClockProtocol.apply(Settings().apply { audioCodec = codec }.request(),
+                true, true, true, audioLed = true, estimated = true)
+            ReceiverOptionProtocol.apply(request, ReceiverOptions(videoQueueLimitMs = 250, audioQueueLimitMs = 250),
+                videoEnabled = true, audioEnabled = true)
+            fun parse(mutual: Boolean) = Request.parse(request, ReceiverOptionProtocol.IMPLEMENTED,
+                videoClockNegotiated = true, audioLedNegotiated = true, compressedAudioLedNegotiated = true,
+                estimatedAudioLedNegotiated = mutual)
+            assertThrows(ProtocolException::class.java) { parse(false) }
+            assertTrue(parse(true).estimatedAudioLed)
+        }
+        val experiment = Request("h264", "aac", 60, "", audioLedPresentation = true, estimatedAudioLed = true)
+        val aac = CodecConfig.audio("aac", byteArrayOf(0x11, 0x90.toByte()))
+            .put("estimatedSourcePcmOriginUs", "3000000")
+        val approximate = Configuration.audio(aac, experiment)
+        assertTrue(approximate.estimatedSourceClock)
+        assertFalse(approximate.sourceClockQualified)
+        assertThrows(ProtocolException::class.java) { Configuration.audio(aac, experiment.copy(estimatedAudioLed = false)) }
+        aac.put("sourceClockQualified", true)
+        assertThrows(ProtocolException::class.java) { Configuration.audio(aac, experiment) }
+    }
+
+    @Test fun estimatedProfileRequiresCheckedSettingAndBothPlaybackTracks() {
+        assertFalse(Settings().syncVideoToAudio)
+        assertFalse(VideoClockProtocol.useEstimatedAudioLed(false, true, true, true, "playback"))
+        assertFalse(VideoClockProtocol.useEstimatedAudioLed(true, false, true, true, "playback"))
+        assertFalse(VideoClockProtocol.useEstimatedAudioLed(true, true, false, true, "playback"))
+        assertFalse(VideoClockProtocol.useEstimatedAudioLed(true, true, true, false, "playback"))
+        assertFalse(VideoClockProtocol.useEstimatedAudioLed(true, true, true, true, "mic"))
+        assertTrue(VideoClockProtocol.useEstimatedAudioLed(true, true, true, true, "playback"))
+        assertTrue(VideoClockProtocol.useEstimatedAudioLed(true, true, true, true, "output"))
+    }
+
     @Test fun compressedProfileRequiresItsOwnCapabilityAndStrictPerGenerationAttestation() {
         val hello = JSONObject().also(VideoClockProtocol::offerAudioLed)
         assertFalse(VideoClockProtocol.compressedAudioLedSupported(hello))

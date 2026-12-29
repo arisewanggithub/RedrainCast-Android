@@ -117,6 +117,7 @@ internal class ReceiverV4Lanes(
     }
     private val slots = Array(2) { Slot(it + 1 in enabledTracks) }
     @Volatile private var stopped = false
+    val audioUnavailable: Boolean get() = slots[1].disabled
 
     init {
         require(enabledTracks.isNotEmpty() && enabledTracks.all { it in 1..2 })

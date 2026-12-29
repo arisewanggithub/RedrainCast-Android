@@ -76,6 +76,7 @@
     <string name="rc_settings_description">Use exactly the quality and audio you select. Unsupported configurations report an error; they are never silently replaced.</string>
     <string name="rc_video_heading">Video</string>
     <string name="rc_video_enabled">Send video</string>
+    <string name="rc_sync_video_to_audio">Sync video to audio</string>
     <string name="rc_video_queue_limit">Video input queue limit</string>
     <string name="rc_audio_queue_limit">Audio input queue limit</string>
     <string name="rc_input_queue_limit_hint">Maximum queued timestamp span; other packet and byte safety limits may also apply. This is not playback delay.</string>

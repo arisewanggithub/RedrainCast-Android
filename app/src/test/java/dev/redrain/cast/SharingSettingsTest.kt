@@ -416,6 +416,37 @@ class SharingSettingsTest {
         controller.pause().stop().destroy()
     }
 
+    @Test fun videoClockCheckboxDefaultsOffAndIsSavedForNextCast() {
+        val controller = activity()
+        val current = Settings()
+        var saved: Settings? = null
+        val dialog = show(controller.get(), current, { saved = it }, {})
+        try {
+            latestDialog()
+            val sync = field<CheckBox>(dialog, "syncVideoToAudio")
+            assertFalse(sync.isChecked)
+            assertTrue(sync.isShown)
+            sync.isChecked = true
+            click(dialog, AlertDialog.BUTTON_POSITIVE)
+            assertFalse(current.syncVideoToAudio)
+            val updated = checkNotNull(saved)
+            assertTrue(updated.syncVideoToAudio)
+            assertTrue(SharingSettings.load(controller.get()) { throw it }.syncVideoToAudio)
+            assertFalse(updated.request().getJSONObject("video").has("estimatedAudioLed"))
+            val reopened = show(controller.get(), updated, { saved = it }, {})
+            try {
+                val persisted = field<CheckBox>(reopened, "syncVideoToAudio")
+                assertTrue(persisted.isChecked)
+                persisted.isChecked = false
+                click(reopened, AlertDialog.BUTTON_POSITIVE)
+                assertFalse(SharingSettings.load(controller.get()) { throw it }.syncVideoToAudio)
+            } finally { reopened.dismiss() }
+        } finally {
+            dialog.dismiss()
+            controller.pause().stop().destroy()
+        }
+    }
+
     @Test fun perTrackQueueLimitsPersistIndependentlyAndRemainSelectedWhenDisabled() {
         val controller = activity()
         val current = Settings().apply {
@@ -459,6 +490,9 @@ class SharingSettingsTest {
         saved.getJSONObject("video").put("syncVideoToAudio", org.json.JSONObject.NULL)
         assertEquals(250, Settings.from(saved).videoQueueLimitMs)
         assertEquals(250, Settings.from(saved).audioQueueLimitMs)
+        saved.getJSONObject("video").remove("estimatedAudioLed")
+        saved.getJSONObject("video").put("syncVideoToAudio", true)
+        assertFalse(Settings.from(saved).syncVideoToAudio)
     }
 
     @Test fun twoSecondQueueChoicesPersistForBothTracks() {
