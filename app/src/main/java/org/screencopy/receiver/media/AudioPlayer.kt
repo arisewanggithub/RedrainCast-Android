@@ -82,6 +82,7 @@ class AudioPlayer(
     private val isolationRequest = AtomicReference<IsolationRequest?>()
     @Volatile private var isolationMode = IsolationMode.NORMAL
     @Volatile private var isolationOutputFenced = false
+    internal var audioLedPresentation: AudioLedPresentation? = null
     private var isolationOwnerCurrent: () -> Boolean = { true }
     @Volatile internal var isolationIngress: AudioIsolationIngress? = null
         private set
@@ -183,6 +184,7 @@ class AudioPlayer(
                 return
             }
             if (request.mode != IsolationMode.NORMAL) {
+                audioLedPresentation?.invalidate(this)
                 regulator.resetAdaptation()
                 if (request.fenceBeforeCut) {
                     try {
@@ -318,6 +320,7 @@ class AudioPlayer(
     private val recoveryAudio = ArrayDeque<DecodedAudio>()
     private var decodeReservation = 0
     private var recoveryStartAtNs: Long? = null
+    private val codedPcmEvidence = format.sourcePcmOriginUs?.let { CodedPcmEvidence(format, it) }
     private var startup = StartupTrim(format.preSkip, format.sampleRate)
     private var codecWarmup = StartupTrim(0, format.sampleRate)
     @Volatile private var totalFrames = 0L
@@ -335,7 +338,7 @@ class AudioPlayer(
     private val underruns = AudioUnderrunMonitor()
     private var lastUnderrunObservationNs: Long? = null
     private val regulator = AudioRegulator(format.sampleRate, format.channels, format.codec == "opus") { statisticsEpoch() }
-    private val presentation = AudioPresentationTimeline(format.sampleRate)
+    private val presentation: AudioPresentationTimeline
     private val outputBlockFrames = maxOf(1, format.sampleRate * 5 / 1000)
     private val silence = ShortArray(outputBlockFrames * format.channels)
     private var deviceFrames = 0L
@@ -575,6 +578,8 @@ class AudioPlayer(
         require(format.codec in listOf("opus", "aac", "pcm")) { "Unsupported audio codec ${format.codec}" }
         require(format.codec != "opus" || format.sampleRate == 48000) { "Opus output clock must be 48000 Hz" }
         output = outputFactory()
+        presentation = AudioPresentationTimeline(format.sampleRate,
+            format.sourceClockQualified && output !is VirtualDiscardAudioOutput)
         cumulativeAudio = AudioCumulativeObservation(output !is VirtualDiscardAudioOutput, format.sampleRate)
         if (output is VirtualDiscardAudioOutput)
             android.util.Log.w("ScreenCopyReceiver", "event=VIRTUAL_AUDIO_EXPERIMENT mode=2 physical_playback=false pcm=discarded")
@@ -777,7 +782,10 @@ class AudioPlayer(
                                 packet.diagnosticPacketId,
                                 if (opus == null) DiagnosticAudioTiming.DECODE_END else DiagnosticAudioTiming.OPUS_DECODE_END,
                                 packet.ptsUs, samples.size.toLong())
-                            write(samples, packet.ptsUs, packet.diagnosticAudioTiming, packet.diagnosticPacketId)
+                            val priming = codedPcmEvidence?.opusOutput(packet.ptsUs,
+                                samples.size / format.channels, packet.bytes, audioCommit.get()?.bootstrap)
+                            requireAttestedPcmTiming(priming)
+                            write(samples, packet.ptsUs, packet.diagnosticAudioTiming, packet.diagnosticPacketId, priming)
                             eventHistory?.record(clock.monotonicNs(), "decode_end", packet.ptsUs, regulator.bufferedFrames.toLong())
                         }
                     }
@@ -834,6 +842,8 @@ class AudioPlayer(
                 input.clear()
                 input.put(packet.bytes)
                 decoder.queueInputBuffer(index, 0, packet.bytes.size, packet.ptsUs, 0)
+                if (codedPcmEvidence?.aacInput(packet.ptsUs, packet.bytes) == false)
+                    audioLedPresentation?.invalidate(this)
                 latestAacInputPtsUs = maxOf(latestAacInputPtsUs ?: packet.ptsUs, packet.ptsUs)
                 aacRecoveryInputBoundaryUs?.let { boundary ->
                     if (aacPastRecoveryBoundary(boundary, packet.ptsUs, format.sampleRate))
@@ -863,6 +873,9 @@ class AudioPlayer(
             try {
                 if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
                     validatePcmLength(info.size)
+                    val priming = codedPcmEvidence?.aacOutput(info.presentationTimeUs,
+                        info.size / (format.channels * 2), audioCommit.get()?.bootstrap)
+                    requireAttestedPcmTiming(priming)
                     val boundary = aacRecoveryInputBoundaryUs
                     // A later input AND later output are required: TRY_AGAIN_LATER
                     // says nothing about buffers held by MediaCodec. AAC-LC input
@@ -884,7 +897,7 @@ class AudioPlayer(
                     val timing = RemoteDiagnostics.recorder.audioTiming(diagnosticSession)
                     timing?.record(clock.monotonicNs(), diagnosticGeneration, 0, DiagnosticAudioTiming.AAC_OUTPUT,
                         info.presentationTimeUs, info.size.toLong())
-                    write(pcm16(bytes), info.presentationTimeUs, timing, 0)
+                    write(pcm16(bytes), info.presentationTimeUs, timing, 0, priming)
                     eventHistory?.record(clock.monotonicNs(), "decode_end", info.presentationTimeUs,
                         regulator.bufferedFrames.toLong())
                 }
@@ -901,8 +914,17 @@ class AudioPlayer(
         }
     }
 
-    private fun write(samples: ShortArray, ptsUs: Long, timing: DiagnosticAudioTiming?, packetId: Long) {
+    private fun requireAttestedPcmTiming(priming: Int?) {
+        if (codedPcmEvidence == null || priming != null) return
+        audioLedPresentation?.invalidate(this)
+        // An unmatched buffer cannot establish where real PCM starts or prove recovery.
+        throw PlaybackException("${format.codec.uppercase()} decoder output does not match attested PCM timing", "AUDIO_FAILED")
+    }
+
+    private fun write(samples: ShortArray, ptsUs: Long, timing: DiagnosticAudioTiming?, packetId: Long,
+                      sourcePriming: Int? = null) {
         stage = "STARTUP_TRIM"
+        if (codedPcmEvidence?.valid == false) audioLedPresentation?.invalidate(this)
         if (ptsUs < 0) throw PlaybackException("Decoded audio PTS is negative within a generation")
         if (format.codec != "opus" && lastDecodedPtsUs?.let { ptsUs < it } == true)
             throw PlaybackException("Decoded audio PTS decreased within a generation")
@@ -914,9 +936,16 @@ class AudioPlayer(
         }
         if (isolationMode != IsolationMode.OUTPUT_DROP) clock.noteAudioPacket()
         require(samples.size % format.channels == 0) { "PCM packet is not frame aligned" }
-        var slice = startup.apply(samples.size / format.channels, ptsUs)
-        val warmed = codecWarmup.apply(slice.frames, slice.audiblePtsUs)
-        slice = warmed.copy(skipFrames = slice.skipFrames + warmed.skipFrames)
+        val frames = samples.size / format.channels
+        var slice = if (sourcePriming == null) {
+            val defaultTrim = startup.apply(frames, ptsUs)
+            val warmed = codecWarmup.apply(defaultTrim.frames, defaultTrim.audiblePtsUs)
+            warmed.copy(skipFrames = defaultTrim.skipFrames + warmed.skipFrames)
+        } else {
+            // Both trims are prefixes of the decoded PCM; priming also warms the decoder.
+            val skip = maxOf(sourcePriming, codecWarmup.apply(frames, ptsUs).skipFrames)
+            TrimmedAudio(skip, frames - skip, originalSourceUnits(ptsUs, skip) / format.sampleRate)
+        }
         var trimReason = if (slice.audiblePtsUs != ptsUs) 0L else -1L
         var trimCutoff = if (trimReason == 0L) slice.audiblePtsUs else -1L
         recordTrim(0, TrimmedAudio(0, samples.size / format.channels, ptsUs), slice, -1, -1)
@@ -931,8 +960,7 @@ class AudioPlayer(
             }
             recordTrim(1, before, slice, cutoff, position ?: -1)
         }
-        val intervalStartUnits = Math.addExact(Math.multiplyExact(ptsUs, format.sampleRate.toLong()),
-            slice.skipFrames * 1_000_000L)
+        val intervalStartUnits = originalSourceUnits(ptsUs, slice.skipFrames)
         val intervalEndUnits = Math.addExact(intervalStartUnits, slice.frames * 1_000_000L)
         if (isolationMode != IsolationMode.OUTPUT_DROP &&
             (contiguousSourceStartUs?.let { slice.audiblePtsUs < it } == true ||
@@ -1268,13 +1296,16 @@ class AudioPlayer(
         if (slice.frames > 0) queueResampled(samples, slice, rawPtsUs)
     }
 
+    private fun originalSourceUnits(ptsUs: Long, skipFrames: Int): Long =
+        codedPcmEvidence?.sourceUnits(ptsUs, skipFrames)
+            ?: Math.addExact(Math.multiplyExact(ptsUs, format.sampleRate.toLong()), skipFrames * 1_000_000L)
+
     private fun queueResampled(samples: ShortArray, slice: TrimmedAudio, rawPtsUs: Long): Unit =
         timedAudioWork(DiagnosticAudioTiming.RESAMPLING) {
         stage = "PCM_RESAMPLE"
         if (contiguousSourceStartUs == null) contiguousSourceStartUs = slice.audiblePtsUs
         // A point in a gapped/overlapping FIFO is not proof that every earlier PTS was played.
-        val startUnits = Math.addExact(Math.multiplyExact(rawPtsUs, format.sampleRate.toLong()),
-            slice.skipFrames * 1_000_000L)
+        val startUnits = originalSourceUnits(rawPtsUs, slice.skipFrames)
         if (contiguousSourceEndUnits?.let { abs(it - startUnits) >= format.sampleRate } == true) {
             presentation.disableDiscardMapping()
             discardCoverage = null
@@ -1398,6 +1429,7 @@ class AudioPlayer(
             "stage=$stage exception=${error.javaClass.simpleName}: ${error.message ?: "operation failed"}"
 
     override fun release() {
+        audioLedPresentation?.invalidate(this)
         try {
             sourceClock?.let { source ->
                 try {
@@ -1425,13 +1457,32 @@ class AudioPlayer(
     }
 
     private fun observePresentation(timing: AudioOutputTiming, observedAtNs: Long): Boolean? {
-        val coverage = presentation.discardCoverage(timing)
-        discardCoverage = coverage?.first
         var playbackActive: Boolean? = null
         var playbackStateObserved = false
+        val led = audioLedPresentation
+        val disablePlayedSource = timing.virtualDiscard || codedPcmEvidence?.valid == false
+        if (led != null) {
+            if (!running.get() || isolationActive() || isolationOutputFenced || disablePlayedSource ||
+                timing.clockSource == AudioClockSource.HEAD_INVALID) {
+                led.invalidate(this)
+            } else {
+                playbackActive = output.playbackActive
+                playbackStateObserved = true
+                if (playbackActive != true) led.invalidate(this)
+            }
+        }
+        val coverage = if (led != null && playbackActive == true) {
+            val observation = presentation.observeSource(timing, observedAtNs)
+            if (observation.unmapped) led.invalidate(this)
+            else observation.point?.let { led.publish(this, it) }
+            observation.coverage
+        } else presentation.discardCoverage(timing, disablePlayedSource)
+        discardCoverage = coverage?.first
         if (!isolationOutputFenced && !audibleSourceReported && running.get()) {
-            playbackActive = output.playbackActive
-            playbackStateObserved = true
+            if (!playbackStateObserved) {
+                playbackActive = output.playbackActive
+                playbackStateObserved = true
+            }
             if (playbackActive == true) {
                 val proof = presentation.presentedSourceProof(timing, observedAtNs)
                 proof?.let {

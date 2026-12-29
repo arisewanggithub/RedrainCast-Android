@@ -20,8 +20,13 @@ internal class AudioPacketTiming(
 
     /** Observation only: do not impose recovery admission limits on legacy packets. */
     fun diagnosticDurationUs(bytes: ByteArray): Long? {
+        val frames = packetFrames(bytes) ?: return null
+        return frames * 1_000_000L / rate
+    }
+
+    fun packetFrames(bytes: ByteArray): Int? {
         if (bytes.isEmpty()) return null
-        val frames = when (codec) {
+        return when (codec) {
             "raw", "pcm" -> {
                 if (bytes.size % (channels * 2) != 0) return null
                 bytes.size / (channels * 2)
@@ -30,7 +35,6 @@ internal class AudioPacketTiming(
             "opus" -> opusFrames(bytes) { null } ?: return null
             else -> return null
         }
-        return frames * 1_000_000L / rate
     }
 
     fun endPts(pts: Long, bytes: ByteArray): Long {

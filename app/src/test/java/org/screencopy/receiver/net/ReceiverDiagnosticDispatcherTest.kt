@@ -7,6 +7,27 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class ReceiverDiagnosticDispatcherTest {
+    @Test fun startupCannotEvictAnAdmittedDiagnosticStart() {
+        val dispatcher = ReceiverDiagnosticDispatcher(2)
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val admission = CountDownLatch(1)
+        val startup = CountDownLatch(1)
+        try {
+            assertTrue(dispatcher.publishStartup("block") { entered.countDown(); resume.await(3, TimeUnit.SECONDS) })
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            assertTrue(dispatcher.publishAdmission { admission.countDown() })
+            assertTrue(dispatcher.publishStartup("old") { fail("Evicted report was delivered") })
+            assertTrue(dispatcher.publishStartup("new") { startup.countDown() })
+            assertFalse(dispatcher.publishAdmission { fail("Excess admission was delivered") })
+            resume.countDown()
+            assertTrue(admission.await(2, TimeUnit.SECONDS))
+            assertTrue(startup.await(2, TimeUnit.SECONDS))
+        } finally {
+            resume.countDown()
+            dispatcher.shutdownForTest()
+        }
+    }
     @Test fun startupReportCanReplaceQueuedRoutineReportWithoutWaitingForSubscriber() {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)

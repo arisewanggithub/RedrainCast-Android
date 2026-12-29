@@ -23,12 +23,100 @@ Both control HELLO offer and acknowledgement require the JSON integer
 `audioRecoveryCommitRevision:2`, including video-only sessions. Missing,
 Boolean, string, floating-point, exponent or other revisions are VERSION
 errors, never a fallback.
-Cross-platform and device interoperability have not been established.
+Independent presentation is the default. V4 peers may negotiate
+[optional audio-led presentation](#optional-audio-led-presentation) without
+changing track startup, recovery, or output proof. Cross-platform and device
+interoperability have not been established.
 The Android sender retains ordinary generic AAC/Opus selection. A higher CONFIG
 count, incarnation or generation is not a source-mapping requirement or a reason
 to permanently silence compressed audio. RAW retains its existing packet cutoff
 and timestamp-based completion. Saved codec choices are never silently changed
 to RAW, and there is no automatic codec fallback.
+
+### Optional audio-led presentation
+
+V4 peers with independent video-clock support can offer and acknowledge
+`audioLedPresentationVersion:1` in control HELLO. A peer that can prove shared
+monotonic PCM and video timing can select
+`videoClock:{"version":1,"mode":"audio-led","sourceTiming":"android-projection-monotonic-pcm"}`.
+Other dual-track casts select `independent`; single-track casts omit the
+selection. An unsupported explicit selection is rejected.
+
+Each qualified audio `STREAM_CONFIG` (RAW or coded) must set
+`sourceClockQualified:true`. Negotiation alone does not qualify a source
+generation; omit the flag when evidence is unavailable. RAW packet PTS
+identifies its first PCM frame directly, so RAW omits both
+`sourcePcmOriginUs` and `sourcePrimingFrames`.
+
+The Android MediaProjection sender does not offer these capabilities, and sends
+ordinary independent timing for RAW, AAC and Opus. `AudioRecord.getTimestamp()`
+does not identify the first source frame of a `read()` or expose a dropped-frame
+counter. In AOSP, [RecordTrack timestamps][record-track-timestamps] translate
+capture timing to the track's released-frame count, while the
+[RecordThread resampler can discard unread frames upstream][record-thread-overrun].
+The [JNI buffer size][record-buffer-size] is the track's `frameCount()`, not
+a bound on that upstream queue. A scheduling or timestamp watchdog could flag
+some stalls, but passing one cannot prove continuity. An ordinary timestamp is
+not clock attestation.
+
+Compressed playback has a separate V4 HELLO capability,
+`compressedAudioLedPresentationVersion:1`, and uses
+`sourceTiming:"android-projection-monotonic-coded-pcm"`. It does not use the
+RAW capability as a proxy. In addition to `sourceClockQualified:true`, a
+qualified coded CONFIG carries
+`sourcePcmOriginUs` as a decimal string for the native capture frame-zero
+origin. Transport recovery preserves the source epoch; restarting capture or
+losing continuity requires new evidence. The audio PTS is
+the timestamp of decoded frame zero for that AU, **including** the codec
+priming offset. In microseconds it is
+`sourcePcmOriginUs + floor((auStartOrdinal - primingFrames) * 1_000_000 / sampleRate)`,
+where `auStartOrdinal` is the cumulative decoded frame count before the AU
+from encoder start, and `primingFrames` is AAC `sourcePrimingFrames` or OpusHead
+pre-skip. Apply mathematical floor to the signed offset, not truncation toward
+zero: at 48 kHz, ordinal 2048 with 2112 priming frames starts at
+`sourcePcmOriginUs - 1334`, not `sourcePcmOriginUs - 1333`.
+
+* Opus qualification is for the ordinary TCP stream from
+  `c2.android.opus.encoder` with empty `codecOptions`: AOSP uses cumulative
+  processed-sample **end** timestamps and obtains the lookahead in OpusHead
+  from `OPUS_GET_LOOKAHEAD`. The sender validates the timestamp and packet
+  duration against submitted capture frames before normalizing it. The native
+  receiver decodes without implicit pre-skip and checks the actual frame
+  count against packet duration.
+* AAC qualification requires an explicit positive `KEY_ENCODER_DELAY` in
+  encoder output metadata, transmitted as `sourcePrimingFrames`, and validates
+  that the encoder AU timestamp represents the input start ordinal. The
+  receiver only uses that mapping when decoder outputs match submitted AU PTS
+  and the AAC-LC frame count. In particular AOSP C2SoftAacEnc reads FDK
+  encoder info but does not export its delay in the examined implementation;
+  ASC, packet cadence, and frame size cannot substitute for this evidence.
+  Encoders that omit delay or that do not match this timing remain independent.
+
+The receiver removes only coded samples before the attested origin, including
+on a replacement lane that starts within priming, and applies its existing
+decoder warmup separately on midstream recovery. A new lane must establish its
+own decoder output evidence and native AudioTrack timestamp. Without source
+attestation, playback remains independent. If attested AAC or Opus output
+does not match the declared timing or is not contiguous within the lane, the receiver fails the audio lane
+before submitting that PCM or using it as recovery proof. A sender losing
+qualification midstream retires that source generation and returns to
+ordinary timing. The profile does not apply to RTP; the Android
+production wire accepts only custom TCP media.
+
+[record-track-timestamps]: https://android.googlesource.com/platform/frameworks/av/+/refs/tags/android-15.0.0_r1/services/audioflinger/Tracks.cpp#3022
+[record-thread-overrun]: https://android.googlesource.com/platform/frameworks/av/+/refs/tags/android-15.0.0_r1/services/audioflinger/Threads.cpp#9502
+[record-buffer-size]: https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-15.0.0_r1/core/jni/android_media_AudioRecord.cpp#480
+
+The receiver uses only qualified native AudioTrack timestamp frames mapped to
+the actual submitted PCM spans before pruning. An observation keeps the native
+timestamp, expires after 100 ms and is not refreshed by padding, interpolation
+or diagnostic reads. The current lane owners fence publication and admission.
+Only held decoded pictures are scheduled by this clock. Startup and protected
+recovery keys do not wait for audio. When source position is unavailable, stale
+or more than 50 ms from the independent video position, video uses its existing
+anchor without declaring sync. Negotiated video is submitted to the Surface
+only when due; independent casts retain their existing scheduling. Track
+recovery, signaling, queue limits and deadlines are unchanged.
 
 ### Ordinary compressed-audio recovery revision 2
 
@@ -147,7 +235,7 @@ hold a state gate during I/O. Post-write state/proof is revalidated. Cross-socke
 retry can make an ERROR stale; permanent lane rejection plus each peer's
 original aggregate deadline gives bounded convergence, not simultaneous notice.
 
-Audio and video playback remain independent while recovery is possible. If
+Audio and video recovery remain independent. If
 recovery requested on an active V4 video lane remains unresolved for its
 original monotonic ten-second aggregate, the receiver ends the whole session
 with fatal TIMEOUT, including healthy audio. Retries, source changes and vacant
@@ -229,7 +317,7 @@ unsuccessful initial attempts into fatal ACTIVE-recovery timeouts.
 When recovery requested on an ACTIVE video lane reaches its original deadline,
 the session ends with fatal TIMEOUT even if the peer keeps its socket open.
 Until that terminal outcome, the sibling audio lane, worker, generation and
-clock remain independent.
+output clock remain independent of video recovery.
 Initial RAW audio likewise remains pending until its legacy COMPLETE is written
 before the READY deadline; a write at or after that deadline cannot activate it.
 Audio COMPLETE uses the same lock-free application-writer publication and
@@ -1512,8 +1600,11 @@ track-local deadlines and control-read/write liveness checks still apply.
 Audio recovery before first playback explicitly uses its own recovery startup
 state: video completion cannot restore the initial three-second timeout, and
 fresh audio is governed by its own cutoff and source/output measurements. Video
-continues on its independent monotonic timeline and cannot advance or re-anchor
-audio timing. Neither track's completion changes the other's deadline.
+cannot advance or re-anchor audio timing. Its independent monotonic timeline
+remains the default and fallback for
+[optional audio-led presentation](#optional-audio-led-presentation); startup
+and recovery proof do not wait for the other track. Neither track's completion
+changes the other's deadline.
 Native resets are spaced at least one second apart per track;
 sync requests at least 500 ms apart. These are rate limits, not new deadlines.
 Track generation exhaustion at signed-int32 maximum is fatal, never wraparound.

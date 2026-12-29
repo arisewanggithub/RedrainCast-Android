@@ -17,7 +17,9 @@ data class AudioFormat(
     val channels: Int,
     val configuration: ByteArray,
     val preSkip: Int = 0,
-    val outputGainQ8: Int = 0
+    val outputGainQ8: Int = 0,
+    val sourceClockQualified: Boolean = false,
+    val sourcePcmOriginUs: Long? = null
 )
 
 data class AccessUnit(val ptsUs: Long, val bytes: ByteArray, val keyFrame: Boolean = false, val rotation: Int = 0) {

@@ -673,7 +673,6 @@ class ReceiverLink internal constructor(
     var streamRecovery: Boolean = false
         private set
     internal var videoClock: Boolean = false
-        private set
     var uncappedFps: Boolean = false
         private set
     var audioOnlyVersion: Int? = null
@@ -1085,6 +1084,7 @@ class ReceiverLink internal constructor(
 
     internal fun selectVideoClock(request: JSONObject, settings: Settings) {
         requireVideoClock(settings)
+        // AudioRecord exposes neither a per-read source ordinal nor an independent loss counter.
         VideoClockProtocol.apply(request, videoClock, settings.video, settings.audio)
     }
 

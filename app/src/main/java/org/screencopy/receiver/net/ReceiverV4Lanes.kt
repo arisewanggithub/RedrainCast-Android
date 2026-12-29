@@ -25,7 +25,8 @@ internal class ReceiverV4Lanes(
     private val session: Long,
     private val token: String,
     enabledTracks: Set<Int>,
-    private val clock: () -> Long = { System.nanoTime() / 1_000_000 }
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
+    val presentation: org.screencopy.receiver.media.AudioLedPresentation? = null
 ) {
     class Lease internal constructor(val identity: LaneV4)
     data class Retirement(val lease: Lease, val sourceGeneration: Long, val worker: Any?)
@@ -148,6 +149,7 @@ internal class ReceiverV4Lanes(
                 slot.terminalCode ?: "PROTOCOL")
             protocolRequire(identity.incarnation > slot.lastIncarnation, "Media incarnation must advance")
             val replaced = slot.current?.retirement()
+            presentation?.retire(track, replaced?.worker)
             val cancelled = slot.current?.takeUnless { it.readyWriteReserved }?.readyWrite
             if (track == 2 && slot.lastIncarnation > 0 && slot.unresolvedAt == null)
                 slot.unresolvedAt = clock()
@@ -233,6 +235,7 @@ internal class ReceiverV4Lanes(
             slot.sourceConfiguration = canonical
             if (lease.identity.track == 2) slot.audioFormat = prepared.audioFormat
             val replaced = current.retirement().takeIf { advancingVideo }
+            presentation?.retire(lease.identity.track, replaced?.worker)
             slot.current = State(lease, Phase.CONSTRUCT,
                 if (advancingVideo && current.phase != Phase.ACTIVE) current.deadline else deadline,
                 recoveryEpoch = slot.recoveryEpoch,
@@ -252,6 +255,7 @@ internal class ReceiverV4Lanes(
             val current = state(lease, sourceGeneration) ?: return false
             if (current.phase != Phase.CONSTRUCT) return false
             slot.current = current.copy(phase = Phase.INSTALLED, worker = worker)
+            presentation?.install(lease.identity.track, worker)
             true
         }
     }
@@ -397,6 +401,7 @@ internal class ReceiverV4Lanes(
                 return@synchronized false
             val current = slot.current
             if (current != null && settlePublishedWrite(slot, current)) return@synchronized false
+            presentation?.retire(1, current?.worker)
             slot.disabled = true
             slot.terminalCode = "TIMEOUT"
             true
@@ -426,6 +431,7 @@ internal class ReceiverV4Lanes(
                     slot.attemptedGeneration > 0, "Audio ERROR for an unaccepted CONFIG")
             }
             if (slot.disabled || stopped) return null
+            presentation?.retire(track, slot.current?.worker)
             slot.disabled = true
             slot.terminalCode = code
             val previous = slot.current
@@ -678,6 +684,7 @@ internal class ReceiverV4Lanes(
                 if (current.phase == Phase.ACTIVE || now < current.deadline ||
                     settlePublishedWrite(slot, current)) null
                 else {
+                    presentation?.retire(current.lease.identity.track, current.worker)
                     if (current.lease.identity.track == 2 && slot.unresolvedAt == null) slot.unresolvedAt = now
                     slot.current = null
                     current.retirement() to current.readyWrite.takeUnless { current.readyWriteReserved }
@@ -689,6 +696,7 @@ internal class ReceiverV4Lanes(
     }
 
     fun stop(completions: MutableList<CompletableFuture<Boolean>>? = null): List<Retirement> {
+        presentation?.stop()
         stopped = true
         val removed = slots.mapNotNull { slot ->
             synchronized(slot.lock) {
@@ -706,6 +714,7 @@ internal class ReceiverV4Lanes(
         val slot = slot(lease.identity.track)
         val (retirement, cancelled) = synchronized(slot.lock) {
             val current = state(lease) ?: return null
+            presentation?.retire(lease.identity.track, current.worker)
             if (disable) slot.disabled = true
             if (lease.identity.track == 2 && slot.unresolvedAt == null) slot.unresolvedAt = clock()
             slot.current = null

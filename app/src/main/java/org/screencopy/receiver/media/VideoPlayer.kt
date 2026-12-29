@@ -61,9 +61,19 @@ class VideoPlayer private constructor(
     private var waiting: AccessUnit? = null
     private var firstKeyFrame = false
     private var heldOutput = -1
+    private var heldForAudio = false
+    private var heldForFuture = false
+    private var catchupSuccessor: VideoOutput? = null
+    internal var audioLedPresentation: AudioLedPresentation? = null
+    internal var presentationOwnerCurrent: () -> Boolean = { true }
+    internal var onPresentationBasis: (AudioLedPresentation.Mode) -> Unit = {}
+    private var lastPresentationMode: AudioLedPresentation.Mode? = null
+    private var lastPresentationModeLogAtNs: Long? = null
     private var heldPtsUs = 0L
     private var heldRotation = 0
     private var heldPath = VideoPathStatistics(null, null)
+    private var heldBytes = 0
+    private var heldFlags = 0
     private val pathStatistics = VideoPathStatisticsCache(
         if (format.videoColor != null) DecodedVideoStatistics(VideoStreamFormat.Hdr10, null, null, null) else null)
     internal fun videoPathStatistics(): VideoPathStatistics =
@@ -74,6 +84,7 @@ class VideoPlayer private constructor(
     private val rotations = VideoRotationTimeline()
     private var heldAtNs = 0L
     private var waitingAtNs = 0L
+    private var inputStallPaused = false
     private var stage = VideoStage.SELECT
     private var delayUs: Long? = null
     private var inputBytes = 0
@@ -360,6 +371,7 @@ class VideoPlayer private constructor(
                     protectedRecoveryPictureIndex = -1
                 }
                 decoder.flushForIsolation()
+                catchupSuccessor = null
                 isolationCallbackFence = null
                 decodedOutputIndex = -1
                 decodedOutputPtsUs = -1
@@ -436,8 +448,8 @@ class VideoPlayer private constructor(
             }
             isolationMode = request.mode
             if (request.mode == IsolationMode.NORMAL) isolationIngress = null
-            if (request.mode != IsolationMode.NORMAL && heldOutput >= 0) {
-                val held = VideoOutput(heldOutput, heldPtsUs, outputBytes, outputFlags, heldPath)
+            while (request.mode != IsolationMode.NORMAL && heldOutput >= 0) {
+                val held = VideoOutput(heldOutput, heldPtsUs, heldBytes, heldFlags, heldPath)
                 observeIsolationBuffer(held)
                 observeIsolationPicture(held)
                 isolationBoundaryHeldPictures++
@@ -456,6 +468,7 @@ class VideoPlayer private constructor(
                 isolationDiscardedPictures++
                 decodedSkipped++
                 if (protectedRecoveryPictureIndex == index) protectedRecoveryPictureIndex = -1
+                promoteCatchupSuccessor()
             }
         }
         if (applied && request.mode == IsolationMode.DECODE_DROP && request.fenceBeforeCut)
@@ -642,29 +655,65 @@ class VideoPlayer private constructor(
                     DiagnosticCodec.from(format.mime), format.width, format.height, format.frameRate, supportsRenderedStatistics))
         }
         onPlaybackStep()
+        var holdingFutureOutput = false
         if (heldOutput >= 0) {
+            val audioLed = audioLedPresentation
+            val firstPicture = renderSubmitted == 0L
             stage = VideoStage.CLOCK
             // Only decoded pictures are replaceable; keep admitting every compressed dependency.
             for (index in 0 until 8) {
                 if (!running.get()) return
                 stage = VideoStage.CLOCK
-                delayUs = schedulingClock(heldPtsUs).delayUs
-                if (delayUs?.let { it < 0 } != true || protectedRecoveryPictureIndex == heldOutput) break
-                val newer = dequeuePicture() ?: break
+                val independent = schedulingClock(heldPtsUs)
+                delayUs = independent.delayUs
+                if (protectedRecoveryPictureIndex == heldOutput) break
+                val decision = audioLed?.schedule(heldPtsUs, independent, recovery = false, first = firstPicture)
+                if ((decision?.delayUs ?: delayUs)?.let { it < 0 } != true ||
+                    heldForAudio && decision?.mode != AudioLedPresentation.Mode.AUDIO) break
+                if (audioLed != null && !presentationOwnerCurrent()) break
+                val newer = catchupSuccessor ?: dequeuePicture() ?: break
                 if (!running.get()) return
+                if (audioLed != null) {
+                    // Keep the due picture if replacement would defer this submission. The single
+                    // successor is promoted after submission, not accumulated in a decoded FIFO.
+                    if (protectedRecoveryPictureIndex == newer.index ||
+                        !audioLed.admitCatchup(this, heldPtsUs, newer.ptsUs, independent,
+                            checkNotNull(decision).mode, firstPicture,
+                            { running.get() && presentationOwnerCurrent() }, clock::monotonicNs)) {
+                        catchupSuccessor = newer
+                        break
+                    }
+                }
+                val wasHeldForFuture = heldForFuture
+                catchupSuccessor = null
                 stage = VideoStage.OUTPUT_RELEASE
                 releaseWithoutRender(heldOutput)
                 diagnosticVideo(DiagnosticVideoStage.SKIPPED, heldPtsUs, reason = DiagnosticReason.REPLACED)
                 decodedSkipped++
                 hold(newer)
+                heldForAudio = decision?.mode == AudioLedPresentation.Mode.AUDIO
+                heldForFuture = wasHeldForFuture
             }
             if (!running.get()) return
             stage = VideoStage.CLOCK
             val timing = diagnostics.videoTiming(diagnosticSession, diagnosticGeneration)
             val schedulingClock = schedulingClock(heldPtsUs)
+            val recoveryPicture = protectedRecoveryPictureIndex == heldOutput
+            val presentation = audioLed?.schedule(heldPtsUs, schedulingClock, recoveryPicture, firstPicture)
+            holdingFutureOutput = presentation?.due == false
+            if (holdingFutureOutput) heldForFuture = true
+            if (presentation?.mode == AudioLedPresentation.Mode.AUDIO) heldForAudio = true
+            if (presentation != null && presentation.mode != AudioLedPresentation.Mode.RECOVERY &&
+                presentation.mode != lastPresentationMode &&
+                lastPresentationModeLogAtNs?.let { schedulingClock.readAtNs - it >= 1_000_000_000L } != false) {
+                lastPresentationMode = presentation.mode
+                lastPresentationModeLogAtNs = schedulingClock.readAtNs
+                onPresentationBasis(presentation.mode)
+            }
             // Sustained lateness permits immediate output, not a shifted timeline that retains delay.
-            if (dropStaleOutput && schedulingClock.delayUs?.let { it < -250_000 } == true &&
-                protectedRecoveryPictureIndex != heldOutput) {
+            val stalePolicy = dropStaleOutput && !recoveryPicture && !heldForAudio && catchupSuccessor == null &&
+                (presentation == null || presentation.mode == AudioLedPresentation.Mode.INDEPENDENT)
+            if (stalePolicy && schedulingClock.delayUs?.let { it < -250_000 } == true) {
                 if (staleSinceNs == null) staleSinceNs = schedulingClock.readAtNs
                 if (lastStalePtsUs?.let { heldPtsUs > it } != false) {
                     stalePictures = (stalePictures + 1).coerceAtMost(3)
@@ -680,17 +729,16 @@ class VideoPlayer private constructor(
                 presentLateOutput = false
             }
             val mappingBefore = schedulingClock.mappingRevision
-            delayUs = schedulingClock.delayUs
+            delayUs = presentation?.delayUs ?: schedulingClock.delayUs
             // Retain a possibly final static-screen update, but keep admitting codec dependencies.
-            val waitingForLatest = dropStaleOutput && delayUs?.let { it < -250_000 } == true &&
-                protectedRecoveryPictureIndex != heldOutput && !presentLateOutput
+            val waitingForLatest = presentation?.due == false ||
+                stalePolicy && delayUs?.let { it < -250_000 } == true && !presentLateOutput
             val scheduleNowNs = schedulingClock.readAtNs
             applyDueRotation(scheduleNowNs)
             // Waiting for this picture's own deadline lets catch-up replace it forever with future output.
             val rotationReady = presentedRotation == -1 || heldRotation == presentedRotation ||
                 scheduleNowNs >= lastSubmittedAtNs
             if (!waitingForLatest && rotationReady) {
-                if (delayUs?.let { it < -250_000 } == true) lateRendered++
                 stage = VideoStage.OUTPUT_RELEASE
                 requireSupportedRotation(format.videoColor != null, heldRotation)
                 if (presentedRotation == -1 && heldRotation == 0) {
@@ -701,51 +749,64 @@ class VideoPlayer private constructor(
                 if (!running.get()) return
                 if (format.videoColor != null && !outputAvailable())
                     throw PlaybackException("HDR output became unavailable; restart casting with SDR", "UNSUPPORTED_CONFIG")
-                val statisticsEpoch = statisticsEpoch()
-                if (statisticsEpoch != 0L) pathStatistics.scheduled(heldPtsUs, heldPath, statisticsEpoch)
                 val renderDelayUs = delayUs?.coerceAtLeast(0) ?: 0
                 val scheduleAtNs = scheduleNowNs
                 val requestedNs = Math.addExact(scheduleAtNs, Math.multiplyExact(renderDelayUs, 1_000L))
-                val renderAtNs = maxOf(requestedNs, lastSubmittedAtNs, videoTimeline.schedule(heldPtsUs).readAtNs)
+                val renderAtNs = if (audioLed == null)
+                    maxOf(requestedNs, lastSubmittedAtNs, videoTimeline.schedule(heldPtsUs).readAtNs) else scheduleNowNs
                 val mappingAfter = if (timing != null) mappingRevision() else 0L
-                val intendedNs = if (timing != null) delayUs?.let {
+                val independentDeadline = presentation == null || presentation.mode == AudioLedPresentation.Mode.INDEPENDENT
+                val intendedNs = if (timing != null && independentDeadline) delayUs?.let {
                     try { Math.addExact(scheduleAtNs, Math.multiplyExact(it, 1_000L)) }
                     catch (_: ArithmeticException) { null }
                 } else null
-                val token = timing?.begin(heldPtsUs, intendedNs, renderAtNs, mappingAfter,
-                    mappingBefore == mappingAfter, schedulingClock, scheduleAtNs)
                 val timingEnabled = diagnostics.enabled("receiver", diagnosticSession, DiagnosticKind.VIDEO_PROGRESS)
                 val callAtNs = if (timingEnabled) clock.monotonicNs() else null
-                var releaseSucceeded = false
-                try {
-                    decoder.releaseOutput(heldOutput, renderAtNs)
-                    if (BuildConfig.DEBUG) GeometryTrace.event(this, "receiver.release", heldRotation,
-                        format.width, format.height, ptsUs = heldPtsUs, related = format, timeNs = renderAtNs)
-                    releaseSucceeded = true
-                    lastSubmittedAtNs = renderAtNs
-                    if (presentedRotation != heldRotation) {
-                        presentedRotation = heldRotation
-                        pendingRotation = renderAtNs to heldRotation
-                        applyDueRotation(clock.monotonicNs())
+                val admittedAtNs = if (audioLed == null) renderAtNs else
+                    audioLed.admit(this, heldPtsUs, checkNotNull(presentation).mode, recoveryPicture, firstPicture,
+                        schedulingClock, { running.get() && presentationOwnerCurrent() }, clock::monotonicNs)
+                if (admittedAtNs != null) {
+                    val statisticsEpoch = statisticsEpoch()
+                    if (statisticsEpoch != 0L) pathStatistics.scheduled(heldPtsUs, heldPath, statisticsEpoch)
+                    val token = timing?.begin(heldPtsUs, intendedNs, admittedAtNs, mappingAfter,
+                        mappingBefore == mappingAfter, schedulingClock.takeIf { independentDeadline }, scheduleAtNs,
+                        independent = independentDeadline)
+                    var releaseSucceeded = false
+                    try {
+                        decoder.releaseOutput(heldOutput, admittedAtNs)
+                        releaseSucceeded = true
+                        if (delayUs?.let { it < -250_000 } == true) lateRendered++
+                        if (BuildConfig.DEBUG) GeometryTrace.event(this, "receiver.release", heldRotation,
+                            format.width, format.height, ptsUs = heldPtsUs, related = format, timeNs = admittedAtNs)
+                        lastSubmittedAtNs = admittedAtNs
+                        if (presentedRotation != heldRotation) {
+                            presentedRotation = heldRotation
+                            pendingRotation = admittedAtNs to heldRotation
+                            applyDueRotation(clock.monotonicNs())
+                        }
+                        if (protectedRecoveryPictureIndex == heldOutput) protectedRecoveryPictureIndex = -1
+                    } finally {
+                        timing?.finish(token, releaseSucceeded)
                     }
-                    if (protectedRecoveryPictureIndex == heldOutput) protectedRecoveryPictureIndex = -1
-                } finally {
-                    timing?.finish(token, releaseSucceeded)
+                    val returnedAtNs = if (timingEnabled) clock.monotonicNs() else null
+                    diagnosticVideo(DiagnosticVideoStage.RELEASED, heldPtsUs, sourceAtNs = admittedAtNs,
+                        delayUs = schedulingClock.delayUs,
+                        heldNs = callAtNs?.let { elapsedNs(it, heldAtNs) },
+                        releaseCallNs = if (returnedAtNs != null && callAtNs != null) elapsedNs(returnedAtNs, callAtNs) else null)
+                    renderSubmitted++
+                    if (heldForFuture && pendingOutputAtNs != null)
+                        pendingOutputAtNs = clock.monotonicNs()
+                    heldOutput = -1
+                    reportPresentation()
+                    promoteCatchupSuccessor()
                 }
-
-                val returnedAtNs = if (timingEnabled) clock.monotonicNs() else null
-                diagnosticVideo(DiagnosticVideoStage.RELEASED, heldPtsUs, sourceAtNs = renderAtNs, delayUs = delayUs,
-                    heldNs = callAtNs?.let { elapsedNs(it, heldAtNs) },
-                    releaseCallNs = if (returnedAtNs != null && callAtNs != null) elapsedNs(returnedAtNs, callAtNs) else null)
-                renderSubmitted++
-                heldOutput = -1
-                reportPresentation()
             }
         }
 
         if (waiting == null) {
             waiting = nextVideoPacket()
             waitingAtNs = clock.monotonicNs()
+            inputStallPaused = false
         }
         val packet = waiting
         if (packet != null) {
@@ -784,6 +845,14 @@ class VideoPlayer private constructor(
                     pendingOutputAtNs = clock.monotonicNs()
                 firstKeyFrame = true
                 waiting = null
+            } else if (holdingFutureOutput) {
+                inputStallPaused = true
+                LockSupport.parkNanos(2_000_000L)
+                if (Thread.interrupted()) throw InterruptedException()
+            } else if (inputStallPaused) {
+                // Codec backpressure during an intentional output hold is not an input stall.
+                waitingAtNs = clock.monotonicNs()
+                inputStallPaused = false
             } else if (clock.monotonicNs() - waitingAtNs > 3_000_000_000L) fail(VideoFault.INPUT_STALL)
         }
         if (heldOutput < 0) dequeuePicture()?.let(::hold)
@@ -890,12 +959,22 @@ class VideoPlayer private constructor(
     private fun hold(output: VideoOutput) {
         val rotation = rotations.at(output.ptsUs)
         heldOutput = output.index
+        heldForAudio = false
+        heldForFuture = false
         heldPtsUs = output.ptsUs
         heldPath = output.path
+        heldBytes = output.size
+        heldFlags = output.flags
         heldRotation = rotation
         heldAtNs = clock.monotonicNs()
         outputBytes = output.size
         outputFlags = output.flags
+    }
+
+    private fun promoteCatchupSuccessor() {
+        val successor = catchupSuccessor ?: return
+        catchupSuccessor = null
+        hold(successor)
     }
 
     private fun reportPresentation() {

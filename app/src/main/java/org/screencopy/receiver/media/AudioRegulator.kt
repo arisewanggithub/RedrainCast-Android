@@ -529,7 +529,7 @@ internal class AudioRegulator(private val rate: Int, private val channels: Int, 
 }
 
 /** Device frames include underrun silence; source presentation must not. */
-internal class AudioPresentationTimeline(private val rate: Int) {
+internal class AudioPresentationTimeline(private val rate: Int, trackPlayedSource: Boolean = false) {
     internal data class Span(val deviceStart: Long, val deviceEnd: Long, val sourceStart: Long, val sourceEnd: Long)
     private val spans = ArrayDeque<Span>()
     private var deviceWritten = 0L
@@ -537,6 +537,7 @@ internal class AudioPresentationTimeline(private val rate: Int) {
     private var sourcePresented = 0L
     private data class OriginalSpan(val start: Long, val end: Long, val sourceStart: Long, val sourceUnits: Long)
     private val original = ArrayDeque<OriginalSpan>()
+    private var playedSourceSpans = if (trackPlayedSource) ArrayDeque<OriginalSpan>() else null
     private val proofSpans = ArrayDeque<OriginalSpan>()
     private var proofComplete = false
     private var exactMapping = true
@@ -550,7 +551,34 @@ internal class AudioPresentationTimeline(private val rate: Int) {
         originalPresentedStart = null
         originalPresentedEnd = null
     }
-    @Synchronized fun discardCoverage(timing: AudioOutputTiming): Pair<Coverage, Boolean>? {
+    internal data class SourceObservation(val coverage: Pair<Coverage, Boolean>?, val point: PlayedSourcePoint?,
+                                          val unmapped: Boolean = false)
+
+    @Synchronized fun observeSource(timing: AudioOutputTiming, nowNs: Long): SourceObservation {
+        val coverage = discardCoverageLocked(timing)
+        val history = playedSourceSpans
+        val frame = timing.qualifiedTimestampFrames
+        val stamp = timing.timestampAtNs
+        if (history == null || frame == null || stamp == null ||
+            timing.virtualDiscard || timing.clockSource != AudioClockSource.TIMESTAMP ||
+            nowNs - stamp !in 0..AudioPosition.TIMESTAMP_VALID_NS || frame !in 1..deviceWritten)
+            return SourceObservation(coverage, null)
+        // Use the last handed-off position at a boundary, not the next unplayed span.
+        while (history.firstOrNull()?.let { it.end < frame } == true) history.removeFirst()
+        val span = history.firstOrNull()
+        if (span == null || frame <= span.start || span.sourceUnits <= 0)
+            return SourceObservation(coverage, null, unmapped = true)
+        val units = span.sourceStart + (frame - span.start) * span.sourceUnits / (span.end - span.start)
+        return SourceObservation(coverage, PlayedSourcePoint(units / rate, stamp))
+    }
+
+    @Synchronized fun discardCoverage(timing: AudioOutputTiming,
+                                      disablePlayedSource: Boolean = false): Pair<Coverage, Boolean>? {
+        if (disablePlayedSource) playedSourceSpans = null
+        return discardCoverageLocked(timing)
+    }
+
+    private fun discardCoverageLocked(timing: AudioOutputTiming): Pair<Coverage, Boolean>? {
         val frame = timing.qualifiedTimestampFrames ?: return null
         if (!exactMapping || timing.virtualDiscard || timing.clockSource != AudioClockSource.TIMESTAMP || frame !in 1..deviceWritten)
             return null
@@ -621,6 +649,11 @@ internal class AudioPresentationTimeline(private val rate: Int) {
                 else original.addLast(OriginalSpan(deviceWritten, deviceWritten + accepted,
                     originalSourceStartUnits ?: 0, units))
             }
+            playedSourceSpans?.let {
+                if (it.size >= rate / 4 + 2) it.removeFirst()
+                it.addLast(OriginalSpan(deviceWritten, deviceWritten + accepted,
+                    originalSourceStartUnits ?: 0, if (originalSourceStartUnits != null) units else 0))
+            }
             submittedUnits(accepted, units)
         }
         return samples
@@ -678,6 +711,7 @@ internal class AudioPresentationTimeline(private val rate: Int) {
         sourceWritten = 0
         sourcePresented = 0
         original.clear()
+        playedSourceSpans?.clear()
         proofSpans.clear()
         proofComplete = false
         exactMapping = true

@@ -861,8 +861,11 @@ internal class EncodedOutput(
                     val buffer = checkNotNull(encoder.getOutputBuffer(index)).duplicate()
                     buffer.position(info.offset); buffer.limit(info.offset + info.size)
                     val bytes = ByteArray(info.size).also(buffer::get)
-                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) configure(bytes)
-                    else packet(bytes, info.presentationTimeUs, info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0)
+                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                        configure(bytes)
+                    } else {
+                        packet(bytes, info.presentationTimeUs, info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0)
+                    }
                 }
                 if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0)
                     throw IOException("CAPTURE_FAILED: Android encoder ended unexpectedly")

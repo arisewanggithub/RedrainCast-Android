@@ -5,18 +5,22 @@ import java.util.concurrent.locks.ReentrantLock
 
 /** Routine reports may be dropped and outlive their session; subscribers must not own media resources. */
 internal class ReceiverDiagnosticDispatcher(private val capacity: Int = 64) {
-    private data class Item(val line: String, val subscriber: (String) -> Unit)
+    private data class Item(val line: String, val subscriber: (String) -> Unit, val evictable: Boolean = true)
     private val lock = ReentrantLock()
     private val queue = ArrayDeque<Item>()
     @Volatile private var stopped = false
     init { require(capacity > 0) }
     private val worker = Thread(::consume, "receiver-diagnostic-reports").apply { isDaemon = true; start() }
 
-    fun publish(line: String, subscriber: (String) -> Unit): Boolean {
+    fun publish(line: String, subscriber: (String) -> Unit): Boolean = offer(Item(line.take(4096), subscriber))
+
+    fun publishAdmission(action: () -> Unit): Boolean = offer(Item("", { action() }, evictable = false))
+
+    private fun offer(item: Item): Boolean {
         if (stopped || !lock.tryLock()) return false
         try {
             if (stopped || queue.size == capacity) return false
-            queue.addLast(Item(line.take(4096), subscriber))
+            queue.addLast(item)
         } finally { lock.unlock() }
         LockSupport.unpark(worker)
         return true
@@ -26,7 +30,11 @@ internal class ReceiverDiagnosticDispatcher(private val capacity: Int = 64) {
         lock.lock()
         try {
             if (stopped) return false
-            if (queue.size == capacity) queue.removeFirst()
+            if (queue.size == capacity) {
+                val evict = queue.indexOfFirst { it.evictable }
+                if (evict < 0) return false
+                queue.removeAt(evict)
+            }
             queue.addLast(Item(line.take(4096), subscriber))
         } finally { lock.unlock() }
         LockSupport.unpark(worker)

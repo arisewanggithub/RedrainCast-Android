@@ -3,6 +3,7 @@ package dev.redrain.cast.diagnostics
 import android.content.Context
 import dev.redrain.cast.LocalNetworkPermission
 import dev.redrain.cast.SharingSettings
+import org.json.JSONObject
 import java.net.InetSocketAddress
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -14,6 +15,15 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+
+internal fun writeDiagnosticResponse(response: JSONObject, protocol: DiagnosticProtocol,
+                                     allowed: () -> Boolean, write: (ByteArray) -> Unit): Boolean {
+    if (!protocol.beforeWrite(response)) return false
+    val bytes = (response.toString() + "\n").toByteArray(Charsets.UTF_8)
+    if (!allowed()) return false
+    write(bytes)
+    return protocol.beforeWrite(response)
+}
 
 /** Separate plain TCP sockets and budgets; never uses a casting executor, timer or socket. */
 internal class DiagnosticListener(
@@ -210,10 +220,10 @@ internal class DiagnosticListener(
                 }
                 val writeDeadline = deadline(socket, 2000, if (acquired) "slow_client" else null, current)
                 try {
-                    if (!current.beforeWrite(response)) break
-                    socket.outputStream.write((response.toString() + "\n").toByteArray(Charsets.UTF_8))
-                    socket.outputStream.flush()
-                    if (!current.beforeWrite(response)) break
+                    if (!writeDiagnosticResponse(response, current, { !closed.get() && allowed() }) {
+                            socket.outputStream.write(it)
+                            socket.outputStream.flush()
+                        }) break
                 } finally { writeDeadline.cancel(false) }
                 if (current.closing) break
             }

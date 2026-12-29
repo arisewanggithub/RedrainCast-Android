@@ -28,7 +28,8 @@ internal class ControlWriter(
     observed: (Message, Boundary, Int, Int, Long) -> Unit = { _, _, _, _, _ -> },
     private val closeTransport: () -> Unit = { socket.close() },
     private val beforeTrackPoll: () -> Unit = {},
-    private val beforeOrdinaryWrite: () -> Unit = {},
+    private val beforeOrdinaryWrite: (Message) -> Unit = {},
+    private val claimSessionAccept: () -> Boolean = { true },
     private val beforeTrackOffer: () -> Unit = {},
     private val beforeIdleWaitForTests: () -> Unit = {},
     private val afterCloseFenceForTests: () -> Unit = {},
@@ -500,14 +501,16 @@ internal class ControlWriter(
                 }
                 if (!isTelemetry) {
                     val item = checkNotNull(publication)
-                    beforeOrdinaryWrite()
+                    beforeOrdinaryWrite(selected)
                     item.journal.report(::observed, item.packets, item.bytes, item.oldest)
                     observed(selected, Boundary.WRITING, ordinaryState.first, ordinaryState.second, ordinaryState.third)
                 } else observed(selected, Boundary.WRITING, -1, -1, -1)
                 writingSince = clock()
                 val isCurrent = publication?.current() ?: true
                 val claimed = if (publication == null) true else synchronized(this) {
-                    if (publication.retired || !isCurrent) false else {
+                    // Once SESSION_ACCEPT is authorized, terminal enqueue cannot overtake this claim.
+                    if (publication.retired || !isCurrent ||
+                        selected.type == Type.SESSION_ACCEPT && !claimSessionAccept()) false else {
                         publication.started = true
                         true
                     }

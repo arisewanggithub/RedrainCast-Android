@@ -44,15 +44,19 @@ class VirtualDiscardAudioOutputTest {
         val now = AtomicLong(1_000_000_000)
         val clock = PlaybackClock(now::get) { now.addAndGet(it * 1_000_000) }.apply { audioExpected = true }
         val output = VirtualDiscardAudioOutput(48000, 2, now::get)
-        val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), clock,
+        val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf(), sourceClockQualified = true), clock,
             { code, detail -> fail("$code: $detail") }, { output })
         try {
+            val timeline = AudioPlayer::class.java.getDeclaredField("presentation")
+                .apply { isAccessible = true }.get(player)
+            assertNull(AudioPresentationTimeline::class.java.getDeclaredField("playedSourceSpans")
+                .apply { isAccessible = true }.get(timeline))
             val write = AudioPlayer::class.java.getDeclaredMethod("write", ShortArray::class.java,
                 Long::class.javaPrimitiveType, dev.redrain.cast.diagnostics.DiagnosticAudioTiming::class.java,
-                Long::class.javaPrimitiveType).apply { isAccessible = true }
+                Long::class.javaPrimitiveType, Int::class.javaObjectType).apply { isAccessible = true }
             val pump = AudioPlayer::class.java.getDeclaredMethod("pumpOutput", Boolean::class.javaPrimitiveType)
                 .apply { isAccessible = true }
-            write.invoke(player, ShortArray(1920), 1_000_000L, null, 0L)
+            write.invoke(player, ShortArray(1920), 1_000_000L, null, 0L, null)
             pump.invoke(player, false)
             val initial = checkNotNull(clock.currentUs())
             now.addAndGet(10_000_000)

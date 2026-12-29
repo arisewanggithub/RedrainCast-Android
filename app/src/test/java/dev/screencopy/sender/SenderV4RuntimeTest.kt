@@ -50,6 +50,8 @@ class SenderV4RuntimeTest {
                 object : ScrcpyAdapter.Sink {
                     override fun config(track: Int, generation: Int, config: org.json.JSONObject) {
                         if (!nativeStarted.get()) failure.set(java.io.IOException("Configuration preceded native source start"))
+                        if (config.has("sourceClockQualified"))
+                            failure.set(java.io.IOException("AudioRecord does not prove capture continuity"))
                         configured.countDown()
                     }
                     override fun packet(packet: Wire.Message) { }
@@ -82,16 +84,23 @@ class SenderV4RuntimeTest {
                 server.accept().use { control ->
                     sockets.add(control)
                     control.soTimeout = 5000
-                    assertEquals("[4]", WireV4.read(control.inputStream).json().getJSONArray("versions").toString())
+                    val helloOffer = WireV4.read(control.inputStream).json()
+                    assertEquals("[4]", helloOffer.getJSONArray("versions").toString())
+                    assertFalse(helloOffer.has("audioLedPresentationVersion"))
+                    assertFalse(helloOffer.has("compressedAudioLedPresentationVersion"))
                     WireV4.write(control.outputStream, Message.json(Type.HELLO,
                         Wire.obj("role" to "receiver", "name" to "Fixture", "versions" to JSONArray().put(4),
                             "videoRotation" to true, "uncappedFps" to true,
                             "streamRecovery" to true, "streamRecoveryVersion" to 2,
                             "audioRecoveryCommitRevision" to org.screencopy.receiver.protocol.AudioRecoveryCommit.REVISION,
                             "videoClockVersion" to 1,
+                            "audioLedPresentationVersion" to 1, "compressedAudioLedPresentationVersion" to 1,
                             "receiverOptions" to ReceiverOptionProtocol.IMPLEMENTED.wireValue())))
                     val request = WireV4.read(control.inputStream)
                     assertEquals(Type.SESSION_REQUEST, request.type)
+                    if (blockAudioAcknowledgement)
+                        assertEquals("independent", request.json().getJSONObject("videoClock").getString("mode"))
+                    else assertFalse(request.json().has("videoClock"))
                     val session = request.session
                     WireV4.write(control.outputStream, Message.json(Type.SESSION_ACCEPT,
                         Wire.obj("tracks" to if (blockAudioAcknowledgement) JSONArray().put(1).put(2) else JSONArray().put(1),

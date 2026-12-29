@@ -14,7 +14,8 @@ internal data class AudioClockObservation(
 )
 
 internal data class VideoSchedulingClock(
-    val delayUs: Long?, val readAtNs: Long, val mappingRevision: Long, val positionUs: Long?
+    val delayUs: Long?, val readAtNs: Long, val mappingRevision: Long, val positionUs: Long?,
+    val anchorAtNs: Long? = null
 )
 
 internal data class AudioStartDecision(

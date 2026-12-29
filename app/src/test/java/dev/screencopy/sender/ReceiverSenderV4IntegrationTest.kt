@@ -40,6 +40,7 @@ class ReceiverSenderV4IntegrationTest {
         val producer = Executors.newSingleThreadScheduledExecutor()
         val keyframe = Executors.newSingleThreadExecutor()
         val keyframeSent = AtomicBoolean()
+        val qualifiedPcmSeen = AtomicBoolean(true)
         val backend = Mockito.mock(ProjectionCapture::class.java)
         val unusedSink = Mockito.mock(ScrcpyAdapter.Sink::class.java)
         val sink = AtomicReference<ScrcpyAdapter.Sink>()
@@ -83,6 +84,7 @@ class ReceiverSenderV4IntegrationTest {
                     message.json().optString("state") == "stream-recovery-complete" &&
                     message.json().optInt("track") == 2) audioProof.countDown()
             }, audioFactory = { format, clock, failed ->
+                qualifiedPcmSeen.set(format.sourceClockQualified)
                 testAudioPlayer(format, clock, failed, { PresentedAudio(presented) })
             }, videoFactory = { format, clock, failed, generation ->
                 VideoPlayer(format, clock, failed, Decoder { rendered.countDown() }, generation)
@@ -101,6 +103,7 @@ class ReceiverSenderV4IntegrationTest {
                 assertTrue("audio proof: statuses=$statuses diagnostics=$diagnostics", audioProof.await(8, TimeUnit.SECONDS))
                 assertTrue("video streaming: statuses=$statuses diagnostics=$diagnostics", streaming.await(8, TimeUnit.SECONDS))
                 assertTrue(rendered.await(1, TimeUnit.SECONDS))
+                assertFalse("Ordinary RAW configuration must remain unqualified", qualifiedPcmSeen.get())
                 // Audio proof was written before the video key, so Streaming is a control-read barrier.
                 val field = SenderSession::class.java.getDeclaredField("v4Tracks").apply { isAccessible = true }
                 assertTrue((field.get(sender) as SenderV4Tracks).isActive(2))
