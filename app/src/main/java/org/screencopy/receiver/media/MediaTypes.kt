@@ -8,7 +8,8 @@ data class VideoFormat(
     val frameRate: Int,
     val rotation: Int = 0,
     val videoColor: org.screencopy.receiver.protocol.HdrVideoColor? = null,
-    val toneMapToSdr: Boolean = false
+    val toneMapToSdr: Boolean = false,
+    val windowsAv1Sdr: Boolean = false
 )
 
 data class AudioFormat(
@@ -20,7 +21,8 @@ data class AudioFormat(
     val outputGainQ8: Int = 0,
     val sourceClockQualified: Boolean = false,
     val sourcePcmOriginUs: Long? = null,
-    val estimatedSourceClock: Boolean = false
+    val estimatedSourceClock: Boolean = false,
+    val windowsEstimatedSourceClock: Boolean = false
 )
 
 data class AccessUnit(val ptsUs: Long, val bytes: ByteArray, val keyFrame: Boolean = false, val rotation: Int = 0) {

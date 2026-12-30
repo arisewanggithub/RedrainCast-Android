@@ -163,8 +163,16 @@ For AAC with reported priming, the sender compares the end of each queued AU
 with the freshness cutoff on the capture frame timeline, including on lane
 replacement. COMMIT still identifies the selected AU by its exact wire PTS.
 
-The receiver uses its existing native played-PCM mapping. Ordinary video
-waits when that mapping or a fresh native output timestamp is unavailable,
+The receiver interpolates its existing native played-PCM mapping for RAW,
+Opus and AAC with reported priming, 80 ms behind local monotonic time. The
+same bounds described for the Windows profile below apply: only fresh
+native observations in the same contiguous mapped region can bracket that
+position, and the receiver never extrapolates beyond a confirmed observation.
+The approximately 40 ms cadence observed on Android informed the delay; it is
+not a setting or a capture-loss correction. AAC with unknown priming keeps the
+prior approximate stepped estimate rather than interpolating a guessed
+priming offset. Ordinary video waits when the applicable mapping or a
+fresh native output timestamp is unavailable,
 and follows usable audio regardless of its skew from the independent video
 clock. Only the first picture and protected recovery pictures may bypass
 audio timing to prove startup or recovery. Audio continues while video waits;
@@ -191,6 +199,117 @@ on `ScreenCopyReceiver`: `VIDEO_PRESENTATION_SELECTED` reports selection,
 priming), and rate-limited `VIDEO_PRESENTATION_BASIS profile=estimated` events
 report `basis=AUDIO` on actual video admission or `basis=WAIT_AUDIO` when ordinary video is held.
 Neither the panel nor these logs measure physical display/speaker alignment.
+
+#### Windows estimated audio-led sync v1 (Android receiver)
+
+With the existing V4 recovery revision 2, audio COMMIT revision 2 and video
+clock revision 1, the Android receiver acknowledges the exact integer offer
+`windowsEstimatedAudioLedPresentationVersion:1`. This is separate from the
+Android estimated capability. An eligible Windows WGC and WASAPI
+Process_Loopback sender explicitly selects `videoClock` version 1,
+`mode:"audio-led"`, `sourceTiming:"windows-wgc-process-loopback-estimated-pcm-v1"`,
+with both tracks, empty `video.codecOptions` and `audio.source:"output"` on the ordinary TCP transport.
+Unsupported selection is rejected, not retried as independent playback.
+
+Two additional codec/color combinations use this same timing/audio profile.
+They require exact names in the HELLO `optionalFeatures:{"version":1,"supported":[...]}`
+intersection and in SESSION_ACCEPT, without requiring telemetry or diagnostics:
+`videoClock.windows.av1.sdr.v1` for AV1 Profile 0 8-bit 4:2:0 SDR, and
+`videoClock.windows.hevc.hdr10.v1` for HEVC Main10 native HDR10. Selection is
+inferred from `video.codec` and the existing exact `videoColor` object, not a new
+clock selection member. The receiver acknowledges only the selected combination
+at session acceptance. H.264 and HEVC SDR (including sender-tone-mapped SDR)
+retain their base Windows-v1 behavior and require neither additional ID.
+
+AV1 advertisement requires an installed Main8 video decoder. CONFIG is checked
+for one bounded low-overhead sequence header, 8-bit SDR color and compatible
+raster; ordinary pictures must retain that sequence, contain a complete displayed
+frame and carry truthful random-access flags. The decoder is configured for Main8,
+and output must report SDR before use. Actual raster/rate decoder support is
+checked at CONFIG; unsupported formats fail explicitly without codec fallback.
+HDR advertisement additionally requires HDR-v1 negotiation, a hardware HDR10
+decoder, the attached display/mode's effective HDR10 support, and a live native
+HDR surface route. The existing Main10 SPS/SEI, exact color acknowledgement,
+BT2020/PQ/limited decoder-output validation and unrotated direct SurfaceView
+path remain authoritative. This Windows combination never uses receiver-side
+HDR-to-SDR mapping or silently downgrades; output loss fences rendering.
+Both combinations retain decoded-key plus frame-rendered startup/recovery proof
+and ordinary audio-led admission. JVM/source validation is not physical HDR,
+scanout, live sender interoperability or device decoder evidence.
+
+Audio is 48 kHz stereo. RAW uses each packet's first-frame QPC PTS and carries
+no coded origin or priming metadata. Captured silent samples still belong to
+that packet's source span; receiver padding does not. AAC-LC (1024 frames per
+AU) and Opus (960 frames per AU) require canonical positive decimal string
+`estimatedSourcePcmOriginUs`, within `1..floor(Int64.MaxValue / 48000)` and
+consistent with the usable timestamp range. AAC requires known integer
+`sourcePrimingFrames` in `1..8192`. Opus omits that field and requires canonical
+OpusHead with matching pre-skip `0..9600`, `codecDelayNs` equal to the floor of
+pre-skip in nanoseconds, and `seekPrerollNs:80000000`. Coded CONFIG must use
+`audioRecovery:"deferred-v1"`, omitting `recoveryPtsUs`. Invalid mapping is
+rejected before READY. No strict or retired timing fields are allowed.
+
+Coded AU PTS is the origin plus the signed floor of `(encoder ordinal -
+priming) * 1000000 / 48000`. The sender uses **unshifted** capture-end time
+for recovery freshness; COMMIT identifies the first selected AU by its exact
+**wire** PTS. An off-grid marker or incorrect bootstrap flag on the current
+attempt fails audio with track-local `AUDIO_FAILED`. Replacement CONFIG replays
+immutable audio source metadata; audio source or codec restart requires a new
+cast. The receiver verifies
+decoded PTS, sample count and continuity, distinguishes encoder AU0 from
+midstream bootstrap, and removes one AAC AU or four Opus AUs of midstream
+warmup separately from origin-relative priming. READY or COMMIT alone does
+not confer played-source authority or prove the sender's capture cutoff.
+
+READY write claim, packet enqueue and COMPLETE write claim enforce both the exact attempt's
+deadline and the original recovery deadline. Their deadline sample and short
+in-memory admission or claim are serialized with lane expiry; the claim does not
+hold the lane lock over the socket write. A matching successful COMPLETE already
+published before expiry arbitration wins only if written before both deadlines;
+an older completion cannot clear a newer recovery deadline. A COMMIT arriving
+after only its attempt deadline retires that attempt without disabling audio
+while the original aggregate still allows a retry.
+
+Ordinary video requires a fresh native played-audio observation from the current
+lane at final admission. In this Windows-selected opt-in profile, the receiver
+interpolates the source position at **80 ms behind local monotonic time**, only
+between two accepted raw native-timestamp/mapped-source anchors in the same
+continuous source region. Two approximately 40 ms native authority advances
+provide one advance of jitter room; the delay is an internal presentation bound,
+not a sender setting, native authority, or a claim of physical synchronization.
+Each bracket is at most 80 ms in native time and source time; gross rate changes
+outside 1/2..2 source-time/native-time reset history instead of becoming a new
+slope. Native freshness remains 100 ms. History is capped at 160 ms and 64 raw
+anchors; losing a required bracket to either bound pauses video, never falls
+back to the raw ceiling. Repeated anchors do not renew freshness. Interpolation
+never continues past the latest confirmed anchor or submits above its PTS.
+Padding, missing source mapping, source discontinuity, invalidation and audio
+replacement/recovery fence history, even when a native timestamp skips across
+the gap. Region continuity uses the existing input-mapping tolerance of strictly
+less than one microsecond for integer-microsecond wire PTS quantization; mapped
+source positions themselves are not normalized or advanced by that tolerance.
+A new continuous bracket is required before ordinary video resumes.
+
+The existing worker rechecks this local policy at actual release; no future
+Surface submission bypasses it, and no new polling loop, timer or scheduler is
+introduced. It retains one held decoded picture and at most one parked successor,
+the existing bounded codec backpressure, encoded queue byte/count/span limits
+and 250 ms bounded pressure admission/error behavior. Under overload, only
+already-due pictures can replace a held picture using the existing bounded
+catch-up pass. This adds an intentional 80 ms video presentation delay when
+brackets are available; scheduling/decoder backlog is not a new delay guarantee.
+Strict and independent modes retain their prior behavior, and sync remains
+off by default. This is receiver-local policy:
+no wire fields, capability versions, selected profiles or proof contracts change.
+
+Same-clock samples bracket the admission CAS, which
+orders admission against retirement and publication. A stale post-CAS sample
+or expired bracket conservatively rejects admission; freshness is not guaranteed at the later
+output call. There is no independent fallback or clock extrapolation
+over unmapped output. Lane retirement revokes authority; protected video
+startup/recovery pictures and their proof remain independent. This receiver
+compatibility does not attest capture completeness, physical synchronization,
+or Windows hardware interoperability.
 
 ### Ordinary compressed-audio recovery revision 2
 
@@ -911,7 +1030,7 @@ The empty supplemental row and unmeasured Playback epoch and Occluded fields
 are absent from the Android panel; the Windows comparison remains unchanged.
 
 The display-only golden manifest `fixtures/playback-statistics-display.json`
-uses local `displayContractVersion: 2`, `wireContractChanged: false`. The
+uses local `displayContractVersion: 3`, `wireContractChanged: false`. The
 Windows canonical comparison manifest is copied without schema changes to
 `fixtures/playback-statistics-display-contract.json`. Both manifests specify
 measured audio payload bitrate in kbps; measured and configured video bitrate
@@ -984,7 +1103,9 @@ display changes.
 
 | Item | Aligned meaning | Honest platform difference |
 |---|---|---|
-| Presented FPS / Presented | Source-picture presentation progress, separate from decoded/scheduled | Android counts MediaCodec frame-rendered callbacks. Windows counts successful presentation API calls, not physical scanout. |
+| Submitted FPS (Android) | Source pictures submitted to MediaCodec for rendering per second | Separate from decoder output and asynchronous render callbacks. |
+| Render callback FPS / Render callbacks (Android); Presented FPS / Presented (Windows) | Source-picture presentation progress, separate from decoded/submitted | Android counts MediaCodec frame-rendered callbacks. Windows counts successful presentation API calls. Neither measures physical scanout. |
+| Renderer discard % (Android) | Recent explicit renderer discards / (submissions + explicit renderer discards) | Unavailable with no resolved decisions; delayed/missing render callbacks and network losses do not enter this denominator. |
 | Packets / Span / Size | Waiting encoded packet count and their actual packet-start PTS span, excluding dequeued/in-flight codec work; Android Size includes queued encoded and retained input bytes | Android shows each track's packet, byte and selected timestamp ceilings (250/500/750/1000/2000 ms); retained decoded recovery is a subset, not double-counted. |
 | Last activity | Age since last received media packet / valid control message | Not oldest queued-packet age, source freshness or a health verdict. |
 | Playback epoch | Equivalent native playback-instance lifetime, if available | Not displayed on Android; Audio instance is not a full playback epoch. |

@@ -321,6 +321,9 @@ class AudioPlayer(
     private var decodeReservation = 0
     private var recoveryStartAtNs: Long? = null
     private val codedPcmEvidence = format.sourcePcmOriginUs?.let { CodedPcmEvidence(format, it) }
+    internal val supportsAndroidInterpolation: Boolean
+        get() = format.estimatedSourceClock && !format.windowsEstimatedSourceClock &&
+            (format.codec == "pcm" || codedPcmEvidence != null && (format.codec != "aac" || format.preSkip > 0))
     private var startup = StartupTrim(format.preSkip, format.sampleRate)
     private var codecWarmup = StartupTrim(0, format.sampleRate)
     @Volatile private var totalFrames = 0L
@@ -917,9 +920,10 @@ class AudioPlayer(
     private fun validateCodedPcmTiming(priming: Int?) {
         if (codedPcmEvidence == null || priming != null) return
         audioLedPresentation?.invalidate(this)
-        if (format.estimatedSourceClock) return
+        if (format.estimatedSourceClock && !format.windowsEstimatedSourceClock) return
         // An unmatched buffer cannot establish where real PCM starts or prove recovery.
-        throw PlaybackException("${format.codec.uppercase()} decoder output does not match attested PCM timing", "AUDIO_FAILED")
+        val profile = if (format.windowsEstimatedSourceClock) "Windows-v1" else "attested"
+        throw PlaybackException("${format.codec.uppercase()} decoder output does not match $profile PCM timing", "AUDIO_FAILED")
     }
 
     private fun write(samples: ShortArray, ptsUs: Long, timing: DiagnosticAudioTiming?, packetId: Long,
@@ -1298,9 +1302,13 @@ class AudioPlayer(
         if (slice.frames > 0) queueResampled(samples, slice, rawPtsUs)
     }
 
-    private fun originalSourceUnits(ptsUs: Long, skipFrames: Int): Long =
-        codedPcmEvidence?.sourceUnits(ptsUs, skipFrames)
-            ?: Math.addExact(Math.multiplyExact(ptsUs, format.sampleRate.toLong()), skipFrames * 1_000_000L)
+    private fun originalSourceUnits(ptsUs: Long, skipFrames: Int): Long {
+        val coded = codedPcmEvidence?.sourceUnits(ptsUs, skipFrames)
+        if (coded != null) return coded
+        if (format.windowsEstimatedSourceClock && format.codec != "pcm")
+            throw PlaybackException("Missing Windows coded PCM mapping", "AUDIO_FAILED")
+        return Math.addExact(Math.multiplyExact(ptsUs, format.sampleRate.toLong()), skipFrames * 1_000_000L)
+    }
 
     private fun queueResampled(samples: ShortArray, slice: TrimmedAudio, rawPtsUs: Long): Unit =
         timedAudioWork(DiagnosticAudioTiming.RESAMPLING) {

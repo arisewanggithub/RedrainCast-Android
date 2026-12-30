@@ -118,6 +118,31 @@ class ReceiverV4LanesTest {
         })
     }
 
+    @Test fun windowsOrdinaryAdmissionRejectsBracketCrossingWithoutAnotherPublisher() {
+        val video = Any()
+        val audio = Any()
+        val presentation = AudioLedPresentation(estimated = true, windowsEstimated = true)
+        presentation.install(1, video)
+        presentation.install(2, audio)
+        presentation.publish(audio, PlayedSourcePoint(960_000, 10_000_000))
+        presentation.publish(audio, PlayedSourcePoint(1_000_000, 50_000_000))
+        val independent = VideoSchedulingClock(0, 100_000_000, 0, 1_000_000)
+        val atCutoff = 130_000_000L
+        val mode = AudioLedPresentation.Mode.AUDIO
+        fun admit(vararg samples: Long): Long? {
+            val clock = samples.iterator()
+            return presentation.admit(video, 980_000, mode, false, false, independent, { true }, clock::nextLong)
+        }
+        fun catchup(vararg samples: Long): Boolean {
+            val clock = samples.iterator()
+            return presentation.admitCatchup(video, 980_000, 990_000, independent, mode, false, { true }, clock::nextLong)
+        }
+        assertNull(admit(atCutoff, atCutoff + 1))
+        assertFalse(catchup(atCutoff, atCutoff + 1))
+        assertEquals(atCutoff, admit(atCutoff, atCutoff))
+        assertTrue(catchup(atCutoff, atCutoff))
+    }
+
     @Test fun surfaceCloseBetweenOwnerCheckAndAdmissionCasFencesCurrentAndLateInstall() {
         val presentation = AudioLedPresentation()
         val registry = ReceiverV4Lanes(session, token, setOf(1), presentation = presentation)

@@ -439,6 +439,34 @@ class PlaybackStatisticsTest {
         sampler.sample(1000, input())
         val snapshot = sampler.sample(2000, input(count = 200).copy(video = VideoStatistics(100, 80, 30, 70, 1_100_000)))
         assertEquals(30.0, snapshot.recentSkippedPercent!!, 0.0)
+        assertEquals(80.0, snapshot.submittedFps!!, 0.0)
+        assertEquals(3000.0 / 110, snapshot.recentRendererDiscardPercent!!, 0.00001)
+    }
+
+    @Test fun rendererDecisionsDoNotDependOnCallbackAvailabilityOrArrivalWindow() {
+        val sampler = PlaybackStatisticsSampler()
+        fun video(now: Long, decoded: Long, submitted: Long, discarded: Long, callbacks: Long?) =
+            sampler.sample(now, input().copy(video = VideoStatistics(decoded, submitted, discarded, callbacks, null)))
+        video(1000, 0, 0, 0, null)
+        val noCallbacks = video(2000, 19, 12, 3, null)
+        assertNull(noCallbacks.presentedFps)
+        assertEquals(19.0, noCallbacks.decodedFps!!, 0.0)
+        assertEquals(12.0, noCallbacks.submittedFps!!, 0.0)
+        assertEquals(20.0, noCallbacks.recentRendererDiscardPercent!!, 0.0)
+        assertNull(video(3000, 19, 12, 3, 5).recentRendererDiscardPercent)
+        val callbackOnly = video(4000, 19, 12, 3, 12)
+        assertEquals(7.0, callbackOnly.presentedFps!!, 0.0)
+        assertEquals(0.0, callbackOnly.submittedFps!!, 0.0)
+        assertNull(callbackOnly.recentRendererDiscardPercent)
+        assertNull(video(4000, 20, 13, 3, 12).recentRendererDiscardPercent)
+        assertEquals(0.0, video(5000, 21, 14, 3, 12).recentRendererDiscardPercent!!, 0.0)
+        val discardedOnly = video(6000, 22, 14, 4, 12)
+        assertEquals(100.0, discardedOnly.recentRendererDiscardPercent!!, 0.0)
+        assertNull(discardedOnly.forDisplay(8501).recentRendererDiscardPercent)
+        assertNull(discardedOnly.forDisplay(8501).submittedFps)
+        val newGeneration = sampler.sample(7000, input(generation = 2, count = 100))
+        assertNull(newGeneration.recentRendererDiscardPercent)
+        assertNull(newGeneration.submittedFps)
     }
 
     @Test fun epochsGenerationsCounterRegressionsAndHiddenResetNeverAverageAcrossBaselines() {
@@ -460,6 +488,8 @@ class PlaybackStatisticsTest {
         assertNull(replacement.decodedFps)
         assertNull(replacement.presentedFps)
         assertNull(replacement.recentSkippedPercent)
+        assertNull(replacement.submittedFps)
+        assertNull(replacement.recentRendererDiscardPercent)
         assertNull(replacement.recentSilenceMs)
         assertNull(replacement.recentDiscardedMs)
         assertEquals(10.0, checkNotNull(replacement.rxFps), 0.0)
@@ -492,7 +522,7 @@ class PlaybackStatisticsTest {
             org.screencopy.receiver.protocol.StrictJson.decode(it.readBytes())
         }
         val model = PlaybackStatisticsText.display(PlaybackStatisticsSampler().sample(1000, input()), 1080, 1920)
-        assertEquals(2, fixture.getInt("displayContractVersion"))
+        assertEquals(3, fixture.getInt("displayContractVersion"))
         assertFalse(fixture.getBoolean("wireContractChanged"))
         assertEquals(fixture.getString("header"), model.header)
         for ((group, fields) in listOf("kpis" to model.kpis, "totals" to model.totals,

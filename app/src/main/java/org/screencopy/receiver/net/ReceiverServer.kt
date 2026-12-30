@@ -211,6 +211,10 @@ class ReceiverServer private constructor(
         org.screencopy.receiver.protocol.ReceiveCapabilities()
     },
     private val videoSurface: ((VideoFormat) -> Surface)? = null,
+    private val nativeHdrSurfaceAvailable: () -> Boolean = { false },
+    private val windowsAv1DecoderAvailable: () -> Boolean = {
+        org.screencopy.receiver.media.WindowsAv1Video.decoderAvailable()
+    },
     private val timeMilliseconds: () -> Long = { System.nanoTime() / 1_000_000 },
     private val controlWrite: (Socket, Message) -> Unit = { target, message -> Wire.write(target.outputStream, message) },
     private val v4ControlWrite: (Socket, Message) -> Unit = { target, message -> WireV4.write(target.outputStream, message) },
@@ -293,6 +297,7 @@ class ReceiverServer private constructor(
             org.screencopy.receiver.protocol.ReceiveCapabilities()
         },
         videoSurface: ((VideoFormat) -> Surface)? = null,
+        nativeHdrSurfaceAvailable: () -> Boolean = { false },
         incidentSave: () -> ((String, JSONObject) -> Unit) = { { _, _ -> } },
         onAudioSubmitted: (Long, Long, Long) -> Unit = { _, _, _ -> },
         @Suppress("UNUSED_PARAMETER") liveCastAccess: LiveReceiverCastAccess? = null,
@@ -302,7 +307,7 @@ class ReceiverServer private constructor(
         discoveryDiagnosticSubscriber = { android.util.Log.i("ScreenCopyReceiver", it) }, onVideoRotation = onVideoRotation,
         acquireSession = acquireSession, instanceId = instanceId, onFramePresented = onFramePresented,
         supportsPlaybackStatistics = supportsPlaybackStatistics, receiveCapabilities = receiveCapabilities,
-        videoSurface = videoSurface,
+        videoSurface = videoSurface, nativeHdrSurfaceAvailable = nativeHdrSurfaceAvailable,
         // The legacy UDP v1 hook needs a synchronous pre-HELLO negotiation fence. Keep it
         // test-only rather than allowing diagnostic work to delay accept, control or Stop.
         incidentSave = incidentSave, onAudioSubmitted = onAudioSubmitted, displayNetworks = displayNetworks)
@@ -989,12 +994,14 @@ class ReceiverServer private constructor(
         private val trackControlPublications = Array(3) { Any() }
         private fun offerTrackControl(track: Int, message: Message, current: () -> Boolean,
                                       admitted: () -> Unit = {}, onWritten: () -> Unit = {},
-                                      onWriteCompleted: ((Long) -> Unit)? = null): Boolean {
+                                      onWriteCompleted: ((Long) -> Unit)? = null,
+                                      guardWriteClaim: ((() -> Boolean) -> Boolean)? = null): Boolean {
             var queuedWriter: ControlWriter? = null
             val queued = withLaneCompletions { synchronized(trackControlPublications[track]) {
                 writer?.let { target ->
                     queuedWriter = target
-                    target.offerTrackWithWritten(track, message, current, admitted, onWritten, onWriteCompleted)
+                    target.offerTrackWithWritten(track, message, current, admitted, onWritten, onWriteCompleted,
+                        guardWriteClaim)
                 } ?: false
             } }
             if (queued) checkNotNull(queuedWriter).queueAdmittedForTests(message)
@@ -1052,13 +1059,19 @@ class ReceiverServer private constructor(
         private var audioLedNegotiated = false
         private var compressedAudioLedNegotiated = false
         private var estimatedAudioLedNegotiated = false
+        private var windowsEstimatedAudioLedNegotiated = false
+        private fun usableWindowsVideoCombinations(): Set<String> =
+            VideoClockProtocol.windowsCombinations(windowsEstimatedAudioLedNegotiated,
+                windowsEstimatedAudioLedNegotiated && windowsAv1DecoderAvailable(),
+                hdrVideoVersion == 1, receiveCapabilities(), nativeHdrSurfaceAvailable())
         private var negotiatedOptions = ReceiverOptionCapabilities()
         private var audioOnlyNegotiated = false
         fun checkHdrOutput() {
             val caps = receiveCapabilities()
             val toneMapped = activeVideoFormat?.toneMapToSdr == true
             if (request?.videoColor != null && (!caps.acceptsHdr ||
-                caps.nativeHdrAvailable != true && !toneMapped))
+                caps.nativeHdrAvailable != true && !toneMapped ||
+                request?.windowsEstimatedAudioLed == true && !nativeHdrSurfaceAvailable()))
                 mediaFailed(ProtocolException("UNSUPPORTED_CONFIG",
                     "HDR display output became unavailable; restart casting with SDR"))
         }
@@ -1067,6 +1080,9 @@ class ReceiverServer private constructor(
             if (format.videoColor == null) return format
             val caps = receiveCapabilities()
             protocolRequire(caps.acceptsHdr, "HDR output is unavailable; restart casting with SDR", "UNSUPPORTED_CONFIG")
+            protocolRequire(request?.windowsEstimatedAudioLed != true ||
+                caps.nativeHdrAvailable == true && nativeHdrSurfaceAvailable(),
+                "Windows HDR10 requires an available native HDR surface; restart casting with SDR", "UNSUPPORTED_CONFIG")
             return format.copy(toneMapToSdr = caps.nativeHdrAvailable != true)
         }
         private val statisticsSampler = PlaybackStatisticsSampler()
@@ -2273,6 +2289,10 @@ class ReceiverServer private constructor(
                     mediaChannels[lease.identity.track - 1] = null
                 retireV4Attempt(retirement)
             }
+            finishV4LaneRetirement(lease, lane, error)
+        }
+
+        private fun finishV4LaneRetirement(lease: ReceiverV4Lanes.Lease, lane: Connection, error: Exception) {
             lane.closeTransport()
             onDiscoveryDiagnostic("event=V4_LANE_RETIRED track=${lease.identity.track} " +
                 "incarnation=${lease.identity.incarnation} error=${error.javaClass.simpleName}")
@@ -2385,16 +2405,25 @@ class ReceiverServer private constructor(
         private fun disableV4Audio(code: String, detail: String,
                                    expired: ReceiverV4Lanes.Failure? = null,
                                    peer: org.screencopy.receiver.protocol.AudioTrackFailure? = null) {
+            val (failure, lane) = withMediaLock { detachDisabledV4Audio(code, expired, peer) } ?: return
+            finishV4AudioDisable(failure, lane, code, detail, peer)
+        }
+
+        private fun detachDisabledV4Audio(code: String, expired: ReceiverV4Lanes.Failure? = null,
+                                          peer: org.screencopy.receiver.protocol.AudioTrackFailure? = null
+        ): Pair<ReceiverV4Lanes.Failure, Connection?>? {
+            val failure = expired ?: v4Lanes?.disableTrack(2, code, peer, pendingV4LaneCompletions.get()) ?: return null
+            val lane = mediaChannels[1]
+            mediaChannels[1] = null
+            failure.retirement?.let(::retireV4Attempt)
+            return failure to lane
+        }
+
+        private fun finishV4AudioDisable(failure: ReceiverV4Lanes.Failure, lane: Connection?,
+                                         code: String, detail: String,
+                                         peer: org.screencopy.receiver.protocol.AudioTrackFailure? = null) {
             dev.redrain.cast.capture.PrivateAudioCapture.invalidate(this)
-            val disabled = withMediaLock {
-                val failure = expired ?: v4Lanes?.disableTrack(2, code, peer, pendingV4LaneCompletions.get()) ?: return
-                val lane = mediaChannels[1]
-                mediaChannels[1] = null
-                failure.retirement?.let(::retireV4Attempt)
-                failure to lane
-            }
-            disabled.second?.closeV4AudioTransport()
-            val failure = disabled.first
+            lane?.closeV4AudioTransport()
             if (peer == null && failure.generation > 0 && failure.incarnation > 0 &&
                 accepted && !stopping.get()) {
                 val message = org.screencopy.receiver.protocol.AudioTrackFailure(code, detail,
@@ -2629,6 +2658,7 @@ class ReceiverServer private constructor(
             try {
                 ingress?.validated(packet)
                 audioIngress?.validated(packet)
+                val lease = lane?.mediaLaneLease
                 val pressure = try {
                     if (!streamRecovery) { target.offer(packet, audioDurationUs); null }
                     else if (snapshot?.settings?.estimatedAudioLed == true && lane?.mediaLaneLease != null && target is VideoPlayer) {
@@ -2641,6 +2671,10 @@ class ReceiverServer private constructor(
                             error.pressure
                         }
                     }
+                    else if (snapshot?.settings?.windowsEstimatedAudioLed == true && lease != null && target is AudioPlayer)
+                        target.tryOfferGuarded(packet, audioDurationUs) { enqueue ->
+                            checkNotNull(v4Lanes).admitWindowsAudio(lease, message.generation, target, enqueue)
+                        }
                     else target.tryOffer(packet, audioDurationUs)
                 } finally {
                     val after = (target as? VideoPlayer)?.isolationIngress
@@ -3008,7 +3042,7 @@ class ReceiverServer private constructor(
                     }
                 }
             } catch (error: ProtocolException) {
-                if (error.code != "TIMEOUT") throw error
+                if (error.code !in setOf("TIMEOUT", "AUDIO_FAILED")) throw error
                 audioCommitFailed(lease, message.generation, worker, error)
             }
         }
@@ -3018,19 +3052,33 @@ class ReceiverServer private constructor(
             val cause = (failure as? java.util.concurrent.CompletionException)?.cause ?: failure
             val error = cause as? Exception ?: IOException("Audio COMMIT callback failed", cause)
             if (cause is InterruptedException) Thread.currentThread().interrupt()
-            withRetirementLock {
+            val trackFailure = (error as? ProtocolException)?.code?.takeIf { it in setOf("TIMEOUT", "AUDIO_FAILED") }
+            val finish: () -> Unit = withRetirementLock {
                 withMediaLock {
+                    val lanes = v4Lanes ?: return
                     val current = withTrackLock(2) {
                         accepted && !stopping.get() && active.get() === this &&
                             audioV4Lease === lease && audio === worker &&
-                            v4Lanes?.current(lease, generation, worker) == true
+                            lanes.current(lease, generation, worker)
                     }
                     if (!current) return
-                    if (error is ProtocolException && error.code == "TIMEOUT")
-                        disableV4Audio("TIMEOUT", checkNotNull(error.message))
-                    else fatalV4LaneIfCurrent(lease, error, generation)
+                    if (trackFailure == null) {
+                        fatalV4LaneIfCurrent(lease, error, generation)
+                        return
+                    }
+                    val expired = if (trackFailure == "TIMEOUT" && request?.windowsEstimatedAudioLed == true) {
+                        lanes.expiredAudio(now(), pendingV4LaneCompletions.get()) ?: run {
+                            val lane = mediaChannels[1]?.takeIf { it.mediaLaneLease === lease } ?: return
+                            detachV4Lane(lane, lease)
+                            return@withMediaLock { finishV4LaneRetirement(lease, lane, error) }
+                        }
+                    } else null
+                    val (disabled, lane) = detachDisabledV4Audio(trackFailure, expired) ?: return
+                    val detail = checkNotNull(error.message)
+                    return@withMediaLock { finishV4AudioDisable(disabled, lane, trackFailure, detail) }
                 }
             }
+            finish()
         }
 
         private fun createControlWriter(observeWrites: Boolean = true) = ControlWriter(socket, { message ->
@@ -3260,15 +3308,19 @@ class ReceiverServer private constructor(
                     VideoClockProtocol.estimatedAudioLedSupported(h)
                 protocolRequire(protocolVersion != WireV4.VERSION || streamRecovery && videoClockNegotiated,
                     "Protocol v4 requires independent track recovery and clock negotiation", "UNSUPPORTED_CONFIG")
+                windowsEstimatedAudioLedNegotiated = protocolVersion == WireV4.VERSION && videoClockNegotiated &&
+                    !virtualAudio && !dev.redrain.cast.BuildConfig.HYBRID_AUDIO_EXPERIMENT &&
+                    VideoClockProtocol.windowsEstimatedAudioLedSupported(h)
                 val audioOnlyOffer = if (h.has("audioOnlyVersion")) h.integer("audioOnlyVersion") else null
                 protocolRequire(audioOnlyOffer == null || audioOnlyOffer > 0, "Invalid audioOnlyVersion")
                 audioOnlyNegotiated = audioOnlyOffer == 1 && !virtualAudio
                 protocolRequire(!h.has("preparedOpusOriginVersion"), "Retired prepared audio capability")
                 negotiatedOptions = ReceiverOptionProtocol.capabilities(h).intersect(
                     ReceiverOptionCapabilities(supportsPlaybackStatistics && !virtualAudio, true, true))
+                val diagnosticFeatures = if (dev.redrain.cast.BuildConfig.DEBUG && protocolVersion == WireV4.VERSION)
+                    OptionalFeatureProtocol.DIAGNOSTIC_FEATURES else emptySet()
                 negotiatedOptionalFeatures = OptionalFeatureProtocol.intersect(h,
-                    if (dev.redrain.cast.BuildConfig.DEBUG && protocolVersion == WireV4.VERSION)
-                        OptionalFeatureProtocol.DIAGNOSTIC_FEATURES else emptySet())
+                    diagnosticFeatures + usableWindowsVideoCombinations())
                 withLive("HELLO", Unit) { it.finishValidatedHello(hello.payload, h) }
                 controlEvidence?.handshake("helloOffer", "validated", hello)
                 evidenceHandshakeStage = null
@@ -3284,6 +3336,7 @@ class ReceiverServer private constructor(
                 if (audioLedNegotiated) VideoClockProtocol.offerAudioLed(response)
                 if (compressedAudioLedNegotiated) VideoClockProtocol.offerCompressedAudioLed(response)
                 if (estimatedAudioLedNegotiated) VideoClockProtocol.offerEstimatedAudioLed(response)
+                if (windowsEstimatedAudioLedNegotiated) VideoClockProtocol.offerWindowsEstimatedAudioLed(response)
                 if (audioOnlyNegotiated) response.put("audioOnlyVersion", 1)
                 if (negotiatedOptions.playbackStats || negotiatedOptions.videoQueueLimitMs ||
                     negotiatedOptions.audioQueueLimitMs)
@@ -3353,7 +3406,8 @@ class ReceiverServer private constructor(
                 onScreenEvent(ReceiverScreenEvent.Connecting)
                 request = Request.parse(negotiation.json(), negotiatedOptions, hdrVideoVersion == 1,
                     receiveCapabilities(), audioOnlyNegotiated, videoClockNegotiated, audioLedNegotiated,
-                    compressedAudioLedNegotiated, estimatedAudioLedNegotiated)
+                    compressedAudioLedNegotiated, estimatedAudioLedNegotiated, windowsEstimatedAudioLedNegotiated,
+                    negotiatedOptionalFeatures.intersect(usableWindowsVideoCombinations()))
                 controlStatistics.validControl(now())
                 val settings = checkNotNull(request)
                 telemetryNegotiated = SessionTelemetryProtocol.supported(negotiation.json())
@@ -3361,7 +3415,7 @@ class ReceiverServer private constructor(
                 liveDiagnosticsNegotiated = telemetryNegotiated && liveDiagnosticsOffered &&
                     negotiation.json().opt("liveDiagnostics") is Int &&
                     negotiation.json().optInt("liveDiagnostics") == 1
-                sessionOptionalFeatures = if (liveDiagnosticsNegotiated)
+                val diagnosticSessionFeatures = if (liveDiagnosticsNegotiated)
                     negotiatedOptionalFeatures.filterTo(mutableSetOf()) {
                         it in OptionalFeatureProtocol.DIAGNOSTIC_VIDEO_DROP_POINTS && settings.videoEnabled ||
                             it == OptionalFeatureProtocol.DIAGNOSTIC_VIDEO_KEY_REQUEST && settings.videoEnabled ||
@@ -3369,6 +3423,9 @@ class ReceiverServer private constructor(
                             it == OptionalFeatureProtocol.DIAGNOSTIC_ISOLATION_INSPECT ||
                             it == OptionalFeatureProtocol.DIAGNOSTIC_ISOLATION_INSPECT_PENDING
                     } else emptySet()
+                sessionOptionalFeatures = diagnosticSessionFeatures + if (settings.windowsEstimatedAudioLed)
+                    setOfNotNull(VideoClockProtocol.windowsCombination(settings.videoCodec, settings.videoColor))
+                else emptySet()
                 liveTailNegotiated = liveDiagnosticsNegotiated && liveTailOffered &&
                     negotiation.json().opt("liveDiagnosticTail") is Int &&
                     negotiation.json().optInt("liveDiagnosticTail") == 1
@@ -3385,15 +3442,19 @@ class ReceiverServer private constructor(
                 evidenceHandshakeStage = null
                 actualVideo = if (settings.videoEnabled) "" else "Video: N/A (disabled)"
                 requestSummary = settings.summary
-                if (settings.estimatedAudioLed)
+                if (settings.windowsEstimatedAudioLed)
+                    onDiscoveryDiagnostic("event=VIDEO_PRESENTATION_SELECTED session=$session profile=windows-estimated-v1 codec=${settings.audioCodec}")
+                else if (settings.estimatedAudioLed)
                     onDiscoveryDiagnostic("event=VIDEO_PRESENTATION_SELECTED session=$session profile=estimated codec=${settings.audioCodec}")
                 else if (estimatedAudioLedNegotiated && settings.videoEnabled && !settings.audioLedPresentation)
                     onDiscoveryDiagnostic("event=VIDEO_PRESENTATION_SELECTED session=$session profile=independent " +
                         "reason=not-selected")
                 if (protocolVersion == WireV4.VERSION) {
                     val lanes = ReceiverV4Lanes(session, mediaToken, settings.tracks.toSet(), ::now,
-                        org.screencopy.receiver.media.AudioLedPresentation(estimated = settings.estimatedAudioLed)
-                            .takeIf { settings.audioLedPresentation })
+                        org.screencopy.receiver.media.AudioLedPresentation(estimated = settings.estimatedAudioLed,
+                            windowsEstimated = settings.windowsEstimatedAudioLed,
+                            androidEstimated = settings.estimatedAudioLed && !settings.windowsEstimatedAudioLed)
+                            .takeIf { settings.audioLedPresentation }, settings.windowsEstimatedAudioLed)
                     synchronized(active) {
                         if (!running.get() || active.get() !== this) return
                         v4Lanes = lanes
@@ -3884,9 +3945,12 @@ class ReceiverServer private constructor(
                 if (stopping.get() || v4Lanes?.current(lease) != true) return
                 checkNotNull(request)
             }
-            if (message.track == 1) validateHdrOutput(Configuration.video(message.json(), settings))
-            else Configuration.audio(message.json(), settings)
-            val prepared = checkNotNull(v4Lanes).prepareConfiguration(lease, message)
+            val audioFormat = if (message.track == 1) {
+                validateHdrOutput(Configuration.video(message.json(), settings))
+                null
+            } else Configuration.audio(message.json(), settings)
+            val prepared = checkNotNull(v4Lanes).prepareConfiguration(lease, message, audioFormat)
+            configurationBoundary("v4-config-prepared", message.track, message.generation)
             val previous = withMediaLock {
                 if (stopping.get()) return
                 val change = v4Lanes?.configureGeneration(lease, prepared, pendingV4LaneCompletions.get()) ?: return
@@ -4101,7 +4165,10 @@ class ReceiverServer private constructor(
                                             lease.identity.incarnation, ownerEpoch)
                                 }, onWriteCompleted = preparedWrite?.let { prepared ->
                                     { at -> checkNotNull(v4Lanes).audioWriteCompleted(prepared, at) }
-                                })
+                                }, guardWriteClaim = if (settings.windowsEstimatedAudioLed) {
+                                    { claim -> preparedWrite != null &&
+                                        checkNotNull(v4Lanes).claimWindowsAudioWrite(preparedWrite, claim) }
+                                } else null)
                                 queued
                             }, failed = { checkNotNull(lane).closeTransport() })
                         try { proof.attachAudio(checkNotNull(createdAudio)) }
@@ -4471,7 +4538,8 @@ class ReceiverServer private constructor(
                         }
                     }, generation, outputAvailable = {
                         val caps = receiveCapabilities()
-                        caps.nativeHdrAvailable == true || format.toneMapToSdr && caps.hdrToSdr
+                        (caps.nativeHdrAvailable == true || format.toneMapToSdr && caps.hdrToSdr) &&
+                            (request?.windowsEstimatedAudioLed != true || nativeHdrSurfaceAvailable())
                     }, onRotation = { rotation ->
                         val outputCurrent = { current() && !videoRecovering }
                         if (outputCurrent()) {
@@ -4535,6 +4603,8 @@ class ReceiverServer private constructor(
                 if (request?.estimatedAudioLed == true) {
                     val mapping = when {
                         !format.estimatedSourceClock -> "missing"
+                        format.windowsEstimatedSourceClock && format.codec == "pcm" -> "windows-packet-qpc"
+                        format.windowsEstimatedSourceClock -> "windows-coded-origin"
                         format.codec == "aac" && format.preSkip == 0 -> "approximate-no-aac-priming"
                         else -> "capture-estimate"
                     }
@@ -4693,7 +4763,10 @@ class ReceiverServer private constructor(
                 if (message.type == Type.STREAM_READY)
                     RemoteDiagnostics.recorder.observe("receiver", session, DiagnosticKind.RECOVERY,
                         DiagnosticStage.READY, track, generation.toInt(), cutoff = cutoff)
-            })
+            }, guardWriteClaim = if (track == 2 && message.type == Type.STREAM_READY &&
+                lease != null && request?.windowsEstimatedAudioLed == true) {
+                { claim -> v4Lanes?.claimWindowsAudioReady(lease, generation, worker, claim) == true }
+            } else null)
             if (!queued && lane != null) lane.closeTransport()
         }
 
@@ -5477,6 +5550,8 @@ class ReceiverServer private constructor(
             receiveCapabilities: () -> org.screencopy.receiver.protocol.ReceiveCapabilities = {
                 org.screencopy.receiver.protocol.ReceiveCapabilities()
             },
+            nativeHdrSurfaceAvailable: () -> Boolean = { false },
+            windowsAv1DecoderAvailable: () -> Boolean = { false },
             timeMilliseconds: () -> Long = { System.nanoTime() / 1_000_000 },
             controlWrite: (Socket, Message) -> Unit = { target, message -> Wire.write(target.outputStream, message) },
             v4ControlWriteForTests: (Socket, Message) -> Unit = { target, message -> WireV4.write(target.outputStream, message) },
@@ -5526,7 +5601,9 @@ class ReceiverServer private constructor(
                 onFailure, onPresentationStart, videoFactory, audioFactory,
                 videoFactoryWithQueueLimit, audioFactoryWithQueueLimit, clockFactory, onVideoRotation = onVideoRotation,
                 acquireSession = acquireSession, instanceId = instanceId, supportsPlaybackStatistics = supportsPlaybackStatistics,
-                receiveCapabilities = receiveCapabilities, timeMilliseconds = timeMilliseconds, controlWrite = controlWrite,
+                receiveCapabilities = receiveCapabilities, nativeHdrSurfaceAvailable = nativeHdrSurfaceAvailable,
+                windowsAv1DecoderAvailable = windowsAv1DecoderAvailable,
+                timeMilliseconds = timeMilliseconds, controlWrite = controlWrite,
                 v4ControlWrite = v4ControlWriteForTests,
                 discoveryDiagnosticSubscriber = onDiscoveryDiagnostic, diagnosticDiscovery = diagnosticDiscovery,
                 diagnosticSessionAccess = diagnosticSessionAccess, proxyRecorder = proxyRecorder,

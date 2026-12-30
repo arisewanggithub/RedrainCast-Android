@@ -3,6 +3,7 @@ package org.screencopy.receiver.media
 import org.junit.Assert.*
 import org.junit.Test
 import dev.redrain.cast.diagnostics.*
+import org.screencopy.receiver.protocol.AudioRecoveryCommit
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -14,6 +15,98 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 class AudioPipelineTest {
+    @Test fun windowsOpusReplacementWarmsFourContiguousAusAndRejectsAHole() {
+        val origin = 5_000_007L
+        val firstPts = 5_013_507L // AU1, not a new encoder origin.
+        val time = AtomicLong(1_000_000_000)
+        val output = BoundedOutput(time)
+        val clock = PlaybackClock(time::get).apply { audioExpected = true; audioOwnsPlayback = true }
+        val format = AudioFormat("opus", 48000, 2, byteArrayOf(), preSkip = 312, sourcePcmOriginUs = origin,
+            estimatedSourceClock = true, windowsEstimatedSourceClock = true)
+        testAudioPlayer(format, clock, { code, detail -> fail("$code: $detail") }, { output },
+            opusFactory = { object : OpusPacketDecoder {
+                override fun decode(packet: ByteArray) = ShortArray(1920) { 1 }
+                override fun close() {}
+            } }).use { player ->
+            player.armDeferredCommit(10_000)
+            assertTrue(player.applyAudioCommit(AudioRecoveryCommit.Commit(
+                2, "0".repeat(32), firstPts, AudioRecoveryCommit.Bootstrap.MIDSTREAM)))
+            val step = AudioPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
+            fun packet(index: Int) {
+                assertNull(player.tryOffer(AccessUnit(firstPts + index * 20_000, byteArrayOf(0xf8.toByte(), 0))))
+                step.invoke(player)
+            }
+            repeat(4, ::packet)
+            assertEquals(0, output.samples.get())
+            assertEquals(0L, player.processedSourceFrames)
+            packet(4)
+            assertEquals(960L, player.processedSourceFrames) // No second application of encoder pre-skip.
+            val error = assertThrows(java.lang.reflect.InvocationTargetException::class.java) { packet(6) }
+            assertEquals("AUDIO_FAILED", (error.cause as PlaybackException).code)
+            assertEquals(960L, player.processedSourceFrames)
+        }
+    }
+
+    @Test fun windowsAacRequiresExactSignedFloorAndMatchingDecodedCountsAndPts() {
+        val origin = 5_000_007L
+        val format = AudioFormat("aac", 48000, 2, byteArrayOf(0x11, 0x90.toByte()), preSkip = 2112,
+            sourcePcmOriginUs = origin, estimatedSourceClock = true, windowsEstimatedSourceClock = true)
+        fun evidence() = CodedPcmEvidence(format, origin)
+        val input = byteArrayOf(1)
+        val valid = evidence()
+        assertTrue(valid.aacInput(4_998_673, input))
+        assertEquals(64, valid.aacOutput(4_998_673, 1024, AudioRecoveryCommit.Bootstrap.MIDSTREAM))
+        assertEquals(origin * 48000, valid.sourceUnits(4_998_673, 64))
+        assertTrue(valid.aacInput(5_020_007, input))
+        assertEquals(0, valid.aacOutput(5_020_007, 1024, AudioRecoveryCommit.Bootstrap.MIDSTREAM))
+        for ((inPts, outPts, frames) in listOf(
+            Triple(4_998_674L, 4_998_674L, 1024), Triple(4_998_673L, 4_998_674L, 1024),
+            Triple(4_998_673L, 4_998_673L, 960))) {
+            val witness = evidence()
+            assertTrue(witness.aacInput(inPts, input))
+            assertNull(witness.aacOutput(outPts, frames, AudioRecoveryCommit.Bootstrap.MIDSTREAM))
+            assertFalse(witness.valid)
+        }
+    }
+
+    @Test fun windowsRawUsesEachPacketAnchorAndOnlyMappedNativeSamplesCanDriveAdmission() {
+        val timeline = AudioPresentationTimeline(48000, trackPlayedSource = true)
+        val first = 5_000_007L
+        val later = 5_022_007L
+        timeline.write(true, 2, 960, originalSourceStartUnits = first * 48000) { 1920 }
+        timeline.write(false, 2, 48) { 96 } // Receiver-inserted silence has no source.
+        timeline.write(true, 2, 960, originalSourceStartUnits = later * 48000) { 1920 }
+        fun observe(frame: Long, stamp: Long) = timeline.observeSource(
+            AudioOutputTiming(48000, 5760, 1968, frame, frame, 0, AudioClockSource.TIMESTAMP,
+                timestampAtNs = stamp, qualifiedTimestampFrames = frame), stamp)
+        val old = checkNotNull(observe(960, 1000).point)
+        assertEquals(first + 20_000, old.ptsUs)
+        assertTrue(observe(1000, 2000).unmapped)
+        val played = checkNotNull(observe(1009, 3000).point)
+        assertEquals(later + 20, played.ptsUs) // This anchor is not synthesized from the prior packet count.
+        val led = AudioLedPresentation(estimated = true)
+        val audio = Any()
+        val video = Any()
+        led.install(1, video)
+        led.install(2, audio)
+        val independent = VideoSchedulingClock(0, 4000, 0, later + 50_000)
+        led.publish(audio, old)
+        assertFalse(led.schedule(later, independent, recovery = false, first = false).due)
+        led.invalidate(audio)
+        assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO, led.schedule(later, independent, false, false).mode)
+        led.publish(audio, played)
+        assertEquals(4000L, led.admit(video, later, AudioLedPresentation.Mode.AUDIO, false, false,
+            independent, { true }) { 4000 })
+        assertNull(led.admit(video, later, AudioLedPresentation.Mode.AUDIO, false, false, independent, { true }) {
+            led.retire(2, audio)
+            4000
+        })
+        led.publish(audio, played.copy(ptsUs = later + 21, timestampNs = 4000))
+        assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO, led.schedule(later, independent, false, false).mode)
+        assertEquals(4000L, led.admit(video, later, AudioLedPresentation.Mode.RECOVERY, true, false,
+            independent, { true }) { 4000 })
+    }
+
     @Test fun attestedOpusDuplicatePrimingCannotSubmitPreOriginPcmOrProveRecovery() {
         val origin = 3_000_000L
         val firstPts = origin - 6_500

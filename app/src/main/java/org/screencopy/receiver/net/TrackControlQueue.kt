@@ -10,14 +10,18 @@ internal class TrackControlPublication(
     val admitted: () -> Unit,
     val written: () -> Unit = {},
     val writeCompleted: ((Long) -> Unit)? = null,
-    val traceFrame: Long = 0
+    val traceFrame: Long = 0,
+    val guardWriteClaim: ((() -> Boolean) -> Boolean)? = null
 ) {
     private val ownership = AtomicInteger()
     private val writeUncertainty = AtomicBoolean()
     val cancelled: Boolean get() = ownership.get() == 2
     private val enqueueEvidence = AtomicInteger()
 
-    fun claimWrite(): Boolean = ownership.compareAndSet(0, 1)
+    fun claimWrite(): Boolean {
+        fun claim() = ownership.compareAndSet(0, 1)
+        return guardWriteClaim?.invoke(::claim) ?: claim()
+    }
     fun finishedWrite() { ownership.compareAndSet(1, 3) }
 
     // Diagnostic reporting is consumer/retirement work, never track-producer work.

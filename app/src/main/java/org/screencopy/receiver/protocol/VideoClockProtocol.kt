@@ -14,10 +14,34 @@ object VideoClockProtocol {
     private const val ESTIMATED_AUDIO_LED_CAPABILITY = "estimatedAudioLedPresentationVersion"
     private const val ANDROID_ESTIMATED = "android-projection-estimated-pcm"
     private const val ESTIMATED_AUDIO_LED_VERSION = 2
+    private const val WINDOWS_ESTIMATED_CAPABILITY = "windowsEstimatedAudioLedPresentationVersion"
+    private const val WINDOWS_ESTIMATED = "windows-wgc-process-loopback-estimated-pcm-v1"
+    const val WINDOWS_AV1_SDR = "videoClock.windows.av1.sdr.v1"
+    const val WINDOWS_HEVC_HDR10 = "videoClock.windows.hevc.hdr10.v1"
+
+    internal fun windowsCombinations(negotiated: Boolean, av1Decoder: Boolean, hdrNegotiated: Boolean,
+                                     capabilities: ReceiveCapabilities, nativeHdrSurface: Boolean): Set<String> =
+        if (!negotiated) emptySet() else buildSet {
+            if (av1Decoder) add(WINDOWS_AV1_SDR)
+            if (hdrNegotiated && capabilities.hdr10 && capabilities.nativeHdrAvailable == true && nativeHdrSurface)
+                add(WINDOWS_HEVC_HDR10)
+        }
+
+    internal fun windowsCombination(codec: String, color: HdrVideoColor?): String? = when {
+        codec == "av1" && color == null -> WINDOWS_AV1_SDR
+        codec == "h265" && color != null -> WINDOWS_HEVC_HDR10
+        codec in setOf("h264", "h265") && color == null -> null
+        else -> throw ProtocolException("UNSUPPORTED_CONFIG", "Unsupported Windows codec/color combination")
+    }
 
     fun offerAudioLed(root: JSONObject) { root.put(AUDIO_LED_CAPABILITY, VERSION) }
     fun offerCompressedAudioLed(root: JSONObject) { root.put(COMPRESSED_AUDIO_LED_CAPABILITY, VERSION) }
     fun offerEstimatedAudioLed(root: JSONObject) { root.put(ESTIMATED_AUDIO_LED_CAPABILITY, ESTIMATED_AUDIO_LED_VERSION) }
+    internal fun offerWindowsEstimatedAudioLed(root: JSONObject) { root.put(WINDOWS_ESTIMATED_CAPABILITY, VERSION) }
+    internal fun windowsEstimatedAudioLedSupported(root: JSONObject): Boolean =
+        supported(root, WINDOWS_ESTIMATED_CAPABILITY)
+    internal fun windowsEstimatedAudioLedSelected(root: JSONObject): Boolean =
+        root.optJSONObject(SELECTION)?.opt("sourceTiming") == WINDOWS_ESTIMATED
 
     fun audioLedSupported(root: JSONObject): Boolean = supported(root, AUDIO_LED_CAPABILITY)
     fun compressedAudioLedSupported(root: JSONObject): Boolean = supported(root, COMPRESSED_AUDIO_LED_CAPABILITY)
@@ -80,7 +104,8 @@ object VideoClockProtocol {
                   audioLedNegotiated: Boolean = false, audioCodec: String? = null,
                   audioSource: String? = null, compressedAudioLedNegotiated: Boolean = false,
                   audioEncoder: String? = null, audioOptions: String? = null,
-                  estimatedAudioLedNegotiated: Boolean = false): Boolean {
+                  estimatedAudioLedNegotiated: Boolean = false,
+                  windowsEstimatedAudioLedNegotiated: Boolean = false): Boolean {
         if (!root.has(SELECTION)) {
             requireSelection(negotiated, video, audio)
             protocolRequire(!video || !audio, "Negotiated independent videoClock selection is missing",
@@ -94,6 +119,14 @@ object VideoClockProtocol {
         val mode = value.string("mode")
         protocolRequire(video && audio, "videoClock requires both tracks")
         protocolRequire(negotiated, "Video clock was not negotiated", "UNSUPPORTED_CONFIG")
+        if (windowsEstimatedAudioLedSelected(root)) {
+            protocolRequire(windowsEstimatedAudioLedNegotiated,
+                "Windows estimated audio-led presentation v1 was not negotiated", "UNSUPPORTED_CONFIG")
+            protocolRequire(mode == "audio-led" && audioSource == "output" && audioOptions == "" &&
+                audioCodec in setOf("raw", "aac", "opus") && keys == setOf("version", "mode", "sourceTiming"),
+                "Unsupported Windows estimated audio-led presentation settings", "UNSUPPORTED_CONFIG")
+            return true
+        }
         if (mode == "independent") {
             protocolRequire(keys == setOf("version", "mode"), "Invalid videoClock members")
             return false

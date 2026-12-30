@@ -48,7 +48,8 @@ data class PlaybackStatisticsInput(
 data class PlaybackStatisticsSnapshot(val input: PlaybackStatisticsInput, val rxFps: Double?,
     val decodedFps: Double?, val presentedFps: Double?, val videoMbps: Double?, val audioMbps: Double?,
     val recentSkippedPercent: Double?, val recentSilenceMs: Double?, val recentDiscardedMs: Double?,
-    val sampledAtMs: Long? = null, val arrivalJitterMaxMs: Double? = null) {
+    val sampledAtMs: Long? = null, val arrivalJitterMaxMs: Double? = null,
+    val submittedFps: Double? = null, val recentRendererDiscardPercent: Double? = null) {
     fun forDisplay(nowMs: Long): PlaybackStatisticsSnapshot {
         val sampled = sampledAtMs ?: return this
         val age = (nowMs - sampled).coerceAtLeast(0)
@@ -60,7 +61,7 @@ data class PlaybackStatisticsSnapshot(val input: PlaybackStatisticsInput, val rx
             audioLastPacketAgeMs = input.audioLastPacketAgeMs?.plus(age)),
             rxFps = null, decodedFps = null, presentedFps = null, videoMbps = null, audioMbps = null,
             recentSkippedPercent = null, recentSilenceMs = null, recentDiscardedMs = null,
-            sampledAtMs = sampled)
+            sampledAtMs = sampled, submittedFps = null, recentRendererDiscardPercent = null)
     }
 }
 
@@ -119,7 +120,7 @@ class PlaybackStatisticsSampler {
             val current = input.video ?: return false
             val previous = old.video ?: return false
             return old.generation == input.generation && old.videoEnabled == input.videoEnabled &&
-                current.decoded >= previous.decoded && (current.rendered ?: 0) >= (previous.rendered ?: 0) &&
+                current.decoded >= previous.decoded &&
                 current.scheduled >= previous.scheduled && current.skipped >= previous.skipped
         }
         fun audioTransportValid(old: PlaybackStatisticsInput): Boolean =
@@ -158,6 +159,7 @@ class PlaybackStatisticsSampler {
         }
         val videoTransportSeconds = seconds(priorVideoTransport)
         val videoOutputSeconds = seconds(priorVideoOutput)
+        val priorVideo = priorVideoOutput?.input?.video
         val audioTransportSeconds = seconds(priorAudioTransport)
         videoTransport = input.takeIf { it.videoEnabled }?.let { Baseline(nowMs, it) }
         if (input.video != null) videoOutput = Baseline(nowMs, input, videoOwner)
@@ -184,16 +186,25 @@ class PlaybackStatisticsSampler {
                 val rendered = current.rendered
                 val previousRendered = before.rendered
                 val discarded = current.skipped - before.skipped
-                val total = if (rendered != null && previousRendered != null)
+                val total = if (rendered != null && previousRendered != null && rendered >= previousRendered)
                     rendered - previousRendered + discarded else 0
                 if (total > 0) discarded * 100.0 / total else null
             } },
             input.audio?.let { silenceIncrease }, input.audio?.let { discardIncrease }, nowMs,
-            jitterMaxima.peekFirst()?.value)
+            jitterMaxima.peekFirst()?.value,
+            submittedFps = input.video?.takeIf { input.videoEnabled }?.let {
+                rate(it.scheduled, priorVideo?.scheduled, videoOutputSeconds)
+            },
+            recentRendererDiscardPercent = input.video?.takeIf { input.videoEnabled && videoOutputSeconds != null }
+                ?.let { current -> priorVideo?.let { before ->
+                    val discarded = current.skipped - before.skipped
+                    val resolved = (current.scheduled - before.scheduled).toDouble() + discarded
+                    if (resolved > 0) discarded * 100.0 / resolved else null
+                } })
     }
 }
 
-data class StatisticsField(val id: String, val label: String, val value: String)
+data class StatisticsField(val id: String, val label: String, val value: String, val tooltip: String? = null)
 data class StatisticsConnection(val id: String, val channel: String, val queued: String,
     val span: String, val limits: String, val lastActivity: String, val rtt: String, val pressure: String = "—") {
     fun columns(rttVisible: Boolean): List<String> =
@@ -267,7 +278,8 @@ object PlaybackStatisticsText {
         val s = snapshot.input
         val video = s.video
         val audio = s.audio
-        fun field(id: String, label: String, value: String) = StatisticsField(id, label, value)
+        fun field(id: String, label: String, value: String, tooltip: String? = null) =
+            StatisticsField(id, label, value, tooltip)
         fun total(value: Long?) = value?.toString() ?: "N/A"
         fun change(value: Double?, recent: Double?): String {
             if (value == null) return "N/A"
@@ -292,12 +304,17 @@ object PlaybackStatisticsText {
         return PlaybackStatisticsDisplay("Playback statistics",
             listOf(
                 field("receivedFps", "Received FPS", videoValue(number(snapshot.rxFps))),
-                field("decodedFps", "Decoded FPS", videoValue(number(snapshot.decodedFps))),
-                field("presentedFps", "Presented FPS", videoValue(number(snapshot.presentedFps))),
-                field("skippedRecent", "Skipped · recent", videoValue(number(snapshot.recentSkippedPercent, "%")))),
+                field("decodedFps", "Decoded FPS", videoValue(number(snapshot.decodedFps)),
+                    "Decoded pictures per second."),
+                field("submittedFps", "Submitted FPS", videoValue(number(snapshot.submittedFps)),
+                    "Pictures submitted to MediaCodec for rendering per second."),
+                field("presentedFps", "Render callback FPS", videoValue(number(snapshot.presentedFps)),
+                    "MediaCodec frame-rendered callbacks per second; not a measurement of display refresh or drops."),
+                field("recentRendererDiscardPercent", "Renderer discard %", videoValue(number(snapshot.recentRendererDiscardPercent, "%")),
+                    "Recent explicit renderer discards divided by submissions plus explicit discards. Excludes network loss.")),
             listOf(field("decoded", "Decoded", videoValue(total(video?.decoded))),
-                field("presented", "Presented", videoValue(total(video?.rendered))),
-                field("skipped", "Skipped", videoValue(total(video?.skipped)))),
+                field("presented", "Render callbacks", videoValue(total(video?.rendered))),
+                field("skipped", "Renderer discards", videoValue(total(video?.skipped)))),
             listOfNotNull(
                 field("videoCodec", "Codec", if (s.videoEnabled) codec(s.videoCodec) else "N/A"),
                 s.videoClock?.let { field("videoClock", "Video clock", it.label) },
