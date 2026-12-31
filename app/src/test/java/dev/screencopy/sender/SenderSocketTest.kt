@@ -549,7 +549,7 @@ class SenderSocketTest {
         Wire.obj("tracks" to JSONArray().put(1).apply { if (audio) put(2) }, "mediaToken" to value,
             "receiverOptions" to org.screencopy.receiver.protocol.ReceiverOptionProtocol.apply(
                 org.json.JSONObject(), org.screencopy.receiver.protocol.ReceiverOptions(
-                    videoQueueLimitMs = 250, audioQueueLimitMs = 250.takeIf { audio }),
+                    videoQueueLimitMs = 2000, audioQueueLimitMs = 2000.takeIf { audio }),
                 videoEnabled = true, audioEnabled = audio).getJSONObject("receiverOptions")))
     private fun ready(track: Int) = Wire.Message(Wire.STREAM_READY, 0, session, track, 1, -1,
         Wire.obj("ok" to true, "incarnation" to 1).toString().toByteArray())

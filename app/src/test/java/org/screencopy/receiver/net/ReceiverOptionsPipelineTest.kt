@@ -1,9 +1,9 @@
 package org.screencopy.receiver.net
 
+import dev.screencopy.sender.MediaBudget
 import dev.screencopy.sender.ReceiverLink
 import dev.screencopy.sender.ReceiverTarget
 import dev.screencopy.sender.Settings
-import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -16,52 +16,66 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 class ReceiverOptionsPipelineTest {
-    @Test fun twoSecondLimitsRoundTripAndMismatchedAcceptIsRejected() {
-        val options = ReceiverOptions(videoQueueLimitMs = 2000, audioQueueLimitMs = 2000)
-        val request = ReceiverOptionProtocol.apply(Settings().request(), options, true, true)
-        assertEquals(options, ReceiverOptionProtocol.selection(request, ReceiverOptionProtocol.IMPLEMENTED, true, true))
-        val accepted = ReceiverOptionProtocol.apply(JSONObject(), options, true, true)
-        ReceiverOptionProtocol.accepted(accepted, options, true, true)
-        accepted.getJSONObject("receiverOptions").put("audioQueueLimitMs", 1000)
-        assertThrows(ProtocolException::class.java) {
-            ReceiverOptionProtocol.accepted(accepted, options, true, true)
-        }
-        request.getJSONObject("receiverOptions").put("videoQueueLimitMs", 2001)
-        assertThrows(ProtocolException::class.java) {
-            ReceiverOptionProtocol.selection(request, ReceiverOptionProtocol.IMPLEMENTED, true, true)
-        }
-    }
+    private val legacy = ReceiverOptionCapabilities(playbackStats = true, videoQueueLimitMs = true, audioQueueLimitMs = true)
 
-    @Test fun newAndroidSenderAndReceiverUseTheSameMutualOnOffRequestAndOnlyEnabledMediaLane() {
-        for (enabled in listOf(false, true)) {
+    @Test fun androidSenderRequestsTwoSecondsForEveryEnabledTrack() {
+        for ((video, audio) in listOf(true to true, true to false, false to true)) {
             val selected = AtomicReference<Request>()
             ReceiverServer.forProtocolTests("Receiver", supportsPlaybackStatistics = true,
                 validateRequest = selected::set).use { server ->
                 server.start()
-                ReceiverLink(ReceiverTarget("127.0.0.1", server.listeningPort)).use { link ->
+                ReceiverLink(ReceiverTarget("127.0.0.1", server.listeningPort), senderVideoEnabled = video).use { link ->
                     link.connect()
                     assertTrue(link.receiverOptions.playbackStats)
-                    val settings = Settings().apply {
-                        audio = false
-                        videoQueueLimitMs = 2000
-                        showPlaybackStatistics = enabled
+                    val old = Settings().apply {
+                        this.video = video
+                        this.audio = audio
+                        showPlaybackStatistics = video
+                    }.saved().apply {
+                        getJSONObject("video").put("queueLimitMs", 500)
+                        getJSONObject("audio").put("queueLimitMs", 1000)
                     }
-                    val request = settings.request()
-                    link.selectReceiverOptions(request, settings, settings.showPlaybackStatistics)
-                    assertTrue(request.has("receiverOptions"))
+                    val restored = Settings.from(old)
+                    val request = restored.request()
+                    link.selectReceiverOptions(request, restored, restored.showPlaybackStatistics)
+                    link.selectVideoClock(request, restored)
+                    val expected = ReceiverOptions(playbackStats = video, videoQueueLimitMs = 2000.takeIf { video },
+                        audioQueueLimitMs = 2000.takeIf { audio })
+                    assertEquals(expected, ReceiverOptionProtocol.selection(request, link.receiverOptions, video, audio))
                     link.send(dev.screencopy.sender.Wire.control(dev.screencopy.sender.Wire.SESSION_REQUEST, 73, request))
                     val accepted = link.receive()
                     assertEquals(dev.screencopy.sender.Wire.SESSION_ACCEPT, accepted.type)
-                    assertEquals(2000, accepted.json().getJSONObject("receiverOptions").getInt("videoQueueLimitMs"))
-                    MediaSockets.connect(server, 73, accepted.json().getString("mediaToken"), "video").use {
-                    assertEquals(enabled, selected.get().receiverOptions.playbackStats)
-                    assertEquals(2000, selected.get().receiverOptions.videoQueueLimitMs)
-                    settings.showPlaybackStatistics = !enabled
-                    assertEquals(enabled, selected.get().receiverOptions.playbackStats)
-                    link.send(dev.screencopy.sender.Wire.control(dev.screencopy.sender.Wire.STOP, 73,
-                        JSONObject().put("reason", "mutual option complete")))
-                    assertEquals(dev.screencopy.sender.Wire.SESSION_END, link.receive().type)
+                    ReceiverOptionProtocol.accepted(accepted.json(), expected, video, audio)
+                    assertEquals(expected, selected.get().receiverOptions)
+                    val changed = accepted.json()
+                    changed.getJSONObject("receiverOptions").put(if (video) "videoQueueLimitMs" else "audioQueueLimitMs", 250)
+                    assertThrows(ProtocolException::class.java) {
+                        ReceiverOptionProtocol.accepted(changed, expected, video, audio)
                     }
+                }
+            }
+        }
+    }
+
+    @Test fun receiverRejectsOutOfRangeSpansAndMissingCapabilitiesBeforeAcceptance() {
+        for ((capabilities, limit) in listOf(
+            legacy to 3000,
+            ReceiverOptionCapabilities(playbackStats = true) to 2000
+        )) {
+            ReceiverServer.forProtocolTests("Receiver").use { server ->
+                server.start()
+                Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { peer ->
+                    peer.soTimeout = 3000
+                    val hello = V4Fixtures.hello("sender", "wire fixture")
+                        .put("receiverOptions", capabilities.wireValue())
+                    WireV4.write(peer.outputStream, Message.json(Type.HELLO, hello))
+                    V4Fixtures.expect(peer, Type.HELLO)
+                    val request = Settings().apply { audio = false }.request()
+                        .put("receiverOptions", JSONObject().put("version", 1).put("videoQueueLimitMs", limit))
+                    WireV4.write(peer.outputStream, Message.json(Type.SESSION_REQUEST, request, 73))
+                    val rejection = V4Fixtures.expect(peer, Type.REJECT)
+                    assertEquals(if (capabilities.videoQueueLimitMs) "PROTOCOL" else "UNSUPPORTED_CONFIG",
+                        rejection.json().getString("code"))
                 }
             }
         }
@@ -107,7 +121,7 @@ class ReceiverOptionsPipelineTest {
                 Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { peer ->
                     peer.soTimeout = 3000
                     val hello = V4Fixtures.hello("sender", "wire fixture").apply {
-                        if (!offer) remove("receiverOptions")
+                        if (offer) put("receiverOptions", legacy.wireValue()) else remove("receiverOptions")
                     }
                     WireV4.write(peer.outputStream, Message.json(Type.HELLO, hello))
                     val response = WireV4.read(peer.inputStream)
@@ -129,7 +143,8 @@ class ReceiverOptionsPipelineTest {
                     WireV4.write(peer.outputStream, Message.json(Type.SESSION_REQUEST, request, 73))
                     val acceptance = WireV4.read(peer.inputStream)
                     assertEquals(Type.SESSION_ACCEPT, acceptance.type)
-                    assertEquals(factory && enabled, selected.get().receiverOptions.playbackStats)
+                    ReceiverOptionProtocol.accepted(acceptance.json(), options, videoEnabled = true, audioEnabled = false)
+                    assertEquals(options, selected.get().receiverOptions)
                     MediaSockets.attach(server, acceptance).use {
                         assertNull(server.playbackStatistics)
                         WireV4.write(peer.outputStream, Message.json(Type.STOP, JSONObject().put("reason", "done"), 73))
@@ -141,11 +156,14 @@ class ReceiverOptionsPipelineTest {
         }
     }
 
-    @Test fun newSenderRequiresQueueCapabilitiesAndSelectsTrackLimitsWithOptionalStatistics() {
-        for (revision in listOf<Int?>(null, 1, 2)) {
+    @Test fun senderRequiresQueueCapabilitiesAndDoesNotRetryWithALowerLimitIfRejected() {
+        val replies = listOf(null to false, legacy.wireValue() to true,
+            ReceiverOptionCapabilities(videoQueueLimitMs = true).wireValue() to false,
+            ReceiverOptionProtocol.IMPLEMENTED.wireValue().put("version", 2) to false)
+        for ((envelope, supportsLegacy) in replies) {
             ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { listener ->
                 val executor = Executors.newSingleThreadExecutor()
-                val received = executor.submit<JSONObject> {
+                val received = executor.submit<JSONObject?> {
                     listener.accept().use { peer ->
                         peer.soTimeout = 3000
                         val offer = WireV4.read(peer.inputStream).json()
@@ -157,33 +175,47 @@ class ReceiverOptionsPipelineTest {
                             .put("videoRotation", true).apply {
                                 remove("receiverOptions")
                             }
-                        if (revision != null) reply.put("receiverOptions",
-                            JSONObject().put("version", revision).put("supported", JSONArray()
-                                .put("playbackStats").put("videoQueueLimitMs").put("audioQueueLimitMs")))
+                        if (envelope != null) reply.put("receiverOptions", envelope)
                         WireV4.write(peer.outputStream, Message.json(Type.HELLO, reply))
-                        if (revision == 1) WireV4.read(peer.inputStream).json() else null
+                        if (!supportsLegacy) return@submit null
+                        val request = WireV4.read(peer.inputStream)
+                        assertEquals(Type.SESSION_REQUEST, request.type)
+                        WireV4.write(peer.outputStream, Message.json(Type.REJECT, JSONObject()
+                            .put("code", "UNSUPPORTED_CONFIG").put("message", "The requested queue limit is unsupported"),
+                            request.session))
+                        assertEquals("Sender must not retry on the control connection", -1, peer.inputStream.read())
+                        request.json()
                     }
                 }
                 try {
                     ReceiverLink(ReceiverTarget("127.0.0.1", listener.localPort, "fixture")).use { link ->
                         link.connect()
                         val request = Settings().request()
-                        if (revision == 1) {
-                            val settings = Settings()
+                        if (supportsLegacy) {
+                            val old = Settings().saved()
+                            old.getJSONObject("video").put("queueLimitMs", 500)
+                            old.getJSONObject("audio").put("queueLimitMs", 1000)
+                            val settings = Settings.from(old)
                             link.selectReceiverOptions(request, settings, true)
                             link.selectVideoClock(request, settings)
                             link.send(dev.screencopy.sender.Wire.control(
                                 dev.screencopy.sender.Wire.SESSION_REQUEST, 73, request))
-                            val sent = received.get(4, TimeUnit.SECONDS)
+                            val rejection = link.receive()
+                            val error = assertThrows(java.io.IOException::class.java) {
+                                link.prepareV4Media(73, rejection, settings, MediaBudget(true), requestKeyFrame = {})
+                            }
+                            assertTrue(error.message!!.startsWith("UNSUPPORTED_CONFIG:"))
+                            val sent = checkNotNull(received.get(4, TimeUnit.SECONDS))
                             val selected = ReceiverOptionProtocol.selection(sent,
-                                ReceiverOptionProtocol.IMPLEMENTED, videoEnabled = true, audioEnabled = true)
+                                legacy, videoEnabled = true, audioEnabled = true)
                             assertTrue(selected.playbackStats)
-                            assertEquals(250, selected.videoQueueLimitMs)
-                            assertEquals(250, selected.audioQueueLimitMs)
+                            assertEquals(2000, selected.videoQueueLimitMs)
+                            assertEquals(2000, selected.audioQueueLimitMs)
                         } else {
-                            assertThrows(java.io.IOException::class.java) {
+                            val error = assertThrows(java.io.IOException::class.java) {
                                 link.selectReceiverOptions(request, Settings(), true)
                             }
+                            assertTrue(error.message!!.startsWith("UNSUPPORTED_CONFIG:"))
                             received.get(4, TimeUnit.SECONDS)
                         }
                     }

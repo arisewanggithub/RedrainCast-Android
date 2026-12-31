@@ -925,8 +925,8 @@ class OrderlyStopReceiverTest {
         }
         val request = settings.request()
         ReceiverOptionProtocol.apply(request, ReceiverOptions(
-            videoQueueLimitMs = settings.videoQueueLimitMs,
-            audioQueueLimitMs = settings.audioQueueLimitMs.takeIf { withAudio }),
+            videoQueueLimitMs = 250,
+            audioQueueLimitMs = 250.takeIf { withAudio }),
             videoEnabled = true, audioEnabled = withAudio)
         if (withAudio) VideoClockProtocol.apply(request, true, true, true, audioLed = audioLed)
         send(peer, Type.SESSION_REQUEST, request)

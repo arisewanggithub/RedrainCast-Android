@@ -361,12 +361,12 @@ statistics.
   least one track must remain enabled. Video codec, size, Maximum capture FPS,
   bitrate and receiver orientation are grouped under Video; audio codec, source
   and encoded bitrate are grouped under Audio.
-  Video and Audio each have an independent receiver input queue limit, defaulting
-  to 250 ms with 500, 750, 1000 and 2000 ms alternatives. These limits bound queued
-  packet-start timestamp span, not playback delay; byte and packet safety caps
-  also apply. Dual-track playback always uses independent video timing. A peer
-  without the required capability is rejected with an upgrade error rather than
-  falling back to audio-led playback.
+  The Android sender requests a fixed 2000 ms receiver input queue limit per
+  enabled track. A receiver must support the per-track queue option and accept
+  2000 ms; a receiver that rejects it fails setup instead of falling back to a
+  lower value. Dual-track playback always uses
+  independent video timing. A peer without the required clock capability is
+  rejected with an upgrade error rather than falling back to audio-led playback.
   Crop and other existing advanced controls are under Advanced. Selection fields
   open standard Android single-choice dialogs with the current option checked.
   Text inputs select their full value when gaining focus for easy replacement;
@@ -593,10 +593,11 @@ drains those slices through the unchanged resampler and native output regulation
 it does not replace the first slice with each new arrival, fill the wait with
 silence, or jump the clock to the newest packet.
 
-Video and Audio each select a receiver input-queue timestamp-span limit of
-250/500/750/1000/2000 ms, default 250 ms. The limit covers the raw PTS span of queued
-packets, including reordered and duplicate timestamps; it is not prebuffer delay
-or a latency guarantee. Independent byte and packet safety caps remain, with
+The receiver input queue limit is negotiated per enabled track. An updated
+Android receiver also honors valid limits requested by older senders. The
+limit covers the raw PTS span of queued packets, including reordered and
+duplicate timestamps; it is not prebuffer delay or a latency guarantee.
+Independent byte and packet safety caps remain, with
 video at 512 packets/64 MiB and audio at 512 packets/1 MiB. Other caps can bind
 first, including retained decoded bytes and unusually small or large packets.
 Only decoded video pictures and decoded PCM may be trimmed within a retained

@@ -409,10 +409,12 @@ Playback statistics report video and audio progress independently; they do not
 estimate cross-track synchronization. Device-played audio frames can include
 silence, and underrun counts alone do not establish audible glitches. Receiver
 video scheduling uses its own monotonic timeline and continues through audio
-startup/recovery. The selected per-track input queue limit bounds queued
-packet-start timestamp span; byte/packet safety limits and codec/Surface
-capacity can also constrain throughput. A picture already submitted to the
-Surface cannot be recalled if it later becomes stale.
+startup/recovery. The negotiated per-track input queue limit bounds queued
+packet-start timestamp span (2000 ms for Android senders); byte/packet safety
+limits and codec/Surface capacity can also constrain throughput. If an older
+receiver rejects 2000 ms, update the receiver; the sender does not retry with a
+lower queue limit. A picture already submitted to the Surface cannot be recalled
+if it later becomes stale.
 
 On an identity-verified receiver, with participants' consent, begin a bounded
 collection session before reproducing the issue. This uses the device's own
@@ -736,7 +738,7 @@ is no automatic upload. Do not port-forward or scan.
    queued/incoming PTS span, including proved played packets: an earlier FIFO
    decode can invalidate proof before a later dependency is processed.
    Post-decode trimming still benefits safely proved samples, but stale encoded
-   backlog can hit the selected audio input-queue PTS span (250 ms by default),
+   backlog can hit the negotiated audio input-queue PTS span,
    512-packet limit, or shared 1 MiB encoded/retained-input byte cap first.
    These independent bounds do not guarantee a fixed amount of audio for every
    packetization.

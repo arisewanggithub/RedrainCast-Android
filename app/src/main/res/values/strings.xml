@@ -77,9 +77,6 @@
     <string name="rc_video_heading">Video</string>
     <string name="rc_video_enabled">Send video</string>
     <string name="rc_sync_video_to_audio">Sync video to audio</string>
-    <string name="rc_video_queue_limit">Video input queue limit</string>
-    <string name="rc_audio_queue_limit">Audio input queue limit</string>
-    <string name="rc_input_queue_limit_hint">Maximum queued timestamp span; other packet and byte safety limits may also apply. This is not playback delay.</string>
     <string name="rc_video_codec">Video codec</string>
     <string name="rc_max_size">Maximum natural edge (pixels)</string>
     <string name="rc_max_size_hint">Presets are checked against the current natural capture raster and encoder; unverified capability data is marked. 0 keeps the original size.</string>
