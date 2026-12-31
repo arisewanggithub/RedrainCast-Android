@@ -864,8 +864,8 @@ class VideoPlayer private constructor(
                     if (heldForFuture && pendingOutputAtNs != null)
                         pendingOutputAtNs = clock.monotonicNs()
                     heldOutput = -1
-                        if (audioLed?.androidEstimated == true)
-                            reportPresentationBasis(checkNotNull(presentation).mode, admittedAtNs)
+                    if (audioLed?.androidEstimated == true)
+                        reportPresentationBasis(checkNotNull(presentation).mode, admittedAtNs)
                     reportPresentation()
                     promoteCatchupSuccessor()
                 }
