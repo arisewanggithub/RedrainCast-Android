@@ -4,18 +4,15 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.SharedPreferences
-import android.graphics.Rect
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.CheckBox
-import android.widget.CheckedTextView
 import android.widget.EditText
 import android.widget.Spinner
 import android.widget.AbsListView
 import android.widget.LinearLayout
-import android.widget.ListPopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
 import dev.redrain.cast.diagnostics.IncidentStore
@@ -38,7 +35,6 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowAlertDialog
-import org.robolectric.shadows.ShadowListPopupWindow
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.Executor
@@ -576,7 +572,7 @@ class SharingSettingsTest {
         }
     }
 
-    @Test fun castingModeDropdownShowsOnlyActiveSectionsAndCancelDiscardsDraft() {
+    @Test fun castingModePickerShowsOnlyActiveSectionsAndCancelDiscardsDraft() {
         val controller = activity()
         val current = Settings().apply { audio = false }
         val dialog = show(controller.get(), current, { fail("Unexpected save") }, {})
@@ -590,14 +586,14 @@ class SharingSettingsTest {
             assertTrue(video.isShown && crop.isShown)
             assertFalse(audio.isShown)
 
-            val popup = openModeDropdown(dialog)
-            val list = checkNotNull(popup.listView)
-            assertSame(mode, popup.anchorView)
+            val picker = openChoice(dialog, "castingMode")
+            val list = picker.listView
             assertEquals(listOf("Video only", "Audio only", "Video and audio"),
                 (0 until list.count).map { list.adapter.getItem(it) })
-            assertEquals(0, popup.selectedItemPosition)
             assertEquals(0, list.checkedItemPosition)
-            popup.dismiss()
+            click(picker, AlertDialog.BUTTON_NEGATIVE)
+            assertFalse(picker.isShowing)
+            assertTrue(dialog.isShowing)
             assertEquals("Video only", mode.text.toString())
 
             selectMode(dialog, R.string.rc_casting_mode_audio_only)
@@ -617,74 +613,6 @@ class SharingSettingsTest {
         } finally {
             dialog.dismiss()
             controller.pause().stop().destroy()
-        }
-    }
-
-    @Test
-    @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    @Config(qualifiers = "w280dp-h640dp-mdpi")
-    fun castingModeDropdownScrollsToWrappedOptionsWhenSpaceIsLimited() = assertCastingModePopup(requireFullFit = false)
-
-    @Test
-    @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    @Config(qualifiers = "w280dp-h900dp-mdpi")
-    fun castingModeDropdownFitsAllWrappedOptionsWhenSpaceAllows() = assertCastingModePopup(requireFullFit = true)
-
-    private fun assertCastingModePopup(requireFullFit: Boolean) {
-        val previousFontScale = RuntimeEnvironment.getApplication().resources.configuration.fontScale
-        RuntimeEnvironment.setFontScale(2.4f)
-        val controller = activity()
-        val dialog = show(controller.get(), Settings(), {}, {})
-        try {
-            shadowOf(Looper.getMainLooper()).idle()
-            val mode = field<Button>(dialog, "castingMode")
-            mode.requestRectangleOnScreen(Rect(0, 0, mode.width, mode.height), true)
-            val popup = openModeDropdown(dialog)
-            shadowOf(Looper.getMainLooper()).idle()
-            val list = checkNotNull(popup.listView)
-            val frame = Rect()
-            mode.getWindowVisibleDisplayFrame(frame)
-            val listLocation = IntArray(2)
-            list.getLocationOnScreen(listLocation)
-            assertTrue(listLocation[0] >= frame.left && listLocation[0] + list.width <= frame.right)
-            assertTrue(listLocation[1] >= frame.top && listLocation[1] + list.height <= frame.bottom)
-            var rowsHeight = list.paddingTop + list.paddingBottom + (list.count - 1) * list.dividerHeight
-            for (position in (0 until list.count).reversed()) {
-                var row = list.getChildAt(position - list.firstVisiblePosition) as? ViewGroup
-                if (row == null || row.top < 0 || row.bottom > list.height) {
-                    assertFalse("Every option must fit without scrolling when room is available", requireFullFit)
-                    val towardStart = row?.let { it.top < 0 } ?: (position < list.firstVisiblePosition)
-                    assertTrue("A partially hidden option must be reachable by scrolling",
-                        list.canScrollVertically(if (towardStart) -1 else 1))
-                    list.setSelectionFromTop(position, list.paddingTop)
-                    shadowOf(Looper.getMainLooper()).idle()
-                    row = list.getChildAt(position - list.firstVisiblePosition) as ViewGroup
-                }
-                val label = row.getChildAt(0) as CheckedTextView
-                val selected = position == list.count - 1
-                assertEquals(selected, label.isChecked)
-                if (selected) assertTrue(label.lineCount > 1)
-                val layout = checkNotNull(label.layout)
-                assertTrue(layout.width <= label.width - label.compoundPaddingLeft - label.compoundPaddingRight)
-                assertEquals(label.text.length, layout.getLineEnd(layout.lineCount - 1))
-                assertTrue((0 until layout.lineCount).all { layout.getEllipsisCount(it) == 0 })
-                assertTrue(label.height >= layout.height + label.compoundPaddingTop + label.compoundPaddingBottom)
-                assertTrue("${label.text}: row=${row.top}..${row.bottom}, list height=${list.height}",
-                    row.top >= 0 && row.bottom <= list.height)
-                rowsHeight += row.height
-            }
-            if (requireFullFit) {
-                val location = IntArray(2)
-                mode.getLocationOnScreen(location)
-                val available = maxOf(location[1] - frame.top, frame.bottom - location[1] - mode.height)
-                assertTrue("Fixture must have room for $rowsHeight px of options (available: $available px)",
-                    available >= rowsHeight)
-                assertTrue("Popup must account for all wrapped row heights", list.height >= rowsHeight)
-            }
-        } finally {
-            dialog.dismiss()
-            controller.pause().stop().destroy()
-            RuntimeEnvironment.setFontScale(previousFontScale)
         }
     }
 
@@ -1133,19 +1061,11 @@ class SharingSettingsTest {
         shadowOf(Looper.getMainLooper()).idle()
     }
 
-    private fun openModeDropdown(dialog: AlertDialog): ListPopupWindow {
-        shadowOf(Looper.getMainLooper()).idle()
-        field<Button>(dialog, "castingMode").performClick()
-        return checkNotNull(ShadowListPopupWindow.getLatestListPopupWindow()).also { assertTrue(it.isShowing) }
-    }
-
     private fun selectMode(dialog: AlertDialog, label: Int) {
-        val popup = openModeDropdown(dialog)
-        val list = checkNotNull(popup.listView)
+        val picker = openChoice(dialog, "castingMode")
+        val list = picker.listView
         val position = (0 until list.count).first { list.adapter.getItem(it) == dialog.context.getString(label) }
-        assertTrue(list.performItemClick(list.adapter.getView(position, null, list), position, list.adapter.getItemId(position)))
-        shadowOf(Looper.getMainLooper()).idle()
-        assertFalse(popup.isShowing)
+        pickChoice(dialog, picker, position)
     }
 
     private fun openChoice(parent: AlertDialog, key: String): AlertDialog {
@@ -1164,8 +1084,10 @@ class SharingSettingsTest {
         return picker
     }
 
-    private fun choose(parent: AlertDialog, key: String, position: Int) {
-        val picker = openChoice(parent, key)
+    private fun choose(parent: AlertDialog, key: String, position: Int) =
+        pickChoice(parent, openChoice(parent, key), position)
+
+    private fun pickChoice(parent: AlertDialog, picker: AlertDialog, position: Int) {
         val list = picker.listView
         assertTrue(position in 0 until list.count)
         list.performItemClick(list.adapter.getView(position, null, list), position, list.adapter.getItemId(position))

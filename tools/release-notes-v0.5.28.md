@@ -4,18 +4,15 @@ Embedded version: `0.5.28` (version code 62).
 
 ## Changes
 
-- Replace separate video and audio checkboxes with a **Casting mode** dropdown
-  that matches the Windows app: **Video only**, **Audio only**, or
-  **Video and audio**.
+- Replace separate video and audio checkboxes with one **Casting mode** setting.
+  It offers the same modes as Windows in the standard Android settings picker:
+  **Video only**, **Audio only**, or **Video and audio**.
 - Hide inactive settings sections without discarding their settings. Changes
   take effect after Save and do not change a cast already in progress.
-- Mark the current mode in the dropdown and wrap option labels on narrow
-  displays with large text.
 
 ## Compatibility and limitations
 
-The dropdown change was tested in Android UI regression tests, and a debug
-build containing it was installed and verified on two test phones. No live cast
+The Casting mode change was tested in Android UI regression tests. No live cast
 or Windows interoperability test was performed. These checks do not establish
 device rendering, physical HDR output, shutdown behavior or native playback
 across devices. Render callbacks do not measure physical display FPS. Android

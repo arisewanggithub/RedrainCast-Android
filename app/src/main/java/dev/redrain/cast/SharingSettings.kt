@@ -8,12 +8,10 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.AbsListView
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.ListPopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
 import dev.redrain.cast.diagnostics.IncidentStore
@@ -219,30 +217,10 @@ object SharingSettings {
         }
 
         label(body, R.string.rc_settings_description)
-        var castingMode = CastingMode.entries.first { it.video == current.video && it.audio == current.audio }
-        val modeLabel = label(body, R.string.rc_casting_mode)
-        val modeButton = Button(activity).apply {
-            id = View.generateViewId()
-            tag = "castingMode"
-            isAllCaps = false
-            gravity = Gravity.START or Gravity.CENTER_VERTICAL
-            minimumHeight = dp(48)
-            setText(castingMode.label)
-            setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.rc_chevron_down, 0)
-            compoundDrawablePadding = dp(8)
-            modeLabel.labelFor = id
-            body.addView(this, spacing())
-        }
-        val modePopup = ListPopupWindow(activity).apply {
-            anchorView = modeButton
-            isModal = true
-            inputMethodMode = ListPopupWindow.INPUT_METHOD_NOT_NEEDED
-            // A background without horizontal insets keeps the measured and displayed row widths equal.
-            setBackgroundDrawable(activity.getDrawable(R.drawable.rc_card))
-            setAdapter(DropdownLabelAdapter(activity, isChecked = { it == castingMode.ordinal }).apply {
-                addAll(CastingMode.entries.map { activity.getString(it.label) })
-            })
-        }
+        val initialMode = CastingMode.entries.first { it.video == current.video && it.audio == current.audio }
+        val mode = choice(body, R.string.rc_casting_mode, CastingMode.entries.map { it.name },
+            CastingMode.entries.map { activity.getString(it.label) }, initialMode.name, "castingMode")
+        fun castingMode() = CastingMode.valueOf(checkNotNull(mode.value))
         val videoControls = column()
         body.addView(videoControls, spacing(16))
         label(videoControls, R.string.rc_video_heading, heading = true)
@@ -508,6 +486,7 @@ object SharingSettings {
         updateAudioHints()
 
         fun updateTrackControls(updateSaveButton: Boolean) {
+            val castingMode = castingMode()
             val videoOn = castingMode.video
             val audioOn = castingMode.audio
             videoControls.visibility = if (videoOn) View.VISIBLE else View.GONE
@@ -519,18 +498,7 @@ object SharingSettings {
             if (updateSaveButton && dialog.isShowing)
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = !videoOn || supportedVideo.isNotEmpty()
         }
-        modeButton.setOnClickListener {
-            modePopup.width = modeButton.width
-            modePopup.show()
-            checkNotNull(modePopup.listView).choiceMode = AbsListView.CHOICE_MODE_SINGLE
-            modePopup.setSelection(castingMode.ordinal)
-        }
-        modePopup.setOnItemClickListener { _, _, position, _ ->
-            castingMode = CastingMode.entries[position]
-            modePopup.dismiss()
-            modeButton.setText(castingMode.label)
-            updateTrackControls(true)
-        }
+        mode.changed = { updateTrackControls(true) }
         updateTrackControls(false)
         if (onDiagnostics != null)
             button(advanced, R.string.rc_playback_diagnostics, "playbackDiagnostics", onDiagnostics)
@@ -645,7 +613,6 @@ object SharingSettings {
             .create()
         dialog.setOnDismissListener {
             closed = true
-            modePopup.dismiss()
             choiceDialog?.dismiss()
             choiceDialog = null
         }
@@ -702,9 +669,10 @@ object SharingSettings {
 
         fun configureSaveButton() {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).minimumHeight = dp(48)
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = !castingMode.video || supportedVideo.isNotEmpty()
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = !castingMode().video || supportedVideo.isNotEmpty()
             dialog.getButton(AlertDialog.BUTTON_NEGATIVE).minimumHeight = dp(48)
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val castingMode = castingMode()
                 val activeCrop = castingMode.video && !fullscreen.isChecked
                 val draftCrop = cropDraftForSave(activeCrop)
                 if (activeCrop && draftCrop == null) return@setOnClickListener
