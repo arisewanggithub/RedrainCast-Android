@@ -496,20 +496,15 @@ object SharingSettings {
             }
         }
         val audioSource = choice(audioControls, R.string.rc_audio_source, sources, sourceLabels, current.audioSource, "audioSource")
-        val audioBitrate = edit(audioControls, R.string.rc_audio_bitrate, decimal(current.audioBitrate, 1_000), "audioBitrate")
-        val audioBitrateLabel = checkNotNull(audioControls.findViewWithTag<TextView>("audioBitrateLabel"))
         val rawHint = label(audioControls, R.string.rc_raw_hint)
         val compressedRecoveryHint = label(audioControls, R.string.rc_compressed_recovery_hint)
-        fun updateAudioBitrate() {
+        fun updateAudioHints() {
             val raw = audioCodec.value == "raw"
-            audioBitrate.isEnabled = !raw
-            audioBitrate.visibility = if (raw) View.GONE else View.VISIBLE
-            audioBitrateLabel.visibility = audioBitrate.visibility
             rawHint.visibility = if (raw) View.VISIBLE else View.GONE
             compressedRecoveryHint.visibility = if (raw) View.GONE else View.VISIBLE
         }
-        audioCodec.changed = ::updateAudioBitrate
-        updateAudioBitrate()
+        audioCodec.changed = ::updateAudioHints
+        updateAudioHints()
 
         fun updateTrackControls(updateSaveButton: Boolean) {
             val videoOn = videoEnabled.isChecked
@@ -647,16 +642,6 @@ object SharingSettings {
             choiceDialog = null
         }
 
-        fun number(field: EditText, title: Int, multiplier: Int = 1): Int {
-            try {
-                return field.text.toString().trim().toBigDecimal().multiply(BigDecimal(multiplier)).intValueExact()
-            } catch (exception: Exception) {
-                val message = activity.getString(R.string.rc_invalid_number, activity.getString(title))
-                field.error = message
-                throw IllegalArgumentException(message, exception)
-            }
-        }
-
         fun cropDraftForSave(active: Boolean): CropRect? {
             cropFields.forEach { it.error = null }
             val specs = listOf(
@@ -750,20 +735,11 @@ object SharingSettings {
                         if (this.audio) {
                             this.audioCodec = checkNotNull(audioCodec.value)
                             this.audioSource = checkNotNull(audioSource.value)
-                            if (this.audioCodec != "raw")
-                                this.audioBitrate = number(audioBitrate, R.string.rc_audio_bitrate, 1_000)
                             this.audioEncoder = ""
                         } else {
                             audioCodec.value?.takeIf { it in Settings.audioCodecs() }?.let { this.audioCodec = it }
                             audioSource.value?.takeIf { it in setOf("playback", "mic", "output") }
                                 ?.let { this.audioSource = it }
-                            if (this.audioCodec != "raw") {
-                                val parsed = try {
-                                    audioBitrate.text.toString().trim().toBigDecimal()
-                                        .multiply(BigDecimal(1_000)).intValueExact()
-                                } catch (_: Exception) { null }
-                                parsed?.takeIf { it in 16_000..512_000 }?.let { this.audioBitrate = it }
-                            }
                         }
                         validate()
                     }

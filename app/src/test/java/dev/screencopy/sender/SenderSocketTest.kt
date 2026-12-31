@@ -56,7 +56,7 @@ class SenderSocketTest {
                         val audio = request.json().getJSONObject("audio")
                         assertEquals(codec, audio.getString("codec"))
                         assertEquals("", audio.getString("encoder"))
-                        assertEquals(192000, audio.getInt("bitrate"))
+                        assertEquals(if (codec == "opus") 256_000 else 320_000, audio.getInt("bitrate"))
                         assertEquals("playback", audio.getString("source"))
                         assertEquals("", audio.getString("codecOptions"))
                         assertFalse(audio.has("audioOrigin"))
@@ -66,7 +66,9 @@ class SenderSocketTest {
                 legacyLink(target).use { link ->
                     link.connect()
                     assertEquals(recovery, link.streamRecovery)
-                    val settings = Settings.from(Settings().apply { audioCodec = codec }.saved())
+                    val settings = Settings.from(Settings().apply { audioCodec = codec }.saved().apply {
+                        getJSONObject("audio").put("bitrate", 128_000)
+                    })
                     val request = settings.request()
                     link.selectSessionTelemetry(request)
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))

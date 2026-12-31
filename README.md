@@ -359,8 +359,14 @@ statistics.
 - **Cast settings** are accessed through the header settings button and saved
   only on Save. Send video and Send audio can be selected independently, but at
   least one track must remain enabled. Video codec, size, Maximum capture FPS,
-  bitrate and receiver orientation are grouped under Video; audio codec, source
-  and encoded bitrate are grouped under Audio.
+  bitrate and receiver orientation are grouped under Video; audio codec and source
+  are grouped under Audio. Encoded audio bitrate is not selectable: the Android
+  sender always uses exactly 256,000 bits/s for Opus and 320,000 bits/s for AAC
+  in both its encoder configuration and outgoing request. Previously saved user
+  bitrate values cannot override these rates. Preference storage retains the
+  historical PCM bitrate placeholder across codec switches without using it for
+  compressed encoding. Receiver support for peer-provided
+  bitrates and the protocol schema remain unchanged.
   The Android sender requests a fixed 2000 ms receiver input queue limit per
   enabled track. A receiver must support the per-track queue option and accept
   2000 ms; a receiver that rejects it fails setup instead of falling back to a
@@ -397,8 +403,16 @@ statistics.
   an eligible hardware video encoder on this device are offered. An unsupported
   saved codec requires an explicit supported selection; it is not silently
   replaced.   Encoder names are selected automatically, including when loading
-  older saved manual overrides. Raw PCM hides the encoded-audio bitrate control
-  and uses fixed 48 kHz stereo s16le instead.
+  older saved manual overrides. Automatic audio selection skips known fixed-rate
+  or format rejections within the selected codec, prefers verified exact-format
+  support, and retains encoder order among equally viable candidates. Unverified
+  metadata remains a fallback, not a promise of support; explicit encoder choices
+  are validated without substitution and known audio format/rate rejections report
+  unsupported configuration. Custom typed options remain unchanged for encoding
+  even when Android cannot inspect their types during a capability probe.
+  Video selection is unchanged.
+  Raw PCM uses fixed 48 kHz stereo s16le instead;
+  disabled audio retains its existing request placeholders and skips encoding.
   Fullscreen ignores the active crop while retaining its four dormant natural-
   orientation pixel coordinates. Bounds are checked when the crop is active;
   hidden crop drafts do not block saving.
