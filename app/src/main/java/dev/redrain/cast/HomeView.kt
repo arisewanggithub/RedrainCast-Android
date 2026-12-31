@@ -12,8 +12,6 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
-import android.widget.ArrayAdapter
-import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ListPopupWindow
@@ -269,28 +267,8 @@ class HomeView(
         private val description = text("", 13f, secondary = true)
         private val identity = text("", 13f, secondary = true)
         private val chooser = ListPopupWindow(activity)
-        private val adapter = object : ArrayAdapter<String>(activity, 0) {
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                // API 30 DropDownListView forces horizontal scrolling on direct TextView rows.
-                val row = convertView as? FrameLayout ?: FrameLayout(activity).apply {
-                    addView(TextView(activity), FrameLayout.LayoutParams(-1, -2))
-                    layoutParams = android.widget.AbsListView.LayoutParams(-1, -2)
-                }
-                (row.getChildAt(0) as TextView).apply {
-                    setSingleLine(false)
-                    maxLines = Int.MAX_VALUE
-                    ellipsize = null
-                    setHorizontallyScrolling(false)
-                    textSize = 16f
-                    setTextColor(activity.getColor(R.color.rc_text))
-                    gravity = Gravity.CENTER_VERTICAL
-                    textDirection = if (position == 0) View.TEXT_DIRECTION_INHERIT else View.TEXT_DIRECTION_LTR
-                    setPadding(dp(16), dp(12), dp(16), dp(12))
-                    minHeight = dp(48)
-                    text = getItem(position)
-                }
-                return row
-            }
+        private val adapter = DropdownLabelAdapter(activity) { position ->
+            if (position == 0) View.TEXT_DIRECTION_INHERIT else View.TEXT_DIRECTION_LTR
         }
         private var options = emptyList<Discovery.Endpoint?>()
         private var group: Discovery.ReceiverGroup? = null

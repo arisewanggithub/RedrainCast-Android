@@ -357,8 +357,9 @@ statistics.
   listening automatically resumes while the app is foregrounded. A restarted
   listener can get a different port, so its displayed/advertised endpoints refresh.
 - **Cast settings** are accessed through the header settings button and saved
-  only on Save. Send video and Send audio can be selected independently, but at
-  least one track must remain enabled. Video codec, size, Maximum capture FPS,
+  only on Save. The **Casting mode** dropdown offers **Video only**, **Audio only**,
+  and **Video and audio**. Inactive sections are hidden without losing their
+  settings. Video codec, size, Maximum capture FPS,
   bitrate and receiver orientation are grouped under Video; audio codec and source
   are grouped under Audio. Encoded audio bitrate is not selectable: the Android
   sender always uses exactly 256,000 bits/s for Opus and 320,000 bits/s for AAC
@@ -373,8 +374,8 @@ statistics.
   lower value. Dual-track playback always uses
   independent video timing. A peer without the required clock capability is
   rejected with an upgrade error rather than falling back to audio-led playback.
-  Crop and other existing advanced controls are under Advanced. Selection fields
-  open standard Android single-choice dialogs with the current option checked.
+  Crop and other existing advanced controls are under Advanced. Codec and quality
+  selectors open standard Android single-choice dialogs with the current option checked.
   Text inputs select their full value when gaining focus for easy replacement;
   subsequent taps in the focused field retain normal cursor placement.
   Maximum video size offers Original and the common 1280/1920/2560/3840-pixel

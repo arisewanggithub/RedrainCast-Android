@@ -8,10 +8,12 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.AbsListView
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ListPopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
 import dev.redrain.cast.diagnostics.IncidentStore
@@ -34,6 +36,11 @@ object SharingSettings {
         var optionProvider: (() -> Pair<List<String>, List<String>>)? = null
     }
     private data class CropRect(val width: Int, val height: Int, val x: Int, val y: Int)
+    private enum class CastingMode(val video: Boolean, val audio: Boolean, val label: Int) {
+        VIDEO_ONLY(true, false, R.string.rc_casting_mode_video_only),
+        AUDIO_ONLY(false, true, R.string.rc_casting_mode_audio_only),
+        VIDEO_AND_AUDIO(true, true, R.string.rc_casting_mode_video_and_audio),
+    }
 
     internal const val PREFERENCES = "sharing_settings"
     internal const val REQUEST = "request"
@@ -212,24 +219,33 @@ object SharingSettings {
         }
 
         label(body, R.string.rc_settings_description)
-        val videoGroup = column()
-        body.addView(videoGroup, spacing(16))
-        label(videoGroup, R.string.rc_video_heading, heading = true)
-        val videoEnabled = CheckBox(activity).apply {
+        var castingMode = CastingMode.entries.first { it.video == current.video && it.audio == current.audio }
+        val modeLabel = label(body, R.string.rc_casting_mode)
+        val modeButton = Button(activity).apply {
             id = View.generateViewId()
-            tag = "videoEnabled"
-            setText(R.string.rc_video_enabled)
-            isChecked = current.video
+            tag = "castingMode"
+            isAllCaps = false
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
             minimumHeight = dp(48)
-            videoGroup.addView(this, spacing())
+            setText(castingMode.label)
+            setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.rc_chevron_down, 0)
+            compoundDrawablePadding = dp(8)
+            modeLabel.labelFor = id
+            body.addView(this, spacing())
         }
-        val videoDisabledHint = label(videoGroup, R.string.rc_last_track_hint).apply {
-            tag = "videoDisabledHint"
-            visibility = View.GONE
-            labelFor = videoEnabled.id
+        val modePopup = ListPopupWindow(activity).apply {
+            anchorView = modeButton
+            isModal = true
+            inputMethodMode = ListPopupWindow.INPUT_METHOD_NOT_NEEDED
+            // A background without horizontal insets keeps the measured and displayed row widths equal.
+            setBackgroundDrawable(activity.getDrawable(R.drawable.rc_card))
+            setAdapter(DropdownLabelAdapter(activity, isChecked = { it == castingMode.ordinal }).apply {
+                addAll(CastingMode.entries.map { activity.getString(it.label) })
+            })
         }
         val videoControls = column()
-        videoGroup.addView(videoControls, spacing())
+        body.addView(videoControls, spacing(16))
+        label(videoControls, R.string.rc_video_heading, heading = true)
         val syncVideoToAudio = CheckBox(activity).apply {
             tag = "syncVideoToAudio"
             setText(R.string.rc_sync_video_to_audio)
@@ -288,24 +304,9 @@ object SharingSettings {
             videoControls, R.string.rc_receiver_orientation, orientations, orientationLabels,
             current.receiverOrientation, "receiverOrientation"
         )
-        val audioGroup = column()
-        body.addView(audioGroup, spacing(16))
-        label(audioGroup, R.string.rc_audio_heading, heading = true)
-        val audio = CheckBox(activity).apply {
-            id = View.generateViewId()
-            tag = "audio"
-            setText(R.string.rc_audio_enabled)
-            isChecked = current.audio
-            minimumHeight = dp(48)
-            audioGroup.addView(this, spacing())
-        }
-        val audioDisabledHint = label(audioGroup, R.string.rc_last_track_hint).apply {
-            tag = "audioDisabledHint"
-            visibility = View.GONE
-            labelFor = audio.id
-        }
         val audioControls = column()
-        audioGroup.addView(audioControls, spacing())
+        body.addView(audioControls, spacing(16))
+        label(audioControls, R.string.rc_audio_heading, heading = true)
 
         val advanced = column().apply { visibility = View.GONE }
         lateinit var toggle: Button
@@ -315,9 +316,9 @@ object SharingSettings {
             toggle.setText(if (expanded) R.string.rc_advanced_hide else R.string.rc_advanced_show)
         }
         body.addView(advanced, spacing())
-        label(advanced, R.string.rc_advanced_description)
         val videoAdvanced = column()
         advanced.addView(videoAdvanced, spacing())
+        label(videoAdvanced, R.string.rc_advanced_description)
         label(videoAdvanced, R.string.rc_crop_heading, heading = true)
         val fullscreen = CheckBox(activity).apply {
             tag = "fullscreen"
@@ -507,23 +508,29 @@ object SharingSettings {
         updateAudioHints()
 
         fun updateTrackControls(updateSaveButton: Boolean) {
-            val videoOn = videoEnabled.isChecked
-            val audioOn = audio.isChecked
+            val videoOn = castingMode.video
+            val audioOn = castingMode.audio
             videoControls.visibility = if (videoOn) View.VISIBLE else View.GONE
             syncVideoToAudio.isEnabled = videoOn && audioOn
             videoAdvanced.visibility = if (videoOn) View.VISIBLE else View.GONE
             audioControls.visibility = if (audioOn) View.VISIBLE else View.GONE
-            videoEnabled.isEnabled = audioOn
-            audio.isEnabled = videoOn
-            videoDisabledHint.visibility = if (videoOn && !audioOn) View.VISIBLE else View.GONE
-            audioDisabledHint.visibility = if (audioOn && !videoOn) View.VISIBLE else View.GONE
             if (showingVideoCapabilityError)
                 error.visibility = if (videoOn) View.VISIBLE else View.GONE
             if (updateSaveButton && dialog.isShowing)
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = !videoOn || supportedVideo.isNotEmpty()
         }
-        videoEnabled.setOnCheckedChangeListener { _, _ -> updateTrackControls(true) }
-        audio.setOnCheckedChangeListener { _, _ -> updateTrackControls(true) }
+        modeButton.setOnClickListener {
+            modePopup.width = modeButton.width
+            modePopup.show()
+            checkNotNull(modePopup.listView).choiceMode = AbsListView.CHOICE_MODE_SINGLE
+            modePopup.setSelection(castingMode.ordinal)
+        }
+        modePopup.setOnItemClickListener { _, _, position, _ ->
+            castingMode = CastingMode.entries[position]
+            modePopup.dismiss()
+            modeButton.setText(castingMode.label)
+            updateTrackControls(true)
+        }
         updateTrackControls(false)
         if (onDiagnostics != null)
             button(advanced, R.string.rc_playback_diagnostics, "playbackDiagnostics", onDiagnostics)
@@ -638,6 +645,7 @@ object SharingSettings {
             .create()
         dialog.setOnDismissListener {
             closed = true
+            modePopup.dismiss()
             choiceDialog?.dismiss()
             choiceDialog = null
         }
@@ -694,10 +702,10 @@ object SharingSettings {
 
         fun configureSaveButton() {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).minimumHeight = dp(48)
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = !videoEnabled.isChecked || supportedVideo.isNotEmpty()
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = !castingMode.video || supportedVideo.isNotEmpty()
             dialog.getButton(AlertDialog.BUTTON_NEGATIVE).minimumHeight = dp(48)
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val activeCrop = videoEnabled.isChecked && !fullscreen.isChecked
+                val activeCrop = castingMode.video && !fullscreen.isChecked
                 val draftCrop = cropDraftForSave(activeCrop)
                 if (activeCrop && draftCrop == null) return@setOnClickListener
                 val next: Settings
@@ -706,7 +714,7 @@ object SharingSettings {
                     next = Settings.from(current.saved(), validate = false).apply {
                         showPlaybackStatistics = playbackStatistics.isChecked
                         this.syncVideoToAudio = syncVideoToAudio.isChecked
-                        this.video = videoEnabled.isChecked
+                        this.video = castingMode.video
                         this.fullscreen = fullscreen.isChecked && (!legacyNoCrop || fullscreenTouched)
                         if (this.video) {
                             this.videoCodec = videoCodec.value
@@ -724,7 +732,7 @@ object SharingSettings {
                             orientation.value?.takeIf { it in setOf("auto", "landscape", "portrait") }
                                 ?.let { receiverOrientation = it }
                         }
-                        this.audio = audio.isChecked
+                        this.audio = castingMode.audio
                         if (this.video) videoEncoder = ""
                         if (draftCrop != null) {
                             this.cropWidth = draftCrop.width

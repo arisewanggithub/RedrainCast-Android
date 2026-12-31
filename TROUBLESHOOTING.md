@@ -390,8 +390,8 @@ empty/non-overlapping stages are unmeasured. Validate the analyzer with
 
 ## Audio crackles, silence or A/V drift
 
-To send video only, uncheck **Send audio**, press **Save**, then start a new
-cast. That selection requests only video track 1 and skips audio recording,
+To send video only, choose **Video only** under **Casting mode**, press **Save**,
+then start a new cast. That selection requests only video track 1 and skips audio recording,
 encoding and receiver playback. It does not change the selected codecs, video
 quality or jitter/buffering policy, and cannot change an already reserved or
 running session. Cancel/stop that session before starting another.

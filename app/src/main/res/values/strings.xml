@@ -74,8 +74,11 @@
     <string name="rc_update_open">Download in browser</string>
     <string name="rc_update_browser_unavailable">No browser could open the release page. Enable a browser or open %1$s on another device.</string>
     <string name="rc_settings_description">Use exactly the quality and audio you select. Unsupported configurations report an error; they are never silently replaced.</string>
+    <string name="rc_casting_mode">Casting mode</string>
+    <string name="rc_casting_mode_video_only">Video only</string>
+    <string name="rc_casting_mode_audio_only">Audio only</string>
+    <string name="rc_casting_mode_video_and_audio">Video and audio</string>
     <string name="rc_video_heading">Video</string>
-    <string name="rc_video_enabled">Send video</string>
     <string name="rc_sync_video_to_audio">Sync video to audio</string>
     <string name="rc_video_codec">Video codec</string>
     <string name="rc_max_size">Maximum natural edge (pixels)</string>
@@ -92,8 +95,6 @@
     <string name="rc_orientation_auto">Automatic</string>
     <string name="rc_orientation_landscape">Landscape</string>
     <string name="rc_orientation_portrait">Portrait</string>
-    <string name="rc_audio_enabled">Send audio</string>
-    <string name="rc_last_track_hint">At least one track must stay enabled. This track is the only one currently being sent.</string>
     <string name="rc_audio_receiving">Receiving audio</string>
     <string name="rc_audio_stop">Stop</string>
     <string name="rc_audio_stats">Statistics</string>

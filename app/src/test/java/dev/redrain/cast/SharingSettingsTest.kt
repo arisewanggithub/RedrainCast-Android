@@ -4,15 +4,18 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.SharedPreferences
+import android.graphics.Rect
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.CheckBox
+import android.widget.CheckedTextView
 import android.widget.EditText
 import android.widget.Spinner
 import android.widget.AbsListView
 import android.widget.LinearLayout
+import android.widget.ListPopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
 import dev.redrain.cast.diagnostics.IncidentStore
@@ -35,6 +38,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowAlertDialog
+import org.robolectric.shadows.ShadowListPopupWindow
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.Executor
@@ -529,7 +533,7 @@ class SharingSettingsTest {
         val dialog = show(controller.get(), current, { saved = it }, {})
         try {
             assertSame(dialog, latestDialog())
-            field<CheckBox>(dialog, "audio").performClick()
+            selectMode(dialog, R.string.rc_casting_mode_video_only)
             click(dialog, AlertDialog.BUTTON_POSITIVE)
             assertNotNull(field<TextView>(dialog, "settingsError").text.toString(), saved)
             val selected = checkNotNull(saved)
@@ -563,7 +567,7 @@ class SharingSettingsTest {
             var restored: Settings? = null
             val reopened = show(controller.get(), loaded, { restored = it }, {})
             assertSame(reopened, latestDialog())
-            field<CheckBox>(reopened, "audio").performClick()
+            selectMode(reopened, R.string.rc_casting_mode_video_and_audio)
             click(reopened, AlertDialog.BUTTON_POSITIVE)
             assertEquals(current.saved().toString(), checkNotNull(restored).saved().toString())
         } finally {
@@ -572,7 +576,119 @@ class SharingSettingsTest {
         }
     }
 
-    @Test fun trackTogglesKeepOneUsableAndFullscreenPreservesDormantCrop() {
+    @Test fun castingModeDropdownShowsOnlyActiveSectionsAndCancelDiscardsDraft() {
+        val controller = activity()
+        val current = Settings().apply { audio = false }
+        val dialog = show(controller.get(), current, { fail("Unexpected save") }, {})
+        try {
+            val mode = field<Button>(dialog, "castingMode")
+            val video = field<Button>(dialog, "videoCodec")
+            val audio = field<Button>(dialog, "audioCodec")
+            field<Button>(dialog, "advancedToggle").performClick()
+            val crop = field<CheckBox>(dialog, "fullscreen")
+            assertEquals("Video only", mode.text.toString())
+            assertTrue(video.isShown && crop.isShown)
+            assertFalse(audio.isShown)
+
+            val popup = openModeDropdown(dialog)
+            val list = checkNotNull(popup.listView)
+            assertSame(mode, popup.anchorView)
+            assertEquals(listOf("Video only", "Audio only", "Video and audio"),
+                (0 until list.count).map { list.adapter.getItem(it) })
+            assertEquals(0, popup.selectedItemPosition)
+            assertEquals(0, list.checkedItemPosition)
+            popup.dismiss()
+            assertEquals("Video only", mode.text.toString())
+
+            selectMode(dialog, R.string.rc_casting_mode_audio_only)
+            assertEquals("Audio only", mode.text.toString())
+            assertTrue(mode.isShown && audio.isShown)
+            assertFalse(video.isShown)
+            assertFalse(crop.isShown)
+
+            selectMode(dialog, R.string.rc_casting_mode_video_and_audio)
+            assertTrue(video.isShown && audio.isShown && crop.isShown)
+            assertEquals("Video and audio", mode.text.toString())
+            click(dialog, AlertDialog.BUTTON_NEGATIVE)
+            assertTrue(current.video)
+            assertFalse(current.audio)
+            assertFalse(controller.get().getSharedPreferences(SharingSettings.PREFERENCES, Context.MODE_PRIVATE)
+                .contains(SharingSettings.REQUEST))
+        } finally {
+            dialog.dismiss()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w280dp-h640dp-mdpi")
+    fun castingModeDropdownScrollsToWrappedOptionsWhenSpaceIsLimited() = assertCastingModePopup(requireFullFit = false)
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w280dp-h900dp-mdpi")
+    fun castingModeDropdownFitsAllWrappedOptionsWhenSpaceAllows() = assertCastingModePopup(requireFullFit = true)
+
+    private fun assertCastingModePopup(requireFullFit: Boolean) {
+        val previousFontScale = RuntimeEnvironment.getApplication().resources.configuration.fontScale
+        RuntimeEnvironment.setFontScale(2.4f)
+        val controller = activity()
+        val dialog = show(controller.get(), Settings(), {}, {})
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            val mode = field<Button>(dialog, "castingMode")
+            mode.requestRectangleOnScreen(Rect(0, 0, mode.width, mode.height), true)
+            val popup = openModeDropdown(dialog)
+            shadowOf(Looper.getMainLooper()).idle()
+            val list = checkNotNull(popup.listView)
+            val frame = Rect()
+            mode.getWindowVisibleDisplayFrame(frame)
+            val listLocation = IntArray(2)
+            list.getLocationOnScreen(listLocation)
+            assertTrue(listLocation[0] >= frame.left && listLocation[0] + list.width <= frame.right)
+            assertTrue(listLocation[1] >= frame.top && listLocation[1] + list.height <= frame.bottom)
+            var rowsHeight = list.paddingTop + list.paddingBottom + (list.count - 1) * list.dividerHeight
+            for (position in (0 until list.count).reversed()) {
+                var row = list.getChildAt(position - list.firstVisiblePosition) as? ViewGroup
+                if (row == null || row.top < 0 || row.bottom > list.height) {
+                    assertFalse("Every option must fit without scrolling when room is available", requireFullFit)
+                    val towardStart = row?.let { it.top < 0 } ?: (position < list.firstVisiblePosition)
+                    assertTrue("A partially hidden option must be reachable by scrolling",
+                        list.canScrollVertically(if (towardStart) -1 else 1))
+                    list.setSelectionFromTop(position, list.paddingTop)
+                    shadowOf(Looper.getMainLooper()).idle()
+                    row = list.getChildAt(position - list.firstVisiblePosition) as ViewGroup
+                }
+                val label = row.getChildAt(0) as CheckedTextView
+                val selected = position == list.count - 1
+                assertEquals(selected, label.isChecked)
+                if (selected) assertTrue(label.lineCount > 1)
+                val layout = checkNotNull(label.layout)
+                assertTrue(layout.width <= label.width - label.compoundPaddingLeft - label.compoundPaddingRight)
+                assertEquals(label.text.length, layout.getLineEnd(layout.lineCount - 1))
+                assertTrue((0 until layout.lineCount).all { layout.getEllipsisCount(it) == 0 })
+                assertTrue(label.height >= layout.height + label.compoundPaddingTop + label.compoundPaddingBottom)
+                assertTrue("${label.text}: row=${row.top}..${row.bottom}, list height=${list.height}",
+                    row.top >= 0 && row.bottom <= list.height)
+                rowsHeight += row.height
+            }
+            if (requireFullFit) {
+                val location = IntArray(2)
+                mode.getLocationOnScreen(location)
+                val available = maxOf(location[1] - frame.top, frame.bottom - location[1] - mode.height)
+                assertTrue("Fixture must have room for $rowsHeight px of options (available: $available px)",
+                    available >= rowsHeight)
+                assertTrue("Popup must account for all wrapped row heights", list.height >= rowsHeight)
+            }
+        } finally {
+            dialog.dismiss()
+            controller.pause().stop().destroy()
+            RuntimeEnvironment.setFontScale(previousFontScale)
+        }
+    }
+
+    @Test fun fullscreenPreservesDormantCrop() {
         val controller = activity()
         val current = Settings().apply {
             cropWidth = 120
@@ -583,30 +699,6 @@ class SharingSettingsTest {
         var saved: Settings? = null
         val dialog = show(controller.get(), current, { saved = it }, {})
         try {
-            val video = field<CheckBox>(dialog, "videoEnabled")
-            val audio = field<CheckBox>(dialog, "audio")
-            assertEquals(video.id, field<TextView>(dialog, "videoDisabledHint").labelFor)
-            assertEquals(audio.id, field<TextView>(dialog, "audioDisabledHint").labelFor)
-            assertTrue(video.isChecked && audio.isChecked)
-            assertFalse(field<TextView>(dialog, "videoDisabledHint").isShown)
-            assertFalse(field<TextView>(dialog, "audioDisabledHint").isShown)
-            video.performClick()
-            assertFalse(video.isChecked)
-            assertFalse(field<Button>(dialog, "videoCodec").isShown)
-            assertFalse(field<TextView>(dialog, "videoDisabledHint").isShown)
-            assertTrue(field<TextView>(dialog, "audioDisabledHint").isShown)
-            assertEquals(controller.get().getString(R.string.rc_last_track_hint),
-                field<TextView>(dialog, "audioDisabledHint").text.toString())
-            assertFalse(audio.isEnabled)
-            assertTrue(video.isEnabled)
-            video.performClick()
-            assertTrue(audio.isEnabled)
-            audio.performClick()
-            assertTrue(field<TextView>(dialog, "videoDisabledHint").isShown)
-            assertFalse(field<TextView>(dialog, "audioDisabledHint").isShown)
-            assertEquals(controller.get().getString(R.string.rc_last_track_hint),
-                field<TextView>(dialog, "videoDisabledHint").text.toString())
-            audio.performClick()
             field<Button>(dialog, "advancedToggle").performClick()
             val fullscreen = field<CheckBox>(dialog, "fullscreen")
             fullscreen.isChecked = true
@@ -634,7 +726,7 @@ class SharingSettingsTest {
                 val videoDialog = show(controller.get(), Settings(), { videoSaved = it }, {})
                 choose(videoDialog, "maxFps", 4)
                 choose(videoDialog, "receiverOrientation", 2)
-                field<CheckBox>(videoDialog, "videoEnabled").performClick()
+                selectMode(videoDialog, R.string.rc_casting_mode_audio_only)
                 click(videoDialog, AlertDialog.BUTTON_POSITIVE)
                 val videoOff = checkNotNull(videoSaved)
                 assertEquals(30, videoOff.maxFps)
@@ -643,7 +735,8 @@ class SharingSettingsTest {
                 var videoRestored: Settings? = null
                 val reopenedVideo = show(controller.get(), SharingSettings.load(controller.get()) { throw it },
                     { videoRestored = it }, {})
-                field<CheckBox>(reopenedVideo, "videoEnabled").performClick()
+                assertEquals("Audio only", field<Button>(reopenedVideo, "castingMode").text.toString())
+                selectMode(reopenedVideo, R.string.rc_casting_mode_video_and_audio)
                 click(reopenedVideo, AlertDialog.BUTTON_POSITIVE)
                 assertEquals(30, checkNotNull(videoRestored).maxFps)
                 assertEquals("portrait", checkNotNull(videoRestored).receiverOrientation)
@@ -652,7 +745,7 @@ class SharingSettingsTest {
                 val audioDialog = show(controller.get(), Settings(), { audioSaved = it }, {})
                 choose(audioDialog, "audioCodec", 1)
                 choose(audioDialog, "audioSource", 1)
-                field<CheckBox>(audioDialog, "audio").performClick()
+                selectMode(audioDialog, R.string.rc_casting_mode_video_only)
                 click(audioDialog, AlertDialog.BUTTON_POSITIVE)
                 val audioOff = checkNotNull(audioSaved)
                 assertEquals("opus", audioOff.audioCodec)
@@ -662,7 +755,7 @@ class SharingSettingsTest {
                 var audioRestored: Settings? = null
                 val reopenedAudio = show(controller.get(), SharingSettings.load(controller.get()) { throw it },
                     { audioRestored = it }, {})
-                field<CheckBox>(reopenedAudio, "audio").performClick()
+                selectMode(reopenedAudio, R.string.rc_casting_mode_video_and_audio)
                 click(reopenedAudio, AlertDialog.BUTTON_POSITIVE)
                 assertEquals(256_000, checkNotNull(audioRestored).audioBitrate)
                 assertEquals("opus", checkNotNull(audioRestored).audioCodec)
@@ -679,7 +772,7 @@ class SharingSettingsTest {
                     audioCodec = "opus"; audioBitrate = 128_000
                 }, { saved = it }, {})
                 assertNull(dialog.window!!.decorView.findViewWithTag<View>("audioBitrate"))
-                field<CheckBox>(dialog, "audio").performClick()
+                selectMode(dialog, R.string.rc_casting_mode_video_only)
                 click(dialog, AlertDialog.BUTTON_POSITIVE)
                 assertEquals(256_000, checkNotNull(saved).audioBitrate)
             } finally { controller.pause().stop().destroy() }
@@ -691,7 +784,7 @@ class SharingSettingsTest {
                 val dormantVideo = Settings().apply { video = false; receiverOrientation = "sideways" }
                 val videoDialog = show(controller.get(), dormantVideo, {}, {})
                 assertTrue(field<Button>(videoDialog, "receiverOrientation").text.contains("sideways"))
-                field<CheckBox>(videoDialog, "videoEnabled").performClick()
+                selectMode(videoDialog, R.string.rc_casting_mode_video_and_audio)
                 click(videoDialog, AlertDialog.BUTTON_POSITIVE)
                 assertTrue(videoDialog.isShowing)
                 assertTrue(field<TextView>(videoDialog, "settingsError").text.contains("Invalid receiver orientation"))
@@ -703,7 +796,7 @@ class SharingSettingsTest {
                 val audioDialog = show(controller.get(), dormantAudio, {}, {})
                 assertTrue(field<Button>(audioDialog, "audioCodec").text.contains("unknown-codec"))
                 assertTrue(field<Button>(audioDialog, "audioSource").text.contains("unknown-source"))
-                field<CheckBox>(audioDialog, "audio").performClick()
+                selectMode(audioDialog, R.string.rc_casting_mode_video_and_audio)
                 click(audioDialog, AlertDialog.BUTTON_POSITIVE)
                 assertTrue(audioDialog.isShowing)
                 assertTrue(field<TextView>(audioDialog, "settingsError").text.contains("Unknown audio codec"))
@@ -825,7 +918,7 @@ class SharingSettingsTest {
                 val width = field<EditText>(dialog, "cropWidth")
                 width.setText("700")
                 if (hideByFullscreen) field<CheckBox>(dialog, "fullscreen").isChecked = true
-                else field<CheckBox>(dialog, "videoEnabled").performClick()
+                else selectMode(dialog, R.string.rc_casting_mode_audio_only)
                 click(dialog, AlertDialog.BUTTON_POSITIVE)
                 val result = checkNotNull(saved)
                 assertEquals(700, result.cropWidth)
@@ -849,7 +942,7 @@ class SharingSettingsTest {
                 field<Button>(dialog, "advancedToggle").performClick()
                 field<EditText>(dialog, "cropWidth").setText("unfinished")
                 if (hideByFullscreen) field<CheckBox>(dialog, "fullscreen").isChecked = true
-                else field<CheckBox>(dialog, "videoEnabled").performClick()
+                else selectMode(dialog, R.string.rc_casting_mode_audio_only)
                 click(dialog, AlertDialog.BUTTON_POSITIVE)
                 val result = checkNotNull(saved)
                 assertEquals(640, result.cropWidth)
@@ -1006,9 +1099,7 @@ class SharingSettingsTest {
         try {
             val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
             assertFalse(save.isEnabled)
-            val video = field<CheckBox>(dialog, "videoEnabled")
-            video.performClick()
-            assertFalse(video.isChecked)
+            selectMode(dialog, R.string.rc_casting_mode_audio_only)
             assertTrue(save.isEnabled)
             assertFalse(field<Button>(dialog, "videoCodec").isShown)
             assertFalse(field<TextView>(dialog, "settingsError").isShown)
@@ -1040,6 +1131,21 @@ class SharingSettingsTest {
     private fun click(dialog: AlertDialog, which: Int) {
         dialog.getButton(which).performClick()
         shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    private fun openModeDropdown(dialog: AlertDialog): ListPopupWindow {
+        shadowOf(Looper.getMainLooper()).idle()
+        field<Button>(dialog, "castingMode").performClick()
+        return checkNotNull(ShadowListPopupWindow.getLatestListPopupWindow()).also { assertTrue(it.isShowing) }
+    }
+
+    private fun selectMode(dialog: AlertDialog, label: Int) {
+        val popup = openModeDropdown(dialog)
+        val list = checkNotNull(popup.listView)
+        val position = (0 until list.count).first { list.adapter.getItem(it) == dialog.context.getString(label) }
+        assertTrue(list.performItemClick(list.adapter.getView(position, null, list), position, list.adapter.getItemId(position)))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(popup.isShowing)
     }
 
     private fun openChoice(parent: AlertDialog, key: String): AlertDialog {
