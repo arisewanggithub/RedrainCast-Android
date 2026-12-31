@@ -357,8 +357,9 @@ statistics.
   listening automatically resumes while the app is foregrounded. A restarted
   listener can get a different port, so its displayed/advertised endpoints refresh.
 - **Cast settings** are accessed through the header settings button and saved
-  only on Save. Send video and Send audio can be selected independently, but at
-  least one track must remain enabled. Video codec, size, Maximum capture FPS,
+  only on Save. **Casting mode** offers **Video only**, **Audio only**,
+  and **Video and audio**. Inactive sections are hidden without losing their
+  settings. Video codec, size, Maximum capture FPS,
   bitrate and receiver orientation are grouped under Video; audio codec and source
   are grouped under Audio. Encoded audio bitrate is not selectable: the Android
   sender always uses exactly 256,000 bits/s for Opus and 320,000 bits/s for AAC
