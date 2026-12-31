@@ -42,12 +42,7 @@ object SharingSettings {
 
     internal const val PREFERENCES = "sharing_settings"
     internal const val REQUEST = "request"
-    internal const val ALLOW_REMOTE_DIAGNOSTICS = "allow_remote_diagnostics"
     private var appContext: Context? = null
-
-    internal fun remoteDiagnosticsAllowed(context: Context): Boolean =
-        context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
-            .getBoolean(ALLOW_REMOTE_DIAGNOSTICS, false)
 
     fun load(context: Context, onError: (Exception) -> Unit): Settings {
         appContext = context.applicationContext
@@ -584,32 +579,6 @@ object SharingSettings {
             }
             advanced.addView(this, spacing(8))
         }
-        val remoteDiagnostics = CheckBox(activity).apply {
-            tag = "allowRemoteDiagnostics"
-            text = "Allow unpaired LAN / VPN diagnostics"
-            isChecked = remoteDiagnosticsAllowed(activity)
-            minimumHeight = dp(48)
-            advanced.addView(this, spacing(8))
-        }
-        Button(activity).apply {
-            tag = "remoteDiagnosticsStatus"
-            text = "LAN / VPN diagnostics endpoints / status"
-            minimumHeight = dp(48)
-            setOnClickListener {
-                val info = TextView(activity).apply {
-                    text = dev.redrain.cast.diagnostics.DiagnosticAccess.status +
-                        "\n\nRefresh by reopening. Save settings to apply consent. " +
-                        dev.redrain.cast.diagnostics.DiagnosticAccess.warning
-                    setTextIsSelectable(true)
-                    setPadding(dp(16), dp(12), dp(16), dp(12))
-                }
-                val status = AlertDialog.Builder(activity).setTitle("LAN / VPN diagnostics").setView(info)
-                    .setPositiveButton(android.R.string.ok, null).create()
-                status.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-                status.show()
-            }
-            advanced.addView(this, spacing(8))
-        }
         button(body, R.string.rc_notices, "notices", onNotices)
         dialog = AlertDialog.Builder(activity)
             .setTitle(R.string.rc_settings)
@@ -735,12 +704,9 @@ object SharingSettings {
                 fun persist() {
                     try {
                         val saved = activity.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
-                            .edit().putString(REQUEST, next.saved().toString())
-                            .putBoolean(ALLOW_REMOTE_DIAGNOSTICS, remoteDiagnostics.isChecked).commit()
+                            .edit().putString(REQUEST, next.saved().toString()).commit()
                         if (!saved) throw IOException(activity.getString(R.string.rc_settings_write_error))
                         onSave(next)
-                        dev.redrain.cast.diagnostics.DiagnosticAccess.setEnabled(activity,
-                            remoteDiagnostics.isChecked)
                         dialog.dismiss()
                     } catch (exception: Exception) {
                         error.text = activity.getString(R.string.rc_settings_error,

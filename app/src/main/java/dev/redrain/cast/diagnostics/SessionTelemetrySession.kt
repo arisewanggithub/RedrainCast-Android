@@ -101,7 +101,6 @@ internal class ReceiverTelemetrySession(
 
     fun state(slot: Int, row: TelemetryRow) = produce { collector.state(slot, row) }
     fun receiverQueueState(snapshot: ReceiverQueueSnapshot) = produce { collector.receiverQueueState(snapshot) }
-    fun receiverQueueObservation(snapshot: ReceiverQueueObservation) = produce { collector.receiverQueueObservation(snapshot) }
     fun operation(slot: Int, row: TelemetryRow, unknownGeneration: Boolean) =
         produce { collector.operation(slot, row, unknownGeneration) }
 
@@ -213,16 +212,11 @@ internal class SenderTelemetrySession(
     ) : this(receiverSupported, { store.writeTelemetry(localKey, it) }, failed)
 
     private data class Inbound(val payload: ByteArray, val arrivalNs: Long)
-    private data class LivePeer(val sequence: Long, val arrivalNs: Long, val payload: ByteArray,
-                                val stagingDropped: Long)
-    internal data class LivePeerSnapshot(val sequence: Long, val arrivalNs: Long, val payload: ByteArray,
-                                         val sequenceGap: Long?, val stagingDropped: Long?)
     private data class PeerAdmission(
         val lastSequence: Long = 0,
         val finalSeen: Boolean = false,
         val first: Inbound? = null,
         val second: Inbound? = null,
-        val latest: LivePeer? = null,
         val overflow: Long = 0
     )
     private data class Terminal(val finalSequence: Long?, val cleanupSucceeded: Boolean, val atNs: Long,
@@ -246,17 +240,6 @@ internal class SenderTelemetrySession(
     private val peerDiscarded = AtomicBoolean()
     private var terminalDelivered = false
     private val contentionDropped = AtomicLong()
-    private val latestSender = AtomicReference<LivePeer?>()
-    private val liveBridge = AtomicReference<SenderLiveDiagnosticBridge?>()
-    private val inspectionBridge = AtomicReference<SenderLiveDiagnosticBridge?>()
-    private val localLiveSource = AtomicReference<AdmittedLiveDiagnosticSource?>()
-    private val tailClose = AtomicReference<(() -> Unit)?>()
-    @Volatile private var livePrearm: LiveSenderPrearm? = null
-    @Volatile private var liveSend: ((org.json.JSONObject) -> Unit)? = null
-    @Volatile private var liveOptionalFeatures: () -> Set<String> = { emptySet() }
-    @Volatile private var liveSenderTracks: LiveTrackApplicability? = null
-    @Volatile private var liveSenderQueues: ((Int) -> LiveQueueSource?)? = null
-    @Volatile private var receiverStartCoverage = "late"
     private var finishing = false
     private var senderCleanupSucceeded = true
     private var scheduled = false
@@ -270,12 +253,7 @@ internal class SenderTelemetrySession(
                     drainPeer()
                     val payload = collector.publish()
                     val arrival = clock()
-                    val batch = SessionTelemetryProtocol.parse(payload, "sender")
                     history.accept(TelemetryHistory.Endpoint.SENDER, payload, arrival)
-                    if (active.get()) {
-                        latestSender.set(LivePeer(batch.sequence, arrival, payload, 0))
-                        if (!active.get()) latestSender.set(null)
-                    }
                     submitRevisions()
                 }
             } catch (error: RuntimeException) {
@@ -334,11 +312,10 @@ internal class SenderTelemetrySession(
                     else if (before.overflow < 0) -1L else before.overflow + 1
                 val after = before.copy(lastSequence = batch.sequence, finalSeen = batch.final,
                     first = if (full) before.second else before.first ?: item,
-                    second = if (full || before.first != null) item else null,
-                    latest = LivePeer(batch.sequence, arrival, copy, 0), overflow = overflow)
+                    second = if (full || before.first != null) item else null, overflow = overflow)
                 if (peerAdmission.compareAndSet(before, after)) return !peerDiscarded.get()
             }
-            incrementVideoLossCounter(contentionDropped)
+            markContentionDrop()
             return false
         } finally {
             peerProducers.decrementAndGet()
@@ -346,167 +323,21 @@ internal class SenderTelemetrySession(
         }
     }
 
+    private fun markContentionDrop() {
+        repeat(4) {
+            val before = contentionDropped.get()
+            if (before < 0) return
+            val next = if (before == Long.MAX_VALUE) -1L else before + 1
+            if (contentionDropped.compareAndSet(before, next)) return
+        }
+        contentionDropped.set(-1L)
+    }
+
     fun peerStagingDropped(): Long? {
         val overflow = peerAdmission.get().overflow
         val contention = contentionDropped.get()
         return if (overflow < 0 || contention < 0 || Long.MAX_VALUE - overflow < contention) null
             else overflow + contention
-    }
-
-    internal fun livePeerActive(): Boolean = receiverSupported && active.get()
-    internal fun liveActive(): Boolean = active.get()
-    internal fun liveReceiverSupported(): Boolean = receiverSupported
-    internal fun receiverStartCoverage(): String = receiverStartCoverage
-    internal fun configureLiveDiagnostics(
-        send: ((org.json.JSONObject) -> Unit)?, tracks: LiveTrackApplicability,
-        startCoverage: String = "late",
-        optionalFeatures: () -> Set<String> = { emptySet() },
-        queues: (Int) -> LiveQueueSource?
-    ) {
-        liveSend = send
-        liveOptionalFeatures = optionalFeatures
-        liveSenderTracks = tracks
-        receiverStartCoverage = startCoverage
-        liveSenderQueues = queues
-    }
-
-    internal fun bindLivePrearm(arm: LiveSenderPrearm) { livePrearm = arm }
-    internal fun ownsLivePrearm(arm: LiveSenderPrearm): Boolean = livePrearm === arm && arm.owner.get()
-    internal fun primeLivePrearm() {
-        val arm = livePrearm ?: return
-        if (receiverStartCoverage != "prearmed") return
-        val handle = TelemetryRegistry.liveSession(arm) { arm.owner.get() } ?: return
-        handle.openRecords(arm)
-    }
-    internal fun preparePrearmedSender(recorder: DiagnosticRecorder, session: Long) {
-        val arm = livePrearm ?: return
-        val tracks = liveSenderTracks ?: return
-        if (arm.owner.get()) recorder.configurePrearmedSender(session, arm, tracks, liveSenderQueues)
-    }
-
-    internal fun openLocalLiveDiagnostics(
-        recorder: DiagnosticRecorder, session: Long, permitted: () -> Boolean,
-        armed: Pair<String, AtomicBoolean>? = null
-    ): AdmittedLiveDiagnosticSource {
-        if (!permitted() || !active.get() && armed == null) throw DiagnosticError("SESSION_ENDED")
-        val tracks = liveSenderTracks ?: throw DiagnosticError("UNSUPPORTED")
-        val source = if (armed != null) AdmittedLiveDiagnosticSource.adoptSender(recorder, session,
-            armed.second, armed.first, permitted, tracks, liveSenderQueues)
-        else AdmittedLiveDiagnosticSource.attach(recorder, session, permitted,
-            DiagnosticRecorder.capabilities.getValue("sender"), tracks, null, liveSenderQueues, role = "sender")
-        while (true) {
-            val previous = localLiveSource.get()
-            if (previous != null && previous.current()) {
-                source.cleanup()
-                throw DiagnosticError("BUSY")
-            }
-            if (localLiveSource.compareAndSet(previous, source)) break
-        }
-        return source
-    }
-
-    internal fun liveDiagnosticsCurrent(): Boolean = liveBridge.get()?.current() == true
-    internal fun liveTailFailed(code: String) {
-        liveBridge.get()?.transportFailed(code)
-        inspectionBridge.get()?.transportFailed(code)
-    }
-    internal fun installLiveTail(close: () -> Unit): Boolean {
-        if (!liveDiagnosticsCurrent() || !tailClose.compareAndSet(null, close)) return false
-        if (!liveDiagnosticsCurrent()) {
-            if (tailClose.compareAndSet(close, null)) close()
-            return false
-        }
-        return true
-    }
-    internal fun clearLiveTail(close: () -> Unit) { tailClose.compareAndSet(close, null) }
-    internal fun fenceLiveTail() {
-        localLiveSource.get()?.fence()
-        tailClose.getAndSet(null)?.invoke()
-    }
-    internal fun expireLiveTail() {
-        liveBridge.getAndSet(null)?.close()
-        inspectionBridge.getAndSet(null)?.close()
-        localLiveSource.getAndSet(null)?.retireAsync()
-    }
-
-    internal fun openLiveInspection(session: Long, permitted: () -> Boolean): SenderLiveDiagnosticBridge {
-        if (!active.get() || !permitted()) throw DiagnosticError("SESSION_ENDED")
-        if (org.screencopy.receiver.protocol.OptionalFeatureProtocol.DIAGNOSTIC_ISOLATION_INSPECT !in
-            liveOptionalFeatures()) throw DiagnosticError("UNSUPPORTED")
-        val send = liveSend ?: throw DiagnosticError("UNSUPPORTED")
-        val bridge = SenderLiveDiagnosticBridge(session, { active.get() && permitted() }, send, clock,
-            passive = true, acceptedFeatures = { liveOptionalFeatures() })
-        if (!inspectionBridge.compareAndSet(null, bridge)) {
-            bridge.close()
-            throw DiagnosticError("BUSY")
-        }
-        if (!active.get() || !permitted()) {
-            closeLiveInspection(bridge)
-            throw DiagnosticError("SESSION_ENDED")
-        }
-        return bridge
-    }
-
-    internal fun closeLiveInspection(bridge: SenderLiveDiagnosticBridge) {
-        if (inspectionBridge.compareAndSet(bridge, null)) bridge.close()
-    }
-
-    internal fun openLiveDiagnostics(session: Long, arm: LiveSenderPrearm? = null,
-                                     permitted: () -> Boolean): SenderLiveDiagnosticBridge {
-        if (receiverStartCoverage == "unavailable") throw DiagnosticError("PREARM_UNAVAILABLE")
-        val send = liveSend ?: throw DiagnosticError("UNSUPPORTED")
-        if (arm != null && ownsLivePrearm(arm)) {
-            liveBridge.get()?.let { if (it.ownedBy(arm) && it.current() && permitted()) return it }
-        }
-        if (!active.get() || !permitted()) throw DiagnosticError("SESSION_ENDED")
-        val bridge = SenderLiveDiagnosticBridge(session, permitted, send, clock, arm)
-        if (!liveBridge.compareAndSet(null, bridge)) {
-            bridge.close()
-            if (!permitted() || arm != null && !ownsLivePrearm(arm))
-                throw DiagnosticError("SESSION_ENDED")
-            if (arm != null && ownsLivePrearm(arm)) {
-                liveBridge.get()?.let { if (it.ownedBy(arm) && it.current() && permitted()) return it }
-            }
-            throw DiagnosticError("BUSY")
-        }
-        if (!permitted() || !active.get() && (arm == null || !ownsLivePrearm(arm))) {
-            closeLiveDiagnostics(bridge)
-            throw DiagnosticError("SESSION_ENDED")
-        }
-        return bridge
-    }
-
-    internal fun acceptLiveDiagnostics(frame: org.json.JSONObject, frameSize: Int =
-        org.screencopy.receiver.protocol.StrictJson.encodedSize(frame)): Boolean =
-        inspectionBridge.get()?.accept(frame, frameSize) == true || liveBridge.get()?.accept(frame, frameSize) == true
-
-    internal fun closeLiveDiagnostics(bridge: SenderLiveDiagnosticBridge) {
-        if (liveBridge.compareAndSet(bridge, null)) {
-            bridge.close()
-            tailClose.getAndSet(null)?.invoke()
-        }
-    }
-
-    internal fun livePeer(afterSequence: Long): LivePeerSnapshot? {
-        require(afterSequence >= 0)
-        if (!active.get()) return null
-        val latest = peerAdmission.get().latest ?: return null
-        if (latest.sequence <= afterSequence) return null
-        val result = LivePeerSnapshot(latest.sequence, latest.arrivalNs, latest.payload.copyOf(),
-            if (afterSequence == 0L) null else latest.sequence - afterSequence - 1, peerStagingDropped())
-        return result.takeIf { active.get() && peerAdmission.get().latest === latest }
-    }
-    internal fun liveSender(afterSequence: Long): LivePeerSnapshot? = liveSnapshot(latestSender, afterSequence)
-
-    private fun liveSnapshot(slot: AtomicReference<LivePeer?>, afterSequence: Long): LivePeerSnapshot? {
-        require(afterSequence >= 0)
-        if (!active.get()) return null
-        val latest = slot.get() ?: return null
-        if (latest.sequence <= afterSequence) return null
-        val result = LivePeerSnapshot(latest.sequence, latest.arrivalNs, latest.payload.copyOf(),
-            if (afterSequence == 0L) null else latest.sequence - afterSequence - 1,
-            latest.stagingDropped)
-        return result.takeIf { active.get() && slot.get() === latest }
     }
 
     /**
@@ -529,12 +360,9 @@ internal class SenderTelemetrySession(
         synchronized(gate) {
             if (finishing) return false
             finishing = true
-            closePeerAdmission(clearLatest = true)
+            closePeerAdmission()
             senderCleanupSucceeded = cleanupSucceeded
             active.set(false)
-            inspectionBridge.getAndSet(null)?.close()
-            latestSender.set(null)
-            TelemetryRegistry.cleanupUnretainedTail(this)
             if (producers.get() == 0) quiesced.countDown()
             return scheduleLocked()
         }
@@ -556,13 +384,8 @@ internal class SenderTelemetrySession(
         }
     }
 
-    private fun closePeerAdmission(clearLatest: Boolean = false) {
+    private fun closePeerAdmission() {
         peerFence.compareAndSet(PeerOpen, PeerClosed)
-        if (!clearLatest) return
-        while (true) {
-            val before = peerAdmission.get()
-            if (before.latest == null || peerAdmission.compareAndSet(before, before.copy(latest = null))) return
-        }
     }
 
     private fun takePeer(): PeerWork {
@@ -633,7 +456,7 @@ internal class SenderTelemetrySession(
                 }
                 consumePeer(peer)
                 if (finish) {
-                    closePeerAdmission(clearLatest = true)
+                    closePeerAdmission()
                     val now = clock()
                     val payload = collector.publish(final = true)
                     val final = SessionTelemetryProtocol.parse(payload, "sender")

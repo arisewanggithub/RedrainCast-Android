@@ -8,13 +8,6 @@ import dev.redrain.cast.diagnostics.DiagnosticKind
 import dev.redrain.cast.diagnostics.DiagnosticPoint
 import dev.redrain.cast.diagnostics.DiagnosticStage
 import dev.redrain.cast.diagnostics.IncidentEvidence
-import dev.redrain.cast.diagnostics.LiveAndroidNetwork
-import dev.redrain.cast.diagnostics.LiveCastNetworkSelection
-import dev.redrain.cast.diagnostics.LiveInterfaceAssignment
-import dev.redrain.cast.diagnostics.LiveNetworkInspector
-import dev.redrain.cast.diagnostics.LiveNetworkPolicy
-import dev.redrain.cast.diagnostics.LivePlatformNetworkBinding
-import dev.redrain.cast.diagnostics.LiveUnavailableReason
 import org.junit.Assert.*
 import org.junit.Test
 import org.mockito.Mockito
@@ -80,7 +73,7 @@ class SenderSocketTest {
     }
 
     private fun legacyLink(target: ReceiverTarget, senderVideoEnabled: Boolean = true) =
-        ReceiverLink(target, senderVideoEnabled, null, checkCastBeforeHelloWrite = {})
+        ReceiverLink(target, senderVideoEnabled, null)
 
     private fun assertFirstAttemptAllocation(
         target: ReceiverTarget,
@@ -143,62 +136,6 @@ class SenderSocketTest {
         }
     }
 
-    @Test(timeout = 15_000) fun incompatibleLiveNetworkUsesCandidateControlAndReportsUnavailable() {
-        val candidateNetwork = Mockito.mock(Network::class.java)
-        Mockito.`when`(candidateNetwork.networkHandle).thenReturn(1L)
-        val selected = Mockito.mock(LiveCastNetworkSelection::class.java)
-        val platform = Mockito.mock(LivePlatformNetworkBinding::class.java)
-        val owner = Any()
-        Mockito.`when`(selected.claim(owner)).thenReturn(true)
-        Mockito.`when`(selected.owns(owner)).thenReturn(true)
-        Mockito.`when`(selected.networkHandle).thenReturn(2L)
-        Mockito.`when`(selected.platform).thenReturn(platform)
-        Mockito.`when`(selected.assignment).thenReturn(LiveInterfaceAssignment("test", 1, 0x7f000001, 1))
-        Mockito.`when`(selected.current(Mockito.anyLong())).thenReturn(true)
-        val cache = LiveAndroidNetwork(Mockito.mock(LiveNetworkInspector::class.java), LiveNetworkPolicy { true })
-        val unavailable = java.util.Collections.synchronizedList(mutableListOf<LiveUnavailableReason>())
-        val manager = Mockito.mock(ConnectivityManager::class.java)
-        Mockito.`when`(manager.getNetworkCapabilities(candidateNetwork))
-            .thenReturn(Mockito.mock(NetworkCapabilities::class.java))
-        ServerSocket(0).use { server ->
-            val peer = CompletableFuture.supplyAsync {
-                server.accept().use { socket ->
-                    socket.soTimeout = 3000
-                    val hello = Wire.read(socket.inputStream).json()
-                    Wire.write(socket.outputStream, this.hello())
-                    hello
-                }
-            }
-            val target = ReceiverTarget("127.0.0.1", server.localPort, network = candidateNetwork)
-            lateinit var link: ReceiverLink
-            val host = object : LiveCastSocketOwner {
-                override fun construction() = LiveCastConstructionState(owner, 1, 1, 0, true,
-                    Long.MAX_VALUE, probeOptIn = true, permitted = true)
-                override fun current(connection: Socket) = LiveCastSocketState(connection, owner, 1, 1, 0,
-                    true, link.liveNoHelloBytes, Long.MAX_VALUE, probeOptIn = true, permitted = true)
-            }
-            val gate = checkNotNull(createLiveCastUdpGate(target, owner, true, host, cache, selected,
-                unavailable = { unavailable.add(it) }))
-            link = ReceiverLink(target, true, gate, checkCastBeforeHelloWrite = {})
-            link.use {
-                ReceiverLink::class.java.getDeclaredField("networkManager").apply { isAccessible = true }
-                    .set(it, manager)
-                val fence = ReceiverLink::class.java.getDeclaredField("candidateAttemptFence")
-                    .apply { isAccessible = true }.get(it) as CandidateAttemptFence
-                fence.networkAvailable(candidateNetwork)
-                it.connect()
-                assertEquals(target, it.connectedTarget)
-            }
-            val sent = peer.get(3, TimeUnit.SECONDS)
-            assertFalse(sent.has("liveSummary"))
-            assertEquals(2, sent.getJSONObject("diagProxy").getInt("version"))
-            Mockito.verify(candidateNetwork).bindSocket(Mockito.any(Socket::class.java))
-            Mockito.verifyNoInteractions(platform)
-            assertEquals(listOf(LiveUnavailableReason.TCP_NETWORK_ASSOCIATION_UNPROVEN), unavailable)
-        }
-        cache.close()
-    }
-
     @Test(timeout = 15_000) fun automaticConnectionFallsBackBeforeSendingExactlyOneHello() {
         val unavailablePort = ServerSocket(0).use { it.localPort }
         ServerSocket(0).use { receiver ->
@@ -225,20 +162,12 @@ class SenderSocketTest {
             val first = ReceiverTarget("127.0.0.1", unavailablePort)
             val second = ReceiverTarget("127.0.0.1", receiver.localPort)
             val managed = Socket().apply { bind(java.net.InetSocketAddress("127.0.0.1", 0)) }
-            var prepared: Socket? = null
-            val gate = object : LiveCastHelloGate {
-                override fun createControlConnection(deadlineNs: Long, candidate: ReceiverTarget) = managed
-                override fun prepareHello(connection: Socket) { prepared = connection }
-                override fun admitHello(connection: Socket) = dev.redrain.cast.diagnostics.LiveHelloAdmission.Ordinary
-                override fun retireConnection(connection: Socket) {}
-            }
-            ReceiverLink(first, true, gate, checkCastBeforeHelloWrite = {}).use { link ->
+            ReceiverLink.v4Control(first, controlSocketFactoryForTests = { managed }).use { link ->
                 link.setConnectionCandidates(listOf(first, second))
                 link.connect()
                 assertEquals(second, link.connectedTarget)
                 assertTrue(managed.isClosed)
-                assertNotSame(managed, prepared)
-                assertSame(link.liveControlSocket, prepared)
+                assertNotSame(managed, link.observedControlSocket)
             }
             peer.get(3, TimeUnit.SECONDS)
         }
@@ -268,16 +197,15 @@ class SenderSocketTest {
         }
     }
 
-    @Test(timeout = 20000) fun optionalFeaturesSelectOnlyTheAcceptedCurrentSessionSubsetAndClearOnClose() {
-        val names = OptionalFeatureProtocol.DIAGNOSTIC_VIDEO_DROP_POINTS.toList()
+    @Test(timeout = 20000) fun unknownOptionalFeaturesDoNotChangeNegotiationOrRuntime() {
+        val names = listOf("future.alpha.v1", "future.beta.v1")
         for ((helloRevision, acceptRevision) in listOf(null to null, 1 to 1, 2 to 1, 1 to 2, 1 to null, null to 1)) {
             ServerSocket(0).use { server ->
                 val peer = CompletableFuture.runAsync {
                     server.accept().use { control ->
                         control.soTimeout = 3000
                         val offer = Wire.read(control.inputStream).json()
-                        assertEquals(OptionalFeatureProtocol.DIAGNOSTIC_FEATURES,
-                            OptionalFeatureProtocol.supported(offer))
+                        assertTrue(OptionalFeatureProtocol.supported(offer).isEmpty())
                         val response = hello().json()
                         if (helloRevision != null) response.put("optionalFeatures",
                             org.json.JSONObject().put("version", helloRevision)
@@ -296,8 +224,7 @@ class SenderSocketTest {
                 }
                 legacyLink(ReceiverTarget("127.0.0.1", server.localPort)).use { link ->
                     link.connect()
-                    val negotiated = if (helloRevision == 1) setOf(names[0]) else emptySet()
-                    assertEquals(negotiated, link.negotiatedOptionalFeatures)
+                    assertTrue(link.negotiatedOptionalFeatures.isEmpty())
                     assertTrue(link.sessionOptionalFeatures.isEmpty())
                     val settings = Settings().apply { audio = false }
                     val request = settings.request()
@@ -305,8 +232,7 @@ class SenderSocketTest {
                     link.send(Wire.control(Wire.SESSION_REQUEST, session, request))
                     link.prepareV4Media(session, link.receive(), settings, MediaBudget(false),
                         requestKeyFrame = {}).use {
-                        val selected = if (acceptRevision == 1) negotiated else emptySet()
-                        assertEquals(selected, link.sessionOptionalFeatures)
+                        assertTrue(link.sessionOptionalFeatures.isEmpty())
                         link.close()
                         assertTrue(link.negotiatedOptionalFeatures.isEmpty())
                         assertTrue(link.sessionOptionalFeatures.isEmpty())
@@ -346,7 +272,7 @@ class SenderSocketTest {
                     control.soTimeout = 3000
                     Wire.read(control.inputStream)
                     val response = OptionalFeatureProtocol.apply(hello().json(),
-                        OptionalFeatureProtocol.DIAGNOSTIC_VIDEO_DROP_POINTS)
+                        setOf("future.feature.v1"))
                     Wire.write(control.outputStream, Wire.control(Wire.HELLO, 0, response))
                     assertEquals(Wire.SESSION_REQUEST, Wire.read(control.inputStream).type)
                     val acceptance = accepted(false).json().put("optionalFeatures", org.json.JSONObject()
@@ -385,8 +311,7 @@ class SenderSocketTest {
         link = ReceiverLink(
             target = ReceiverTarget("127.0.0.1", 1),
             senderVideoEnabled = true,
-            offeredHelloGate = null,
-            checkCastBeforeHelloWrite = {},
+            controlSocketFactoryForTests = null,
             timer = timer
         )
         try {
@@ -441,85 +366,6 @@ class SenderSocketTest {
         }
     }
 
-    @Test fun explicitWorkSelectionRejectsOldReceiverBeforeSessionRequestWhileLegacyStillConnects() {
-        for (work in listOf(false, true)) ServerSocket(0).use { server ->
-            val flags = if (work) setOf("audio.timing", "audio.timing.work") else setOf("audio.timing")
-            val peer = CompletableFuture.runAsync {
-                server.accept().use { control ->
-                    control.soTimeout = 3000
-                    val offered = Wire.read(control.inputStream).json().getJSONObject("diagProxy")
-                        .getJSONObject("offer").getJSONArray("receiverFlags")
-                    assertEquals(flags, (0 until offered.length()).map { offered.getString(it) }.toSet())
-                    val oldCapability = org.json.JSONObject().put("version", 2)
-                        .put("receiverFlags", JSONArray().put("session").put("audio.timing"))
-                    Wire.write(control.outputStream, Wire.control(Wire.HELLO, 0,
-                        hello().json().put("diagProxy", oldCapability)))
-                    assertEquals(-1, control.inputStream.read())
-                }
-            }
-            legacyLink(ReceiverTarget("127.0.0.1", server.localPort)).use { link ->
-                val claim = dev.redrain.cast.diagnostics.DiagnosticArmRegistry.Claim(
-                    "pair", 9, 71, "sender-capture", flags, 100, Long.MAX_VALUE)
-                if (!work) link.connectArmed(3000, claim) { 1378 }
-                else assertTrue(assertThrows(IOException::class.java) {
-                    link.connectArmed(3000, claim) { 1378 }
-                }.message!!.contains("UNSUPPORTED_CONFIG"))
-            }
-            peer.get(3, TimeUnit.SECONDS)
-        }
-    }
-
-    @Test fun armedHelloSendsRemainingLeaseAndRequiresReceiverCapability() {
-        for (supported in listOf(false, true)) ServerSocket(0).use { server ->
-            val peer = CompletableFuture.runAsync {
-                server.accept().use { control ->
-                    control.soTimeout = 3000
-                    val offer = Wire.read(control.inputStream).json().getJSONObject("diagProxy")
-                        .getJSONObject("offer")
-                    assertEquals("71", offer.getString("session"))
-                    assertEquals("pair", offer.getString("pairId"))
-                    assertEquals("9", offer.getString("armGeneration"))
-                    assertEquals(1378, offer.getInt("durationMs"))
-                    assertEquals("[\"session\"]", offer.getJSONArray("receiverFlags").toString())
-                    val response = hello().json()
-                    if (supported) response.put("diagProxy",
-                        org.screencopy.receiver.protocol.DiagnosticProxyNegotiation.receiverCapability())
-                    Wire.write(control.outputStream, Wire.control(Wire.HELLO, 0, response))
-                }
-            }
-            legacyLink(ReceiverTarget("127.0.0.1", server.localPort)).use { link ->
-                val claim = dev.redrain.cast.diagnostics.DiagnosticArmRegistry.Claim(
-                    "pair", 9, 71, "sender-capture", setOf("session"), 100, Long.MAX_VALUE)
-                if (supported) link.connectArmed(3000, claim) { 1378 }
-                else assertTrue(assertThrows(IOException::class.java) {
-                    link.connectArmed(3000, claim) { 1378 }
-                }.message!!.contains("UNSUPPORTED_CONFIG"))
-            }
-            peer.get(3, TimeUnit.SECONDS)
-        }
-    }
-
-    @Test fun armedRequestAndAcceptancePreservePairIdentity() {
-        legacyLink(ReceiverTarget("127.0.0.1", 1)).use { link ->
-            val claim = dev.redrain.cast.diagnostics.DiagnosticArmRegistry.Claim(
-                "pair", 9, 71, "sender-capture", setOf("session"), 100, Long.MAX_VALUE)
-            val request = org.json.JSONObject()
-            link.selectDiagnosticProxy(request, claim)
-            val selected = request.getJSONObject("diagProxy")
-            assertEquals(3, selected.length())
-            assertEquals(2, selected.getInt("version"))
-            assertEquals("pair", selected.getString("pairId"))
-            assertEquals("9", selected.getString("armGeneration"))
-            val proxy = org.json.JSONObject().put("version", 2).put("pairId", "pair")
-                .put("armGeneration", "9").put("laneToken", "a".repeat(64))
-                .put("captureId", "receiver-capture").put("clockId", "receiver-clock")
-            val acceptance = org.json.JSONObject().put("diagProxy", proxy)
-            assertEquals("receiver-capture", link.acceptedDiagnosticProxy(acceptance, claim).captureId)
-            proxy.put("armGeneration", "10")
-            assertThrows(IOException::class.java) { link.acceptedDiagnosticProxy(acceptance, claim) }
-        }
-    }
-
     @Test fun localCancellationClosesControlAndBothOwnedMediaSocketsExactlyOnce() {
         val link = legacyLink(ReceiverTarget("127.0.0.1", 1))
         val sockets = ReceiverLink::class.java.getDeclaredField("sockets").apply { isAccessible = true }
@@ -568,9 +414,7 @@ class SenderSocketTest {
         assertEquals("RedrainCast", request.json().getString("name"))
         assertEquals("[4]", request.json().getJSONArray("versions").toString())
         assertTrue(request.json().getBoolean("videoRotation"))
-        val proxy = request.json().getJSONObject("diagProxy")
-        assertEquals(2, proxy.getInt("version"))
-        assertFalse(proxy.has("offer"))
+        assertFalse(request.json().has("diagProxy"))
         assertFalse(request.json().has("diagnostics"))
         val response = hello().json()
         if (recovery) {

@@ -32,8 +32,8 @@ android {
         applicationId = "dev.redrain.cast"
         minSdk = 30
         targetSdk = 37
-        versionCode = 63
-        versionName = "0.5.29"
+        versionCode = 64
+        versionName = "0.5.30"
         buildConfigField("boolean", "VIRTUAL_AUDIO_EXPERIMENT", "false")
         buildConfigField("boolean", "HYBRID_AUDIO_EXPERIMENT", "false")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -79,6 +79,10 @@ android {
 }
 
 val ffmpegPackage = "dev.redraincast.native:ffmpeg-pcm-android:7.1.3-r5@aar"
+androidComponents.beforeVariants(androidComponents.selector().withBuildType("release")) {
+    (it as com.android.build.api.variant.HasHostTestsBuilder).hostTests[
+        com.android.build.api.variant.HostTestBuilder.UNIT_TEST_TYPE]?.enable = true
+}
 val ffmpegVerification by configurations.creating {
     isCanBeConsumed = false
     isTransitive = false

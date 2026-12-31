@@ -24,12 +24,6 @@ internal interface VideoDecoder : AutoCloseable {
     fun queueInput(index: Int, size: Int, ptsUs: Long, keyFrame: Boolean)
     fun dequeueOutput(): VideoOutput?
     fun releaseOutput(index: Int, renderAtNs: Long?)
-    fun fenceRenderedCallbacks(drained: () -> Unit) {
-        throw UnsupportedOperationException("Decoder does not support a rendered-callback fence")
-    }
-    fun flushForIsolation() {
-        throw UnsupportedOperationException("Decoder does not support an isolation flush")
-    }
 }
 
 internal class RenderCallbackFence {
@@ -148,14 +142,6 @@ internal class AndroidVideoDecoder(format: VideoFormat, surface: Surface, onPres
     override fun releaseOutput(index: Int, renderAtNs: Long?): Unit = codecCall {
         if (renderAtNs == null) decoder.releaseOutputBuffer(index, false)
         else decoder.releaseOutputBuffer(index, renderAtNs)
-    }
-    override fun fenceRenderedCallbacks(drained: () -> Unit) {
-        check(BuildConfig.DEBUG)
-        renderCallbackFence.close(drained)
-    }
-    override fun flushForIsolation() {
-        check(BuildConfig.DEBUG)
-        codecCall { decoder.flush() }
     }
     override fun close() {
         try {

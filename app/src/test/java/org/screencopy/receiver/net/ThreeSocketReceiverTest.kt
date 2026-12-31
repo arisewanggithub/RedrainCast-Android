@@ -14,7 +14,6 @@ import org.screencopy.receiver.media.PlaybackClock
 import org.screencopy.receiver.media.QueueLimit
 import org.screencopy.receiver.media.QueuePressure
 import org.screencopy.receiver.media.AudioOutput
-import org.screencopy.receiver.media.AudioIsolationOutputFence
 import org.screencopy.receiver.media.AudioOutputTiming
 import org.screencopy.receiver.media.AudioClockSource
 import org.screencopy.receiver.media.IdentityPcmResampler
@@ -34,6 +33,9 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.RunnableScheduledFuture
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -50,442 +52,12 @@ import dev.redrain.cast.diagnostics.TelemetryHistory
 import dev.redrain.cast.diagnostics.TelemetryReport
 
 class ThreeSocketReceiverTest {
-    private val ownedDiagnosticSessions = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
 
     @get:Rule
     val nativeAttemptIsolation = TestRule { test, _ ->
         object : Statement() {
             override fun evaluate() {
-                try {
-                    withIsolatedNativeAttempts { test.evaluate() }
-                } finally {
-                    if (nativeAttemptSlots().all { it.get()?.settled() != false }) {
-                        val recorder = dev.redrain.cast.diagnostics.RemoteDiagnostics.recorder
-                        val before = recorder.status()
-                        val target = before.optJSONObject("target")
-                        val targetSession = target?.optString("session")?.toLongOrNull()
-                        assertFalse("Test returned with an active diagnostic owner",
-                            before.getString("state") == "collecting" &&
-                                target?.optString("role") == "receiver" &&
-                                targetSession != null && targetSession in ownedDiagnosticSessions)
-                        fun registrations(status: JSONObject): Set<Pair<String, Long>> {
-                            val entries = status.getJSONArray("sessions")
-                            return (0 until entries.length()).map {
-                                val entry = entries.getJSONObject(it)
-                                entry.getString("role") to entry.getString("session").toLong()
-                            }.toSet()
-                        }
-                        val unrelated = registrations(before).filterNot {
-                            it.first == "receiver" && it.second in ownedDiagnosticSessions
-                        }.toSet()
-                        ownedDiagnosticSessions.forEach {
-                            recorder.sessionEnded("receiver", it)
-                        }
-                        assertTrue("Diagnostic cleanup removed an unrelated registration",
-                            registrations(recorder.status()).containsAll(unrelated))
-                    }
-                }
-            }
-        }
-    }
-
-    @Test(timeout = 40000) fun audioPredecodeCutsUseRealIngressAndRecoverWithoutBlockingVideo() {
-        for (cut in listOf("RECEIVE_DROP", "QUEUE_DROP")) {
-            val initialAudio = CountDownLatch(1)
-            val restoredAudio = CountDownLatch(1)
-            val active = CountDownLatch(1)
-            val retired = CountDownLatch(1)
-            val cutPacket = CountDownLatch(1)
-            val videoContinued = CountDownLatch(1)
-            val videoInputs = AtomicInteger()
-            val audioPackets = AtomicInteger()
-            val audioInstances = AtomicInteger()
-            val outputFences = AtomicInteger()
-            val audioOwner = AtomicReference<AudioPlayer>()
-            ReceiverServer.forProtocolTests("Receiver", videoClockImplementedForTests = true,
-                videoFactory = { format, clock, failed, generation ->
-                    val delegate = RenderingDecoder(AtomicInteger())
-                    val decoder = object : VideoDecoder by delegate {
-                        override fun queueInput(index: Int, size: Int, ptsUs: Long, keyFrame: Boolean) {
-                            delegate.queueInput(index, size, ptsUs, keyFrame)
-                            if (videoInputs.incrementAndGet() == 2) videoContinued.countDown()
-                        }
-                    }
-                    VideoPlayer(format, clock, failed, decoder, generation)
-                }, audioFactory = { format, clock, failed ->
-                    val instance = audioInstances.incrementAndGet()
-                    val frames = AtomicLong()
-                    val output = object : AudioOutput, AudioIsolationOutputFence {
-                        @Volatile var playing = false
-                        override val underrunCount = 0
-                        override val playbackActive: Boolean get() = playing
-                        override fun play() { playing = true }
-                        override fun pause() { playing = false }
-                        override fun fenceForIsolation() {
-                            pause()
-                            outputFences.incrementAndGet()
-                        }
-                        override fun write(samples: ShortArray, offset: Int, count: Int): Int {
-                            frames.addAndGet(count / 2L)
-                            if ((offset until offset + count).any { samples[it] != 0.toShort() }) {
-                                if (instance == 1) initialAudio.countDown() else restoredAudio.countDown()
-                            }
-                            return count
-                        }
-                        override fun timing(): AudioOutputTiming {
-                            val n = frames.get()
-                            return AudioOutputTiming(48000, 5760, n, n, n, 0, AudioClockSource.TIMESTAMP,
-                                qualifiedTimestampFrames = n, timestampAtNs = System.nanoTime())
-                        }
-                        override fun setSpeed(speed: Float) {}
-                        override fun close() { if (instance == 1) retired.countDown() }
-                    }
-                    testAudioPlayer(format, clock, failed, { output }).also { player ->
-                        if (instance == 1) player.onIsolationAppliedForTests = { active.countDown() }
-                        audioOwner.set(player)
-                    }
-                }, afterMediaAdmission = { track ->
-                    if (track == 2 && audioPackets.incrementAndGet() == 2) cutPacket.countDown()
-                }).use { server ->
-                server.start()
-                control(server).use { owner ->
-                    MediaSockets.attach(server, negotiate(owner, 946, recovery = true, telemetry = true,
-                        audio = true, videoClock = true, liveDiagnostics = true)).use { media ->
-                        fun mode(sequence: Long, requested: String): JSONObject {
-                            val id = "a${sequence}_${requested}"
-                            send(owner, Type.STATUS, JSONObject().put("state", "live-diagnostic-request")
-                                .put("message", "metadata").put("run", "1".repeat(32)).put("requestId", id)
-                                .put("after", "0").put("sequence", JSONObject.NULL).put("offset", 0)
-                                .put("setMode", JSONObject().put("session", "946").put("sequence", sequence.toString())
-                                    .put("track", 2).put("cut", requested)), 946)
-                            repeat(30) {
-                                val message = readTrackControl(owner)
-                                if (message.type == Type.STATUS && message.json().optString("requestId") == id)
-                                    return message.json().getJSONObject("result")
-                            }
-                            throw AssertionError("Missing audio mode response")
-                        }
-                        fun frame(pts: Long, key: Boolean) = Wire.write(media.video.outputStream,
-                            Message(Type.VIDEO_FRAME, session = 946, track = 1, generation = 1,
-                                ptsUs = pts, flags = if (key) 1 else 0,
-                                payload = byteArrayOf(0, 0, 0, 1, (if (key) 0x65 else 0x41).toByte())))
-                        fun packet(generation: Long, pts: Long) = Wire.write(media.audio.outputStream,
-                            Message(Type.AUDIO_PACKET, session = 946, track = 2, generation = generation,
-                                ptsUs = pts, payload = ByteArray(3840).apply { this[0] = 1 }))
-                        val config = Message.json(Type.STREAM_CONFIG, JSONObject().put("codec", "raw")
-                            .put("sampleRate", 48000).put("channels", 2).put("sampleFormat", "s16le")
-                            .put("csd", JSONArray()), 946, 2, 1)
-                        configure(media.video, 946)
-                        assertEquals(Type.STREAM_READY, readTrackControl(owner).type)
-                        media.write(config)
-                        assertEquals(Type.STREAM_READY, readTrackControl(owner).type)
-                        frame(1_000_000, true)
-                        packet(1, 1_000_000)
-                        assertTrue(initialAudio.await(3, TimeUnit.SECONDS))
-                        val initialConnection = checkNotNull((server.javaClass.getDeclaredField("active")
-                            .apply { isAccessible = true }.get(server) as AtomicReference<*>).get())
-                        val written = initialConnection.javaClass.getDeclaredField("v4AudioProof")
-                            .apply { isAccessible = true }.get(initialConnection) as AtomicReference<*>
-                        await { written.get() != null }
-                        val activation = mode(1, cut)
-                        assertEquals(activation.toString(), "accepted", activation.getString("status"))
-                        assertTrue(active.await(3, TimeUnit.SECONDS))
-                        assertEquals(1, outputFences.get())
-                        assertEquals(cut, mode(1, cut).getString("effectiveMode"))
-                        val oldPlayer = audioOwner.get()
-                        packet(1, 1_020_000)
-                        frame(1_033_333, false)
-                        assertTrue(cutPacket.await(3, TimeUnit.SECONDS))
-                        assertTrue(videoContinued.await(3, TimeUnit.SECONDS))
-                        val ingress = checkNotNull(checkNotNull(oldPlayer.isolationIngress).snapshot())
-                        assertEquals(1L, ingress.units)
-                        assertEquals(3840L, ingress.bytes)
-                        assertEquals(if (cut == "QUEUE_DROP") 1L else 0L, ingress.admitted)
-                        assertEquals(if (cut == "RECEIVE_DROP") 1L else 0L, ingress.disposed)
-                        assertTrue(mode(2, "NORMAL").getBoolean("pending"))
-                        assertTrue(retired.await(3, TimeUnit.SECONDS))
-                        var recovery = false
-                        repeat(30) {
-                            if (!recovery) {
-                                val message = readTrackControl(owner)
-                                recovery = message.type == Type.STATUS &&
-                                    message.json().optString("state") == "stream-recovery-request" &&
-                                    message.json().optInt("track") == 2
-                            }
-                        }
-                        assertTrue(recovery)
-                        media.write(config.copy(generation = 2,
-                            payload = config.json().put("recoveryPtsUs", "1100000").toString().toByteArray()))
-                        assertEquals(Type.STREAM_READY, readTrackControl(owner).type)
-                        packet(2, 1_100_000)
-                        assertTrue(restoredAudio.await(3, TimeUnit.SECONDS))
-                        var completed = false
-                        repeat(30) {
-                            if (!completed) {
-                                val message = readTrackControl(owner)
-                                completed = message.type == Type.STATUS &&
-                                    message.json().optString("state") == StreamRecoveryProtocol.COMPLETE &&
-                                    message.json().optInt("track") == 2
-                            }
-                        }
-                        assertTrue(completed)
-                        val connection = checkNotNull((ReceiverServer::class.java.getDeclaredField("active")
-                            .apply { isAccessible = true }.get(server) as AtomicReference<*>).get())
-                        val controller = checkNotNull((connection.javaClass.getDeclaredField("audioIsolation")
-                            .apply { isAccessible = true }.get(connection) as AtomicReference<*>).get())
-                            as ReceiverAudioIsolation
-                        val timer = ReceiverAudioIsolation::class.java.getDeclaredField("timer")
-                            .apply { isAccessible = true }.get(controller) as java.util.concurrent.ScheduledThreadPoolExecutor
-                        val normal = timer.schedule(java.util.concurrent.Callable { controller.status() },
-                            100, TimeUnit.MILLISECONDS).get(3, TimeUnit.SECONDS)
-                        assertEquals("NORMAL", normal.getString("effectiveMode"))
-                        assertTrue(normal.getBoolean("normalRecoveryConfirmed"))
-                        send(owner, Type.STOP, JSONObject().put("reason", "done"), 946)
-                        var ended = false
-                        repeat(30) { if (!ended) ended = readTrackControl(owner).type == Type.SESSION_END }
-                        assertTrue(ended)
-                    }
-                }
-            }
-        }
-    }
-
-    @Test(timeout = 10_000) fun offerCrossingReceiveActivationCannotCertifyPureCoverage() {
-        val player = mockVideoPlayer()
-        val real = VideoPlayer(
-            org.screencopy.receiver.media.VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), 30),
-            PlaybackClock(), { _, _ -> }, object : VideoDecoder by IdleDecoder() {
-                override fun dequeueInput() = 0
-                override fun input(index: Int): ByteBuffer = ByteBuffer.allocate(1024)
-            }, generation = 1)
-        val controller = ReceiverVideoIsolation(943, { true }, { real }, { it === real })
-        val published = AtomicReference<org.screencopy.receiver.media.VideoIsolationIngress?>()
-        val entered = CountDownLatch(1)
-        val resume = CountDownLatch(1)
-        val admitted = CountDownLatch(1)
-        Mockito.`when`(player.generation).thenReturn(1L)
-        Mockito.doAnswer { published.get() }.`when`(player).isolationIngress
-        Mockito.doAnswer {
-            entered.countDown()
-            check(resume.await(3, TimeUnit.SECONDS))
-            null
-        }.`when`(player).tryOffer(
-            Mockito.any(AccessUnit::class.java) ?: AccessUnit(0, byteArrayOf()), Mockito.anyLong())
-        try {
-            ReceiverServer.forProtocolTests("Receiver", videoFactory = { _, _, _, _ -> player },
-                afterMediaAdmission = { if (it == 1) admitted.countDown() }).use { server ->
-                server.start()
-                control(server).use { owner ->
-                    MediaSockets.attach(server, negotiate(owner, 943, recovery = true)).use { media ->
-                        configure(media.video, 943)
-                        assertEquals(Type.STREAM_READY, readTrackControl(owner).type)
-                        val connection = checkNotNull((ReceiverServer::class.java.getDeclaredField("active")
-                            .apply { isAccessible = true }.get(server) as AtomicReference<*>).get())
-                        @Suppress("UNCHECKED_CAST")
-                        val slot = connection.javaClass.getDeclaredField("videoIsolation").apply { isAccessible = true }
-                            .get(connection) as AtomicReference<ReceiverVideoIsolation?>
-                        slot.set(controller)
-                        Wire.write(media.video.outputStream, Message(Type.VIDEO_FRAME, session = 943,
-                            track = 1, generation = 1, ptsUs = 101, flags = 1,
-                            payload = byteArrayOf(0, 0, 0, 1, 0x65)))
-                        assertTrue(entered.await(3, TimeUnit.SECONDS))
-                        val step = VideoPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
-                        real.offer(AccessUnit(100, byteArrayOf(1), true))
-                        step.invoke(real)
-                        controller.setMode(JSONObject().put("session", "943").put("sequence", "1")
-                            .put("track", 1).put("cut", "RECEIVE_DROP"))
-                        step.invoke(real)
-                        val ingress = checkNotNull(real.isolationIngress)
-                        ingress.validated(AccessUnit(101, byteArrayOf(1), true))
-                        ingress.completed(admission = null, intentional = true)
-                        assertEquals("video_validated_receive", controller.status().getString("coverage"))
-                        published.set(ingress)
-                        resume.countDown()
-                        assertTrue(admitted.await(3, TimeUnit.SECONDS))
-                        assertEquals("unknown", controller.status().getString("coverage"))
-                        assertTrue(controller.status().getBoolean("receiveTransitionOverlap"))
-                        send(owner, Type.STOP, JSONObject().put("reason", "done"), 943)
-                        assertEquals(Type.SESSION_END, readTrackControl(owner).type)
-                    }
-                }
-            }
-        } finally {
-            resume.countDown()
-            real.close()
-        }
-    }
-
-    @Test(timeout = 10_000) fun publishedReceiveIngressBeforeModeMarksFallbackAdmissionAsOverlap() {
-        val player = mockVideoPlayer()
-        val ingress = org.screencopy.receiver.media.VideoIsolationIngress(1,
-            VideoPlayer.IsolationMode.RECEIVE_DROP,
-            org.screencopy.receiver.media.VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), 30),
-            true, 100)
-        val modePublished = AtomicBoolean()
-        val admitted = CountDownLatch(1)
-        val calls = AtomicInteger()
-        val queueOwner = VideoPlayer(
-            org.screencopy.receiver.media.VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), 30),
-            PlaybackClock(), { _, _ -> }, IdleDecoder())
-        Mockito.`when`(player.generation).thenReturn(1L)
-        Mockito.doAnswer {
-            calls.incrementAndGet()
-            modePublished.get()
-        }.`when`(player).receiveIsolationCurrent(ingress)
-        Mockito.doAnswer { invocation ->
-            val pressure = queueOwner.tryOffer(invocation.getArgument<AccessUnit>(0),
-                invocation.getArgument<Long>(1))
-            modePublished.set(true)
-            pressure
-        }.`when`(player).tryOffer(
-            Mockito.any(AccessUnit::class.java) ?: AccessUnit(0, byteArrayOf()), Mockito.anyLong())
-        try {
-            ReceiverServer.forProtocolTests("Receiver", videoFactory = { _, _, _, _ -> player },
-                afterMediaAdmission = { if (it == 1) admitted.countDown() }).use { server ->
-                server.start()
-                control(server).use { owner ->
-                    MediaSockets.attach(server, negotiate(owner, 942, recovery = true)).use { media ->
-                        configure(media.video, 942)
-                        assertEquals(Type.STREAM_READY, readTrackControl(owner).type)
-                        // Pause publication logically between ingress and mode, without timing a worker.
-                        Mockito.`when`(player.isolationIngress).thenReturn(ingress)
-                        Wire.write(media.video.outputStream, Message(Type.VIDEO_FRAME, session = 942,
-                            track = 1, generation = 1, ptsUs = 101, flags = 1,
-                            payload = byteArrayOf(0, 0, 0, 1, 0x65)))
-                        assertTrue(admitted.await(3, TimeUnit.SECONDS))
-                        assertEquals(1, calls.get())
-                        assertTrue(modePublished.get())
-                        val snapshot = checkNotNull(ingress.snapshot())
-                        assertTrue(snapshot.transitionOverlap)
-                        assertEquals(1, snapshot.admitted)
-                        assertEquals(0, snapshot.disposed)
-                        send(owner, Type.STOP, JSONObject().put("reason", "done"), 942)
-                        assertEquals(Type.SESSION_END, readTrackControl(owner).type)
-                    }
-                }
-            }
-        } finally { queueOwner.close() }
-    }
-
-    @Test(timeout = 20_000) fun admittedPredecodeCutsCannotReviveTimedOutRestorationWithFreshKey() {
-        for (cut in listOf("RECEIVE_DROP", "QUEUE_DROP")) {
-            val player = AtomicReference<VideoPlayer>()
-            val activated = CountDownLatch(1)
-            val initialRendered = CountDownLatch(1)
-            val restoredRendered = CountDownLatch(1)
-            val cutReceived = CountDownLatch(1)
-            val nativeInputs = AtomicInteger()
-            val retiredOn = AtomicReference<String>()
-            val received = AtomicInteger()
-            ReceiverServer.forProtocolTests("Receiver", videoFactory = { format, clock, failed, generation ->
-                val delegate = RenderingDecoder(AtomicInteger())
-                val decoder = object : VideoDecoder by delegate {
-                    override fun queueInput(index: Int, size: Int, ptsUs: Long, keyFrame: Boolean) {
-                        nativeInputs.incrementAndGet()
-                        delegate.queueInput(index, size, ptsUs, keyFrame)
-                    }
-                    override fun releaseOutput(index: Int, renderAtNs: Long?) {
-                        delegate.releaseOutput(index, renderAtNs)
-                        if (renderAtNs != null) {
-                            if (generation == 1L) initialRendered.countDown() else restoredRendered.countDown()
-                        }
-                    }
-                    override fun close() {
-                        if (generation == 1L) retiredOn.set(Thread.currentThread().name)
-                    }
-                }
-                VideoPlayer(format, clock, failed, decoder, generation).also {
-                    player.set(it)
-                    it.onPlaybackStep = { if (it.predecodeIsolation()) activated.countDown() }
-                }
-            }, afterMediaAdmission = { track ->
-                if (track == 1 && received.incrementAndGet() == 2) cutReceived.countDown()
-            }).use { server ->
-                server.start()
-                control(server).use { owner ->
-                    MediaSockets.attach(server, negotiate(owner, 941, recovery = true, telemetry = true,
-                        liveDiagnostics = true)).use { media ->
-                        fun mode(sequence: Long, mode: String): JSONObject {
-                            val id = "mode${sequence}_${mode}"
-                            send(owner, Type.STATUS, JSONObject().put("state", "live-diagnostic-request")
-                                .put("message", "metadata").put("run", "1".repeat(32)).put("requestId", id)
-                                .put("after", "0").put("sequence", JSONObject.NULL).put("offset", 0)
-                                .put("setMode", JSONObject().put("session", "941").put("sequence", sequence.toString())
-                                    .put("track", 1).put("cut", mode)), 941)
-                            repeat(30) {
-                                val message = readTrackControl(owner)
-                                if (message.type == Type.STATUS && message.json().optString("requestId") == id)
-                                    return message.json().getJSONObject("result")
-                            }
-                            throw AssertionError("Missing mode response")
-                        }
-                        fun frame(generation: Long, pts: Long, key: Boolean) =
-                            Wire.write(media.video.outputStream, Message(Type.VIDEO_FRAME, session = 941,
-                                track = 1, generation = generation, ptsUs = pts, flags = if (key) 1 else 0,
-                                payload = byteArrayOf(0, 0, 0, 1, (if (key) 0x65 else 0x41).toByte())))
-                        configure(media.video, 941)
-                        assertEquals(Type.STREAM_READY, readTrackControl(owner).type)
-                        frame(1, 1_000_000, true)
-                        assertTrue(initialRendered.await(3, TimeUnit.SECONDS))
-                        videoProof(owner, 1)
-                        assertEquals("accepted", mode(1, cut).getString("status"))
-                        assertTrue(activated.await(3, TimeUnit.SECONDS))
-                        assertEquals(cut, mode(1, cut).getString("effectiveMode"))
-                        frame(1, 1_033_333, false)
-                        assertTrue(cutReceived.await(3, TimeUnit.SECONDS))
-                        val cutIngress = checkNotNull(checkNotNull(player.get()).isolationIngress)
-                        val ingress = checkNotNull(cutIngress.snapshot())
-                        assertEquals(1, ingress.units)
-                        assertEquals(5, ingress.bytes)
-                        assertEquals(if (cut == "QUEUE_DROP") 1L else 0L, ingress.admitted)
-                        assertEquals(if (cut == "RECEIVE_DROP") 1L else 0L, ingress.disposed)
-                        assertEquals(1, nativeInputs.get())
-                        assertTrue(mode(2, "NORMAL").getBoolean("pending"))
-                        var requestedRecovery = false
-                        repeat(30) {
-                            if (!requestedRecovery) {
-                                val message = readTrackControl(owner)
-                                requestedRecovery = message.type == Type.STATUS &&
-                                    message.json().optString("state") == "stream-recovery-request"
-                            }
-                        }
-                        assertTrue(requestedRecovery)
-                        assertEquals("ScreenCopy-video", retiredOn.get())
-                        assertTrue(mode(2, "NORMAL").getBoolean("pending"))
-                        val connection = checkNotNull((ReceiverServer::class.java.getDeclaredField("active")
-                            .apply { isAccessible = true }.get(server) as AtomicReference<*>).get())
-                        val controller = checkNotNull((connection.javaClass.getDeclaredField("videoIsolation")
-                            .apply { isAccessible = true }.get(connection) as AtomicReference<*>).get())
-                            as ReceiverVideoIsolation
-                        ReceiverVideoIsolation::class.java.getDeclaredMethod("transitionTimedOut", Long::class.javaPrimitiveType)
-                            .apply { isAccessible = true }.invoke(controller, 2L)
-                        assertEquals("BLOCKED", controller.status().getString("state"))
-                        assertFalse(controller.status().getBoolean("pending"))
-                        Wire.write(media.video.outputStream, videoConfig(941).copy(generation = 2))
-                        assertEquals(Type.STREAM_READY, readTrackControl(owner).type)
-                        frame(2, 1_066_666, false)
-                        frame(2, 1_100_000, true)
-                        assertTrue(restoredRendered.await(3, TimeUnit.SECONDS))
-                        videoProof(owner, 2)
-                        assertEquals("dependent picture reached the new decoder", 2, nativeInputs.get())
-                        assertFalse(player.get().receiveIsolationCurrent(cutIngress))
-                        val normal = controller.status()
-                        assertEquals("UNKNOWN", normal.getString("effectiveMode"))
-                        assertEquals("BLOCKED:OWNER_CHANGED", normal.getString("state"))
-                        assertFalse(normal.getBoolean("normalRecoveryConfirmed"))
-                        assertTrue(normal.isNull("normalVideoGeneration"))
-                        val confirmed = mode(2, "NORMAL")
-                        assertEquals("UNKNOWN", confirmed.getString("effectiveMode"))
-                        assertFalse(confirmed.getBoolean("pending"))
-                        assertFalse(confirmed.getJSONObject("metrics").getBoolean("normalRecoveryConfirmed"))
-                        send(owner, Type.STOP, JSONObject().put("reason", "done"), 941)
-                        var ended = false
-                        repeat(30) {
-                            if (!ended) ended = readTrackControl(owner).type == Type.SESSION_END
-                        }
-                        assertTrue(ended)
-                    }
-                }
+                withIsolatedNativeAttempts { test.evaluate() }
             }
         }
     }
@@ -1925,21 +1497,6 @@ class ThreeSocketReceiverTest {
             check(releasePlayer.await(5, TimeUnit.SECONDS))
             null
         }.`when`(player).close()
-        val access = object : DiagnosticSessionAccess {
-            override fun admitted(session: Long, requested: Boolean, ownerActive: () -> Boolean, report: (String) -> Unit) {}
-            override fun revoked(session: Long) {}
-            override fun ended(session: Long) {
-                if (fault) {
-                    val thread = Thread.currentThread()
-                    controlThread.set(thread)
-                    thread.uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { _, error ->
-                        releaseException.set(error)
-                    }
-                }
-                controlEnding.countDown()
-                check(releaseControl.await(5, TimeUnit.SECONDS))
-            }
-        }
         try {
             ReceiverServer.forProtocolTests("Receiver",
                 acquireSession = {
@@ -1975,7 +1532,19 @@ class ThreeSocketReceiverTest {
                         cleanupLogDelivered.countDown()
                     }
                 },
-                diagnosticSessionAccess = access,
+                beforeControlCleanupForTests = {
+                    if (admitted.get()) {
+                        if (fault) {
+                            val thread = Thread.currentThread()
+                            controlThread.set(thread)
+                            thread.uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { _, error ->
+                                releaseException.set(error)
+                            }
+                        }
+                        controlEnding.countDown()
+                        check(releaseControl.await(5, TimeUnit.SECONDS))
+                    }
+                },
                 videoFactory = { _, _, _, _ -> player }).use { server ->
                 try {
                 server.start()
@@ -2082,14 +1651,6 @@ class ThreeSocketReceiverTest {
             check(releasePlayer.await(5, TimeUnit.SECONDS))
             null
         }.`when`(player).close()
-        val access = object : DiagnosticSessionAccess {
-            override fun admitted(session: Long, requested: Boolean, ownerActive: () -> Boolean, report: (String) -> Unit) {}
-            override fun revoked(session: Long) {}
-            override fun ended(session: Long) {
-                controlEnding.countDown()
-                check(releaseControl.await(5, TimeUnit.SECONDS))
-            }
-        }
         try {
             ReceiverServer.forProtocolTests("Receiver",
                 acquireSession = { AutoCloseable { leases.incrementAndGet(); leaseClosed.countDown() } },
@@ -2099,7 +1660,12 @@ class ThreeSocketReceiverTest {
                         availableSignal.countDown()
                     }
                 },
-                diagnosticSessionAccess = access,
+                beforeControlCleanupForTests = {
+                    if (admitted.get()) {
+                        controlEnding.countDown()
+                        check(releaseControl.await(5, TimeUnit.SECONDS))
+                    }
+                },
                 videoFactory = { _, _, _, _ -> player }).use { server ->
                 server.start()
                 control(server).use { owner ->
@@ -2744,7 +2310,11 @@ class ThreeSocketReceiverTest {
     @Test(timeout = 15_000) fun receiverRecoveryDeadlineSendsFinalBeforeTimeoutError() {
         val time = java.util.concurrent.atomic.AtomicLong(1_000)
         val stalled = AtomicBoolean()
+        val proofSettled = CountDownLatch(1)
         ReceiverServer.forProtocolTests("Receiver", timeMilliseconds = time::get,
+            onDiscoveryDiagnostic = {
+                if (it.startsWith("event=STREAM_RECOVERY_COMPLETE track=1 generation=1")) proofSettled.countDown()
+            },
             videoFactoryWithQueueLimit = { format, clock, failed, generation, span ->
                 val rendering = RenderingDecoder(AtomicInteger())
                 val decoder = object : VideoDecoder by rendering {
@@ -2770,9 +2340,7 @@ class ThreeSocketReceiverTest {
                         byteArrayOf(0, 0, 0, 1, 0x65)))
                     assertEquals(StreamRecoveryProtocol.KEY, next().json().getString("state"))
                     assertEquals(StreamRecoveryProtocol.COMPLETE, next().json().getString("state"))
-                    val published = connection.javaClass.getDeclaredField("v4VideoProof")
-                        .apply { isAccessible = true }.get(connection) as AtomicReference<*>
-                    await { published.get() != null }
+                    assertTrue("The written V4 proof did not settle", proofSettled.await(3, TimeUnit.SECONDS))
                     stalled.set(true)
                     repeat(12) { index ->
                         Wire.write(media.video.outputStream, Message(Type.VIDEO_FRAME, 78, 1, 1,
@@ -2832,14 +2400,17 @@ class ThreeSocketReceiverTest {
         for (track in 1..2) for (blockedPoint in listOf(DiagnosticPoint.RECOVERY_RETIRE, DiagnosticPoint.RECOVERY_CONSTRUCT)) {
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
-            val enteredAt = java.util.concurrent.atomic.AtomicLong()
+            val enteredAt = AtomicLong()
             val session = 70L + track * 2 + blockedPoint.ordinal
             val audioCreations = AtomicInteger()
             val screenEvents = java.util.concurrent.CopyOnWriteArrayList<org.screencopy.receiver.ui.ReceiverScreenEvent>()
-            val maintenanceArmed = java.util.concurrent.atomic.AtomicBoolean()
+            val statuses = java.util.concurrent.ConcurrentLinkedQueue<String>()
+            val maintenanceArmed = AtomicBoolean()
             val maintenanceCompleted = CountDownLatch(1)
             try {
-                ReceiverServer.forProtocolTests("Receiver", onScreenEvent = { screenEvents.add(it) },
+                ReceiverServer.forProtocolTests("Receiver", discoveryEnabled = false,
+                    onScreenEvent = { screenEvents.add(it) },
+                    onStatus = { title, detail -> statuses.add("$title: $detail") },
                     discoveryMaintenanceForTests = {
                         if (maintenanceArmed.get()) maintenanceCompleted.countDown()
                     },
@@ -2880,10 +2451,32 @@ class ThreeSocketReceiverTest {
                     control(server).use { owner ->
                         MediaSockets.attach(server, negotiate(owner, session, telemetry = true, recovery = true,
                             audio = track == 2)).use { media ->
-                            configure(media.video, session)
+                            fun field(owner: Class<*>, name: String) =
+                                owner.getDeclaredField(name).apply { isAccessible = true }
+                            val serverClass = ReceiverServer::class.java
+                            val timer = field(serverClass, "timer").get(server) as ScheduledExecutorService
+                            val maintenance = serverClass.getDeclaredMethod("maintenance").apply { isAccessible = true }
+                            val active = field(serverClass, "active").get(server) as AtomicReference<*>
+                            val connection = checkNotNull(active.get())
+                            val telemetry = field(connection.javaClass, "telemetry").get(connection) as
+                                ReceiverTelemetrySession
+                            val telemetryClass = ReceiverTelemetrySession::class.java
+                            val worker = field(telemetryClass, "worker").get(telemetry) as ScheduledThreadPoolExecutor
+                            val periodic = field(telemetryClass, "periodic").get(telemetry) as RunnableScheduledFuture<*>
+                            fun publishTelemetry() {
+                                worker.submit {
+                                    // Run the real publication now; it requeues itself for the next interval.
+                                    assertTrue(worker.remove(periodic))
+                                    periodic.run()
+                                }.get(3, TimeUnit.SECONDS)
+                            }
                             fun ready(): Message {
                                 var message: Message
-                                do { message = Wire.read(owner.inputStream) } while (message.type == Type.STATUS)
+                                try {
+                                    do { message = readTrackControl(owner) } while (message.type == Type.STATUS)
+                                } catch (error: java.io.IOException) {
+                                    throw AssertionError("track=$track point=$blockedPoint status=$statuses", error)
+                                }
                                 assertEquals("track=$track point=$blockedPoint response=${message.json()}",
                                     Type.STREAM_READY, message.type)
                                 return message
@@ -2894,13 +2487,20 @@ class ThreeSocketReceiverTest {
                                     assertFalse("Active track recovery must not block screen admission state",
                                         server.nativeAdmissionBlocked)
                                     maintenanceArmed.set(true)
-                                    assertTrue(maintenanceCompleted.await(4, TimeUnit.SECONDS))
+                                    timer.submit {
+                                        // Discovery admission is checked on alternating maintenance passes.
+                                        repeat(2) {
+                                            if (maintenanceCompleted.count != 0L) maintenance.invoke(server)
+                                        }
+                                    }.get(4, TimeUnit.SECONDS)
+                                    assertEquals(0L, maintenanceCompleted.count)
                                     assertFalse(screenEvents.contains(
                                         org.screencopy.receiver.ui.ReceiverScreenEvent.AdmissionBlocked))
                                 }
+                                publishTelemetry()
                                 var batch: SessionTelemetryProtocol.Batch
                                 do {
-                                    val status = Wire.read(owner.inputStream)
+                                    val status = readTrackControl(owner)
                                     assertEquals(Type.STATUS, status.type)
                                     assertTrue(status.payload.size <= 8192)
                                     batch = SessionTelemetryProtocol.parse(status.payload, "receiver")
@@ -2919,33 +2519,36 @@ class ThreeSocketReceiverTest {
                                     assertTrue(it.detail[4] > 0)
                                 }
                             }
-                            ready()
-                            var observed: dev.redrain.cast.diagnostics.TelemetryRow? = null
-                            if (track == 2) {
-                                val audioConfig = Message.json(Type.STREAM_CONFIG,
-                                    JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
-                                        .put("sampleFormat", "s16le").put("csd", JSONArray()), session, 2, 1)
-                                media.write(audioConfig)
+                            val begin = try {
+                                configure(media.video, session)
                                 ready()
-                                val replacement = audioConfig.copy(generation = 2,
-                                    payload = audioConfig.json().put("recoveryPtsUs", "0").toString().toByteArray())
-                                if (blockedPoint == DiagnosticPoint.RECOVERY_RETIRE) {
-                                    val attempt = checkNotNull(nativeAttemptSlots()[1].get())
-                                    media.configure(replacement) {
-                                        observed = observeBlockedOperation()
-                                        release.countDown()
-                                        assertTrue("Old audio native owner must retire before new CONFIG",
-                                            attempt.await(TimeUnit.SECONDS.toNanos(2)))
-                                    }
-                                } else media.write(replacement)
-                            } else Wire.write(media.video.outputStream, videoConfig(session).copy(generation = 2))
-                            val begin = observed ?: observeBlockedOperation()
-                            release.countDown()
+                                var observed: dev.redrain.cast.diagnostics.TelemetryRow? = null
+                                if (track == 2) {
+                                    val audioConfig = Message.json(Type.STREAM_CONFIG,
+                                        JSONObject().put("codec", "raw").put("sampleRate", 48000).put("channels", 2)
+                                            .put("sampleFormat", "s16le").put("csd", JSONArray()), session, 2, 1)
+                                    media.write(audioConfig)
+                                    ready()
+                                    val replacement = audioConfig.copy(generation = 2,
+                                        payload = audioConfig.json().put("recoveryPtsUs", "0").toString().toByteArray())
+                                    if (blockedPoint == DiagnosticPoint.RECOVERY_RETIRE) {
+                                        val attempt = checkNotNull(nativeAttemptSlots()[1].get())
+                                        media.configure(replacement) {
+                                            observed = observeBlockedOperation()
+                                            release.countDown()
+                                            assertTrue("Old audio native owner must retire before new CONFIG",
+                                                attempt.await(TimeUnit.SECONDS.toNanos(2)))
+                                        }
+                                    } else media.write(replacement)
+                                } else Wire.write(media.video.outputStream, videoConfig(session).copy(generation = 2))
+                                observed ?: observeBlockedOperation()
+                            } finally { release.countDown() }
                             assertEquals(2L, ready().generation)
                             val completedAt = System.nanoTime()
+                            publishTelemetry()
                             var after: dev.redrain.cast.diagnostics.SessionTelemetryProtocol.Batch
                             do {
-                                val message = Wire.read(owner.inputStream)
+                                val message = readTrackControl(owner)
                                 assertEquals(Type.STATUS, message.type)
                                 after = dev.redrain.cast.diagnostics.SessionTelemetryProtocol.parse(message.payload, "receiver")
                             } while (after.atNs <= completedAt)
@@ -3459,186 +3062,16 @@ class ThreeSocketReceiverTest {
     private fun control(server: ReceiverServer) =
         Socket(InetAddress.getLoopbackAddress(), server.listeningPort).apply { soTimeout = 3000 }
 
-    @Test fun negotiatedLiveDiagnosticRequestUsesAdmittedControlSession() {
-        ReceiverServer.forProtocolTests("Receiver").use { server ->
-            server.start()
-            control(server).use { owner ->
-                val accepted = negotiate(owner, 935, telemetry = true, liveDiagnostics = true)
-                assertEquals(1, accepted.json().getInt("liveDiagnostics"))
-                fun ask(id: String) {
-                    send(owner, Type.STATUS, JSONObject().put("state", "live-diagnostic-request")
-                        .put("message", "metadata").put("run", "1".repeat(32)).put("requestId", id)
-                        .put("after", "0").put("sequence", JSONObject.NULL).put("offset", 0), 935)
-                }
-                fun answer(id: String): JSONObject {
-                    repeat(20) {
-                        val message = Wire.read(owner.inputStream)
-                        if (message.type == Type.STATUS && message.json().optString("state") ==
-                            "session-live-diagnostic" && message.json().optString("requestId") == id)
-                            return message.json().getJSONObject("result")
-                    }
-                    fail("Missing live diagnostic response")
-                    throw AssertionError()
-                }
-                ask("q1")
-                assertEquals("pending", answer("q1").getString("status"))
-                dev.redrain.cast.diagnostics.RemoteDiagnostics.recorder.observe("receiver", 935,
-                    DiagnosticKind.SESSION, DiagnosticStage.FAILED)
-                ask("q2")
-                val result = answer("q2")
-                assertEquals("available", result.getString("status"))
-                val chunk = dev.redrain.cast.diagnostics.LiveDiagnosticChunks.parse(result.getJSONObject("chunk"))
-                assertEquals("SESSION", JSONObject(String(chunk.bytes)).getString("kind"))
-            }
-        }
-    }
-
-    @Test fun receiverHandoffDrainsFinalSummaryAfterMediaRetirement() {
-        ReceiverServer.forProtocolTests("Receiver").use { server ->
-            server.start()
-            control(server).use { owner ->
-                val accepted = negotiate(owner, 939, telemetry = true, liveDiagnostics = true, liveTail = true)
-                assertEquals(1, accepted.json().getInt("liveDiagnosticTail"))
-                fun ask(id: String, after: Long, sequence: Long? = null, offset: Int = 0) {
-                    send(owner, Type.STATUS, JSONObject().put("state", "live-diagnostic-request")
-                        .put("message", "metadata").put("run", "1".repeat(32)).put("requestId", id)
-                        .put("after", after.toString()).put("sequence", sequence?.toString() ?: JSONObject.NULL)
-                        .put("offset", offset), 939)
-                }
-                fun answer(id: String): JSONObject {
-                    repeat(50) {
-                        val message = Wire.read(owner.inputStream)
-                        if (message.type == Type.STATUS && message.json().optString("state") ==
-                            "session-live-diagnostic" && message.json().optString("requestId") == id)
-                            return message.json().getJSONObject("result")
-                    }
-                    throw AssertionError("Missing live diagnostic response")
-                }
-                ask("initial", 0)
-                answer("initial")
-                dev.redrain.cast.diagnostics.RemoteDiagnostics.recorder.observe("receiver", 939,
-                    DiagnosticKind.SESSION, DiagnosticStage.FAILED)
-                send(owner, Type.STOP, JSONObject().put("reason", "test"), 939)
-                var terminal = false
-                for (i in 0 until 50) {
-                    val message = Wire.read(owner.inputStream)
-                    if (message.type == Type.SESSION_END) { terminal = true; break }
-                }
-                assertTrue(terminal)
-                var after = 0L
-                var sequence: Long? = null
-                var offset = 0
-                var output = java.io.ByteArrayOutputStream()
-                val records = mutableListOf<JSONObject>()
-                var ended = false
-                for (index in 0 until 64) {
-                    val id = "tail$index"
-                    ask(id, after, sequence, offset)
-                    val page = answer(id)
-                    if (page.optString("status") == "ended") { ended = true; break }
-                    assertEquals(page.toString(), "available", page.getString("status"))
-                    val chunk = dev.redrain.cast.diagnostics.LiveDiagnosticChunks.parse(page.getJSONObject("chunk"))
-                    sequence = chunk.sequence
-                    output.write(chunk.bytes)
-                    offset += chunk.bytes.size
-                    if (offset == chunk.total) {
-                        records.add(JSONObject(output.toString("UTF-8")))
-                        after = chunk.sequence
-                        sequence = null
-                        offset = 0
-                        output = java.io.ByteArrayOutputStream()
-                    }
-                }
-                assertTrue("Receiver terminal not drained: $records", ended)
-                assertTrue(records.any { it.optString("kind") == "LIVE_SUMMARY" &&
-                    it.getJSONObject("data").optBoolean("final") })
-                assertTrue(records.any { it.optString("kind") == "diagnostic_stopped" })
-            }
-        }
-    }
-
-    @Test fun prearmedReceiverCapturesStartupAndFencesCancellationByArmIdentity() {
-        val prepared = CountDownLatch(1)
-        val id = "a".repeat(32)
-        ReceiverServer.forProtocolTests("Receiver", livePrearmPreparedForTests = { prepared.countDown() }).use { server ->
-            server.start()
-            control(server).use { owner ->
-                val accepted = negotiate(owner, 937, telemetry = true, liveDiagnostics = true,
-                    livePrearm = id, afterHello = { assertTrue(prepared.await(3, TimeUnit.SECONDS)) })
-                assertEquals("armed", accepted.json().getJSONObject("liveDiagnosticArm").getString("state"))
-                fun ask(requestId: String) {
-                    send(owner, Type.STATUS, JSONObject().put("state", "live-diagnostic-request")
-                        .put("message", "metadata").put("run", "1".repeat(32)).put("requestId", requestId)
-                        .put("after", "0").put("sequence", JSONObject.NULL).put("offset", 0), 937)
-                }
-                fun result(requestId: String): JSONObject {
-                    repeat(20) {
-                        val message = Wire.read(owner.inputStream)
-                        if (message.type == Type.STATUS && message.json().optString("state") ==
-                            "session-live-diagnostic" && message.json().optString("requestId") == requestId)
-                            return message.json().getJSONObject("result")
-                    }
-                    throw AssertionError("Missing live diagnostic response")
-                }
-                send(owner, Type.STATUS, JSONObject().put("state", "live-diagnostic-cancel-arm")
-                    .put("message", "metadata").put("id", "b".repeat(32)), 937)
-                ask("q1")
-                val started = result("q1")
-                assertEquals("available", started.getString("status"))
-                val chunk = dev.redrain.cast.diagnostics.LiveDiagnosticChunks.parse(started.getJSONObject("chunk"))
-                val record = JSONObject(String(chunk.bytes))
-                assertEquals("SESSION", record.getString("kind"))
-                assertEquals("started", record.getJSONObject("data").getString("stage"))
-                send(owner, Type.STATUS, JSONObject().put("state", "live-diagnostic-cancel-arm")
-                    .put("message", "metadata").put("id", id), 937)
-                send(owner, Type.PING, JSONObject().put("nonce", 1), 937)
-                repeat(20) {
-                    val message = Wire.read(owner.inputStream)
-                    if (message.type == Type.PONG) {
-                        assertFalse(dev.redrain.cast.diagnostics.RemoteDiagnostics.recorder.collecting)
-                        return@use
-                    }
-                }
-                fail("No PONG after diagnostic cancellation")
-            }
-        }
-    }
-
-    @Test fun slowPrearmPreparationDoesNotDelayReceiverAdmission() {
-        val entered = CountDownLatch(1)
-        val release = CountDownLatch(1)
-        try {
-            ReceiverServer.forProtocolTests("Receiver", livePrearmPreparingForTests = {
-                entered.countDown()
-                assertTrue(release.await(3, TimeUnit.SECONDS))
-            }).use { server ->
-                server.start()
-                control(server).use { owner ->
-                    val accepted = negotiate(owner, 938, telemetry = true, liveDiagnostics = true,
-                        livePrearm = "c".repeat(32),
-                        afterHello = { assertTrue(entered.await(3, TimeUnit.SECONDS)) })
-                    assertEquals("unavailable", accepted.json().getJSONObject("liveDiagnosticArm").getString("state"))
-                    assertFalse(dev.redrain.cast.diagnostics.RemoteDiagnostics.recorder.collecting)
-                }
-            }
-        } finally { release.countDown() }
-    }
-
     private fun negotiate(owner: Socket, session: Long, telemetry: Boolean = false, recovery: Boolean = false,
                           audio: Boolean = false, expected: Type = Type.SESSION_ACCEPT,
                           audioOnly: Boolean = false, videoClock: Boolean = audio && !audioOnly,
                           videoClockMode: String = "independent",
                           videoQueueLimitMs: Int = 250, audioQueueLimitMs: Int = 250,
-                          liveDiagnostics: Boolean = false, livePrearm: String? = null, liveTail: Boolean = false,
                           afterHello: () -> Unit = {}): Message {
         val capability = dev.redrain.cast.diagnostics.SessionTelemetryProtocol.capability()
         send(owner, Type.HELLO, V4Fixtures.hello("sender", "Windows")
             .apply {
                 if (telemetry) put("sessionTelemetry", capability)
-                if (liveDiagnostics) put("liveDiagnostics", 1)
-                if (liveDiagnostics) OptionalFeatureProtocol.apply(this, OptionalFeatureProtocol.DIAGNOSTIC_FEATURES)
-                if (liveTail) put("liveDiagnosticTail", 1)
-                if (livePrearm != null) put("liveDiagnosticArm", JSONObject().put("id", livePrearm))
                 if (audioOnly) put("audioOnlyVersion", 1)
             })
         val hello = Wire.read(owner.inputStream)
@@ -3657,9 +3090,6 @@ class ThreeSocketReceiverTest {
             .apply {
                 if (audioOnly) getJSONObject("video").put("enabled", false)
                 if (telemetry) put("sessionTelemetry", capability)
-                if (liveDiagnostics) put("liveDiagnostics", 1)
-                if (liveTail) put("liveDiagnosticTail", 1)
-                if (livePrearm != null) put("liveDiagnosticArm", JSONObject().put("id", livePrearm))
                 if (audio) getJSONObject("audio").put("enabled", true).put("codec", "raw")
                 if (videoClock && audio)
                     put("videoClock", JSONObject().put("version", 1).put("mode", videoClockMode))
@@ -3670,7 +3100,6 @@ class ThreeSocketReceiverTest {
             videoEnabled = !audioOnly, audioEnabled = audio)
         send(owner, Type.SESSION_REQUEST, request, session)
         return Wire.read(owner.inputStream).also {
-            if (it.type == Type.SESSION_ACCEPT) ownedDiagnosticSessions.add(session)
             assertEquals(expected, it.type)
             if (telemetry && expected == Type.SESSION_ACCEPT)
                 assertTrue(dev.redrain.cast.diagnostics.SessionTelemetryProtocol.supported(it.json()))
@@ -3792,8 +3221,6 @@ class ThreeSocketReceiverTest {
         override fun queueInput(index: Int, size: Int, ptsUs: Long, keyFrame: Boolean) {}
         override fun dequeueOutput(): VideoOutput? = null
         override fun releaseOutput(index: Int, renderAtNs: Long?) {}
-        override fun fenceRenderedCallbacks(drained: () -> Unit) = drained()
-        override fun flushForIsolation() {}
         override fun close() {}
     }
 
@@ -3816,8 +3243,6 @@ class ThreeSocketReceiverTest {
                 presented(outputPts, renderAtNs)
             }
         }
-        override fun fenceRenderedCallbacks(drained: () -> Unit) = drained()
-        override fun flushForIsolation() { outputs.clear() }
         override fun close() {}
     }
 }

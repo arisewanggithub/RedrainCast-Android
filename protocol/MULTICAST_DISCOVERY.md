@@ -73,7 +73,7 @@ listed address unless it is separately observed. Retain the receiving Android
 network and interface context with the candidate.
 
 For a discovered IPv6 link-local source (including Windows receivers), keep the
-stored host zone-free, but construct each control, media and diagnostic TCP
+stored host zone-free, but construct each control and media TCP
 destination with an `Inet6Address` scoped to the sender's ingress interface
 index. Bind the socket to the captured Android `Network` as before; network
 binding alone does not supply the destination's `sin6_scope_id`. Never reuse a
@@ -87,7 +87,7 @@ automatically only when exactly one live, non-VPN Wi-Fi/Ethernet Android
 `Network` has an up interface and usable link-local IPv6 address (Internet and
 multicast support are not required). Pin that Network, interface name/index
 and scoped destination before capture consent; control, both media lanes,
-reattachments and the diagnostic proxy reuse this selection. Existing Network
+and reattachments reuse this selection. Existing Network
 loss monitoring/binding and interface identity checks must fail closed rather
 than switch interfaces after consent.
 
@@ -195,21 +195,15 @@ fails an explicit selection. If a candidate network is retired before TCP
 success, close its in-flight TCP attempt; Auto may continue.
 
 Auto makes sequential TCP attempts and performs HELLO within the existing
-absolute 10-second CONNECTING deadline. The existing diagnostic arm deadline
-may tighten it. Bound attempt allocations from the remaining budget and leave
+absolute 10-second CONNECTING deadline. Bound attempt allocations from the remaining budget and leave
 time for HELLO; never restart the 10-second budget per endpoint. Close each
 failed attempt before the next, within one owned setup. Cancellation closes
 the current attempt and prevents later attempts or HELLO. The first TCP
 success gets exactly one HELLO; protocol rejection is final and never triggers
 fallback after TCP success.
 
-Pin the chosen IP and network for control, media and the diagnostic proxy,
-preserving existing ownership, cancellation, role and protocol semantics. The
-diagnostics checkbox applies across all candidate networks: do not introduce
-per-network authorization or disable diagnostics solely because of fallback or
-a network change. Existing transport correctness is distinct from user consent;
-do not invent a permission or proof subsystem, and preserve the existing
-optional diagnostic protocol semantics.
+Pin the chosen IP and network for control and media, preserving existing
+ownership, cancellation, role and protocol semantics.
 
 Discovery expiry does not stop an active cast; retain existing session
 Cancel/Stop behavior. Retain the active receiver GUID so its reappearance does
@@ -233,8 +227,7 @@ constants. Cover:
 - IPv4-first cards and dropdowns, one/multiple endpoints, explicit selection
   expiry and port changes, open chooser and focus transitions.
 - Consent delay and cancellation, shared 10-second deadline, no explicit
-  fallback, one HELLO after first TCP success and diagnostics setting retained
-  across all candidate networks.
+  fallback, and one HELLO after first TCP success.
 - Actual-device ingress attribution, source binding, discovery **and streaming**
   on IPv4-only, allowed ULA/global IPv6-only and dual-stack paths; manual
   connection with multicast blocked and resource cleanup.

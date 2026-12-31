@@ -17,7 +17,7 @@ import java.io.IOException
 
 class SenderAudioSelectionTest {
     private fun legacyLink(target: ReceiverTarget, senderVideoEnabled: Boolean = true) =
-        ReceiverLink(target, senderVideoEnabled, null, checkCastBeforeHelloWrite = {})
+        ReceiverLink(target, senderVideoEnabled, null)
 
     @Test(timeout = 10_000) fun olderReceiverWithoutAudioOnlyAckGetsExplicitUpdateOrEnableVideoError() {
         ServerSocket(0).use { legacy ->

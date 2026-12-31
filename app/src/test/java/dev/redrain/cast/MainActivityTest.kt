@@ -716,7 +716,7 @@ class MainActivityTest {
         val newEndpoint = dev.screencopy.sender.Discovery.Endpoint(
             oldEndpoint.host, 42000, network, oldEndpoint.interfaceName, oldEndpoint.family, 2)
         val group = dev.screencopy.sender.Discovery.ReceiverGroup(
-            "0123456789abcdef0123456789abcdef", "Receiver", "available", null, null, listOf(oldEndpoint))
+            "0123456789abcdef0123456789abcdef", "Receiver", "available", null, listOf(oldEndpoint))
         val staleTarget = group.target(oldEndpoint)
         try {
             assertNull(CastState.roles.role())

@@ -14,7 +14,6 @@ internal object StreamRecoveryProtocol {
         Q1_BYTE_LIMIT(2, "q1_byte_limit"),
         Q1_PTS_SPAN(3, "q1_pts_span"),
         RETAINED_RESERVATION_BYTES(4, "retained_reservation_bytes"),
-        DIAGNOSTIC_ISOLATION(5, "diagnostic_isolation"),
         SENDER_PRESSURE(6, "sender_pressure"),
         AUDIO_PREROLL_CAPACITY(7, "audio_preroll_capacity"),
         AUDIO_SOURCE_WINDOW_LOST(8, "audio_source_window_lost"),

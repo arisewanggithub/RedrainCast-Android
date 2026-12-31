@@ -5,23 +5,6 @@ import org.json.JSONObject
 
 object OptionalFeatureProtocol {
     const val MAXIMUM_BYTES = 2048
-    val DIAGNOSTIC_VIDEO_DROP_POINTS = setOf(
-        "diagnostic.video.receiveDrop.v1",
-        "diagnostic.video.queueDrop.v1",
-        "diagnostic.video.decodeDrop.v1"
-    )
-    val DIAGNOSTIC_AUDIO_DROP_POINTS = setOf(
-        "diagnostic.audio.receiveDrop.v1",
-        "diagnostic.audio.queueDrop.v1",
-        "diagnostic.audio.outputDrop.v1"
-    )
-    val DIAGNOSTIC_DROP_POINTS = DIAGNOSTIC_VIDEO_DROP_POINTS + DIAGNOSTIC_AUDIO_DROP_POINTS
-    const val DIAGNOSTIC_ISOLATION_INSPECT = "diagnostic.isolation.inspect.v1"
-    const val DIAGNOSTIC_ISOLATION_INSPECT_PENDING = "diagnostic.isolation.inspect.pending.v1"
-    const val DIAGNOSTIC_VIDEO_KEY_REQUEST = "diagnostic.video.decodeKeyRequest.v1"
-    val DIAGNOSTIC_FEATURES = DIAGNOSTIC_DROP_POINTS +
-        setOf(DIAGNOSTIC_ISOLATION_INSPECT, DIAGNOSTIC_ISOLATION_INSPECT_PENDING,
-            DIAGNOSTIC_VIDEO_KEY_REQUEST)
 
     fun supported(root: JSONObject): Set<String> {
         if (!root.has("optionalFeatures")) return emptySet()

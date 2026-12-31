@@ -32,21 +32,8 @@ import org.screencopy.receiver.protocol.ReceiverOptionProtocol
 import org.screencopy.receiver.protocol.ReceiverOptionCapabilities
 import org.screencopy.receiver.protocol.OptionalFeatureProtocol
 import dev.redrain.cast.diagnostics.SessionTelemetryProtocol
-import dev.redrain.cast.diagnostics.DiagnosticArmRegistry
-import org.screencopy.receiver.protocol.DiagnosticProxyNegotiation
 import org.screencopy.receiver.protocol.VideoClockProtocol
 import org.json.JSONObject
-import dev.redrain.cast.diagnostics.LiveHelloAdmission
-import dev.redrain.cast.diagnostics.LiveSummaryFeature
-import dev.redrain.cast.diagnostics.LiveRemoteCapability
-
-internal interface LiveCastHelloGate {
-    fun createControlConnection(deadlineNs: Long, candidate: ReceiverTarget): Socket? = null
-    fun prepareHello(connection: Socket)
-    fun admitHello(connection: Socket): LiveHelloAdmission
-    fun finishHello(connection: Socket, payload: ByteArray, validatedHello: JSONObject): LiveRemoteCapability? = null
-    fun retireConnection(connection: Socket)
-}
 
 internal fun isV4ProtocolFailure(error: Exception): Boolean = when (error) {
     is ProtocolException -> true
@@ -596,59 +583,27 @@ internal class SenderV4Lane(
     }
 }
 
-internal class LiveAdmittedCast(
-    val connection: Socket,
-    val session: Long,
-    val mediaOwnerToken: String,
-    val acceptedTracks: Set<Int>
-)
-
-internal fun writeCastHello(
-    connection: Any,
-    ordinaryFields: JSONObject,
-    checkCast: () -> Unit,
-    admit: () -> LiveHelloAdmission,
-    write: (Wire.Message) -> Unit
-) {
-    val connectionFields = JSONObject(ordinaryFields.toString()).apply { remove("liveSummary") }
-    checkCast()
-    when (val admission = admit()) {
-        LiveHelloAdmission.CastNotViable -> throw SessionCancelledException()
-        LiveHelloAdmission.Ordinary -> Unit
-        is LiveHelloAdmission.Offered -> admission.takeNonce(connection)?.let { nonce ->
-            connectionFields.put("liveSummary", dev.redrain.cast.diagnostics.LiveUdpCodec.offer(nonce,
-                dev.redrain.cast.diagnostics.RemoteDiagnostics.recorder.clockId))
-        }
-    }
-    write(Wire.control(Wire.HELLO, 0, connectionFields))
-}
-
 /** Three plain TCP connections on a trusted LAN; the media token binds them to one session. */
 class ReceiverLink internal constructor(
     private val target: ReceiverTarget, private val senderVideoEnabled: Boolean,
-    offeredHelloGate: LiveCastHelloGate?, recordLiveAdmission: Boolean = false,
-    private val checkCastBeforeHelloWrite: () -> Unit,
+    private val controlSocketFactoryForTests: (() -> Socket)?,
     private val timer: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(),
-    private val startupStopped: () -> Boolean = { false }
+    private val startupStopped: () -> Boolean = { false },
 ) : Closeable {
     constructor(target: ReceiverTarget, senderVideoEnabled: Boolean = true) :
-        this(target, senderVideoEnabled, null, checkCastBeforeHelloWrite = {})
+        this(target, senderVideoEnabled, null)
 
     private val v4Control = true
     internal val usesV4 get() = v4Control
     internal companion object {
         private const val RECEIVER_QUEUE_LIMIT_MS = 2000
 
-        /** Constructs the V4 endpoint with optional internal diagnostic hooks. */
         fun v4Control(target: ReceiverTarget, senderVideoEnabled: Boolean = true,
-                      helloGate: LiveCastHelloGate? = null, recordLiveAdmission: Boolean = false,
-                      checkBeforeHello: () -> Unit = {}, startupStopped: () -> Boolean = { false }) =
-            ReceiverLink(target, senderVideoEnabled, helloGate, recordLiveAdmission, checkBeforeHello,
+                      controlSocketFactoryForTests: (() -> Socket)? = null, startupStopped: () -> Boolean = { false }) =
+            ReceiverLink(target, senderVideoEnabled, controlSocketFactoryForTests,
                 startupStopped = startupStopped)
     }
 
-    private val liveHelloGate = if (LiveSummaryFeature.available) offeredHelloGate else null
-    private val cacheLiveAdmission = LiveSummaryFeature.available && (recordLiveAdmission || liveHelloGate != null)
     private val sockets = Array(3) { Socket() }
     @Volatile private var controlSocket = sockets[0]
     @Volatile private var selectedTarget = target
@@ -661,11 +616,6 @@ class ReceiverLink internal constructor(
     private val gates = Array(3) { Any() }
     private val closed = AtomicBoolean()
     private val mediaClosed = AtomicBoolean()
-    @Volatile private var controlHelloStarted = false
-    @Volatile private var liveAdmission: LiveAdmittedCast? = null
-    @Volatile private var remoteCapability: LiveRemoteCapability? = null
-    internal val liveRemoteCapability: LiveRemoteCapability?
-        get() = remoteCapability?.takeIf { !closed.get() }
     @Volatile private var attached = false
     internal val mediaAttached get() = attached
     @Volatile private var activeSession = 0L
@@ -693,26 +643,13 @@ class ReceiverLink internal constructor(
         private set
     internal var sessionTelemetry = false
         private set
-    internal var liveDiagnostics = false
-        private set
-    internal var liveDiagnosticTail = false
-        private set
-    internal var diagnosticPrearm: dev.redrain.cast.diagnostics.LiveSenderPrearm? = null
-    private var diagnosticPrearmSupported = false
-    internal var requestedDiagnosticPrearm: dev.redrain.cast.diagnostics.LiveSenderPrearm? = null
-        private set
     val connectedHost: String get() = checkNotNull(controlSocket.inetAddress?.hostAddress)
     internal val connectedTarget: ReceiverTarget get() = selectedTarget
-    internal val liveControlSocket: Socket
+    internal val observedControlSocket: Socket
         get() = controlSocket
-    internal val liveNoHelloBytes: Boolean get() = !controlHelloStarted
-    internal fun liveAdmittedCast(): LiveAdmittedCast? = liveAdmission?.takeIf {
-        !closed.get() && attached && activeSession == it.session &&
-            controlSocket === it.connection && !it.connection.isClosed
-    }
 
     internal fun setConnectionCandidates(candidates: List<ReceiverTarget>) {
-        check(!closed.get() && !controlSocket.isConnected && !controlHelloStarted)
+        check(!closed.get() && !controlSocket.isConnected)
         require(candidates.isNotEmpty() && candidates.size <= 16)
         connectionCandidates = candidates.toList()
     }
@@ -847,23 +784,23 @@ class ReceiverLink internal constructor(
         throw failure ?: SocketTimeoutException("TIMEOUT: no receiver connection attempt fit the setup deadline")
     }
 
-    private fun prepareControlConnection(deadlineNs: Long) {
-        val gate = liveHelloGate ?: return
+    private fun prepareControlConnection() {
+        val factory = controlSocketFactoryForTests ?: return
         if (!controlConnectionPrepared.compareAndSet(false, true)) return
-        val created = gate.createControlConnection(deadlineNs, connectionCandidates.first()) ?: return
+        val created = factory()
         var previous: Socket? = null
         val transferred = synchronized(controlLifecycle) {
             if (closed.get()) false else {
                 previous = controlSocket
                 controlSocket = created
+                sockets[0] = created
                 true
             }
         }
         if (!transferred) {
-            try { gate.retireConnection(created) } finally { created.close() }
+            created.close()
             throw SessionCancelledException()
         }
-        synchronized(controlLifecycle) { sockets[0] = created }
         if (previous !== created) previous?.close()
     }
 
@@ -923,64 +860,29 @@ class ReceiverLink internal constructor(
         }
     }
 
-    fun connect(timeoutMillis: Long = 10_000) = connectInternal(timeoutMillis, null, null)
-
-    internal fun connectArmed(timeoutMillis: Long, claim: DiagnosticArmRegistry.Claim,
-                              remainingMs: () -> Int) {
-        val leaseMillis = (claim.expiresNs - System.nanoTime()) / 1_000_000L
-        if (leaseMillis <= 0) throw SocketTimeoutException("TIMEOUT: diagnostic arm expired")
-        connectInternal(minOf(timeoutMillis, leaseMillis), claim, remainingMs)
-    }
-
-    private fun connectInternal(timeoutMillis: Long, claim: DiagnosticArmRegistry.Claim?,
-                                remainingMs: (() -> Int)?) {
+    fun connect(timeoutMillis: Long = 10_000) {
         try {
-            val liveHelloDeadlineNs = liveHelloGate?.let {
-                Math.addExact(System.nanoTime(), Math.multiplyExact(timeoutMillis, 1_000_000L))
-            }
             val connectDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
             deadline(timeoutMillis) {
-                if (liveHelloGate != null) {
-                    val helloDeadline = checkNotNull(liveHelloDeadlineNs)
-                    prepareControlConnection(helloDeadline)
-                    checkCastBeforeHelloWrite()
-                    if (System.nanoTime() >= helloDeadline)
-                        throw SocketTimeoutException("TIMEOUT: receiver operation exceeded its deadline")
-                }
+                prepareControlConnection()
                 connectCandidates(connectDeadlineNs)
                 val helloRemainingNs = connectDeadlineNs - System.nanoTime()
                 if (helloRemainingNs <= 0)
                     throw SocketTimeoutException("TIMEOUT: receiver operation exceeded its deadline")
                 controlSocket.soTimeout = ((helloRemainingNs + 999_999L) / 1_000_000L)
                     .coerceIn(1, Int.MAX_VALUE.toLong()).toInt()
-                liveHelloGate?.prepareHello(controlSocket)
-                val proxy = DiagnosticProxyNegotiation.capability()
-                if (claim != null) {
-                    val remaining = checkNotNull(remainingMs).invoke()
-                    if (remaining !in 1..180_000) throw IOException("TIMEOUT: diagnostic arm expired")
-                    proxy.put("offer", JSONObject().put("session", claim.session.toString())
-                        .put("pairId", claim.pairId).put("armGeneration", claim.generation.toString())
-                        .put("receiverFlags", JSONArray(claim.receiverFlags.sorted()))
-                        .put("durationMs", remaining).put("samplePeriodMs", claim.samplePeriodMs))
-                }
                 val senderHello = Wire.obj(
                     "role" to "sender", "versions" to JSONArray().put(if (v4Control) WireV4.VERSION else Wire.VERSION),
                     "name" to "RedrainCast", "videoRotation" to true, "streamRecovery" to true, "uncappedFps" to true,
                     "streamRecoveryVersion" to StreamRecoveryProtocol.VERSION,
                     "audioRecoveryCommitRevision" to org.screencopy.receiver.protocol.AudioRecoveryCommit.REVISION,
                     "receiverOptions" to ReceiverOptionProtocol.IMPLEMENTED.wireValue(),
-                    "diagProxy" to proxy,
-                    "sessionTelemetry" to SessionTelemetryProtocol.capability(),
-                    "liveDiagnostics" to 1, "liveDiagnosticTail" to 1
+                    "sessionTelemetry" to SessionTelemetryProtocol.capability()
                 )
-                OptionalFeatureProtocol.apply(senderHello, OptionalFeatureProtocol.DIAGNOSTIC_FEATURES)
-                diagnosticPrearm?.takeIf { it.owner.get() }?.let {
-                    senderHello.put("liveDiagnosticArm", JSONObject().put("id", it.id))
-                }
                 VideoClockProtocol.offer(senderHello)
                 VideoClockProtocol.offerEstimatedAudioLed(senderHello)
                 if (!senderVideoEnabled) senderHello.put("audioOnlyVersion", 1)
-                sendHello(senderHello, liveHelloDeadlineNs)
+                send(Wire.control(Wire.HELLO, 0, senderHello))
                 val hello = receive()
                 reject(hello)
                 if (hello.type != Wire.HELLO || hello.session != 0L)
@@ -1005,26 +907,10 @@ class ReceiverLink internal constructor(
                 }
                 if (offeredAudioOnlyVersion != null && audioOnlyVersion != offeredAudioOnlyVersion)
                     throw IOException("UNSUPPORTED_CONFIG: This receiver does not support audio-only casting. Update the receiver or enable video.")
-                if (claim != null) {
-                    val supported = try {
-                        DiagnosticProxyNegotiation.supportsReceiver(
-                            org.screencopy.receiver.protocol.StrictJson.decode(hello.payload), claim.receiverFlags)
-                    } catch (error: org.screencopy.receiver.protocol.ProtocolException) {
-                        throw IOException("PROTOCOL: ${error.message}", error)
-                    }
-                    if (!supported) throw IOException("UNSUPPORTED_CONFIG: receiver does not support requested diagnostics")
-                }
                 sessionTelemetry = telemetrySupported(org.screencopy.receiver.protocol.StrictJson.decode(hello.payload))
-                liveDiagnostics = sessionTelemetry && json.opt("liveDiagnostics") is Int &&
-                    json.optInt("liveDiagnostics") == 1
-                liveDiagnosticTail = liveDiagnostics && json.opt("liveDiagnosticTail") is Int &&
-                    json.optInt("liveDiagnosticTail") == 1
-                diagnosticPrearmSupported = liveDiagnostics && json.opt("liveDiagnosticArm") is Int &&
-                    json.optInt("liveDiagnosticArm") == 1
                 receiverOptions = try {
                     val capabilities = org.screencopy.receiver.protocol.StrictJson.decode(hello.payload)
-                    optionalFeatureOffer = OptionalFeatureProtocol.intersect(capabilities,
-                        OptionalFeatureProtocol.DIAGNOSTIC_FEATURES)
+                    optionalFeatureOffer = OptionalFeatureProtocol.intersect(capabilities, emptySet())
                     ReceiverOptionProtocol.capabilities(capabilities)
                         .intersect(ReceiverOptionProtocol.IMPLEMENTED)
                 } catch (error: org.screencopy.receiver.protocol.ProtocolException) {
@@ -1063,7 +949,6 @@ class ReceiverLink internal constructor(
                 } catch (error: org.screencopy.receiver.protocol.ProtocolException) {
                     throw IOException("${error.code}: ${error.message}", error)
                 }
-                remoteCapability = liveHelloGate?.finishHello(controlSocket, hello.payload, json)
                 if (streamRecovery) controlSocket.soTimeout = 0
             }
         } catch (error: Exception) { close(); throw error }
@@ -1073,12 +958,6 @@ class ReceiverLink internal constructor(
         if (request.optJSONObject("audio")?.has("audioOrigin") == true)
             throw IOException("UNSUPPORTED_CONFIG: retired audio origin profile")
         if (sessionTelemetry) request.put("sessionTelemetry", SessionTelemetryProtocol.capability())
-        if (liveDiagnostics) request.put("liveDiagnostics", 1)
-        if (liveDiagnosticTail) request.put("liveDiagnosticTail", 1)
-        if (diagnosticPrearmSupported) diagnosticPrearm?.takeIf { it.owner.get() }?.let {
-            requestedDiagnosticPrearm = it
-            request.put("liveDiagnosticArm", JSONObject().put("id", it.id))
-        }
     }
 
     internal fun requireVideoClock(settings: Settings): Boolean {
@@ -1117,19 +996,6 @@ class ReceiverLink internal constructor(
         )
         ReceiverOptionProtocol.apply(request, selected, settings.video, settings.audio)
         selectedReceiverOptions = selected
-    }
-
-    internal fun selectDiagnosticProxy(request: JSONObject, claim: DiagnosticArmRegistry.Claim) {
-        request.put("diagProxy", JSONObject().put("version", DiagnosticProxyNegotiation.VERSION)
-            .put("pairId", claim.pairId).put("armGeneration", claim.generation.toString()))
-    }
-
-    internal fun acceptedDiagnosticProxy(acceptance: JSONObject, claim: DiagnosticArmRegistry.Claim):
-        DiagnosticProxyNegotiation.Accepted = try {
-        DiagnosticProxyNegotiation.accepted(acceptance, DiagnosticProxyNegotiation.Offer(
-            claim.session, claim.pairId, claim.generation, claim.receiverFlags, claim.expiresNs, claim.samplePeriodMs))
-    } catch (error: org.screencopy.receiver.protocol.ProtocolException) {
-        throw IOException("PROTOCOL: ${error.message}", error)
     }
 
     internal fun acceptedSessionTelemetry(acceptance: JSONObject): Boolean {
@@ -1190,8 +1056,6 @@ class ReceiverLink internal constructor(
                     socket.soTimeout = 0
                 }
                 attached = true
-                if (cacheLiveAdmission)
-                    liveAdmission = LiveAdmittedCast(controlSocket, session, token, actual.toSet())
             }
         } catch (error: Exception) {
             // Publish the attachment failure before closing control wakes its concurrent reader.
@@ -1257,8 +1121,6 @@ class ReceiverLink internal constructor(
                 if (closed.get() || mediaClosed.get() || v4Media != null) false else {
                     v4Media = created
                     attached = true
-                    if (cacheLiveAdmission)
-                        liveAdmission = LiveAdmittedCast(controlSocket, session, token, actual)
                     true
                 }
             }
@@ -1270,35 +1132,6 @@ class ReceiverLink internal constructor(
         } catch (error: Exception) {
             close()
             throw error
-        }
-    }
-
-    private fun sendHello(ordinaryFields: JSONObject, liveHelloDeadlineNs: Long?) {
-        val gate = liveHelloGate
-        if (gate == null) {
-            send(Wire.control(Wire.HELLO, 0, ordinaryFields))
-            return
-        }
-        val connection = controlSocket
-        synchronized(gates[0]) {
-            deadline(10_000) {
-                val output = connection.outputStream
-                writeCastHello(connection, ordinaryFields, checkCast = {
-                    checkConnectionCancellation()
-                    checkCastBeforeHelloWrite()
-                    if (closed.get() || controlHelloStarted || controlSocket !== connection ||
-                        connection.isClosed || !connection.isConnected)
-                        throw SessionCancelledException()
-                    if (System.nanoTime() >= checkNotNull(liveHelloDeadlineNs))
-                        throw SocketTimeoutException("TIMEOUT: receiver operation exceeded its deadline")
-                }, admit = {
-                    // Admission is synchronous after writer acquisition, not proof of kernel first-byte timing.
-                    gate.admitHello(connection)
-                }, write = {
-                    controlHelloStarted = true
-                    writeFrame(output, it)
-                })
-            }
         }
     }
 
@@ -1333,9 +1166,8 @@ class ReceiverLink internal constructor(
     fun receive(): Wire.Message = receive {}
 
     internal fun receive(onReadStarted: () -> Unit): Wire.Message {
-        val diagnostics = dev.redrain.cast.diagnostics.RemoteDiagnostics.recorder
-        val operation = diagnostics.operation("sender", activeSession,
-            dev.redrain.cast.diagnostics.DiagnosticKind.TRANSPORT_HEALTH)
+        val diagnostics = dev.redrain.cast.diagnostics.PassiveObservations
+        val operation = diagnostics.operation("sender", activeSession)
         diagnostics.observe("sender", activeSession, dev.redrain.cast.diagnostics.DiagnosticKind.TRANSPORT_HEALTH,
             dev.redrain.cast.diagnostics.DiagnosticStage.BEGIN, operation = operation,
             point = dev.redrain.cast.diagnostics.DiagnosticPoint.READ)
@@ -1413,8 +1245,6 @@ class ReceiverLink internal constructor(
         if (!closed.compareAndSet(false, true)) return
         optionalFeatureOffer = emptySet()
         acceptedOptionalFeatures = emptySet()
-        liveAdmission = null
-        remoteCapability = null
         val manager = networkManager
         val callback = networkCallback
         if (manager != null && callback != null) {
@@ -1427,7 +1257,7 @@ class ReceiverLink internal constructor(
         }
         // Join any transfer that checked closed before it was set, then close its exact socket.
         val connection = synchronized(controlLifecycle) { controlSocket }
-        try { liveHelloGate?.retireConnection(connection) } finally {
+        run {
             if (v4Control) {
                 try { connection.close() } finally {
                     try { closeMedia() } finally { timer.shutdownNow() }

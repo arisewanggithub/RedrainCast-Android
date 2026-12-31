@@ -543,81 +543,18 @@ historical inputs: tests assert rejection of their v3 headers, then explicitly
 replay their payload/framing-validation cases with v4 headers. This test-only
 replay is not protocol fallback or Windows v4 interoperability evidence.
 
-Optional Android [remote diagnostics v2](REMOTE_DIAGNOSTICS.md) uses one locally
-enabled, unauthenticated plain LAN collector listener on the sender. Explicit
-START arms the next cast. SCPY HELLO negotiates the distinct optional proxy
-capability; after normal admission a token-bound fourth connection uses the
-receiver's existing cast listener to carry diagnostic records to the sender.
-The receiver has no diagnostic listener or diagnostic discovery advertisement.
-An armed cast requires validated receiver bootstrap before media; unarmed casts
-remain independent. Anyone on the LAN can read bounded metadata or control
-captures while enabled: `--lan` is mandatory and there is no authentication.
-Neither diagnostic consent nor this capability changes media permissions.
-
-Active-cast **live-summary v1** is a distinct draft13 protocol, not a v2 mode or
-an alias for `CAPTURE_ENDED`. Its Android codecs, bounded lifecycle and
-live-only listener/UDP code remain experimental and are not activated by the
-saved diagnostics checkbox. The app does not request per-cast live opt-in or
-start that listener. Android raw-FD binding, exclusive permitted-interface
-behavior and cross-network/platform operation remain unvalidated. Local
-deterministic fixtures are not shared interoperability evidence; the frozen
-parser/ID corpus is not full conformance or a device result. Every v1
-final file is `incomplete`, and publication on an unverified filesystem fails
-closed. See [collector limits](../tools/LIVE-SUMMARY.md).
-
-An internal collector handoff is available for the already-negotiated receiver
-session-telemetry STATUS stream: `TelemetryRegistry.liveReceiver(session, permitted)`
-returns a handle fenced to the exact sender owner and the supplied revocable
-permission predicate. `latest(afterSequence)` returns at most one defensive
-copy of the latest accepted receiver batch, its arrival time, sequence gap
-and sender staging-drop count. The first read has an unknown sequence gap.
-The existing saved-diagnostics listener also offers this handoff, together
-with sender telemetry, via `LIVE_INSPECT`/`LIVE_FETCH`; see
-[remote diagnostics](REMOTE_DIAGNOSTICS.md). This is a lossy latest-value
-handoff, not a live-summary v1 record stream.
-Consumers must recheck `current()` immediately before delivery and close their
-transport on revocation. The handoff does not itself grant network access.
-
-The same saved setting also permits `LIVE_RECORD_FETCH`: a separately
-negotiated admitted STATUS proxy carries bounded chunks of receiver structured
-records and cumulative audio/video summaries alongside sender records. The
-collector's `--live-records --lan` mode reports source loss and incomplete
-tails; it does not activate the experimental live-summary v1 listener. See
-[remote diagnostics](REMOTE_DIAGNOSTICS.md) for limits and plaintext risks.
-
-The Android-only `testIdentity:1` revision is **not** part of the frozen draft13
-hash or Windows agreement. It adds owner-issued control-admission identities,
-read-only collector `INSPECT`, and conditional ATTACH with the complete expected
-identity checked before receiver source reservation and again at commit.
-Empty collector ATTACH is rejected. Independent confirmation uses the current
-identity displayed in the collection-permission dialog on both intended phones,
-not caller-supplied IDs alone. This is correlation on a trusted isolated network,
-not peer authentication or a distributed atomic transaction. Production collector
-wire authorization remains false. A separate Windows-hosted Android-pair test
-entry requires explicit test authorization, two locally confirmed matching
-snapshots, one configured sender/interface and bound discovery/TCP; it is not
-Windows production activation or physical-device validation.
-See the [revised schemas and remaining boundaries](../tools/LIVE-SUMMARY.md#implemented-android-only-identity-profile-testidentity1).
-
-The sender seam defaults to no provider unless that cast explicitly opts in.
-It prepares an ordinary HELLO per connection, admits
-any socket-bound offer synchronously after acquiring the control writer gate,
-and independently rechecks cast viability before writing. A consumed logical
-cast probe is never reset by connection replacement. Admission is not proof
-of the OS's first-byte timing; subsequent revocation cannot retract in-flight
-bytes. No admitted live cast or network interoperability is claimed.
-
-The implemented replacement for automatic incident diagnostics is
+Android has no standalone diagnostic listener or diagnostic discovery. Bounded
+automatic incident evidence is carried by
 [sender-owned session telemetry](PRESSURE_INCIDENTS.md). Compatible Android
 endpoints negotiate `sessionTelemetry`; the receiver publishes bounded
 metadata over the admitted control connection and the sender retains and,
 on pressure or failure, saves the paired report. STATUS payloads are capped
 at 8 KiB (8,192 bytes); with the 40-byte SCPY header, one telemetry frame is
 at most 8,232 bytes on the wire, excluding TCP framing. There is no receiver
-report persistence or automatic post-stop fetch/fallback. An older peer casts
-normally without receiver telemetry. This is separate from the consented LAN
-diagnostic listener above; neither transport is encrypted or cryptographically
-paired.
+report persistence, post-terminal diagnostic socket, or automatic post-stop
+fetch/fallback. An older peer casts
+normally without receiver telemetry. The cast connection is not encrypted or
+cryptographically paired.
 
 ## Optional uncapped capture FPS
 
@@ -709,18 +646,15 @@ by periodic maintenance, so a late request cannot win a timer race.
 ## General optional features
 
 Control HELLO may offer
-`"optionalFeatures":{"version":1,"supported":["diagnostic.video.receiveDrop.v1","diagnostic.video.queueDrop.v1","diagnostic.video.decodeDrop.v1"]}`.
+`"optionalFeatures":{"version":1,"supported":["feature.v1"]}`.
 These are independent stable feature IDs, not protocol-version requirements.
 IDs match by exact case-sensitive string equality. Change an ID's version suffix
 only for an incompatible contract change; compatible fixes retain the same ID.
 `feature.v1` and `feature.v2` do not match and never trigger automatic downgrade.
 A receiver advertises both only when both contracts are genuinely implemented.
 The sender offer describes consumer understanding, not sender-local receiver
-implementation. A release sender may offer a diagnostic contract it genuinely
-understands and discover a Debug receiver's implemented points without having
-local drop hooks. Generic parsing alone does not imply understanding of arbitrary
-future feature contracts. Receiver lists describe implemented availability;
-release or audio-only receivers do not list these video diagnostic points.
+implementation. Generic parsing alone does not imply understanding of arbitrary
+future feature contracts. Receiver lists describe implemented availability.
 The receiver acknowledges only the intersection of sender-understood and
 actually implemented IDs. An empty intersection omits the envelope; writing an
 empty set also withdraws any previous envelope on the same JSON root.
@@ -739,136 +673,6 @@ must be an array of strings. Duplicate keys, duplicate IDs and malformed or
 oversized recognized envelopes are PROTOCOL errors, including for unsupported
 positive revisions. Unknown bounded members are ignored. Global strict JSON
 rules still apply within ignored entries.
-
-Negotiation is informational and grants no activation or remote-control
-authority. It does not arm diagnostics, change consent, or activate a drop.
-Android Debug V4 receivers offer the three video cuts and select only the
-negotiated subset for a video session with live diagnostics. Entry fences the
-existing decoder and rendered callbacks; decode
-drop stays pending until a validated key produces a non-rendered output.
-Returning to NORMAL requires video-owner retirement and fresh V4 recovery,
-including decoded and presented key proof and the ordered COMPLETE write.
-Unsettled or failed retirement cannot confirm NORMAL. Transition overlap keeps
-coverage unknown. This extension does not change legacy isolation behavior.
-Sender session feature visibility is limited to the current accepted session
-and is cleared when it stops.
-
-Android Debug V4 also offers `diagnostic.audio.receiveDrop.v1`,
-`diagnostic.audio.queueDrop.v1`, `diagnostic.audio.outputDrop.v1`, and
-`diagnostic.isolation.inspect.v1` independently. Audio cuts require a current
-eligible PCM owner and negotiated audio recovery; compressed recovery remains
-ineligible without validated source-to-presentation mapping. `RECEIVE_DROP`
-disposes validated input before queue admission, and `QUEUE_DROP` disposes
-after dequeue and before decoding. `OUTPUT_DROP` uses the normal PCM
-preparation and SWR conversion path, then discards its converted PCM before
-the audio regulator and native output. `rawPcmOutputDiscardedFrames` counts
-those converted, discarded frames, not native device frames; RAW has no codec
-decoder, so `codecDecodedUnits` remains zero. The regulator and its next
-compensation decision do not run for discarded output. V3 `DECODE_DROP` keeps
-its compressed-decoder semantics and is not an alias for this V4 cut.
-
-The V4 audio cut lease begins before fencing and is not renewed by retries.
-Before a cut becomes effective the worker pauses and flushes native output,
-clears held and queued work, and destroys and replaces the old SWR instance
-and its retained timeline. Coverage is unknown on overlap or
-without observed work at the selected boundary. Returning to NORMAL requires
-actual old native-owner retirement, a new Android audio lane and current
-replacement output, followed by the matching written recovery proof. A RAW
-COMPLETE is legacy lifecycle progress, not qualified captured-source or
-acoustic proof. An initial NORMAL state is not a confirmed post-cut recovery.
-Failed or unsettled cleanup cannot confirm restoration, and audio-only
-recovery does not require video recovery. Generic Opus mapping is not
-established by these diagnostics.
-
-An accepted cut that definitively fails before its worker claims it releases
-the experiment without asserting restoration. Pending or ambiguous transitions
-retain their experiment; a different cut on the same effective track remains
-unsupported, and an outstanding restoration cannot be displaced by a command.
-
-After mutual `diagnostic.isolation.inspect.v1` negotiation, the sender may
-send a STATUS with `state:"live-diagnostic-request"`, `message:"metadata"`,
-the existing `run`, `requestId`, `after:"0"`, `sequence:null`, `offset:0`,
-and `inspect:{"session":"<session>"}`. The existing
-`session-live-diagnostic`/`metadata` reply contains `result`. This branch does
-not create or renew a capture, isolation controller, experiment or lease.
-The request is at most 2048 UTF-8 bytes and the complete STATUS reply is at
-most 8192 UTF-8 bytes.
-Its version-1 available result contains `session`, `acceptedFeatures`,
-`sequence`, positive monotonic decimal `revision`, `experiment` (null or sequence, track, cut,
-transition and lease fields), and two `tracks`. Each track reports the same
-publication revision, owner
-generation/incarnation/epoch, effective and target mode, transition,
-experiment sequence and cut, deadline and receiver-local remaining lease, coverage,
-per-cut eligibility and proof provenance. `currentProof` and
-`currentProofIdentity` describe the current written readiness evidence;
-`normalProof` and `normalProofIdentity` are present only for confirmed
-post-cut restoration. The identity records the successfully validated and written control message: session,
-generation and incarnation, plus `keyPtsUs` for video; audio includes local
-epoch and `audioPtsUs`. Ordinary compressed `complete-written` includes its
-current READY/COMMIT `readyNonce`; RAW carries null nonce. Retired `audioOrigin`
-and `audioOriginEpoch` diagnostic fields remain null, never qualified proof.
-These written proofs do not establish physical display or acoustic output.
-Audio additionally reports codec, post-cut restoration confirmation and available RAW/codec
-coverage counters. Counters, epochs and sequences are bounded decimal strings;
-generation and incarnation are positive int32 JSON integers. Snapshot and
-reply are fenced to the current session, owner, proof and controller state;
-unavailable state returns an explicit error. Read-only inspection does not
-make a pending or unknown transition NORMAL.
-The session-owned revision identifies an immutable publication, not an
-authorization token; identity is rechecked independently before reply.
-Remaining lease time is computed locally from the published deadline without
-renewing the lease. INITIAL NORMAL readiness is distinct from confirmed
-post-cut restoration.
-
-The active mode result's `metrics.normalOutputReady` indicates current NORMAL
-baseline readiness for either track; it is not restoration proof. A2 requires
-an observed effective cut and `normalRecoveryConfirmed:true`, which refers to
-the current restored owner.
-
-The available result has exactly `status`, `version`, `revision`, `session`,
-`acceptedFeatures`, `sequence`, `experiment`, and `tracks`. The accepted
-feature array has at most 16 distinct names of 1..64 non-control characters;
-tracks are exactly one video track followed by one audio track. Every track
-has exactly `revision`, `track`, `mode`, `targetMode`, `transition`,
-`experimentSequence`, `experimentCut`, `leaseDeadlineNs`, `leaseRemainingMs`,
-`coverage`, `coverageEpoch`, `coverageRevision`, `owner`, `eligibility`, `currentProof`, `currentProofIdentity`,
-`normalRecoveryConfirmed`, `normalProof`, and `normalProofIdentity`.
-Audio also has `codec` and, when available, the four decimal counters
-`rawPcmPreparedUnits`, `rawPcmOutputDiscardedFrames`, `codecDecodedUnits`,
-and `codecOutputDiscardedFrames`. A non-null experiment has exactly
-`sequence`, `track`, `cut`, `transition`, `leaseDeadlineNs`, and
-`leaseRemainingMs`, matching the selected track. Eligibility has exactly
-`receiveDrop`, `queueDrop`, and `decodeDrop` for video or `outputDrop` for
-audio; values are `eligible`, `unsupported`, or `unavailable`.
-Owner is null or `{generation,incarnation,epoch}`; epoch is null for video.
-All nonnegative decimal strings are canonical int64 values, session and
-non-null epochs are positive, and lease deadlines are canonical signed int64
-strings. Remaining lease is null or a decimal integer in 0..30000 milliseconds.
-The response echoes the 32-character lowercase hexadecimal `run` and ASCII
-`requestId` of 1..64 letters, digits, underscores, or hyphens. Error results
-contain only `status:"error"` and `code`. With mutual
-`diagnostic.isolation.inspect.pending.v1`, asynchronous publication or a
-stale observation returns exactly `{"status":"pending"}` and carries no
-owner or proof. Without that feature it returns `STATE_UNAVAILABLE` as before.
-`STATE_UNAVAILABLE` remains a terminal error, including for oversized results.
-The collector also caps the actual diagnostic
-response envelope at 8192 UTF-8 bytes.
-
-The Android collector exposes this separately as `LIVE_ISOLATION_INSPECT`
-after a diagnostic HELLO advertising `liveIsolationInspection:1`, and
-`collect-diagnostics.py --sender HOST:PORT --lan --inspect-isolation`.
-Pending replies require a bounded retry; unsupported peers receive no
-unnegotiated inspection RPC. The collector does not arm a capture for this
-operation. These Android-only IDs do not assert Windows interoperability.
-
-For mutually negotiated `diagnostic.video.decodeDrop.v1` and
-`diagnostic.video.decodeKeyRequest.v1`, after flushing the decoder
-the receiver sends a track-fenced `diagnostic-video-key-request` STATUS with
-message `Isolation decoder flush` and video track, generation and incarnation.
-The Android sender requests a fresh encoder keyframe only for its current lane;
-the request does not replace either track. Without the latter capability the
-receiver reports DECODE_DROP unsupported instead of waiting for an unsolicited
-keyframe. Older receivers and senders retain their previous behavior.
 
 ## Receiver queue limits and optional playback statistics
 
@@ -894,7 +698,7 @@ reconfiguration. Missing queue-limit support is an explicit upgrade error, not
 a coupled-clock or default-buffer fallback. Playback statistics remain default-off.
 Panel-specific worker observations and sampling run only while the negotiated
 panel is shown in the foreground. Reopening waits for fresh worker observations;
-playback clocks, safety counters and separately enabled LAN diagnostics continue
+playback clocks and safety counters continue
 independently when the panel is hidden.
 
 Version is an exact positive signed-int32 JSON integer token (not `1.0`, `1e0`,

@@ -4,8 +4,6 @@ import dev.redrain.cast.BuildConfig
 import android.media.AudioFormat as PlatformAudioFormat
 import android.media.AudioTrack
 import android.media.PlaybackParams
-import dev.redrain.cast.diagnostics.DiagnosticError
-import dev.redrain.cast.diagnostics.DiagnosticRecorder
 import dev.redrain.cast.diagnostics.SessionTelemetryProtocol
 import org.json.JSONArray
 import org.json.JSONObject
@@ -103,7 +101,7 @@ class VirtualExperimentBuildTest {
         }
     }
 
-    @Test fun experimentUsesVirtualFactoryAndRejectsReceiverCapture() {
+    @Test fun experimentUsesVirtualFactory() {
         assumeTrue(BuildConfig.DEBUG && BuildConfig.VIRTUAL_AUDIO_EXPERIMENT)
         val format = AudioFormat("pcm", 48000, 2, byteArrayOf())
         val player = AudioPlayer(format, PlaybackClock(), { _, _ -> },
@@ -115,16 +113,6 @@ class VirtualExperimentBuildTest {
         } finally {
             player.close()
         }
-        val recorder = DiagnosticRecorder()
-        val error = assertThrows(DiagnosticError::class.java) {
-            recorder.start("receiver", null, setOf("session"), 10000, 1000)
-        }
-        assertEquals("UNSUPPORTED_FLAG", error.code)
-        val admittedError = assertThrows(DiagnosticError::class.java) {
-            recorder.startAdmittedReceiver(1, setOf("session"), System.nanoTime() + 1_000_000_000,
-                1000, AtomicBoolean(true))
-        }
-        assertEquals("UNSUPPORTED_FLAG", admittedError.code)
     }
 
     @Test fun receiverDoesNotAdvertisePhysicalTelemetryOrProxy() {
@@ -143,26 +131,6 @@ class VirtualExperimentBuildTest {
                 assertFalse(response.has("diagProxy"))
                 assertFalse(response.has("receiverOptions"))
                 assertTrue(response.optBoolean("streamRecovery"))
-            }
-        }
-    }
-
-    @Test fun armedReceiverProxyIsRejectedRatherThanSilentlyDowngraded() {
-        assumeTrue(BuildConfig.DEBUG && BuildConfig.VIRTUAL_AUDIO_EXPERIMENT)
-        ReceiverServer.forProtocolTests("Receiver").use { server ->
-            server.start()
-            Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { socket ->
-                socket.soTimeout = 3000
-                val offer = JSONObject().put("session", "41").put("pairId", "test")
-                    .put("armGeneration", "1").put("receiverFlags", JSONArray().put("session"))
-                    .put("durationMs", 10000).put("samplePeriodMs", 1000)
-                val hello = V4Fixtures.hello("sender", "test")
-                    .put("diagProxy", JSONObject().put("version", 2).put("offer", offer))
-                WireV4.write(socket.outputStream, Message.json(Type.HELLO, hello))
-                val result = WireV4.read(socket.inputStream)
-                assertEquals(Type.ERROR, result.type)
-                assertEquals("UNSUPPORTED_CONFIG", result.json().getString("code"))
-                assertTrue(result.json().getString("message").contains("virtual audio"))
             }
         }
     }

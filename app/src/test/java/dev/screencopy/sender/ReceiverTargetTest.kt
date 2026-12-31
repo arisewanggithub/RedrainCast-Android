@@ -91,7 +91,7 @@ class ReceiverTargetTest {
     private fun target(host: String): ReceiverTarget {
         val endpoint = Discovery.Endpoint(host, 35191, firstNetwork, "wlan0",
             if (':' in host) Discovery.AddressFamily.IPV6 else Discovery.AddressFamily.IPV4, 10)
-        return Discovery.ReceiverGroup(identity, "Receiver", "available", null, null, listOf(endpoint))
+        return Discovery.ReceiverGroup(identity, "Receiver", "available", null, listOf(endpoint))
             .target(endpoint)
     }
 

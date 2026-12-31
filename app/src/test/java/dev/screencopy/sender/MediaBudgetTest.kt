@@ -167,23 +167,6 @@ class MediaBudgetTest {
         }
     }
 
-    @Test fun liveQueueSamplesOnlyWhenRequested() {
-        val now = AtomicLong(100)
-        val mux = MediaBudget(true, now::get, 1).apply { diagnosticSession = 811 }
-        val source = checkNotNull(mux.liveQueueSource(2))
-        configure(mux, 2, 1)
-        assertNull(source.latest())
-        val request = source.request()
-        mux.pollLane(2, 1)
-        val sample = checkNotNull(source.latest())
-        assertEquals(request, sample.requestId)
-        assertEquals(1, sample.generation)
-        assertEquals(1, sample.entries)
-        assertNull(sample.bytes)
-        now.incrementAndGet()
-        mux.endWrite()
-        assertSame(sample, source.latest())
-    }
     private class TelemetryFixture : AutoCloseable {
         private val worker = object : ScheduledThreadPoolExecutor(1, { action ->
             Thread(action, "media-budget-telemetry-test").apply { isDaemon = true }

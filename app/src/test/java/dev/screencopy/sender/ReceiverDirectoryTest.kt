@@ -6,7 +6,6 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.Mockito
-import org.screencopy.receiver.protocol.DiagnosticDiscovery
 import org.screencopy.receiver.protocol.ReceiveCapabilities
 import java.io.IOException
 import java.net.InetAddress
@@ -45,15 +44,12 @@ class ReceiverDirectoryTest {
     @Test fun rejectedEndpointAtCapacityDoesNotChangeGroupAndExistingEndpointCanRefresh() {
         val directory = ReceiverDirectory()
         val endpoints = (1..16).map { endpoint("192.168.1.$it", 35191, firstNetwork, 10) }
-        val original = group(endpoints.first()).copy(
-            receiveCapabilities = ReceiveCapabilities(true, true),
-            diagnostic = DiagnosticDiscovery(43210))
+        val original = group(endpoints.first()).copy(receiveCapabilities = ReceiveCapabilities(true, true))
         endpoints.forEach { directory.update(original, it) }
         val before = directory.snapshot(10).single()
         val rejected = endpoint("192.168.1.17", 35192, firstNetwork, 20)
         val changed = original.copy(name = "Other receiver", state = "busy",
-            receiveCapabilities = ReceiveCapabilities(false, false),
-            diagnostic = DiagnosticDiscovery(43211))
+            receiveCapabilities = ReceiveCapabilities(false, false))
 
         assertThrows(IOException::class.java) { directory.update(changed, rejected) }
         val after = directory.snapshot(20).single()
@@ -177,5 +173,5 @@ class ReceiverDirectoryTest {
             Discovery.AddressFamily.IPV4, seen)
 
     private fun group(endpoint: Discovery.Endpoint) = Discovery.ReceiverGroup(
-        identity, "Projector", "available", null, null, listOf(endpoint))
+        identity, "Projector", "available", null, listOf(endpoint))
 }

@@ -6,8 +6,6 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.system.OsConstants
-import dev.redrain.cast.diagnostics.DiagnosticArmRegistry
-import dev.redrain.cast.diagnostics.DiagnosticRecorder
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -15,7 +13,6 @@ import org.mockito.Mockito
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
-import org.screencopy.receiver.protocol.DiagnosticProxyNegotiation
 import java.io.IOException
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -202,7 +199,7 @@ class ManualReceiverRoutingTest {
         }
     }
 
-    @Test fun scopedManualTargetReachesControlBothMediaReattachmentsAndDiagnostics() {
+    @Test fun scopedManualTargetReachesControlAndBothMediaReattachments() {
         Mockito.`when`(manager.allNetworks).thenReturn(arrayOf(wifi))
         route(wifi, "wlan0")
         Mockito.mockStatic(NetworkInterface::class.java).use { interfaces ->
@@ -233,29 +230,14 @@ class ManualReceiverRoutingTest {
                 for (track in listOf(1, 2)) SenderV4Lane(scoped.copy(host = scoped.host), 77, track, "a".repeat(64)).use { lane ->
                     repeat(2) { assertSame(stop, assertThrows(IOException::class.java) { lane.attach() }) }
                 }
-                val registry = DiagnosticArmRegistry(DiagnosticRecorder().apply { grantConsent() })
-                registry.start("collector", setOf("session"), setOf("audio.timing"), 10_000, 100)
-                val claim = checkNotNull(registry.claim(77))
-                val timer = Executors.newSingleThreadScheduledExecutor()
-                val client = DiagnosticProxyClient(scoped, registry, claim, timer)
-                try {
-                    assertThrows(IOException::class.java) {
-                        client.start(DiagnosticProxyNegotiation.Accepted("a".repeat(64), "capture", "clock"),
-                            System.nanoTime() + 5_000_000_000L) { registry.remainingMs(claim) }
-                    }
-                } finally {
-                    client.cancel("test_done")
-                    timer.shutdownNow()
-                    registry.revoke()
-                }
             }
-            assertEquals(6, destinations.size)
+            assertEquals(5, destinations.size)
             destinations.forEach {
                 assertEquals(7, (it.address as Inet6Address).scopeId)
                 assertArrayEquals(InetAddress.getByName(target.host).address, it.address.address)
                 assertEquals(target.port, it.port)
             }
-            Mockito.verify(wifi, Mockito.times(6)).bindSocket(Mockito.any(Socket::class.java))
+            Mockito.verify(wifi, Mockito.times(5)).bindSocket(Mockito.any(Socket::class.java))
         }
     }
 }

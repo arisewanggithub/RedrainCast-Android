@@ -3,16 +3,9 @@
 For explicitly triggered sender GPU-stage PNG snapshots, see
 [PRIVATE_PROJECTION_CAPTURE.md](PRIVATE_PROJECTION_CAPTURE.md).
 
-This is **screen content**, not diagnostics. Nothing is added to the unauthenticated
-LAN diagnostics endpoint; its no-media promise and all existing diagnostic consent
-windows remain unchanged. No server, upload, external codec service or third-party
-transfer is used. Do not attach this file to ordinary diagnostic reports.
-
-The sender can proxy compatible receiver diagnostic records and isolation commands
-without receiver ADB, but those commands carry metadata, not encoded video.
-The implemented private MP4 collector below is a separate receiver-side ADB
-route; a generic diagnostic proxy is not a media export. See the
-[route matrix](LIVE-SUMMARY.md#choose-the-right-route) for alternatives.
+This is **screen content**, not diagnostics. No server, upload, external codec
+service or third-party transfer is used. The private MP4 collector requires local
+receiver-side ADB. Do not attach the file to ordinary diagnostic reports.
 
 ## Collect during an existing cast
 

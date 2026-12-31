@@ -332,28 +332,6 @@ class TrackWorkerSchedulingTest {
         }
     }
 
-    @Test fun liveQueuePublishesRequestedCoherentStateWithoutPerPacketSnapshots() {
-        val worker = object : TrackWorker("live-queue", 100, { _, _ -> fail("not started") }, 2) {
-            override fun step() {}
-            override fun release() {}
-        }.also { it.diagnosticSession = 42; it.diagnosticGeneration = 3 }
-        try {
-            val source = worker.liveQueueSource()
-            assertNull(worker.tryOffer(AccessUnit(1, ByteArray(3))))
-            assertNull(source.latest())
-            val request = source.request()
-            assertNull(worker.tryOffer(AccessUnit(2, ByteArray(4))))
-            val sample = checkNotNull(source.latest())
-            assertEquals(request, sample.requestId)
-            assertEquals(42, sample.session)
-            assertEquals(3, sample.generation)
-            assertEquals(2, sample.entries)
-            assertEquals(7, sample.bytes)
-            assertNotNull(sample.oldestAtNs)
-            assertNull(worker.tryOffer(AccessUnit(3, ByteArray(5))))
-            assertSame(sample, source.latest())
-        } finally { worker.close() }
-    }
     @Test fun delayedAdmissionCallbackDoesNotBlockDequeueAndCarriesQueueOrder() {
         val admissionEntered = CountDownLatch(1)
         val releaseAdmission = CountDownLatch(1)
@@ -494,90 +472,6 @@ class TrackWorkerSchedulingTest {
         } finally { worker.close() }
     }
 
-    @Test fun nonRecoveryAdmissionClaimsTransientPressureBeforeSuccessfulRetry() {
-        val timing = DiagnosticAudioTiming()
-        val checking = CountDownLatch(1)
-        val drained = CountDownLatch(1)
-        val worker = object : TrackWorker("timing-transient", 1, { _, _ -> fail("not started") }, 2) {
-            fun dequeue() = next()
-            override fun step() {}
-            override fun release() {}
-        }.also { it.diagnosticSession = 137; it.diagnosticGeneration = 3 }
-        fun packet(pts: Long) = AccessUnit(pts, ByteArray(1)).also {
-            it.diagnosticAudioTiming = timing
-            it.diagnosticPacketId = timing.packetId()
-        }
-        try {
-            assertNull(worker.tryOffer(packet(1)))
-            worker.afterAdmissionPressureForTest = { checking.countDown() }
-            Thread {
-                try {
-                    check(checking.await(3, TimeUnit.SECONDS))
-                    worker.dequeue()
-                } finally { drained.countDown() }
-            }.start()
-            worker.offer(packet(2))
-            assertTrue(drained.await(3, TimeUnit.SECONDS))
-            assertEquals(QueueLimit.BYTES.ordinal, checkNotNull(timing.firstPressure()).reason)
-        } finally { worker.close() }
-    }
-
-    @Test fun decodedByteReservationClaimsMarkerOnInitialFailure() {
-        val recorder = RemoteDiagnostics.recorder
-        recorder.revoke()
-        recorder.unrestricted()
-        val worker = object : TrackWorker("timing-reservation", 1, { _, _ -> fail("not started") }, 2) {
-            fun reserve(bytes: Int) = reserveInputBytes(bytes)
-            override fun step() {}
-            override fun release() {}
-        }.also { it.diagnosticSession = 138; it.diagnosticGeneration = 4 }
-        try {
-            recorder.grantConsent()
-            recorder.sessionStarted("receiver", 138)
-            recorder.start("receiver", 138, setOf("audio.timing"), 10000, 100)
-            assertFalse(worker.reserve(2))
-            val marker = checkNotNull(recorder.audioTiming(138)?.firstPressure())
-            assertEquals(DiagnosticAudioTiming.RESERVATION_BYTES, marker.reason)
-            assertEquals(4, marker.generation)
-        } finally {
-            try { worker.close() } finally {
-                try { recorder.revoke() } finally { recorder.sessionEnded("receiver", 138) }
-            }
-        }
-    }
-
-    @Test fun audioTimingRetainsInitialPressureWhenRetrySucceeds() {
-        val timing = DiagnosticAudioTiming()
-        val worker = object : TrackWorker("timing-pressure", 1, { _, _ -> fail("not started") }, 2) {
-            fun dequeue() = next()
-            override fun step() {}
-            override fun release() {}
-        }.also { it.diagnosticSession = 137; it.diagnosticGeneration = 3 }
-        fun packet(pts: Long) = AccessUnit(pts, ByteArray(1)).also {
-            it.diagnosticAudioTiming = timing
-            it.diagnosticPacketId = timing.packetId()
-        }
-        try {
-            val first = packet(1)
-            val second = packet(2)
-            assertNull(worker.tryOffer(first))
-            assertEquals(QueueLimit.BYTES, checkNotNull(worker.tryOffer(second)).limit)
-            val marker = checkNotNull(timing.firstPressure())
-            assertEquals(137L, marker.session)
-            assertEquals(3, marker.generation)
-            assertEquals(QueueLimit.BYTES.ordinal, marker.reason)
-            assertEquals(first, worker.dequeue())
-            assertNull(worker.tryOffer(second))
-            assertEquals(marker, timing.firstPressure())
-            val events = timing.drain(DiagnosticAudioTiming.CAPACITY)
-            assertTrue(events.any { it.packetId == first.diagnosticPacketId &&
-                it.type == DiagnosticAudioTiming.DEQUEUED })
-            assertEquals(listOf(DiagnosticAudioTiming.ADMISSION_CHECK, DiagnosticAudioTiming.ADMISSION_PRESSURE,
-                DiagnosticAudioTiming.ADMISSION_CHECK, DiagnosticAudioTiming.ADMITTED),
-                events.filter { it.packetId == second.diagnosticPacketId }.map { it.type })
-        } finally { worker.close() }
-    }
-
     @Test fun retainedDecodedInputSharesTheEncodedByteCapWithoutRelaxingItsPtsLimit() {
         val worker = object : TrackWorker("retained-input", 10, { _, _ -> fail("not started") }, 2) {
             fun retain(bytes: Int) = reserveInputBytes(bytes).also { if (it) retainDecodedInput(bytes) }
@@ -679,6 +573,31 @@ class TrackWorkerSchedulingTest {
         }
     }
 
+    @Test fun passiveAudioQueueObservationsDoNotRequireRemoteRecorderAdmission() {
+        val telemetry = ReceiverTelemetrySession({ true })
+        TelemetryRegistry.beginReceiver(138, telemetry)
+        val worker = object : TrackWorker("passive-queue", 1024, { _, _ -> fail("not started") }, 2) {
+            fun dequeue() = next()
+            override fun step() {}
+            override fun release() {}
+        }.also { it.diagnosticSession = 138; it.diagnosticGeneration = 3 }
+        try {
+            worker.offer(AccessUnit(10_000, ByteArray(100)))
+            assertNotNull(worker.dequeue())
+            val batch = SessionTelemetryProtocol.parse(checkNotNull(
+                telemetry.requestFinal(true, System.nanoTime() + 1_000_000_000L)).payload)
+            val observation = batch.state.single { it.kind == DiagnosticKind.AUDIO_QUEUE.ordinal + 1 &&
+                it.stage == DiagnosticStage.COMPLETE.ordinal }
+            assertEquals(3, observation.generation)
+            assertEquals(10_000L, observation.value)
+            assertEquals(0L, observation.detail[0])
+        } finally {
+            worker.close()
+            TelemetryRegistry.end("receiver", telemetry)
+            telemetry.requestFinal(false, System.nanoTime())
+        }
+    }
+
     @Test fun busyWorkersDoNotCrowdOutReadyMilestones() {
         val telemetry = ReceiverTelemetrySession({ true })
         TelemetryRegistry.beginReceiver(134, telemetry)
@@ -721,7 +640,6 @@ class TrackWorkerSchedulingTest {
     }
 
     @Test fun automaticQueueSamplesBothTracksWithoutStatisticsOrLiveDiagnostics() {
-        RemoteDiagnostics.recorder.revoke()
         val telemetry = ReceiverTelemetrySession({ true })
         TelemetryRegistry.beginReceiver(133, telemetry)
         val workers = (1..2).map { track ->
@@ -751,7 +669,6 @@ class TrackWorkerSchedulingTest {
             metrics.forEach {
                 assertEquals(listOf(0L, 48L, 0L, 1024L, -1L), it.detail)
             }
-            assertFalse(RemoteDiagnostics.recorder.collecting)
         } finally {
             workers.forEach { it.close() }
             TelemetryRegistry.end("receiver", telemetry)

@@ -37,53 +37,16 @@ address candidates and the filtered display list; candidates are not reachabilit
 proofs. These logs contain IP addresses.
 Startup logs use a bounded diagnostic queue and may be truncated.
 
-**Troubleshooting:** For symptoms, automatic sender reports, consented live v2
-collection, and interpreting logs and metrics, see the
-[troubleshooting runbook](TROUBLESHOOTING.md). Automatic telemetry and live
-LAN diagnostics are separate; both carry sensitive metadata. Casting and live
-diagnostics are unauthenticated and unencrypted: use a trusted LAN and VPN.
+**Troubleshooting:** See the [troubleshooting runbook](TROUBLESHOOTING.md) for
+playback statistics, logs, and bounded automatic sender reports. The sender
+retains compatible receiver telemetry over the cast connection; export is
+an explicit action in Settings. There is no separate LAN diagnostic service.
+Casting is unauthenticated and unencrypted: use a trusted LAN or VPN.
 For explicitly opted-in debug receiver media capture, see
 [private incoming audio (PCM WAV)](tools/PRIVATE_AUDIO_CAPTURE.md) and
 [private incoming video](tools/PRIVATE_VIDEO_CAPTURE.md).
 For a text-only convention for discussing processing stages and queues, see
 [media pipeline notation](tools/MEDIA_PIPELINE_NOTATION.md).
-
-**Available live records:** Save **Allow unpaired LAN / VPN diagnostics** on the
-sender, then use the LAN collector. The sender proxies receiver records over
-the cast control session using `LIVE_RECORD_FETCH`; no receiver opt-in is
-required. See the [live diagnostics collector guide](tools/LIVE-SUMMARY.md).
-
-**Experimental active-cast live-summary v1 is not available in the app.**
-Its draft13-derived wire, bounded lifecycle, probe-policy and collector
-components are used only by tests and isolated fixtures, not wired into production
-casts. In those fixtures, live-only listeners and discovery require separate process-only
-collection permission and an explicitly selected verified permitted network.
-Ordinary casts do not probe or offer v1 capability. Public Android raw-FD binding,
-exclusive-interface behavior and cross-platform operation require platform
-verification; existing v2 is not a v1 fallback.
-All v1 evidence is explicitly incomplete, even with confirmed
-terminals. In the fixture, an opted-in probe can delay/fail legacy startup, and
-a forged UDP positive or unrelated service can cause an offer that breaks a legacy cast.
-Fixture probe opt-in is a separate explicit choice for each cast, not process-only
-collection consent. It constructs only the control socket on an explicitly
-selected verified permitted Android Network before connecting; media retains
-ordinary routing. Cross-network behavior is unvalidated, and revocation does
-not reroute a connected cast. Fixture collection shows active/inactive state and
-discloses reachable collectors and externally controlled file retention.
-Collector discovery can be silent for at least 250 ms after an interface
-assignment; silence is unknown and does not trigger an automatic retry. See the
-[live-summary tooling and validation limits](tools/LIVE-SUMMARY.md).
-The Android-only `testIdentity:1` revision adds read-only preattach inspection
-and conditional ATTACH tied to both admitted owners. Confirm the current identity
-locally on both intended phones; network-supplied IDs alone do not authenticate
-them. The production collector remains hard-gated; a
-[separate explicitly authorized Android-pair test entry](tools/LIVE-SUMMARY.md#isolated-two-android-device-test-entry-not-production-activation)
-uses bound sockets and two locally confirmed identity snapshots. It does not
-install, start casts, or establish physical-device/platform validation.
-This revision is not frozen draft13/Windows agreement.
-An [opt-in native instrumentation runbook](tools/LIVE-SUMMARY.md#android-native-network-instrumentation-device-execution-still-pending)
-describes the exact future two-idle-phone setup and bounded real-FD/UDP assertions;
-local compilation is not a device result.
 
 **Playback statistics (default off):** Settings on the sending Android device
 has **Show playback statistics on receiver (next cast)** at the bottom of

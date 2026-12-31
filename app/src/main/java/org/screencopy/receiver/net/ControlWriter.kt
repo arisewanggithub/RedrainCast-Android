@@ -36,7 +36,6 @@ internal class ControlWriter(
     private val controlObservation: ReceiverControlObservation.Connection? = null,
     private val queuedForTests: ((Message) -> Unit)? = null,
     private val setupTrace: SetupTrace? = null,
-    private val prepareFrame: (Message) -> Message = { it },
     private val afterFrameWrite: (Socket, Message) -> Unit = { _, _ -> }
 ) : AutoCloseable {
     enum class Boundary { ENQUEUED, WRITING, WRITTEN, CANCELLED, FAILED }
@@ -621,18 +620,17 @@ internal class ControlWriter(
     }
 
     private fun writeSetupFrame(message: Message, frame: Long = 0, writeCompleted: ((Long) -> Unit)? = null) {
-        val prepared = prepareFrame(message)
-        val correlation = setupTrace?.writing(frame, prepared) ?: 0
+        val correlation = setupTrace?.writing(frame, message) ?: 0
         try {
-            writeFrame(socket, prepared)
+            writeFrame(socket, message)
         } catch (error: Throwable) {
-            setupTrace?.writeFailed(correlation, prepared, error)
+            setupTrace?.writeFailed(correlation, message, error)
             throw error
         }
         // Deadline arbitration must see the transport result before post-write diagnostics.
         writeCompleted?.invoke(clock())
-        setupTrace?.writeCompleted(correlation, prepared)
-        afterFrameWrite(socket, prepared)
+        setupTrace?.writeCompleted(correlation, message)
+        afterFrameWrite(socket, message)
     }
 
     fun stalled(now: Long): Boolean = writingSince != 0L && now - writingSince >= 10_000

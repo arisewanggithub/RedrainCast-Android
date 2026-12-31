@@ -415,8 +415,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
             sending = role == RoleOwner.Role.SEND,
             receiving = role == RoleOwner.Role.RECEIVE,
             outgoing = request?.target, connectedTarget = request?.connectedTarget,
-            connectionCandidates = request?.connectionCandidates.orEmpty(), status = CastState.message +
-                dev.redrain.cast.diagnostics.LiveSummaryRuntime.display.let { if (it.isEmpty()) "" else "\n$it" },
+            connectionCandidates = request?.connectionCandidates.orEmpty(), status = CastState.message,
             error = problem ?: CastState.failure, settingsSummary = SharingSettings.summary(settings),
             localNetworkPermissionRequired = !LocalNetworkPermission.granted(this)))
         home.setReceivers(self.visible(receivers))
@@ -424,8 +423,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
 
     private fun reconcile() {
         if (!foreground || isDestroyed) return
-        dev.redrain.cast.diagnostics.DiagnosticAccess.initialize(this)
-        dev.redrain.cast.diagnostics.LiveSummaryRuntime.permissionChanged(this)
         if (CastState.roles.role() != RoleOwner.Role.SEND) statisticsWindowProtection.secureForReceiving()
         if (!LocalNetworkPermission.granted(this)) {
             if (listenerRun != null) retireListener()
@@ -551,10 +548,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
                         }
                     } }, supportsPlaybackStatistics = true, receiveCapabilities = { receiveCapabilities.get() },
                     videoSurface = { format -> presentationSurface(format, run) },
-                    nativeHdrSurfaceAvailable = { current(run) && run.hdrSurface.isValid },
-                    liveCastAccess = dev.redrain.cast.diagnostics.LiveSummaryRuntime.receiver(this, run) { current(run) })
+                    nativeHdrSurfaceAvailable = { current(run) && run.hdrSurface.isValid })
                 checkNotNull(run.server).start()
-                dev.redrain.cast.diagnostics.LiveSummaryRuntime.receiverStarted(run)
                 run.port = checkNotNull(run.server).listeningPort
                 self.remember(checkNotNull(run.server).addresses(), checkNotNull(run.server).listeningPort)
             } catch (error: Exception) {
@@ -634,7 +629,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
         videoRotationUpdates.clear()
         val run = listenerRun
         listenerRun = null
-        run?.let { dev.redrain.cast.diagnostics.LiveSummaryRuntime.receiverStopped(it) }
         if (run != null) retiringRuns.add(run)
         endpoints = emptyList()
         if (!listenerFault) {
@@ -837,7 +831,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
     private fun cancelPending(reason: String) {
         val id = pendingRequestId ?: return
         val cancelled = CastState.requests.cancel(id)
-        if (cancelled) dev.redrain.cast.diagnostics.LiveSummaryRuntime.finishRequest(id)
         pendingRequestId = null
         if (cancelled) CastState.message = reason
         if (foreground) reconcile()
@@ -846,8 +839,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
     private fun stopSending() {
         val request = CastState.requests.snapshot() ?: return
         if (!request.adopted) {
-            if (CastState.requests.cancel(request.id))
-                dev.redrain.cast.diagnostics.LiveSummaryRuntime.finishRequest(request.id)
+            CastState.requests.cancel(request.id)
             pendingRequestId = null
             CastState.message = getString(R.string.flow_send_cancelled)
             reconcile()

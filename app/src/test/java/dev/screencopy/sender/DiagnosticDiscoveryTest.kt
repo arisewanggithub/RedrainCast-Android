@@ -4,10 +4,8 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.screencopy.receiver.net.ReceiverServer
-import org.screencopy.receiver.protocol.DiagnosticDiscovery
 import android.net.Network
 import java.net.InetAddress
-import java.util.concurrent.atomic.AtomicInteger
 import org.mockito.Mockito
 
 class DiagnosticDiscoveryTest {
@@ -23,60 +21,29 @@ class DiagnosticDiscoveryTest {
         catch (_: java.io.IOException) {}
     }
 
-    @Test fun legacyAndValidEndpointRetainCastingIdentityWithoutTrustingTheHint() {
-        assertNull(decode(advertisement()).diagnostic)
+    @Test fun obsoleteDiagnosticFieldDoesNotChangeObservedCastingEndpoint() {
         val receiver = decode(advertisement(""","diagnostic":{"version":1,"port":43210,"access":"lan"}"""))
-        assertEquals(43210, receiver.diagnostic?.port)
+        assertEquals(decode(advertisement()), receiver)
         assertEquals(27183, receiver.endpoints.single().port)
         assertEquals("192.168.1.3", receiver.endpoints.single().host)
     }
 
-    @Test fun malformedTypedValuesRangesMissingFieldsAndDuplicateKeysAreRejected() {
-        for (envelope in listOf(
-            "null", "true", "[]", "\"diagnostic\"", "{}",
-            """{"version":1}""", """{"port":1234}""",
-            """{"version":"1","port":1234}""", """{"version":true,"port":1234}""",
-            """{"version":1.0,"port":1234}""", """{"version":0,"port":1234}""",
-            """{"version":-1,"port":1234}""", """{"version":1,"port":"1234"}""",
-            """{"version":1,"port":true}""", """{"version":1,"port":1234.0}""",
-            """{"version":1,"port":0}""", """{"version":1,"port":65536}""",
-            """{"version":1,"port":1234,"port":5678}""",
-            """{"version":1,"version":2,"port":1234}""",
-            """{"version":1,"port":1234}""",
-            """{"version":1,"port":1234,"access":"tls"}""",
-            """{"version":1,"port":1234,"access":null}""",
-            """{"version":1,"port":1234,"access":"lan","access":"lan"}"""
-        )) rejects(advertisement(""","diagnostic":$envelope"""))
-        rejects(advertisement(""","diagnostic":{"version":1,"port":1234},"diagnostic":{"version":1,"port":5678}"""))
-    }
-
-    @Test fun futureRevisionIsIgnoredOnlyWhenEnvelopeIsWellTypedAndPortValid() {
-        assertNull(decode(advertisement(""","diagnostic":{"version":2,"port":1234,"future":true}""")).diagnostic)
-        rejects(advertisement(""","diagnostic":{"version":2,"port":"1234"}"""))
-        rejects(advertisement(""","diagnostic":{"version":2,"port":65536}"""))
-    }
-
     @Test fun maximumAndMinimumPortsAreAcceptedButOriginalPacketBudgetRemains1024Bytes() {
         for (port in listOf(1, 65535))
-            assertEquals(port, decode(advertisement(""","diagnostic":{"version":1,"port":$port,"access":"lan"}""")).diagnostic?.port)
-        val normal = advertisement(""","diagnostic":{"version":1,"port":1234,"access":"lan"}""")
+            assertEquals(port, decode(advertisement().replace("27183", port.toString())).endpoints.single().port)
+        val normal = advertisement()
         val atLimit = normal + " ".repeat(1024 - normal.toByteArray().size)
-        assertEquals(1234, decode(atLimit).diagnostic?.port)
+        assertEquals(27183, decode(atLimit).endpoints.single().port)
         rejects("$atLimit ")
     }
 
     @Test fun receiverNeverAdvertisesStandaloneDiagnosticEndpoint() {
-        val called = AtomicInteger()
-        ReceiverServer.forProtocolTests("Receiver", protocolVersionForTests = 4, diagnosticDiscovery = {
-            called.incrementAndGet()
-            DiagnosticDiscovery(43210)
-        }).use { server ->
+        ReceiverServer.forProtocolTests("Receiver", protocolVersionForTests = 4).use { server ->
             server.start()
             assertFalse(JSONObject(String(server.advertisement())).has("diagnostic"))
             assertTrue(server.advertisement().size <= 1024)
             server.close()
             assertFalse(JSONObject(String(server.advertisement())).has("diagnostic"))
-            assertEquals(0, called.get())
         }
     }
 
@@ -95,10 +62,4 @@ class DiagnosticDiscoveryTest {
         assertTrue(receiver.endpoints.single().host.contains(":"))
     }
 
-    @Test fun multicastAdvertisementDoesNotExposeDiagnosticEndpoint() {
-        ReceiverServer.forProtocolTests("Receiver", diagnosticDiscovery = { DiagnosticDiscovery(43210) }).use { server ->
-            server.start()
-            assertFalse(JSONObject(String(server.advertisement())).has("diagnostic"))
-        }
-    }
 }

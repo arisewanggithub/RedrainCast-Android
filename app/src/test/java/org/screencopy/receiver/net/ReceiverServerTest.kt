@@ -31,16 +31,12 @@ import java.util.concurrent.atomic.AtomicReference
 class ReceiverServerTest {
     @Test fun oversizedDiscoveryAddressListReportsUnavailableAndKeepsManualListenerOpen() {
         val statuses = ConcurrentLinkedQueue<Pair<String, String>>()
+        val addresses = (1..17).map { InetAddress.getByName("10.23.45.$it") }
+        val interfaces = listOf(ReceiverDisplayInterface("fixture0", false, addresses))
         ReceiverServer.forProtocolTests("Receiver", discoveryEnabled = false,
+            displayInterfacesForTests = { interfaces },
             onStatus = { state, message -> statuses.add(state to message) }).use { server ->
             server.start()
-            val addresses = (1..17).map {
-                ReceiverDisplayAddress(InetAddress.getByName("192.0.2.$it"), "wlan0", null)
-            }
-            server.javaClass.getDeclaredField("advertisedAddressSnapshot").apply {
-                isAccessible = true
-                set(server, addresses)
-            }
             server.javaClass.getDeclaredMethod("advertise").apply {
                 isAccessible = true
                 invoke(server)

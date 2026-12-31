@@ -13,7 +13,7 @@ class ReceiverOptionsTest {
         assertTrue(OptionalFeatureProtocol.supported(json("{}")).isEmpty())
         assertTrue(OptionalFeatureProtocol.supported(json(
             """{"optionalFeatures":{"version":2,"supported":["future.feature.v1"]}}""")).isEmpty())
-        val names = OptionalFeatureProtocol.DIAGNOSTIC_VIDEO_DROP_POINTS.toList()
+        val names = listOf("feature.alpha.v1", "feature.beta.v1", "feature.gamma.v1")
         val first = setOf(names[0], names[1])
         val second = setOf(names[1], names[2])
         val offered = OptionalFeatureProtocol.apply(JSONObject(), first + "future.feature.v1")
@@ -33,13 +33,6 @@ class ReceiverOptionsTest {
         OptionalFeatureProtocol.apply(offered, emptySet())
         assertFalse(offered.has("optionalFeatures"))
         assertTrue(OptionalFeatureProtocol.supported(offered).isEmpty())
-        val audio = OptionalFeatureProtocol.DIAGNOSTIC_AUDIO_DROP_POINTS
-        val inspect = OptionalFeatureProtocol.DIAGNOSTIC_ISOLATION_INSPECT
-        val audioOffer = OptionalFeatureProtocol.apply(JSONObject(), audio + inspect + "future.feature.v1")
-        assertEquals(audio + inspect, OptionalFeatureProtocol.intersect(audioOffer,
-            OptionalFeatureProtocol.DIAGNOSTIC_FEATURES))
-        assertEquals(setOf(inspect), OptionalFeatureProtocol.intersect(audioOffer, setOf(inspect)))
-        assertTrue(OptionalFeatureProtocol.intersect(audioOffer, emptySet()).isEmpty())
     }
 
     @Test fun optionalFeatureMalformedEnvelopesFailEvenForFutureRevisions() {

@@ -117,7 +117,6 @@ class Discovery(
         val name: String
         val state: String
         val receiveCapabilities: org.screencopy.receiver.protocol.ReceiveCapabilities?
-        val diagnostic: org.screencopy.receiver.protocol.DiagnosticDiscovery?
         val endpoints: List<Endpoint>
 
         fun target(): ReceiverTarget
@@ -129,7 +128,6 @@ class Discovery(
         override val name: String,
         override val state: String,
         override val receiveCapabilities: org.screencopy.receiver.protocol.ReceiveCapabilities?,
-        override val diagnostic: org.screencopy.receiver.protocol.DiagnosticDiscovery?,
         override val endpoints: List<Endpoint>
     ) : Receiver {
         fun autoTarget(): ReceiverTarget {
@@ -548,11 +546,9 @@ class Discovery(
                 throw IOException("Discovery source is not in the advertised address list")
             val capabilities = if (json.has("receiveCapabilities"))
                 org.screencopy.receiver.protocol.ReceiveCapabilities.parse(json.getJSONObject("receiveCapabilities")) else null
-            val diagnostic = if (json.has("diagnostic"))
-                org.screencopy.receiver.protocol.DiagnosticDiscovery.parse(json.opt("diagnostic")) else null
             val endpoint = Endpoint(source.hostAddress.substringBefore('%'), port, network, interfaceName,
                 family(source), now)
-            val group = ReceiverGroup(identity.lowercase(), name, state, capabilities, diagnostic, listOf(endpoint))
+            val group = ReceiverGroup(identity.lowercase(), name, state, capabilities, listOf(endpoint))
             return DecodedAdvertisement(group, endpoint, addresses.map {
                 it.hostAddress.substringBefore('%')
             })

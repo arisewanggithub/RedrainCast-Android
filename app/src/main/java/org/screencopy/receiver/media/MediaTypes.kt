@@ -26,8 +26,6 @@ data class AudioFormat(
 )
 
 data class AccessUnit(val ptsUs: Long, val bytes: ByteArray, val keyFrame: Boolean = false, val rotation: Int = 0) {
-    internal var diagnosticAudioTiming: dev.redrain.cast.diagnostics.DiagnosticAudioTiming? = null
-    internal var diagnosticPacketId = 0L
     @Volatile internal var receiverArrivalNs: Long? = null
         private set
     internal fun markReceiverArrival(atNs: Long) {

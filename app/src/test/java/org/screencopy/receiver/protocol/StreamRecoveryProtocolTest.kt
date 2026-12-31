@@ -11,9 +11,7 @@ import java.io.ByteArrayOutputStream
 class StreamRecoveryProtocolTest {
     @Test fun recoveryRequestsSerializeBoundedCausesAndOptionalDetails() {
         for (cause in StreamRecoveryProtocol.RecoveryCause.entries) {
-            val details = if (cause == StreamRecoveryProtocol.RecoveryCause.DIAGNOSTIC_ISOLATION)
-                StreamRecoveryProtocol.RecoveryDetails()
-            else StreamRecoveryProtocol.RecoveryDetails(
+            val details = StreamRecoveryProtocol.RecoveryDetails(
                 queuedPackets = 7, queuedBytes = 1024, attemptedPackets = 8,
                 attemptedBytes = 1200, ptsSpanUs = 250_001, maxPackets = 8,
                 maxBytes = 1100, maxSpanUs = 250_000, encodedBytes = 512,

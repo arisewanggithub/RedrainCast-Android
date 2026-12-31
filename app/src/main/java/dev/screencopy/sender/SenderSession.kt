@@ -4,7 +4,6 @@ import android.content.Context
 import dev.redrain.cast.diagnostics.*
 import org.json.JSONObject
 import java.io.IOException
-import java.net.Inet4Address
 import java.net.Socket
 import java.security.SecureRandom
 import java.util.concurrent.CountDownLatch
@@ -285,15 +284,6 @@ internal class SenderV4Tracks(
         }
     }
 
-    fun isolationKeyFrame(incarnation: Int, generation: Int) {
-        val state = tracks[1] ?: return
-        if (recovery.sourceGeneration(1) != generation) return
-        val current = synchronized(state.sourceGate) {
-            !closed.get() && !state.nativeUnavailable && state.identity.get()?.incarnation == incarnation
-        }
-        if (current) requestKeyFrame()
-    }
-
     fun checkDeadline(track: Int): Boolean {
         val expired = recovery.checkDeadline(track)
         if (track == 1) tracks.getValue(track).identity.get()?.let {
@@ -435,46 +425,6 @@ internal class SenderV4Tracks(
     }
 }
 
-internal fun setupFailure(error: Exception, setupTimedOut: Boolean): DiagnosticArmRegistry.SetupFailure {
-    val cause = (error as? DiagnosticProxySetupException)?.cause as? Exception ?: error
-    val remote = cause as? ReceiverReportedFailure
-    val timeout = cause is java.net.SocketTimeoutException || SessionOutcome.errorCode(cause) == "TIMEOUT" ||
-        (setupTimedOut && cause is java.net.SocketException)
-    val code = if (remote != null) remote.code else if (timeout) "TIMEOUT" else SessionOutcome.errorCode(cause)
-    val reason = when {
-        remote != null -> DiagnosticArmRegistry.SetupReason.receiver_reported
-        timeout -> DiagnosticArmRegistry.SetupReason.timeout
-        cause is java.io.EOFException -> DiagnosticArmRegistry.SetupReason.eof
-        cause is java.net.ConnectException || cause is java.net.NoRouteToHostException ||
-            cause is java.net.UnknownHostException -> DiagnosticArmRegistry.SetupReason.connect
-        else -> DiagnosticArmRegistry.SetupReason.setup
-    }
-    return DiagnosticArmRegistry.SetupFailure(DiagnosticArmRegistry.SetupCode.valueOf(code),
-        if (remote != null) DiagnosticArmRegistry.SetupProvenance.receiver_control
-        else DiagnosticArmRegistry.SetupProvenance.sender_local, reason)
-}
-
-internal fun finishSenderDiagnostic(
-    recorder: DiagnosticRecorder, arms: DiagnosticArmRegistry, claim: DiagnosticArmRegistry.Claim?,
-    session: Long, failed: Boolean, retire: () -> Unit, dispatch: (() -> Unit) -> Unit,
-    failureCode: String? = null
-) {
-    recorder.observe("sender", session, DiagnosticKind.SESSION,
-        if (failed) DiagnosticStage.FAILED else DiagnosticStage.ENDED,
-        reason = if (failed) DiagnosticReason.FAILURE else DiagnosticReason.STOPPED,
-        metadata = if (failed) DiagnosticTerminalFailure(IncidentEvidence.cause(failureCode ?: ""), null) else null)
-    if (recorder.liveSenderCollecting(session)) TelemetryRegistry.endLiveSender(recorder, session)
-    else recorder.sessionEnded("sender", session)
-    if (claim != null) {
-        claim.senderFinished.set(true)
-        retire()
-        dispatch {
-            try { arms.senderEnded(claim) }
-            catch (_: DiagnosticError) { /* Revocation already fenced this arm. */ }
-        }
-    }
-}
-
 /**
  * One consent-backed cast. Assign [projectionOwner] before running on a worker thread.
  * The service owns that projection across size switches and closes it after [finished].
@@ -485,15 +435,12 @@ internal fun finishSenderDiagnostic(
 class SenderSession internal constructor(
     private val context: Context, settings: Settings, private val receiver: ReceiverTarget,
     private val status: (String) -> Unit, private val finished: () -> Unit, private val diagnostic: (String) -> Unit,
-    private val diagnosticSetupTimeoutNs: Long = 5_000_000_000L,
-    private val diagnosticBeforeReadyCommit: () -> Unit = {},
-    private val diagnosticAfterReadyCheck: () -> Unit = {},
-    private val liveHelloGateFactory: ((ReceiverTarget, Any) -> LiveCastHelloGate?)? = null,
+    private val controlSocketFactoryForTests: (() -> Socket)? = null,
     private val mandatoryV4: Boolean = true,
     private val captureFactory: ((Context, ProjectionOwner, (Exception) -> Unit, VideoFrameTrace?) -> ProjectionCapture)? = null,
     private val intakeObservation: SenderIntakeObservation? = null,
     private val onConnected: (ReceiverTarget) -> Unit = {},
-    private val connectionCandidates: List<ReceiverTarget> = listOf(receiver)
+    private val connectionCandidates: List<ReceiverTarget> = listOf(receiver),
 ) : Runnable, ScrcpyAdapter.Sink {
     init {
         require(mandatoryV4) { "Only protocol V4 is supported" }
@@ -560,39 +507,13 @@ class SenderSession internal constructor(
         sizeSwitch.permitsRestart(cleanupSucceeded && outcome.failure == null)
     private val timer = Executors.newSingleThreadScheduledExecutor()
     @Volatile private var link: ReceiverLink? = null
-    private var liveProductionGateFactory: ((ReceiverTarget, Any, LiveCastSocketOwner) -> LiveCastHelloGate?)? = null
-    private var liveSessions: LiveSenderSessions? = null
-    private var livePolicyGeneration: (() -> Long)? = null
-    private var liveProbeOptIn: (() -> Boolean)? = null
-    private var livePermitted: (() -> Boolean)? = null
-    @Volatile private var liveCancellation: AtomicBoolean? = null
-    @Volatile private var liveStartupChecks = false
-    @Volatile private var liveRunStarted = false
     @Volatile private var backend: ProjectionCapture? = null
     @Volatile private var recovery: StreamRecoverySender? = null
     @Volatile private var v4Tracks: SenderV4Tracks? = null
     private val v4AttachAdmission = SenderV4Lane.AttachAdmission()
     @Volatile private var telemetryNegotiated = false
     @Volatile private var telemetry: SenderTelemetrySession? = null
-    @Volatile private var liveTailNegotiated = false
-    @Volatile private var diagnosticTail: SenderDiagnosticTail? = null
-    @Volatile private var proxyClaim: DiagnosticArmRegistry.Claim? = null
-    @Volatile private var proxyClient: DiagnosticProxyClient? = null
-    @Volatile private var proxyEstablished = false
     @Volatile var projectionOwner: ProjectionOwner? = null
-        set(value) {
-            if (liveCancellation == null) {
-                field = value
-                return
-            }
-            val replaced = synchronized(outcomePublication) {
-                val changed = liveRunStarted && field !== value
-                field = value
-                if (changed) liveCancellation?.set(true)
-                changed
-            }
-            if (replaced) liveSessions?.retireOwner(this)
-        }
     private val stopping get() = outcome.stopping
     @Volatile private var requestSent = false
     @Volatile private var acceptedSession = false
@@ -610,23 +531,6 @@ class SenderSession internal constructor(
     @Volatile private var terminalWrittenAt: Long? = null
     @Volatile private var fatalTeardown = false
 
-    @Synchronized internal fun configureLive(
-        sessions: LiveSenderSessions,
-        gateFactory: (ReceiverTarget, Any, LiveCastSocketOwner) -> LiveCastHelloGate?,
-        policyGeneration: () -> Long,
-        probeOptIn: () -> Boolean = { false },
-        permitted: () -> Boolean = { false }
-    ) {
-        if (!LiveSummaryFeature.available) return
-        check(!liveRunStarted && link == null && liveHelloGateFactory == null && liveSessions == null)
-        liveSessions = sessions
-        liveProductionGateFactory = gateFactory
-        livePolicyGeneration = policyGeneration
-        liveProbeOptIn = probeOptIn
-        livePermitted = permitted
-        liveCancellation = AtomicBoolean()
-    }
-
     private fun phase(value: String, stage: SessionStopTrace.Phase) {
         trace.phase(stage)
         check(); status(value); phaseDeadline = now() + 10_000_000_000L
@@ -634,7 +538,6 @@ class SenderSession internal constructor(
     private fun check() {
         if (closing) throw SessionCancelledException()
         outcome.checkRunning()
-        if (liveStartupChecks && liveCancellation?.get() == true) throw SessionCancelledException()
     }
     @Synchronized fun stop() {
         sizeSwitch.cancel()
@@ -653,20 +556,12 @@ class SenderSession internal constructor(
                     v4AttachAdmission.stop()
                     v4Tracks?.stopAttachments()
                     stopDrainMedia = orderlyTeardown
-                    proxyClaim?.commitTerminal(now())
                 }
             }.also { if (it) status("Stopping") }
         }
         if (!committed) return
         backend?.cancel()
         sessionStopped.countDown()
-        liveCancellation?.set(true)
-        liveSessions?.retireOwner(this)
-        if (!proxyEstablished) {
-            val client = proxyClient
-            if (client != null) try { timer.execute { client.cancel("startup_cancelled") } }
-            catch (_: java.util.concurrent.RejectedExecutionException) { }
-        }
         trace.mark(SessionStopTrace.Stage.REQUESTED)
         queueTerminal()
         val orderlyRemoteStop = remoteStop && acceptedSession && link?.streamRecovery == true && link?.mediaAttached == true
@@ -686,10 +581,7 @@ class SenderSession internal constructor(
         val classified = if (origin == SessionOutcome.Origin.CAPTURE && error !is SenderProtocolException &&
             SessionOutcome.errorCode(error) == "PROTOCOL") SenderProtocolException(CaptureProtocolFailure.unknown(error), error) else error
         val retained = synchronized(outcomePublication) {
-            outcome.record(classified, origin, closing, commit = {
-                if (origin != SessionOutcome.Origin.RECEIVER_READ)
-                    proxyClaim?.commitTerminal(now())
-            }).also { accepted ->
+            outcome.record(classified, origin, closing).also { accepted ->
                 if (accepted) {
                     TelemetryRegistry.event("sender", session, DiagnosticKind.SESSION.ordinal + 1,
                         DiagnosticStage.FAILED.ordinal, (classified as? RecoveryDeadlineException)?.track ?: 0,
@@ -707,8 +599,6 @@ class SenderSession internal constructor(
         if (retained) {
             backend?.cancel()
             sessionStopped.countDown()
-            liveCancellation?.set(true)
-            liveSessions?.retireOwner(this)
             sizeSwitch.cancel()
         }
         if (origin == SessionOutcome.Origin.CLEANUP) TelemetryRegistry.state("sender", session, 63,
@@ -796,15 +686,9 @@ class SenderSession internal constructor(
     }
 
     private fun runSession() {
-        if (LiveSummaryFeature.available) synchronized(this) { liveRunStarted = true }
         mux.diagnosticSession = session
-        var setupStage = "hello"
-        val setupTimedOut = AtomicBoolean()
         try {
             TelemetryRegistry.fenceForNewSender()
-            val armed = DiagnosticAccess.arms.claim(session)
-            proxyClaim = armed
-            if (armed == null) RemoteDiagnostics.recorder.sessionStarted("sender", session)
             trace.sessionStarted(session)
             if (dev.redrain.cast.BuildConfig.DEBUG &&
                 android.util.Log.isLoggable("RedrainVideoTrace", android.util.Log.DEBUG)) {
@@ -819,74 +703,13 @@ class SenderSession internal constructor(
             phase("Checking screen-sharing permission", SessionStopTrace.Phase.ACCESS)
             val owner = projectionOwner ?: throw IOException("CAPTURE_FAILED: screen-sharing consent is required")
             phase("ConnectingReceiver", SessionStopTrace.Phase.CONNECTING)
-            val liveHelloGate = if (!LiveSummaryFeature.available) null else {
-                val factory = liveProductionGateFactory
-                if (factory == null) liveHelloGateFactory?.invoke(receiver, this)
-                else factory(receiver, this, object : LiveCastSocketOwner {
-                    override fun construction(): LiveCastConstructionState =
-                        synchronized(outcomePublication) {
-                            val cancellation = checkNotNull(liveCancellation)
-                            val ownerViable = !closing && !stopping && outcome.failure == null &&
-                                projectionOwner === owner
-                            if (!ownerViable) cancellation.set(true)
-                            LiveCastConstructionState(this@SenderSession, session,
-                                checkNotNull(livePolicyGeneration).invoke(),
-                                if (cancellation.get()) 1L else 0L,
-                                ownerViable && !cancellation.get() && (armed == null || armed.valid.get()),
-                                if (armed != null) minOf(phaseDeadline, armed.expiresNs) else phaseDeadline,
-                                checkNotNull(liveProbeOptIn).invoke(), checkNotNull(livePermitted).invoke())
-                        }
-                    override fun current(connection: Socket): LiveCastSocketState? =
-                        synchronized(outcomePublication) {
-                            val current = link ?: return@synchronized null
-                            if (current.liveControlSocket !== connection) return@synchronized null
-                            val cancellation = checkNotNull(liveCancellation)
-                            val ownerViable = !closing && !stopping && outcome.failure == null &&
-                                projectionOwner === owner
-                            if (!ownerViable) cancellation.set(true)
-                            val admitted = current.liveAdmittedCast()?.session
-                            val deadline = if (admitted != null) null else
-                                if (armed != null) minOf(phaseDeadline, armed.expiresNs) else phaseDeadline
-                            LiveCastSocketState(connection, this@SenderSession, session,
-                                checkNotNull(livePolicyGeneration).invoke(),
-                                if (cancellation.get()) 1L else 0L,
-                                ownerViable && !cancellation.get() && !connection.isClosed && connection.isConnected &&
-                                    (admitted != null || armed == null || armed.valid.get()),
-                                current.liveNoHelloBytes, deadline, admitted)
-                        }
-                })
-            }
-            liveStartupChecks = liveHelloGate != null
-            val beforeHello = {
-                check()
-                if (projectionOwner !== owner) throw SessionCancelledException()
-                if (now() >= phaseDeadline)
-                    throw java.net.SocketTimeoutException("TIMEOUT: sender setup exceeded its deadline")
-                if (armed != null && (!armed.valid.get() || now() >= armed.expiresNs))
-                    throw java.net.SocketTimeoutException("TIMEOUT: diagnostic arm expired")
-            }
-            val connected = if (mandatoryV4)
-                ReceiverLink.v4Control(receiver, settings.video, liveHelloGate, liveSessions != null, beforeHello,
-                    startupStopped = { stopping })
-            else if (liveHelloGate == null && liveSessions == null)
-                ReceiverLink(receiver, settings.video, null, checkCastBeforeHelloWrite = {},
-                    startupStopped = { stopping })
-            else ReceiverLink(receiver, settings.video, liveHelloGate,
-                recordLiveAdmission = liveSessions != null, checkCastBeforeHelloWrite = beforeHello,
+            val connected = ReceiverLink.v4Control(receiver, settings.video, controlSocketFactoryForTests,
                 startupStopped = { stopping })
             connected.setConnectionCandidates(connectionCandidates)
             connected.watchCandidateNetworks(context)
-            connected.diagnosticPrearm = RemoteDiagnostics.recorder.senderPrearm(session)
             link = connected
-            if (armed != null) timer.scheduleWithFixedDelay({
-                if (!armed.valid.get()) {
-                    proxyClient?.cancel("capture_ended")
-                    if (!armed.bootstrapAccepted.get()) connected.close()
-                }
-            }, 0, 100, TimeUnit.MILLISECONDS)
             check()
-            if (armed == null) connected.connect()
-            else connected.connectArmed(10_000, armed) { DiagnosticAccess.arms.remainingMs(armed) }
+            connected.connect()
             check()
             onConnected(connected.connectedTarget.copy(host = connected.connectedHost))
             lastIncoming = now()
@@ -930,21 +753,6 @@ class SenderSession internal constructor(
             connected.selectReceiverOptions(request, settings, options.playbackStats)
             val estimatedAudioLed = connected.selectVideoClock(request, settings)
             connected.selectSessionTelemetry(request)
-            if (armed != null) connected.selectDiagnosticProxy(request, armed)
-            val proxyDeadline = if (armed != null) minOf(now() + diagnosticSetupTimeoutNs, phaseDeadline, armed.expiresNs) else 0
-            setupStage = "request"
-            val setupTimeout = if (armed != null) timer.schedule({
-                val expired = synchronized(outcomePublication) {
-                    if (armed.bootstrapAccepted.get()) false else {
-                        setupTimedOut.set(true)
-                        true
-                    }
-                }
-                if (expired) {
-                    proxyClient?.cancel("setup_timeout")
-                    connected.close()
-                }
-            }, (proxyDeadline - now()).coerceAtLeast(0), TimeUnit.NANOSECONDS) else null
             connected.send(Wire.control(Wire.SESSION_REQUEST, session, request))
             worker("receiver-control-write") { writeLoop(0) }
             requestSent = true
@@ -956,35 +764,10 @@ class SenderSession internal constructor(
                 throw ReceiverReportedFailure(Json.string(accepted.json(), "code"), Json.string(accepted.json(), "message"))
             val acceptedJson = org.screencopy.receiver.protocol.StrictJson.decode(accepted.payload)
             telemetryNegotiated = connected.acceptedSessionTelemetry(acceptedJson)
-            liveTailNegotiated = connected.liveDiagnosticTail &&
-                acceptedJson.opt("liveDiagnosticTail") is Int && acceptedJson.optInt("liveDiagnosticTail") == 1
-            val requestedPrearm = connected.requestedDiagnosticPrearm
-            val armResult = acceptedJson.optJSONObject("liveDiagnosticArm")
-            val receiverStartCoverage = when {
-                connected.diagnosticPrearm == null -> "late"
-                requestedPrearm != null && armResult?.optString("id") == requestedPrearm.id &&
-                    armResult.optString("state") == "armed" -> "prearmed"
-                else -> "unavailable"
-            }
             try {
                 telemetry = SenderTelemetrySession(telemetryNegotiated, IncidentStore(context),
                     java.util.UUID.randomUUID().toString().replace("-", ""),
                     { error -> android.util.Log.w("SessionTelemetry", "telemetry_failed=${error.javaClass.simpleName}") })
-                val liveSend: ((JSONObject) -> Unit)? =
-                    if (connected.liveDiagnostics && acceptedJson.opt("liveDiagnostics") is Int &&
-                        acceptedJson.optInt("liveDiagnostics") == 1) { frame ->
-                        if (!stopping && !closing && acceptedSession)
-                            mux.offer(Wire.control(Wire.STATUS, session, frame))
-                        else diagnosticTail?.send(frame)
-                    } else null
-                telemetry?.configureLiveDiagnostics(
-                    liveSend,
-                    LiveTrackApplicability(if (settings.video) "enabled" else "disabled",
-                        if (settings.audio) "enabled" else "disabled"),
-                    startCoverage = receiverStartCoverage,
-                    optionalFeatures = { receiverOptionalFeatures },
-                    queues = mux::liveQueueSource)
-                connected.diagnosticPrearm?.let { telemetry?.bindLivePrearm(it) }
                 telemetry?.let { TelemetryRegistry.beginSender(session, it) }
                 TelemetryRegistry.sessionConfiguration("sender", session, settings.videoCodec.takeIf { settings.video },
                     settings.audioCodec.takeIf { settings.audio }, settings.maxFps.takeIf { settings.video } ?: -1,
@@ -996,73 +779,10 @@ class SenderSession internal constructor(
             }
             check()
             acceptedSession = true
-            intakeObservation?.bind(connected.liveControlSocket, telemetry, telemetryNegotiated, session,
+            intakeObservation?.bind(connected.observedControlSocket, telemetry, telemetryNegotiated, session,
                 accepted.type == Wire.SESSION_ACCEPT)
-            try {
-                telemetry?.primeLivePrearm()
-            } catch (_: Exception) {
-                android.util.Log.w("RemoteDiagnostics", "live_prearm_bridge_unavailable")
-            }
-            connected.requestedDiagnosticPrearm?.takeIf { receiverStartCoverage == "prearmed" }?.let { prearm ->
-                try {
-                    prearm.onCancel {
-                        telemetry?.fenceLiveTail()
-                        val scheduled = dev.redrain.cast.diagnostics.LiveSenderPrearm.dispatchCancellation {
-                            if (!stopping && !closing && acceptedSession)
-                                mux.offer(Wire.control(Wire.STATUS, session, JSONObject()
-                                    .put("state", "live-diagnostic-cancel-arm")
-                                    .put("message", "metadata").put("id", prearm.id)))
-                        }
-                        if (!scheduled)
-                            android.util.Log.w("RemoteDiagnostics", "live_prearm_cancellation_queue_full")
-                    }
-                } catch (_: Exception) {
-                    android.util.Log.w("RemoteDiagnostics", "live_prearm_cancellation_unavailable")
-                }
-            }
-            if (armed != null) {
-                startReceiverReader()
-                setupStage = "lane"
-                val selection = connected.acceptedDiagnosticProxy(acceptedJson, armed)
-                check()
-                val client = DiagnosticProxyClient(connected.connectedTarget, DiagnosticAccess.arms, armed, timer,
-                    beforeReadyCommit = diagnosticBeforeReadyCommit, startupStopped = { outcome.stopping },
-                    v4Control = connected.usesV4)
-                proxyClient = client
-                check()
-                client.start(selection, proxyDeadline, commitReady = { commit ->
-                    synchronized(outcomePublication) {
-                        if (setupTimedOut.get()) throw java.net.SocketTimeoutException("TIMEOUT: diagnostic setup expired")
-                        check()
-                        diagnosticAfterReadyCheck()
-                        commit()
-                        DiagnosticAccess.arms.beginMedia(armed)
-                        proxyEstablished = true
-                    }
-                }) { DiagnosticAccess.arms.remainingMs(armed) }
-                check()
-                setupTimeout?.cancel(false)
-                check()
-            }
             attachReceiver(connected, accepted)
             check()
-            liveSessions?.let { registry ->
-                val admitted = connected.liveAdmittedCast()
-                val address = admitted?.connection?.inetAddress as? Inet4Address
-                if (admitted == null || address == null) {
-                    diagnostic("event=LIVE_SUMMARY_ADMISSION_UNAVAILABLE code=STATE_UNAVAILABLE nonfatal=true")
-                } else try {
-                    registry.registerAdmitted(this, admitted.connection, admitted.session, admitted.mediaOwnerToken,
-                        address, connected.liveRemoteCapability,
-                        LiveSenderSessions.TrackEvidence.validated(settings.video, settings.audio, admitted.acceptedTracks),
-                        mux::liveQueueSource) {
-                            !closing && !stopping && outcome.failure == null && projectionOwner === owner &&
-                                link === connected && connected.liveAdmittedCast() === admitted
-                        }
-                } catch (error: DiagnosticError) {
-                    diagnostic("event=LIVE_SUMMARY_ADMISSION_UNAVAILABLE code=${error.code} nonfatal=true")
-                }
-            }
             if (!mandatoryV4) for (track in 1..2) {
                 worker("receiver-media-write-$track") { writeLoop(track) }
                 worker("receiver-media-read-$track") {
@@ -1083,19 +803,6 @@ class SenderSession internal constructor(
         } catch (e: Exception) {
             synchronized(outcomePublication) {
                 fail(e, SessionOutcome.Origin.STARTUP)
-                proxyClaim?.let { claim ->
-                    if (!proxyEstablished) {
-                        val stage = (e as? DiagnosticProxySetupException)?.stage
-                            ?: if (e.message?.contains("UNSUPPORTED_CONFIG") == true) "unsupported" else setupStage
-                        val failure = outcome.failure
-                        if (failure != null) RemoteDiagnostics.recorder.observe("sender", session,
-                            DiagnosticKind.SESSION, DiagnosticStage.FAILED, reason = DiagnosticReason.FAILURE)
-                        try {
-                            DiagnosticAccess.arms.setupFailed(claim, stage,
-                                failure?.let { setupFailure(it, setupTimedOut.get() && it === e) })
-                        } catch (_: DiagnosticError) { /* Revocation already fenced this arm. */ }
-                    }
-                }
             }
             if (e is InterruptedException) Thread.currentThread().interrupt()
         } finally {
@@ -1116,9 +823,10 @@ class SenderSession internal constructor(
             status(outcome.failure?.let { "Error: ${SessionOutcome.safeMessage(it)}" } ?: "Idle")
             trace.mark(SessionStopTrace.Stage.FINISHED)
             cleanupComplete = true
-            finishSenderDiagnostic(RemoteDiagnostics.recorder, DiagnosticAccess.arms, proxyClaim, session,
-                outcome.failure != null, { proxyClient?.retire() }, DiagnosticAccess::dispatch,
-                outcome.failure?.let { SessionOutcome.errorCode(it) })
+            val failed = outcome.failure != null
+            TelemetryRegistry.observe("sender", session, DiagnosticKind.SESSION,
+                if (failed) DiagnosticStage.FAILED else DiagnosticStage.ENDED, 0, 0, 0, -1, -1, -1,
+                if (failed) DiagnosticReason.FAILURE else DiagnosticReason.STOPPED, DiagnosticPoint.UNSPECIFIED)
             TelemetryRegistry.end("sender", telemetry)
             if (telemetry?.finish(cleanupSucceeded) == false) intakeObservation?.fail()
             finished()
@@ -1154,8 +862,6 @@ class SenderSession internal constructor(
     }
 
     internal fun retireTransport() {
-        liveCancellation?.set(true)
-        liveSessions?.retireOwner(this)
         trace.phase(SessionStopTrace.Phase.CLEANUP)
         val orderly = orderlyTeardown
         val fatal = negotiatedFatalCleanup && terminalMessage().type == Wire.ERROR
@@ -1168,7 +874,6 @@ class SenderSession internal constructor(
             fatalTeardown = fatal
             phaseDeadline = if (orderly && !remoteStop && terminalWrittenAt != null)
                 checkNotNull(terminalWrittenAt) + 2_000_000_000L else now() + timeoutNanos
-            proxyClaim?.capTerminalDeadline(phaseDeadline)
             closing = true
         }
         status("Stopping")
@@ -1206,34 +911,8 @@ class SenderSession internal constructor(
             fail(IOException("Control teardown interrupted", error), SessionOutcome.Origin.CLEANUP)
         } finally {
             trace.mark(SessionStopTrace.Stage.RECEIVER_DRAIN_DONE)
-            if (!handoffDiagnosticTail()) {
-                telemetry?.liveTailFailed("TAIL_TRUNCATED")
-                closeLink()
-            }
+            closeLink()
         }
-    }
-
-    private fun handoffDiagnosticTail(): Boolean {
-        val connected = link ?: return false
-        val owner = telemetry ?: return false
-        if (!liveTailNegotiated || !receiverTerminal.get() || outcome.failure != null || linkClosed ||
-            !owner.liveDiagnosticsCurrent()) return false
-        lateinit var tail: SenderDiagnosticTail
-        lateinit var close: () -> Unit
-        close = { tail.close() }
-        tail = SenderDiagnosticTail(connected, session, owner, {
-            owner.clearLiveTail(close)
-            if (diagnosticTail === tail) diagnosticTail = null
-        })
-        diagnosticTail = tail
-        if (!owner.installLiveTail(close)) {
-            diagnosticTail = null
-            return false
-        }
-        if (tail.start()) return true
-        owner.clearLiveTail(close)
-        diagnosticTail = null
-        return false
     }
 
     private val orderlyTeardown: Boolean get() =
@@ -1369,23 +1048,20 @@ class SenderSession internal constructor(
         if (sequence != null && skip != null)
             throw IOException("PROTOCOL: final telemetry cannot be both sent and skipped")
         val rawPreparation = json.opt("preparationTimeout")
-        val preparation = if (rawPreparation == null) null else {
+        if (rawPreparation != null) {
             if (skip != ReceiverTelemetrySession.FinalSkipReason.PREPARATION_TIMEOUT ||
                 rawPreparation !is JSONObject || rawPreparation.keys().asSequence().toSet() !=
                 setOf("phase", "elapsedNs", "activeProducers"))
                 throw IOException("PROTOCOL: invalid final preparation details")
-            val phase = ReceiverTelemetrySession.PreparationPhase.entries.firstOrNull {
-                it.name == rawPreparation.opt("phase")
-            } ?: throw IOException("PROTOCOL: invalid final preparation phase")
+            if (ReceiverTelemetrySession.PreparationPhase.entries.none { it.name == rawPreparation.opt("phase") })
+                throw IOException("PROTOCOL: invalid final preparation phase")
             val elapsed = SessionTelemetryProtocol.number(rawPreparation.opt("elapsedNs"))
             val producers = rawPreparation.opt("activeProducers") as? Int
                 ?: throw IOException("PROTOCOL: invalid producer count")
             if (elapsed < 0 || producers < 0) throw IOException("PROTOCOL: invalid preparation duration")
-            DiagnosticPreparationTimeout(phase, elapsed, producers)
         }
         val admitted = telemetry?.terminal(sequence, cleanup == true, skipReason = skip) == true
-        RemoteDiagnostics.recorder.observe("sender", session, DiagnosticKind.SESSION, DiagnosticStage.SAMPLE,
-            metadata = DiagnosticTerminalCoverage(sequence, cleanup as Boolean?, skip, preparation))
+        PassiveObservations.observe("sender", session, DiagnosticKind.SESSION, DiagnosticStage.SAMPLE)
         return admitted
     }
     private fun worker(name: String, action: () -> Unit) {
@@ -1403,12 +1079,12 @@ class SenderSession internal constructor(
         }
     }
     private fun admitReceiverTerminal(connected: ReceiverLink, message: Wire.Message, action: () -> Boolean): Boolean =
-        intakeObservation?.terminal(connected.liveControlSocket, telemetry, message, action) ?: action()
+        intakeObservation?.terminal(connected.observedControlSocket, telemetry, message, action) ?: action()
 
     private fun readLoop() {
         try {
             val connected = checkNotNull(link) { "Receiver connection missing" }
-            intakeObservation?.enterReader(connected.liveControlSocket, telemetry)
+            intakeObservation?.enterReader(connected.observedControlSocket, telemetry)
             while (!linkClosed) {
                 val message = connected.receive()
                 lastIncoming = now()
@@ -1448,13 +1124,6 @@ class SenderSession internal constructor(
                     }
                     Wire.PONG -> Json.integer(json, "nonce")
                     Wire.STATUS -> {
-                        if (json.opt("state") != "session-live-diagnostic" &&
-                            json.has("run") && json.has("requestId")) {
-                            telemetry?.let { owner ->
-                                if (!SenderVideoTraceWriter.submit { owner.acceptLiveDiagnostics(json, message.payload.size) })
-                                    owner.liveTailFailed("RESPONSE_DROPPED")
-                            }
-                        }
                         val state = Json.string(json, "state")
                         if (state.length > 80)
                             throw IOException("PROTOCOL: oversized STATUS fields")
@@ -1463,33 +1132,10 @@ class SenderSession internal constructor(
                                 val owner = telemetry
                                 val observation = intakeObservation
                                 if (observation == null) owner?.acceptPeer(message.payload)
-                                else observation.status(connected.liveControlSocket, owner, message) {
+                                else observation.status(connected.observedControlSocket, owner, message) {
                                     owner?.acceptPeer(message.payload) == true
                                 }
                             }
-                            continue
-                        }
-                        if (state == "session-live-diagnostic") {
-                            telemetry?.let { owner ->
-                                if (!SenderVideoTraceWriter.submit { owner.acceptLiveDiagnostics(json, message.payload.size) })
-                                    owner.liveTailFailed("RESPONSE_DROPPED")
-                            }
-                            continue
-                        }
-                        if (state == "diagnostic-video-key-request") {
-                            if ("diagnostic.video.decodeDrop.v1" !in receiverOptionalFeatures ||
-                                org.screencopy.receiver.protocol.OptionalFeatureProtocol.DIAGNOSTIC_VIDEO_KEY_REQUEST !in
-                                    receiverOptionalFeatures ||
-                                json.keys().asSequence().toSet() !=
-                                setOf("state", "message", "track", "generation", "incarnation") ||
-                                Json.string(json, "message") != "Isolation decoder flush" ||
-                                Json.integer(json, "track") != 1)
-                                throw IOException("PROTOCOL: invalid isolation key request")
-                            val generation = Json.integer(json, "generation")
-                            val incarnation = Json.integer(json, "incarnation")
-                            if (generation <= 0 || incarnation <= 0)
-                                throw IOException("PROTOCOL: invalid isolation key identity")
-                            v4Tracks?.isolationKeyFrame(incarnation, generation)
                             continue
                         }
                         if (state in setOf(StreamRecoveryProtocol.REQUEST, StreamRecoveryProtocol.KEY,
@@ -1537,7 +1183,6 @@ class SenderSession internal constructor(
                         if (fatal) {
                             admitReceiverTerminal(connected, message) {
                                 val admitted = recordReceiverTerminal(json)
-                                proxyClaim?.commitTerminal(now())
                                 receiverTerminal.set(true)
                                 diagnostic("receiver_session_error ${Wire.obj("code" to code, "fatal" to true)}")
                                 admitted
@@ -1551,7 +1196,6 @@ class SenderSession internal constructor(
                         var end = false
                         admitReceiverTerminal(connected, message) {
                             val admitted = recordReceiverTerminal(json)
-                            proxyClaim?.commitTerminal(now())
                             receiverTerminal.set(true)
                             if (sizeSwitch.requested) sizeSwitch.acknowledge()
                             else { remoteStop = true; stop(); end = true }
@@ -1563,7 +1207,6 @@ class SenderSession internal constructor(
                         Json.string(json, "reason")
                         admitReceiverTerminal(connected, message) {
                             val admitted = recordReceiverTerminal(json)
-                            proxyClaim?.commitTerminal(now())
                             receiverTerminal.set(true); remoteStop = true; stop()
                             admitted
                         }
@@ -1670,14 +1313,14 @@ class SenderSession internal constructor(
                     try {
                         sessionTerminal = isSessionTerminal(message)
                         if (sessionTerminal) terminalWriting = true
-                        if (message.type == Wire.VIDEO_FRAME) RemoteDiagnostics.recorder.video(
+                        if (message.type == Wire.VIDEO_FRAME) PassiveObservations.video(
                             "sender", session, message.generation, DiagnosticVideoStage.WRITE_STARTED, message.pts,
-                            message.payload.size.toLong(), keyFrame = message.flags and 1 != 0)
-                        val operations = RemoteDiagnostics.recorder.transportOperations("sender", session, lane == 2)
-                        if (lane == 2) RemoteDiagnostics.recorder.observe("sender", session, DiagnosticKind.AUDIO_TRANSPORT,
+                            message.payload.size.toLong())
+                        val operations = PassiveObservations.transportOperations("sender", session, lane == 2)
+                        if (lane == 2) PassiveObservations.observe("sender", session, DiagnosticKind.AUDIO_TRANSPORT,
                             DiagnosticStage.BEGIN, lane, message.generation, operations.audio, message.pts,
                             bytes = message.payload.size.toLong(), point = DiagnosticPoint.WRITE)
-                        RemoteDiagnostics.recorder.observe("sender", session, DiagnosticKind.TRANSPORT_HEALTH,
+                        PassiveObservations.observe("sender", session, DiagnosticKind.TRANSPORT_HEALTH,
                             DiagnosticStage.BEGIN, lane, message.generation, operations.health, message.pts,
                             bytes = message.payload.size.toLong(), point = DiagnosticPoint.WRITE)
                         if (message.type == Wire.VIDEO_FRAME)
@@ -1685,24 +1328,24 @@ class SenderSession internal constructor(
                         try {
                             connected.send(message)
                         } catch (error: Exception) {
-                            if (message.type == Wire.VIDEO_FRAME) RemoteDiagnostics.recorder.video(
+                            if (message.type == Wire.VIDEO_FRAME) PassiveObservations.video(
                                 "sender", session, message.generation, DiagnosticVideoStage.WRITE_FAILED, message.pts,
-                                message.payload.size.toLong(), reason = DiagnosticReason.FAILURE)
-                            if (lane == 2) RemoteDiagnostics.recorder.observe("sender", session, DiagnosticKind.AUDIO_TRANSPORT,
+                                message.payload.size.toLong())
+                            if (lane == 2) PassiveObservations.observe("sender", session, DiagnosticKind.AUDIO_TRANSPORT,
                                 DiagnosticStage.FAILED, lane, message.generation, operations.audio, message.pts,
                                 bytes = message.payload.size.toLong(), reason = DiagnosticReason.FAILURE, point = DiagnosticPoint.WRITE)
-                            RemoteDiagnostics.recorder.observe("sender", session, DiagnosticKind.TRANSPORT_HEALTH,
+                            PassiveObservations.observe("sender", session, DiagnosticKind.TRANSPORT_HEALTH,
                                 DiagnosticStage.FAILED, lane, message.generation, operations.health, message.pts,
                                 reason = DiagnosticReason.FAILURE, point = DiagnosticPoint.WRITE)
                             throw error
                         }
-                        if (message.type == Wire.VIDEO_FRAME) RemoteDiagnostics.recorder.video(
+                        if (message.type == Wire.VIDEO_FRAME) PassiveObservations.video(
                             "sender", session, message.generation, DiagnosticVideoStage.WRITTEN, message.pts,
-                            message.payload.size.toLong(), keyFrame = message.flags and 1 != 0)
-                        if (lane == 2) RemoteDiagnostics.recorder.observe("sender", session, DiagnosticKind.AUDIO_TRANSPORT,
+                            message.payload.size.toLong())
+                        if (lane == 2) PassiveObservations.observe("sender", session, DiagnosticKind.AUDIO_TRANSPORT,
                             DiagnosticStage.COMPLETE, lane, message.generation, operations.audio, message.pts,
                             bytes = message.payload.size.toLong(), point = DiagnosticPoint.WRITE)
-                        RemoteDiagnostics.recorder.observe("sender", session, DiagnosticKind.TRANSPORT_HEALTH,
+                        PassiveObservations.observe("sender", session, DiagnosticKind.TRANSPORT_HEALTH,
                             DiagnosticStage.COMPLETE, lane, message.generation, operations.health, message.pts,
                             bytes = message.payload.size.toLong(), point = DiagnosticPoint.WRITE)
                         if (message.type == Wire.VIDEO_FRAME)
@@ -1739,12 +1382,8 @@ class SenderSession internal constructor(
         else current.config(track, generation, config)
         TelemetryRegistry.trackConfiguration("sender", session, track, generation, config.optString("codec"),
             config.optInt("width"), config.optInt("height"), config.optInt("sampleRate"), config.optInt("channels"))
-        RemoteDiagnostics.recorder.observe("sender", session, DiagnosticKind.SESSION, DiagnosticStage.CONFIG,
-            track, generation, metadata = if (track == 2 && RemoteDiagnostics.recorder.enabled("sender", session, DiagnosticKind.SESSION))
-                DiagnosticConfiguration(DiagnosticCodec.from(config.optString("codec")), config.optInt("sampleRate"),
-                    config.optInt("channels"), when (config.optString("codec")) {
-                        "raw", "pcm" -> 0; "opus" -> 80_000; else -> null
-                    }) else null)
+        PassiveObservations.observe("sender", session, DiagnosticKind.SESSION, DiagnosticStage.CONFIG,
+            track, generation)
         if (tracks == null || !playing || track == primaryTrack)
             status(if (track == 1) "Preparing video" else "Preparing audio")
     }

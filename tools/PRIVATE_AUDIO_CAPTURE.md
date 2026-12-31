@@ -1,8 +1,7 @@
 # Private incoming-audio sample (debug receiver only)
 
-This records **received audio content**, not diagnostics. The LAN diagnostics
-endpoint is unchanged; it never serves media. No upload or external service is
-used. Do not attach captured audio to ordinary diagnostic reports. The debug
+This records **received audio content**, not diagnostics. No upload or external
+service is used. Do not attach captured audio to ordinary diagnostic reports. The debug
 receiver must be running a cast with **raw/PCM stereo 48 kHz s16le**. Opus is
 explicitly rejected (`UNSUPPORTED_CODEC`); this feature does not decode
 compressed audio.

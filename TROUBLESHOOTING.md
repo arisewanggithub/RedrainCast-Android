@@ -4,8 +4,7 @@ Use this guide for the current Android implementation. Start with the visible
 error and a consenting reproduction on idle devices; note each app/build version,
 roles, settings, network, symptom and approximate time. Change one setting at a
 time and compare like-for-like runs. Do not promise a fix from a single trace.
-The [cast protocol](protocol/README.md), [automatic telemetry contract](protocol/PRESSURE_INCIDENTS.md)
-and [live v2 contract](protocol/REMOTE_DIAGNOSTICS.md) are the implementation
+The [cast protocol](protocol/README.md) and [automatic telemetry contract](protocol/PRESSURE_INCIDENTS.md) are the implementation
 references; they are not evidence that a particular device behaved as specified.
 
 ## Temporary virtual audio discard experiment
@@ -28,10 +27,8 @@ timing. Receiver logcat marks startup, first discard and V4 recovery proof with
 `VIRTUAL_AUDIO_*` and `physical_playback=false`.
 
 To prevent simulated counts being reported as native playback, receiver session
-telemetry, playback statistics and paired/receiver diagnostics are unavailable
-in this experiment. Do not arm a paired diagnostic capture: an armed proxy is
-explicitly rejected, not silently downgraded. Sender audio capture and audio
-transport remain enabled for an unarmed cast. Success would not establish an
+telemetry and playback statistics are unavailable in this experiment. Sender
+audio capture and audio transport remain enabled. Success would not establish an
 AudioTrack hardware cause: pacing and clock behavior also changed. Reinstall a
 normal build on each device to end the experiment.
 
@@ -172,11 +169,6 @@ possibility to observe, not proof of what caused an earlier failure.
   are logged even when only listener or mute restoration failed and the native
   owner was safely retired. These messages alone do not identify a device root
   cause.
-* A diagnostic-armed cast needs a compatible receiver proxy and successful
-  bootstrap before media. If it fails, save the collector's final `status`
-  and `setupFailure` code/provenance if available. An ordinary unarmed cast
-  does not wait for diagnostics. Do not interpret setup failure as receiver
-  coverage or silently fall back to an old diagnostic protocol.
 
 ## Video stalls, judder, missing frames or black output
 
@@ -273,9 +265,8 @@ display mode and the unavailable render target are different measurements.
 Android display mode is not proof of optical resolution or scanout. Display
 refresh is the attached Android mode's nominal Hz, not instantaneous VRR or video FPS.
 
-For paired evidence, use [v2 collection](#collect-live-paired-v2-diagnostics)
-and include `session,recovery,video.progress` on both roles and receiver
-`video.timing` when supported. Compare `VIDEO_PROGRESS` stage counts and source
+For paired evidence, inspect the [automatic sender report](#automatic-sender-report)
+if one was retained. Compare available video stage observations and source
 PTS: encoder output, queue admission/removal, write start/return, receiver
 receipt/admission, decoder input/output, skipped output, release and rendered
 callback. Snapshots are cumulative per stage/generation and an unchanged
@@ -599,8 +590,7 @@ restrict access and review/redact before sharing.
 
 ## Pressure, recovery or disconnect
 
-First inspect the sender's automatic report, if one exists, then collect a
-paired live capture for a repeatable issue. Check first pressure/failure,
+Inspect the sender's automatic report, if one exists. Check first pressure/failure,
 affected track and generation, queue limit/reason, recovery request, READY,
 source window/cutoff and completion proof, followed by terminal and cleanup
 coverage. Recovery v2 is negotiated for the session; recovery transactions
@@ -641,7 +631,7 @@ write. Storage errors or a full bounded persistence queue are logged as
 When the sender is idle, Settings → Advanced → **View or clear session
 telemetry reports** shows summaries, exports through the document picker and
 deletes reports.
-Automatic telemetry is independent of statistics and live diagnostics. The
+Automatic telemetry is independent of playback statistics. The
 sender retains bounded recent metadata and saves at most one report per cast
 on first pressure or retained failure; a normal successful cast without either
 writes none. It retains up to 60 seconds/480 KiB per endpoint, freezes bounded
@@ -665,169 +655,13 @@ matching terminal sequence plus successful cleanup are required. Check gaps,
 omissions, dropped/coalesced records, skip reason and source completeness.
 Absence of a report or observation does not prove a successful cast or cleanup.
 
-## Collect live paired v2 diagnostics
-
-This is separate from automatic telemetry and is **off by default**. Anyone on
-the LAN or VPN who can reach the device can read bounded diagnostic metadata and control captures while enabled;
-traffic is plaintext and unauthenticated, with no identity guarantee. Use a
-trusted LAN and VPN and obtain participants' consent. Diagnostics do not contain media
-payloads but timing and session metadata, logs and exports may still be sensitive.
-Store privately, review before sharing, and delete when no longer needed; there
-is no automatic upload. Do not port-forward or scan.
-
-1. Before the cast, on the sender open Settings → Advanced, read the warning
-   and select **Allow unpaired LAN / VPN diagnostics**, then
-   Save. Once applied, reopen Settings → Advanced → **LAN / VPN diagnostics endpoints
-   / status** and note the appropriate displayed endpoint, or use the local
-   `DIAGNOSTIC_LISTENER_STARTED` log event. The status dialog is read-only.
-   Settings are unavailable during a cast. Consent is process-local;
-   backgrounding alone does not revoke it. Disabling access clears retained data.
-   The listener closes on a network or address change; re-enable it explicitly.
-   VPN routes and policies must permit the collector to reach the displayed address.
-2. Alternatively, with the sender's known LAN or VPN IPv4 address, query its live
-   endpoint once (not a port scan):
-
-   ```powershell
-   python -B .\tools\collect-diagnostics.py --discover-sender SENDER_IPV4
-   ```
-
-   This is an unauthenticated unicast hint; it requires an updated running
-   listener. Older processes without the responder cannot be discovered this way.
-3. Before starting the cast, run:
-
-   ```powershell
-   python -B .\tools\collect-diagnostics.py --lan `
-       --sender PHONE_HOST:PHONE_PORT --duration 180 --output .\diagnostic-capture-001
-   ```
-
-   Start the cast when prompted. START arms only the next cast; the 1–180 second
-   lease includes waiting/setup. Both peers need v2 proxy support. There is one
-   sender connection, no receiver diagnostics listener/discovery or existing
-   session attach. The receiver preference is not changed. Default flags select
-   known advertised groups, except opt-in `tail.details`, `audio.timing`,
-   `audio.timing.work`, `audio.timing.detail`, and `audio.timing.owner`; `capture_metadata`
-   records the selection. Explicit comma-separated `--sender-flags` and
-   `--receiver-flags` are strict; receiver `video.timing` requires
-   `video.progress`, and unsupported flags can fail setup. Optional
-   `tail.details` requires a receiver known to support it.
-   To request receiver audio timing including startup wall/CPU work boundaries, add:
-
-   ```powershell
-   --receiver-flags session,recovery,audio.transport,audio.queue,audio.output,audio.timing,audio.timing.work,audio.timing.detail,video.progress,transport.health
-   ```
-
-   Both peers must advertise the requested flags; there is no silent fallback.
-   `audio.timing.detail` requires `audio.timing.work`, which requires `audio.timing`.
-   To request bounded playback-lock ownership intervals in a paired receiver
-   capture, also append `audio.timing.owner`; it requires all three timing
-   flags. Match complete begin/end spans as described in the protocol, and
-   treat activation gaps, loss and unmatched endpoints as unknown. Java thread
-   IDs do not necessarily equal Perfetto OS TIDs. An overlapping observed hold
-   does not establish that the audio callback was blocked instead of descheduled.
-   Detail includes write/decode CPU, queue and native capacity samples plus
-   sampled boundary overhead; see the protocol for limitations. Omitting work preserves the legacy
-   v1 trace, including when a legacy sender connects to an updated receiver.
-   Current audio startup uses its own timing path and video scheduling has a
-   separate monotonic timeline. Older captures may reflect the former shared
-   clock behavior; inspect the decision and per-track fields.
-   Ordinary `PLAYED_AUDIO` trims discard only source samples behind actually
-   presented audio, using qualified native frames mapped to original, unslewed
-   source samples—not the sync clock's fallback floor or phase slew. Native
-   timing/mapping loss disables trimming; source gaps, overlap/reordering or FIFO
-   drops disable it for the output lifetime. Admission always counts the raw
-   queued/incoming PTS span, including proved played packets: an earlier FIFO
-   decode can invalidate proof before a later dependency is processed.
-   Post-decode trimming still benefits safely proved samples, but stale encoded
-   backlog can hit the negotiated audio input-queue PTS span,
-   512-packet limit, or shared 1 MiB encoded/retained-input byte cap first.
-   These independent bounds do not guarantee a fixed amount of audio for every
-   packetization.
-   Negotiated track recovery or legacy wait/congestion semantics handle that
-   pressure; dependencies are not silently dropped. A large span or
-   newer arrivals do not prove staleness: if output is stalled and all queued
-   PTS are ahead of its fixed presented position, track-local recovery remains
-   necessary. Do not infer that live trimming fixes that capture.
-4. The collector creates `paired.jsonl` without overwriting it. During normal
-   collection it drains frozen evidence with a bounded 120-second deadline.
-   On error or Ctrl+C, already written output is preserved, but the collector
-   closes without a further frozen-evidence drain. The file may be incomplete
-   even if some or all pages were already drained. Frozen data remains for at
-   most 120 seconds from freeze while access stays enabled; the deadline is not
-   renewed by retrieval. The current collector cannot reattach. A separate
-   v2 client can reconnect with HELLO, use STATUS to identify the frozen pair,
-   and FETCH both role cursors as described in the
-   [protocol](protocol/REMOTE_DIAGNOSTICS.md#fetch-pagination-and-drain);
-   preserve existing output and reconcile overlapping pages and loss before
-   judging completeness. This is a protocol option, not a collector command.
-   A retained pair blocks START until cleared or expired. Do not CLEAR or
-   disable access until evidence is preserved or its loss is explicitly
-   accepted; disabling clears the in-memory pair. Loss of local-network
-   permission or a change to the active network, its eligible transport, or
-   the bound address also revokes access and clears the pair before its
-   retention deadline. Disable access when finished.
-
-### Interpret collection quality first
-
-Inspect `capture_metadata`, `started`, `status`, `event`, `retention`,
-`sequence_completeness`, `ended` and any `clock_unavailable` records. Source
-envelopes identify role, session, capture and clock; compare only matching
-identities and retain source, proxy-intake and retention loss. `status` contains
-bootstrap, selected flags and detailed receiver outcome; `setupFailure` gives
-sanitized code and provenance, not peer text. `confirmed:false` is a
-sender-reconstructed outcome, not receiver confirmation of cleanup. Missing
-bootstrap or terminal, an unconfirmed/truncated receiver tail, failed drain,
-or partial output is not complete paired coverage. Even a confirmed terminal
-does not imply lossless records: admission drops have no sequence ticket, and
-loss envelopes need not be exact contiguous ranges. `sequence_completeness`
-is separate from terminal confirmation and cannot establish losslessness.
-
-When selected, `audio.timing` adds numeric receiver-local event batches and a
-separate first-pressure marker in receiver retention metadata.
-Work boundaries and worker CPU snapshots additionally require `audio.timing.work`.
-For recovery-clock lag, the selected work trace now includes cached mapping/native
-snapshots at recovery begin/end and detach (ordinary `AUDIO_OUTPUT` records
-at point `recovery`; also select `audio.output`, see the protocol).
-Compare successive epochs: stale observation timestamps with unchanged native
-progress locate a stalled/unobserved output interval; fresh progress with an
-incorrect base discontinuity instead points to mapping. A future video release
-deadline alone proves neither: compare PTS delta with base-time delta first.
-The first-submission callback's outer stage 8 contains two adjacent nested stage-8
-intervals: lock acquisition, then critical section. A dominant first interval
-localizes delay before acquisition; a dominant second interval localizes it
-inside the callback. Low CPU still cannot identify a monitor
-owner or distinguish contention from descheduling. Missing snapshot members,
-loss across an interval, or stale observations require more evidence, not a
-behavior change. Older strict work-v2 sender/collector validators remain compatible;
-do not infer physical playback from head/presentation counters.
-The sender keeps
-at most 768 KiB of these raw batches, favoring receiver timestamps from five
-seconds before to ten seconds after the marker. A missing marker, eviction,
-producer or proxy loss, disconnect, or unknown tail means incomplete evidence;
-the window is not guaranteed. Packet ID zero means unknown attribution, notably
-device writes. An accepted write is not proof of audible output.
-See the [protocol](protocol/REMOTE_DIAGNOSTICS.md#audio-timing) for the event
-schema and actual retained bounds.
-
-Each endpoint has an independent monotonic clock. Never subtract sender and
-receiver timestamps directly. The collector records sender CLOCK before START
-and, if available, receiver CLOCK after coverage; each sample bounds the device
-offset relative to the collector with round-trip uncertainty. Derive a
-cross-device mapping only from appropriate samples and carry combined
-uncertainty; these single samples do not establish drift over the cast.
-Source PTS aids media correlation but is not synchronized device wall time.
-Operation summaries aggregate calls, while failures and bounded slow examples
-are separate; recorder samples may show in-flight operations without proving a
-hang. Loss, sampling and coalescing mean missing observations are not proof of
-non-execution, success or failure.
-
 ## Tests and limits
 
 For explicitly opted-in, debug-only **private screen-content** evidence during
 an active cast, see [incoming encoded-video collection](tools/PRIVATE_VIDEO_CAPTURE.md).
-This uses local ADB, not the LAN diagnostics endpoint; never include its MP4 in
+This uses local ADB; never include its MP4 in
 ordinary diagnostic uploads. Rotation or generation changes fail the sample.
 
-See [collector fixture generation and tests](tools/REMOTE_DIAGNOSTICS.md).
 Host/JVM and loopback tests do not establish real-device overhead, hardware
 playback, physical scanout or live interoperability. Reproduce only on idle,
 authorized devices; preserve the evidence and report remaining uncertainty.
