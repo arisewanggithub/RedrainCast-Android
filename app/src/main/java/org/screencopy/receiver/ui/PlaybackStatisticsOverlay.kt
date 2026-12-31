@@ -449,13 +449,18 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
         val kpiValues = TableRow(context)
         model.kpis.forEach { field ->
             val caption = if (layoutMode == 2) when (field.id) {
-                "receivedFps" -> "Rx FPS"
-                "decodedFps" -> "Dec FPS"
-                "presentedFps" -> "Out FPS"
-                "skippedRecent" -> "Skip %"
+                "receivedFps" -> "Rx\nFPS"
+                "decodedFps" -> "Dec\nFPS"
+                "submittedFps" -> "Sub\nFPS"
+                "presentedFps" -> "Cb\nFPS"
+                "recentRendererDiscardPercent" -> "Disc\n%"
                 else -> field.label
             } else field.label
-            kpiLabels.addView(label(caption, size).apply { contentDescription = field.label },
+            kpiLabels.addView(label(caption, size).apply {
+                if (layoutMode == 2) setPadding(0, paddingTop, 0, paddingBottom)
+                contentDescription = field.label
+                tooltipText = field.tooltip
+            },
                 TableRow.LayoutParams(0, -2, 1f))
             val value = label(field.value, size, numeric = true).apply { tag = "value:${field.id}"; gravity = Gravity.START }
             values[field.id] = value
@@ -471,7 +476,13 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
         val totalLabels = TableRow(context)
         val totalValues = TableRow(context)
         model.totals.forEach { field ->
-            totalLabels.addView(label(field.label, size), TableRow.LayoutParams(0, -2, 1f))
+            val caption = if (layoutMode == 2) when (field.id) {
+                "presented" -> "Callbacks"
+                "skipped" -> "Discards"
+                else -> field.label
+            } else field.label
+            totalLabels.addView(label(caption, size).apply { contentDescription = field.label },
+                TableRow.LayoutParams(0, -2, 1f))
             val value = label(field.value, size, numeric = true).apply {
                 tag = "value:${field.id}"
                 gravity = Gravity.START
@@ -628,8 +639,9 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
                 text = "${it.channel}: ${it.pressure}"
             }
         }
-        model.kpis.take(3).forEach { values[it.id]?.setTextColor(blue) }
-        values["skippedRecent"]?.setTextColor(if (snapshot?.recentSkippedPercent?.let { it > 0 } == true) amber else foregroundColor)
+        model.kpis.filter { it.id != "recentRendererDiscardPercent" }.forEach { values[it.id]?.setTextColor(blue) }
+        values["recentRendererDiscardPercent"]?.setTextColor(
+            if (snapshot?.recentRendererDiscardPercent?.let { it > 0 } == true) amber else foregroundColor)
         visibility = View.VISIBLE
     }
 }

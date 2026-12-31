@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "displayContractVersion": 2,
+  "displayContractVersion": 3,
   "wireContractChanged": false,
   "header": "Playback statistics",
   "nullValue": "N/A",
@@ -8,13 +8,14 @@
   "kpis": [
     {"id":"receivedFps","label":"Received FPS","unit":"frames/s"},
     {"id":"decodedFps","label":"Decoded FPS","unit":"frames/s"},
-    {"id":"presentedFps","label":"Presented FPS","unit":"frames/s"},
-    {"id":"skippedRecent","label":"Skipped · recent","unit":"percent"}
+    {"id":"submittedFps","label":"Submitted FPS","unit":"frames/s"},
+    {"id":"presentedFps","label":"Render callback FPS","unit":"frames/s"},
+    {"id":"recentRendererDiscardPercent","label":"Renderer discard %","unit":"percent"}
   ],
   "totals": [
     {"id":"decoded","label":"Decoded","unit":"frames"},
-    {"id":"presented","label":"Presented","unit":"frames"},
-    {"id":"skipped","label":"Skipped","unit":"frames"}
+    {"id":"presented","label":"Render callbacks","unit":"frames"},
+    {"id":"skipped","label":"Renderer discards","unit":"frames"}
   ],
   "video": [
     {"id":"videoCodec","label":"Codec","unit":"text"},
@@ -62,7 +63,7 @@
     "queueExamples": ["0 (3) / 256","0.0 (8.0) / 512.0 KiB","0.0 (11.0) / 500.0 ms","0 (0) / 256","0.0 (0.0) / 512.0 KiB","0.0 (0.0) / 500.0 ms"],
     "lastActivity": "Monotonic age since last fully received valid media packet; control uses last valid control message, not oldest queue age.",
     "rtt": "Only Control has matching-own-nonce RTT; Video and Audio are not applicable.",
-    "skippedRecent": "recent skipped / (recent actual presented + recent skipped); unavailable or empty denominator is N/A.",
+    "recentRendererDiscardPercent": "Recent explicit renderer discards / (submissions + explicit renderer discards); unavailable or empty denominator is N/A. No callback or network loss counters are used.",
     "queueSpan": "Actual packet-start timestamp span / selected per-track maximum; safety byte and packet caps may also apply.",
     "audioDeltaFormat": "total (last +increase) ms, e.g. 470.0 (last +5.0) ms; a zero or unavailable increase never replaces the last positive increase. Before the first positive increase the display is total (last N/A) ms; absent/stale audio is N/A. Both values use the same sample-frame-derived millisecond unit; positive increases below 0.1 ms display +<0.1. Compact panels omit the final ms because their captions include ms and retain a space before the parenthesis.",
     "audioDeltaReset": "A session, audio instance/owner/codec change, counter regression or explicit reset clears last positive increases; absent audio statistics on the same owner/codec/instance clear the display but retain history for return. Stale snapshots clear audio and increases.",

@@ -551,6 +551,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, TextureView.SurfaceText
                         }
                     } }, supportsPlaybackStatistics = true, receiveCapabilities = { receiveCapabilities.get() },
                     videoSurface = { format -> presentationSurface(format, run) },
+                    nativeHdrSurfaceAvailable = { current(run) && run.hdrSurface.isValid },
                     liveCastAccess = dev.redrain.cast.diagnostics.LiveSummaryRuntime.receiver(this, run) { current(run) })
                 checkNotNull(run.server).start()
                 dev.redrain.cast.diagnostics.LiveSummaryRuntime.receiverStarted(run)

@@ -335,7 +335,8 @@ abstract class TrackWorker(
                         capture: TelemetryRegistry.ReceiverQueueCapture?,
                         token: DiagnosticRecorder.ReceiverQueueToken?,
                         events: MutableList<TimingReservation>, waitOnPressure: ((Long, Boolean) -> Boolean)? = null,
-                        previousBoundedPressure: QueuePressure? = null): AdmissionAttempt = synchronized(monitor) {
+                        previousBoundedPressure: QueuePressure? = null,
+                        guardAdmission: ((() -> Unit) -> Boolean)? = null): AdmissionAttempt = synchronized(monitor) {
         if (!running.get()) throw TrackStoppedException()
         val valid = diagnosticSession == session && diagnosticGeneration == generation &&
             (capture == null || capture.current())
@@ -362,14 +363,22 @@ abstract class TrackWorker(
             (measuredPressure == null || !arrival || waitOnPressure == null ||
                 !expired && waitOnPressure(deadline, false))
         val pressure = if (mayWait || deadline == null) measuredPressure else measuredPressure?.copy(waitedMs = 0)
+        val queuedBefore = queue.size
+        val spanBefore = if (timing?.detailEnabled == true) budget.spanLocked() else 0
+        fun enqueue() {
+            budget.addCheckedLocked(packet)
+            queue.addLast(packet)
+        }
+        if (guardAdmission != null && !guardAdmission { if (pressure == null) enqueue() })
+            throw TrackStoppedException()
         if (timing != null) {
             val now = causalNowNs()
             if (pressure != null) timing.pressure(now, session, generation, pressure.limit.ordinal)
             reserveTiming(events, timing, now, generation, packet,
                 if (pressure == null) DiagnosticAudioTiming.ADMITTED else DiagnosticAudioTiming.ADMISSION_PRESSURE,
-                queue.size.toLong(), retainedInputBytes.toLong())
+                queuedBefore.toLong(), retainedInputBytes.toLong())
             if (timing.detailEnabled) reserveTiming(events, timing, now, generation, packet,
-                DiagnosticAudioTiming.QUEUE_DETAIL, budget.spanLocked(),
+                DiagnosticAudioTiming.QUEUE_DETAIL, spanBefore,
                 admittedAt.firstOrNull()?.let { (now - it).coerceAtLeast(0) } ?: -1)
         }
         val oversized = pressure != null && packet.bytes.size > pressure.maxBytes
@@ -381,8 +390,7 @@ abstract class TrackWorker(
         var queueState: QueueState? = null
         var diagnostic: QueueDiagnostic? = null
         if (pressure == null) {
-            budget.addCheckedLocked(packet)
-            queue.addLast(packet)
+            if (guardAdmission == null) enqueue()
             publishRetention()
             if (track == 2) lastAudioAdmissionNs = System.nanoTime()
             if (activeCapture != null) {
@@ -436,7 +444,8 @@ abstract class TrackWorker(
 
     private fun admission(packet: AccessUnit, durationUs: Long, started: Long, deadline: Long?,
                           arrival: Boolean, waitOnPressure: ((Long, Boolean) -> Boolean)? = null,
-                          previousBoundedPressure: QueuePressure? = null): AdmissionAttempt {
+                          previousBoundedPressure: QueuePressure? = null,
+                          guardAdmission: ((() -> Unit) -> Boolean)? = null): AdmissionAttempt {
         val session = diagnosticSession
         val generation = diagnosticGeneration
         val capture = if (track == 2) TelemetryRegistry.beginReceiverQueueCapture(session) else null
@@ -444,7 +453,7 @@ abstract class TrackWorker(
         val events = ArrayList<TimingReservation>(3)
         val result = try {
             val value = attempt(packet, durationUs, started, deadline, arrival, session, generation, capture, token,
-                events, waitOnPressure, previousBoundedPressure)
+                events, waitOnPressure, previousBoundedPressure, guardAdmission)
             publishTiming(events)
             publishAttempt(capture, token, generation, packet, value)
             value
@@ -457,6 +466,11 @@ abstract class TrackWorker(
 
     fun tryOffer(packet: AccessUnit, durationUs: Long = -1): QueuePressure? =
         admission(packet.also { it.markReceiverArrival(causalNowNs()) }, durationUs, 0, null, true).pressure
+
+    internal fun tryOfferGuarded(packet: AccessUnit, durationUs: Long,
+                                 guardAdmission: (() -> Unit) -> Boolean): QueuePressure? =
+        admission(packet.also { it.markReceiverArrival(causalNowNs()) }, durationUs, 0, null, true,
+            guardAdmission = guardAdmission).pressure
 
     fun offer(packet: AccessUnit, durationUs: Long = -1) {
         boundedOffer(packet, durationUs, waitOnPressure = null)

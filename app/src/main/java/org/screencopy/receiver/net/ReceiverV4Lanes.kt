@@ -11,6 +11,10 @@ import org.screencopy.receiver.protocol.integer
 import org.screencopy.receiver.protocol.protocolRequire
 import org.screencopy.receiver.protocol.string
 import org.screencopy.receiver.protocol.AudioRecoveryCommit
+import org.screencopy.receiver.protocol.WindowsCodedAudioTiming
+import org.screencopy.receiver.media.AudioFormat
+import org.screencopy.receiver.media.AudioPlayer
+import org.screencopy.receiver.media.PlaybackException
 import org.screencopy.receiver.protocol.AudioTrackFailure
 import org.screencopy.receiver.protocol.StreamRecoveryProtocol
 import java.util.concurrent.CompletableFuture
@@ -26,7 +30,8 @@ internal class ReceiverV4Lanes(
     private val token: String,
     enabledTracks: Set<Int>,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
-    val presentation: org.screencopy.receiver.media.AudioLedPresentation? = null
+    val presentation: org.screencopy.receiver.media.AudioLedPresentation? = null,
+    private val windowsEstimatedAudioLed: Boolean = false
 ) {
     class Lease internal constructor(val identity: LaneV4)
     data class Retirement(val lease: Lease, val sourceGeneration: Long, val worker: Any?)
@@ -35,7 +40,8 @@ internal class ReceiverV4Lanes(
     class PreparedConfiguration internal constructor(
         internal val lease: Lease, internal val message: Message,
         internal val canonical: String, internal val compressedAudio: Boolean,
-        internal val deferredAudio: Boolean, internal val audioFormat: List<Any?>
+        internal val deferredAudio: Boolean, internal val audioFormat: List<Any?>,
+        internal val windowsTiming: WindowsCodedAudioTiming?
     )
     class PreparedReady internal constructor(
         internal val lease: Lease, internal val generation: Long,
@@ -87,6 +93,7 @@ internal class ReceiverV4Lanes(
         val recoveryEpoch: Long = 0,
         val configuration: Message? = null, val worker: Any? = null,
         val deferredAudio: Boolean = false,
+        val windowsTiming: WindowsCodedAudioTiming? = null,
         val keyPts: Long? = null, val protectedPts: Long? = null,
         val presentedPts: Long? = null, val completed: Boolean = false,
         val readyNonce: String? = null,
@@ -178,6 +185,7 @@ internal class ReceiverV4Lanes(
         return synchronized(slot.lock) {
             val current = state(lease) ?: return false
             if (current.phase != Phase.ACK) return false
+            if (windowsAudio(lease)) requireAudioDeadline(slot, current)
             slot.lastAcknowledgedIncarnation = lease.identity.incarnation
             slot.current = current.copy(phase = Phase.CONFIG, deadline = deadline)
             true
@@ -186,20 +194,25 @@ internal class ReceiverV4Lanes(
 
     fun configure(lease: Lease, message: Message): Boolean = configureGeneration(lease, message) != null
 
-    fun prepareConfiguration(lease: Lease, message: Message): PreparedConfiguration {
+    fun prepareConfiguration(lease: Lease, message: Message,
+                             audioFormat: AudioFormat? = null): PreparedConfiguration {
         val configuration = message.copy(payload = message.payload.copyOf())
         lease.identity.requireConfig(configuration)
         val json = configuration.json()
         val deferred = AudioRecoveryCommit.deferred(json)
+        val windowsAudio = windowsAudio(lease)
         protocolRequire(json.opt("codec") !in setOf("aac", "opus") || !json.has("recoveryPtsUs"),
             "Compressed V4 CONFIG cannot commit an audio cutoff")
         val source = JSONObject(json.toString()).also {
             it.remove("incarnation"); it.remove("recoveryPtsUs"); it.remove("audioRecovery")
-            it.remove("recoveryOrigin"); it.remove("recoveryCauseName")
+            if (!windowsAudio) {
+                it.remove("recoveryOrigin"); it.remove("recoveryCauseName")
+            }
         }
+        val windowsTiming = if (windowsAudio && deferred) WindowsCodedAudioTiming(checkNotNull(audioFormat)) else null
         return PreparedConfiguration(lease, configuration, canonical(source),
             json.opt("codec") in setOf("aac", "opus"), deferred,
-            listOf("codec", "sampleRate", "channels").map { source.opt(it) })
+            listOf("codec", "sampleRate", "channels").map { source.opt(it) }, windowsTiming)
     }
 
     fun configureGeneration(lease: Lease, message: Message): ConfigurationChange? =
@@ -215,6 +228,12 @@ internal class ReceiverV4Lanes(
         val slot = slot(lease.identity.track)
         val (change, cancelled) = synchronized(slot.lock) {
             val current = state(lease) ?: return null
+            val windowsAudio = windowsAudio(lease)
+            if (windowsAudio) {
+                requireAudioDeadline(slot, current)
+                protocolRequire(slot.lastSourceGeneration == 0L || message.generation == slot.lastSourceGeneration,
+                    "Windows audio source restarts require a new cast", "UNSUPPORTED_CONFIG")
+            }
             val advancingVideo = lease.identity.track == 1 &&
                 current.phase in setOf(Phase.READY, Phase.ACTIVE) &&
                 message.generation > checkNotNull(current.configuration).generation
@@ -238,11 +257,11 @@ internal class ReceiverV4Lanes(
             val replaced = current.retirement().takeIf { advancingVideo }
             presentation?.retire(lease.identity.track, replaced?.worker)
             slot.current = State(lease, Phase.CONSTRUCT,
-                if (advancingVideo && current.phase != Phase.ACTIVE) current.deadline else deadline,
+                if (windowsAudio || advancingVideo && current.phase != Phase.ACTIVE) current.deadline else deadline,
                 recoveryEpoch = slot.recoveryEpoch,
                 recoveryDeadline = if (advancingVideo && current.phase != Phase.ACTIVE)
                     current.recoveryDeadline ?: current.deadline else null,
-                configuration = configuration, deferredAudio = prepared.deferredAudio)
+                configuration = configuration, deferredAudio = prepared.deferredAudio, windowsTiming = prepared.windowsTiming)
             ConfigurationChange(replaced) to current.readyWrite.takeUnless { current.readyWriteReserved }
         }
         cancelReady(cancelled, completions)
@@ -256,7 +275,8 @@ internal class ReceiverV4Lanes(
             val current = state(lease, sourceGeneration) ?: return false
             if (current.phase != Phase.CONSTRUCT) return false
             slot.current = current.copy(phase = Phase.INSTALLED, worker = worker)
-            presentation?.install(lease.identity.track, worker)
+            presentation?.install(lease.identity.track, worker,
+                supportsAndroidInterpolation = (worker as? AudioPlayer)?.supportsAndroidInterpolation == true)
             true
         }
     }
@@ -283,8 +303,9 @@ internal class ReceiverV4Lanes(
         return synchronized(slot.lock) {
             val current = state(lease, sourceGeneration, worker) ?: return null
             if (current.phase != Phase.INSTALLED || current.deferredAudio != prepared.deferred) return null
+            if (windowsAudio(lease)) requireAudioDeadline(slot, current)
             slot.current = current.copy(phase = Phase.READY,
-                deadline = minOf(deadline, current.recoveryDeadline ?: deadline),
+                deadline = if (windowsAudio(lease)) current.deadline else minOf(deadline, current.recoveryDeadline ?: deadline),
                 readyNonce = prepared.nonce)
             if (prepared.nonce != null)
                 slot.lastAudioReady = AudioReadyReceipt(lease.identity.incarnation, sourceGeneration, prepared.nonce)
@@ -345,6 +366,12 @@ internal class ReceiverV4Lanes(
             protocolRequire(now < current.deadline &&
                 slot.unresolvedAt?.let { now - it < 10_000 } != false,
                 "Audio recovery READY write deadline expired", "TIMEOUT")
+            current.windowsTiming?.let { timing ->
+                val frame = timing.sourceFrame(commit.recoveryPtsUs)
+                protocolRequire(frame != null &&
+                    (frame == timing.sourceFrameForAuZero) == (commit.bootstrap == AudioRecoveryCommit.Bootstrap.INITIAL),
+                    "Windows audio COMMIT does not identify a valid bootstrap AU", "AUDIO_FAILED")
+            }
             protocolRequire(current.firstAudioPtsUs == null || current.firstAudioPtsUs == commit.recoveryPtsUs,
                 "First audio access unit does not match COMMIT")
             slot.current = current.copy(pendingCommit = commit)
@@ -476,6 +503,7 @@ internal class ReceiverV4Lanes(
         return synchronized(slot.lock) {
             val current = state(lease, message.generation, worker) ?: return false
             if (current.phase != Phase.READY && current.phase != Phase.ACTIVE) return false
+            if (windowsAudio(lease)) checkAudioAdmissionDeadline(slot, current)
             if (message.track == 2 && current.firstAudioPtsUs == null) {
                 protocolRequire(!current.commitValidated || message.ptsUs == current.commitCutoffUs,
                     "First audio access unit does not match COMMIT")
@@ -483,6 +511,37 @@ internal class ReceiverV4Lanes(
             }
             true
         }
+    }
+
+    private fun windowsAudio(lease: Lease) = windowsEstimatedAudioLed && lease.identity.track == 2
+
+    /** Called at the encoded queue boundary, before making the packet visible to the worker. */
+    fun admitWindowsAudio(lease: Lease, generation: Long, worker: Any, enqueue: () -> Unit): Boolean {
+        require(windowsAudio(lease))
+        val slot = slot(2)
+        return synchronized(slot.lock) {
+            val current = state(lease, generation, worker) ?: return false
+            if (current.phase != Phase.READY && current.phase != Phase.ACTIVE) return false
+            checkAudioAdmissionDeadline(slot, current)
+            enqueue()
+            true
+        }
+    }
+
+    private fun checkAudioAdmissionDeadline(slot: Slot, current: State) {
+        val now = clock()
+        if ((current.phase == Phase.READY && audioDeadlineReached(slot, current, now) &&
+                !settlePublishedWrite(slot, current)) ||
+            slot.unresolvedAt?.let { now - it >= 10_000 } == true)
+            throw PlaybackException("Windows audio lane deadline expired", "TIMEOUT")
+    }
+
+    private fun audioDeadlineReached(slot: Slot, current: State, now: Long) =
+        now >= current.deadline || slot.unresolvedAt?.let { now - it >= 10_000 } == true
+
+    private fun requireAudioDeadline(slot: Slot, current: State) {
+        if (audioDeadlineReached(slot, current, clock()))
+            throw PlaybackException("Windows audio lane deadline expired", "TIMEOUT")
     }
 
     /** Call only after real decoding and successful protection of the usable recovery picture. */
@@ -565,6 +624,26 @@ internal class ReceiverV4Lanes(
 
     fun audioWriteCompleted(prepared: PreparedAudioWrite, at: Long) {
         prepared.gate.compareAndSet(AudioWriteState.Pending, AudioWriteState.Written(prepared, at))
+    }
+
+    fun claimWindowsAudioWrite(prepared: PreparedAudioWrite, claim: () -> Boolean): Boolean {
+        require(windowsAudio(prepared.lease))
+        val slot = slot(2)
+        return synchronized(slot.lock) {
+            val current = state(prepared.lease, prepared.generation, prepared.worker) ?: return false
+            validAudioWrite(current, prepared) &&
+                prepared.gate.get() === AudioWriteState.Pending &&
+                !audioDeadlineReached(slot, current, clock()) && claim()
+        }
+    }
+
+    fun claimWindowsAudioReady(lease: Lease, generation: Long, worker: Any, claim: () -> Boolean): Boolean {
+        require(windowsAudio(lease))
+        val slot = slot(2)
+        return synchronized(slot.lock) {
+            val current = state(lease, generation, worker) ?: return false
+            current.phase == Phase.READY && !audioDeadlineReached(slot, current, clock()) && claim()
+        }
     }
 
     private fun matchesAudioMessage(current: State, message: Message, json: JSONObject): Boolean =

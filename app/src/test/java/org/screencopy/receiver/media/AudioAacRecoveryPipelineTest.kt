@@ -34,7 +34,13 @@ class AudioAacRecoveryPipelineTest {
     @Test fun aacRecoveryRejectsUnmatchedPrimingOutputAfterWarmupWithoutProof() =
         exerciseAttestedAacRecovery(mismatch = true)
 
-    private fun exerciseAttestedAacRecovery(mismatch: Boolean = false) {
+    @Test fun windowsAacUsesOneFullWarmupAuAndTrimsOnlyRemainingEncoderPriming() =
+        exerciseAttestedAacRecovery(windows = true)
+
+    @Test fun windowsAacCannotPublishOutputWhenDecodedPtsDoesNotMatch() =
+        exerciseAttestedAacRecovery(mismatch = true, windows = true)
+
+    private fun exerciseAttestedAacRecovery(mismatch: Boolean = false, windows: Boolean = false) {
         val origin = 3_000_000L
         val pts = listOf(origin - 22_667, origin - 1_334, origin + 20_000)
         val codec = mock(MediaCodec::class.java)
@@ -81,7 +87,8 @@ class AudioAacRecoveryPipelineTest {
             beginAudioRecovery()
         }
         val format = AudioFormat("aac", 48000, 2, byteArrayOf(0x11, 0x90.toByte()), preSkip = 2112,
-            sourceClockQualified = true, sourcePcmOriginUs = origin)
+            sourceClockQualified = !windows, sourcePcmOriginUs = origin, estimatedSourceClock = windows,
+            windowsEstimatedSourceClock = windows)
         testAudioPlayer(format, clock, { code, detail -> fail("$code: $detail") }, { output },
             aacFactory = { codec }).use { player ->
             var firstPtsUs: Long? = null

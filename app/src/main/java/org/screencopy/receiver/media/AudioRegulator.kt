@@ -535,9 +535,12 @@ internal class AudioPresentationTimeline(private val rate: Int, trackPlayedSourc
     private var deviceWritten = 0L
     private var sourceWritten = 0L
     private var sourcePresented = 0L
-    private data class OriginalSpan(val start: Long, val end: Long, val sourceStart: Long, val sourceUnits: Long)
+    private data class OriginalSpan(val start: Long, val end: Long, val sourceStart: Long, val sourceUnits: Long,
+                                    val region: Long = 0)
     private val original = ArrayDeque<OriginalSpan>()
     private var playedSourceSpans = if (trackPlayedSource) ArrayDeque<OriginalSpan>() else null
+    private var playedSourceRegion = 0L
+    private var playedSourceEndUnits: Long? = null
     private val proofSpans = ArrayDeque<OriginalSpan>()
     private var proofComplete = false
     private var exactMapping = true
@@ -569,7 +572,7 @@ internal class AudioPresentationTimeline(private val rate: Int, trackPlayedSourc
         if (span == null || frame <= span.start || span.sourceUnits <= 0)
             return SourceObservation(coverage, null, unmapped = true)
         val units = span.sourceStart + (frame - span.start) * span.sourceUnits / (span.end - span.start)
-        return SourceObservation(coverage, PlayedSourcePoint(units / rate, stamp))
+        return SourceObservation(coverage, PlayedSourcePoint(units / rate, stamp, span.region))
     }
 
     @Synchronized fun discardCoverage(timing: AudioOutputTiming,
@@ -650,9 +653,16 @@ internal class AudioPresentationTimeline(private val rate: Int, trackPlayedSourc
                     originalSourceStartUnits ?: 0, units))
             }
             playedSourceSpans?.let {
+                val mappedStart = originalSourceStartUnits?.takeIf { source && units > 0 }
+                // Match input continuity: integer-us wire PTS can differ by less than one microsecond.
+                if (mappedStart == null ||
+                    playedSourceEndUnits?.let { end -> abs(end - mappedStart) >= rate } == true)
+                    playedSourceRegion++
+                playedSourceEndUnits = mappedStart?.let { start -> Math.addExact(start, units) }
                 if (it.size >= rate / 4 + 2) it.removeFirst()
                 it.addLast(OriginalSpan(deviceWritten, deviceWritten + accepted,
-                    originalSourceStartUnits ?: 0, if (originalSourceStartUnits != null) units else 0))
+                    originalSourceStartUnits ?: 0, if (originalSourceStartUnits != null) units else 0,
+                    playedSourceRegion))
             }
             submittedUnits(accepted, units)
         }
@@ -712,6 +722,8 @@ internal class AudioPresentationTimeline(private val rate: Int, trackPlayedSourc
         sourcePresented = 0
         original.clear()
         playedSourceSpans?.clear()
+        playedSourceRegion++
+        playedSourceEndUnits = null
         proofSpans.clear()
         proofComplete = false
         exactMapping = true

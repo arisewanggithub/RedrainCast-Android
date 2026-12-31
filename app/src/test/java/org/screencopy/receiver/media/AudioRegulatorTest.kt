@@ -200,6 +200,45 @@ class AudioRegulatorTest {
         assertFalse(timeline.observeSource(paddingTiming.copy(qualifiedTimestampFrames = null), nativeNs).unmapped)
     }
 
+    @Test fun playedSourceRegionToleranceIsStrictlyLessThanOneMicrosecondInEitherDirection() {
+        val now = 1_000_000_000L
+        val start = 2_000_000L * rate
+        for (difference in listOf(-rate.toLong(), 1L - rate, rate - 1L, rate.toLong())) {
+            val timeline = AudioPresentationTimeline(rate, trackPlayedSource = true)
+            timeline.write(true, 2, 480, originalSourceStartUnits = start) { 960 }
+            timeline.write(true, 2, 480, originalSourceStartUnits = start + 480_000_000L + difference) { 960 }
+            fun region(frame: Long) = checkNotNull(timeline.observeSource(
+                AudioOutputTiming(rate, 4000, 960, frame, frame, 0, AudioClockSource.TIMESTAMP,
+                    timestampAtNs = now, qualifiedTimestampFrames = frame), now).point).region
+            assertEquals("difference=$difference", difference > -rate && difference < rate, region(240) == region(720))
+        }
+    }
+
+    @Test fun playedSourceRegionsFenceSkippedPaddingGapsAndTimelineReset() {
+        val timeline = AudioPresentationTimeline(rate, trackPlayedSource = true)
+        val now = 1_000_000_000L
+        val source = 2_000_000L
+        fun write(startUs: Long) =
+            timeline.write(true, 2, 480, originalSourceStartUnits = startUs * rate) { 960 }
+        fun point(frame: Long): PlayedSourcePoint = checkNotNull(timeline.observeSource(
+            AudioOutputTiming(rate, 4000, 4000, frame, frame, 0, AudioClockSource.TIMESTAMP,
+                timestampAtNs = now, qualifiedTimestampFrames = frame), now).point)
+        write(source)
+        write(source + 10_000)
+        timeline.write(false, 2, 480) { 960 }
+        write(source + 20_000)
+        write(source + 40_000)
+        val first = point(240)
+        assertEquals(first.region, point(720).region)
+        val afterPadding = point(1680)
+        assertNotEquals(first.region, afterPadding.region)
+        val afterGap = point(2160)
+        assertNotEquals(afterPadding.region, afterGap.region)
+        timeline.clear()
+        write(source + 50_000)
+        assertNotEquals(afterGap.region, point(240).region)
+    }
+
     @Test fun sourceProofSurvivesDiscardMappingLossAndGapsButNotSilenceOrStaleTiming() {
         val timeline = AudioPresentationTimeline(rate)
         fun timing(frame: Long, source: AudioClockSource = AudioClockSource.TIMESTAMP,

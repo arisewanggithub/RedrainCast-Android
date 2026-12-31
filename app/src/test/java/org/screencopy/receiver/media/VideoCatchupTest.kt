@@ -8,6 +8,139 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 class VideoCatchupTest {
+    @Test fun confirmedInterpolationPreservesCadenceLatencyAndTwoBufferBound() {
+        for (android in listOf(false, true)) for (fps in if (android) listOf(45, 50, 60) else listOf(48, 60, 120, 240)) {
+            val offsets = (0 until fps).map { it * 1_000_000L / fps }
+            Fixture(offsets, frameRate = fps).use { fixture ->
+                val basePts = 8_000_000_000L
+                val audio = Any()
+                val presentation = confirmedPolicy(android).apply {
+                    install(1, fixture.player)
+                    install(2, audio)
+                }
+                fixture.player.audioLedPresentation = presentation
+                fixture.decode()
+                val cadence = if (android) listOf(32_000L, 46_000L, 38_000L, 56_000L, 28_000L) else listOf(40_000L)
+                var nextAnchorUs = 0L
+                var anchor = 0
+                for (tick in 0..550) {
+                    val us = tick * 2_000L
+                    fixture.now.set(1_000_000_000L + us * 1000)
+                    if (us == nextAnchorUs) {
+                        presentation.publish(audio, PlayedSourcePoint(basePts + us, fixture.now.get()))
+                        nextAnchorUs += cadence[anchor++ % cadence.size]
+                    }
+                    fixture.step()
+                    assertTrue(fixture.decoder.renderedPts.last() <= basePts + maxOf(0, us - 80_000))
+                }
+                assertEquals("$fps FPS", offsets.map { basePts + it }, fixture.decoder.renderedPts)
+                assertTrue("$fps FPS must not lose frames under regular authority", fixture.decoder.skipped.isEmpty())
+                for (index in 1 until offsets.size) {
+                    val lagUs = (fixture.decoder.renderTimes[index] - 1_000_000_000L) / 1000 - offsets[index]
+                    assertTrue("$fps FPS latency $lagUs", lagUs in 80_000..81_999)
+                }
+                assertTrue(fixture.decoder.maximumOutstanding <= 2)
+            }
+        }
+    }
+
+    @Test fun interpolationWaitsAcrossMissingAuthorityAndUsesExistingBoundedCatchupAfterOverload() {
+        val offsets = (0..100).map { it * 5_000L }
+        for (android in listOf(false, true)) Fixture(offsets).use { fixture ->
+            val basePts = 8_000_000_000L
+            val audio = Any()
+            val presentation = confirmedPolicy(android).apply {
+                install(1, fixture.player)
+                install(2, audio)
+            }
+            fixture.player.audioLedPresentation = presentation
+            fixture.decode()
+            fixture.step()
+            presentation.publish(audio, PlayedSourcePoint(basePts, fixture.now.get()))
+            presentation.publish(audio, PlayedSourcePoint(basePts + 40_000, fixture.now.addAndGet(40_000_000)))
+            fixture.now.addAndGet(200_000_000)
+            repeat(3) { fixture.step() }
+            assertEquals(listOf(basePts), fixture.decoder.renderedPts)
+            assertTrue(fixture.decoder.skipped.isEmpty())
+            assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO, fixture.player.manualAudioHold)
+            presentation.publish(audio, PlayedSourcePoint(basePts + 240_000, fixture.now.get()))
+            fixture.step()
+            assertEquals(listOf(basePts), fixture.decoder.renderedPts)
+            presentation.publish(audio, PlayedSourcePoint(basePts + 280_000, fixture.now.addAndGet(40_000_000)))
+            fixture.now.addAndGet(60_000_000)
+            fixture.step()
+            // Catch-up is bounded to eight replacements per worker turn, not an unbounded drain.
+            assertTrue(fixture.decoder.skipped.size <= 8)
+            assertTrue(fixture.decoder.renderedPts.last() <= basePts + 260_000)
+            repeat(8) { fixture.step() }
+            assertEquals(basePts + 260_000, fixture.decoder.renderedPts.last())
+            assertTrue(fixture.decoder.maximumOutstanding <= 2)
+            assertEquals(AudioLedPresentation.Mode.AUDIO, fixture.player.manualAudioHold)
+        }
+    }
+
+    @Test fun protectedRecoveryStillBypassesMissingInterpolationBracket() {
+        for (android in listOf(false, true)) Fixture(listOf(0L, 20_000L, 40_000L, 60_000L)).use { fixture ->
+            fixture.player.audioLedPresentation = confirmedPolicy(android).apply {
+                install(1, fixture.player)
+            }
+            fixture.player.onDecoded = {
+                if (it == 8_000_040_000L) assertTrue(fixture.player.protectRecoveryPicture(it))
+            }
+            fixture.decode()
+            repeat(3) { fixture.step() }
+            assertEquals(listOf(0, 2), fixture.decoder.rendered)
+            assertEquals(listOf(1), fixture.decoder.skipped)
+            assertFalse(fixture.player.followingAudio())
+        }
+    }
+
+    @Test fun androidAudioBasisNotificationCannotRetireTheLaneBeforeTheReportedRelease() {
+        Fixture(listOf(0L, 20_000L, 40_000L)).use { fixture ->
+            val audio = Any()
+            val basePts = 8_000_000_000L
+            val policy = confirmedPolicy(android = true).apply {
+                install(1, fixture.player)
+                install(2, audio)
+            }
+            fixture.player.audioLedPresentation = policy
+            fixture.player.onPresentationBasis = {
+                if (it == AudioLedPresentation.Mode.AUDIO) {
+                    assertEquals(listOf(0, 1), fixture.decoder.rendered)
+                    policy.retire(2, audio)
+                }
+            }
+            fixture.decode()
+            fixture.step()
+            policy.publish(audio, PlayedSourcePoint(basePts, fixture.now.get()))
+            policy.publish(audio, PlayedSourcePoint(basePts + 40_000, fixture.now.addAndGet(40_000_000)))
+            fixture.now.addAndGet(60_000_000)
+            fixture.step()
+            fixture.now.addAndGet(20_000_000)
+            fixture.step()
+            assertEquals(listOf(0, 1), fixture.decoder.rendered)
+            assertTrue(fixture.decoder.skipped.isEmpty())
+        }
+    }
+
+    @Test fun recoveryCutoffCountsDecodedDiscardWithoutNotifyingRecoveryProof() {
+        Fixture(listOf(0L, 20_000L)).use { fixture ->
+            val proofPts = mutableListOf<Long>()
+            fixture.player.discardOutputBeforePts = 8_000_020_000L
+            fixture.player.onDecoded = { proofPts.add(it) }
+            fixture.decode()
+            repeat(2) { fixture.step() }
+            assertEquals(listOf(0), fixture.decoder.skipped)
+            assertEquals(listOf(8_000_020_000L), proofPts)
+            val stats = fixture.player.videoStatistics()
+            assertEquals(2L, stats.decoded)
+            assertEquals(1L, stats.skipped)
+        }
+    }
+
+    private fun confirmedPolicy(android: Boolean) =
+        AudioLedPresentation(estimated = true, windowsEstimated = !android, androidEstimated = android)
+
     @Test fun delayedAdmissionUsesHoldAtDeadlineNotAtRetry() {
         var now = 100L
         val admission = ManualAudioAdmission { now }
@@ -1067,7 +1200,8 @@ class VideoCatchupTest {
         }
     }
 
-    private class Fixture(offsets: List<Long>, indices: List<Int> = offsets.indices.toList()) : AutoCloseable {
+    private class Fixture(offsets: List<Long>, indices: List<Int> = offsets.indices.toList(),
+                          frameRate: Int = 50) : AutoCloseable {
         val now = AtomicLong(1_000_000_000)
         val clock = PlaybackClock(now::get)
         val timeline = VideoSchedulingTimeline(now::get)
@@ -1075,7 +1209,7 @@ class VideoCatchupTest {
         val errors = mutableListOf<String>()
         val rotations = mutableListOf<Int>()
         var onFailure: () -> Unit = {}
-        val player = VideoPlayer(VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), 50),
+        val player = VideoPlayer(VideoFormat("video/avc", 640, 360, listOf(byteArrayOf(1)), frameRate),
             clock, { code, detail -> errors.add("$code: $detail"); onFailure() }, decoder,
             onRotation = rotations::add, videoTimeline = timeline)
         private val step = VideoPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }

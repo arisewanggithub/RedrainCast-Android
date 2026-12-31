@@ -80,6 +80,7 @@ internal class AndroidVideoDecoder(format: VideoFormat, surface: Surface, onPres
     private val expectedHeight = format.height
     private val color = format.videoColor
     private val toneMapToSdr = format.toneMapToSdr
+    private val windowsAv1Sdr = format.windowsAv1Sdr
     private val mime = format.mime
     private var statisticsEnabled: () -> Boolean = { false }
     override fun statisticsDemand(enabled: () -> Boolean) { statisticsEnabled = enabled }
@@ -132,6 +133,10 @@ internal class AndroidVideoDecoder(format: VideoFormat, surface: Surface, onPres
             val actual = decoder.outputFormat
             validateRaster(actual, expectedWidth, expectedHeight)
             if (color != null) validateColor(actual, toneMapToSdr)
+            if (windowsAv1Sdr) try { WindowsAv1Video.validateOutput(actual) }
+            catch (error: org.screencopy.receiver.protocol.ProtocolException) {
+                throw PlaybackException(checkNotNull(error.message), error.code).apply { initCause(error) }
+            }
             pendingStatisticsFormat = actual
         }
         if (index >= 0 && statisticsEnabled()) pendingStatisticsFormat?.let {

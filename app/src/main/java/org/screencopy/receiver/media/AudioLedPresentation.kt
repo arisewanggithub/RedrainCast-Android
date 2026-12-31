@@ -3,21 +3,33 @@ package org.screencopy.receiver.media
 import java.util.concurrent.atomic.AtomicReference
 
 /** One session-wide publication. Lane install/retirement and render admission share this order. */
-internal class AudioLedPresentation(val estimated: Boolean = false) {
+internal class AudioLedPresentation(val estimated: Boolean = false,
+                                    private val windowsEstimated: Boolean = false,
+                                    val androidEstimated: Boolean = false) {
     private companion object {
         const val MAX_SKEW_US = 50_000L
+        // Two ~40 ms native advances leave one advance of jitter room, below native freshness.
+        const val PRESENTATION_DELAY_NS = 80_000_000L
+        const val MAX_ANCHOR_GAP_NS = PRESENTATION_DELAY_NS
+        const val MAX_HISTORY_NS = PRESENTATION_DELAY_NS + MAX_ANCHOR_GAP_NS
+        const val MAX_ANCHORS = 64
     }
     private data class State(val video: Any? = null, val audio: Any? = null,
                              val source: PlayedSourcePoint? = null, val progress: PlayedSourcePoint? = null,
+                             val anchors: List<PlayedSourcePoint> = emptyList(),
+                             val interpolateAndroid: Boolean = false,
                              val stopped: Boolean = false, val videoClosed: Boolean = false)
     private val state = AtomicReference(State())
 
-    fun install(track: Int, worker: Any) {
+    private fun interpolates(current: State) = estimated && (windowsEstimated || current.interpolateAndroid)
+
+    fun install(track: Int, worker: Any, supportsAndroidInterpolation: Boolean = true) {
         state.updateAndGet {
             if (it.stopped) it else if (track == 1) {
                 if (it.videoClosed) it else it.copy(video = worker)
             }
-            else it.copy(audio = worker, source = null, progress = null)
+            else it.copy(audio = worker, source = null, progress = null, anchors = emptyList(),
+                interpolateAndroid = androidEstimated && supportsAndroidInterpolation)
         }
     }
 
@@ -30,7 +42,9 @@ internal class AudioLedPresentation(val estimated: Boolean = false) {
         state.updateAndGet {
             when {
                 track == 1 && it.video === worker -> it.copy(video = null)
-                track == 2 && it.audio === worker -> it.copy(audio = null, source = null, progress = null)
+                track == 2 && it.audio === worker ->
+                    it.copy(audio = null, source = null, progress = null, anchors = emptyList(),
+                        interpolateAndroid = false)
                 else -> it
             }
         }
@@ -39,16 +53,36 @@ internal class AudioLedPresentation(val estimated: Boolean = false) {
     fun stop() { state.set(State(stopped = true)) }
 
     fun invalidate(audio: Any) {
-        state.updateAndGet { if (it.audio === audio && it.source != null) it.copy(source = null) else it }
+        state.updateAndGet {
+            if (it.audio === audio && it.source != null) it.copy(source = null, anchors = emptyList()) else it
+        }
     }
 
     fun publish(audio: Any, source: PlayedSourcePoint) {
         state.updateAndGet {
             val previous = it.progress
-            if (it.audio !== audio || previous != null &&
-                (source.ptsUs <= previous.ptsUs || source.timestampNs <= previous.timestampNs)) it
-            else it.copy(source = source, progress = source)
+            if (it.audio !== audio) it
+            else if (previous != null &&
+                (source.ptsUs <= previous.ptsUs || source.timestampNs <= previous.timestampNs)) {
+                if (interpolates(it) && source != previous)
+                    it.copy(source = null, anchors = emptyList()) else it
+            }
+            else it.copy(source = source, progress = source,
+                anchors = if (interpolates(it)) appendAnchor(it.anchors, source) else emptyList())
         }
+    }
+
+    private fun appendAnchor(anchors: List<PlayedSourcePoint>, source: PlayedSourcePoint): List<PlayedSourcePoint> {
+        val previous = anchors.lastOrNull() ?: return listOf(source)
+        val elapsedNs = source.timestampNs - previous.timestampNs
+        val advanceUs = source.ptsUs - previous.ptsUs
+        // A gross rate discontinuity is not a new interpolation slope. Normal SWR drift is far smaller.
+        if (source.region != previous.region || elapsedNs !in 1..MAX_ANCHOR_GAP_NS ||
+            advanceUs !in 1..MAX_ANCHOR_GAP_NS / 1000 ||
+            advanceUs < elapsedNs / 2000 || advanceUs > elapsedNs / 500)
+            return listOf(source)
+        return (anchors.dropWhile { source.timestampNs - it.timestampNs > MAX_HISTORY_NS } + source)
+            .takeLast(MAX_ANCHORS)
     }
 
     enum class Mode { AUDIO, WAIT_AUDIO, INDEPENDENT, RECOVERY }
@@ -60,13 +94,38 @@ internal class AudioLedPresentation(val estimated: Boolean = false) {
         now - it.timestampNs in 0..AudioPosition.TIMESTAMP_VALID_NS
     }
 
+    private fun confirmedPosition(current: State, now: Long): Long? {
+        val latest = freshSource(current, now) ?: return null
+        val targetNs = now - PRESENTATION_DELAY_NS
+        val anchors = current.anchors
+        for (index in 1 until anchors.size) {
+            val left = anchors[index - 1]
+            val right = anchors[index]
+            if (targetNs < left.timestampNs) return null
+            if (targetNs > right.timestampNs) continue
+            if (now - left.timestampNs !in 0..MAX_HISTORY_NS) return null
+            val elapsedNs = targetNs - left.timestampNs
+            val spanNs = right.timestampNs - left.timestampNs
+            return (left.ptsUs + elapsedNs * (right.ptsUs - left.ptsUs) / spanNs)
+                .coerceAtMost(latest.ptsUs)
+        }
+        return null
+    }
+
     fun sourceAvailable(video: Any, now: Long): Boolean =
-        state.get().let { it.video === video && freshSource(it, now) != null }
+        state.get().let {
+            it.video === video && (if (interpolates(it)) confirmedPosition(it, now) != null
+                else freshSource(it, now) != null)
+        }
 
     private fun decide(current: State, ptsUs: Long, independent: VideoSchedulingClock, now: Long, recovery: Boolean,
                        first: Boolean): Decision {
         if (recovery || estimated && first) return Decision(Mode.RECOVERY, 0)
         val source = freshSource(current, now)
+        if (interpolates(current)) {
+            val position = confirmedPosition(current, now) ?: return Decision(Mode.WAIT_AUDIO, 0)
+            return Decision(Mode.AUDIO, ptsUs - position)
+        }
         if (estimated) return if (source == null) Decision(Mode.WAIT_AUDIO, 0)
             else Decision(Mode.AUDIO, ptsUs - source.ptsUs)
         val position = independent.positionUs
@@ -96,10 +155,10 @@ internal class AudioLedPresentation(val estimated: Boolean = false) {
         // Both pictures are measured against the same clock observation.
         return decision.mode == mode && decision.delayUs < 0 && nextPtsUs > heldPtsUs &&
             advanceUs <= -decision.delayUs &&
-            state.compareAndSet(current, current.copy())
+            confirmAdmission(current, mode, nextPtsUs, ownerCurrent, nanoTime)
     }
 
-    /** A successful CAS orders this call before any competing publication or owner retirement. */
+    /** A successful admission is ordered against publication and retirement by the CAS. */
     fun admit(video: Any, ptsUs: Long, scheduledMode: Mode, recovery: Boolean, first: Boolean,
               independent: VideoSchedulingClock, ownerCurrent: () -> Boolean, nanoTime: () -> Long): Long? {
         val current = state.get()
@@ -107,11 +166,25 @@ internal class AudioLedPresentation(val estimated: Boolean = false) {
         val now = nanoTime()
         val decision = decide(current, ptsUs, independent, now, recovery, first)
         if (decision.mode != scheduledMode || !decision.due) return null
-        return now.takeIf { state.compareAndSet(current, current.copy()) }
+        return now.takeIf { confirmAdmission(current, scheduledMode, ptsUs, ownerCurrent, nanoTime) }
+    }
+
+    private fun confirmAdmission(current: State, mode: Mode, ptsUs: Long, ownerCurrent: () -> Boolean,
+                                 nanoTime: () -> Long): Boolean {
+        val admitted = current.copy()
+        if (!state.compareAndSet(current, admitted)) return false
+        if (current.interpolateAndroid && mode == Mode.AUDIO) {
+            val position = confirmedPosition(current, nanoTime()) ?: return false
+            return ptsUs <= position && ownerCurrent() && state.get() === admitted
+        }
+        // In Windows AUDIO mode, two samples on the same monotonic clock bracket the CAS.
+        // If the second is stale, conservatively decline even if time crossed the cutoff just after the CAS.
+        return !windowsEstimated || mode != Mode.AUDIO ||
+            (if (estimated) confirmedPosition(current, nanoTime()) != null else freshSource(current, nanoTime()) != null)
     }
 }
 
-internal data class PlayedSourcePoint(val ptsUs: Long, val timestampNs: Long)
+internal data class PlayedSourcePoint(val ptsUs: Long, val timestampNs: Long, val region: Long = 0)
 
 /** The video lane can wait on one AU at a time; freeze its deadline outcome across later clock changes. */
 internal class ManualAudioAdmission(private val nanoTime: () -> Long = System::nanoTime) {

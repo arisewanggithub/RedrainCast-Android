@@ -21,6 +21,78 @@ import java.util.concurrent.atomic.AtomicLong
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30])
 class ReceiverV4NativeProofTest {
+    @Test fun windowsAv1AndHdrKeepNativeProofOnStartupAndReplacementAndOrdinaryAudioAuthority() {
+        val sequence = "0a0e00000024c6abdf3efe2404040410".chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val formats = listOf(
+            VideoFormat("video/av01", 854, 480, listOf(sequence), 60, windowsAv1Sdr = true),
+            VideoFormat("video/hevc", 3840, 2160,
+                listOf(org.screencopy.receiver.protocol.HdrVideoTest.configuration()), 60,
+                videoColor = org.screencopy.receiver.protocol.HdrVideoColor())
+        )
+        val step = VideoPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
+        for (format in formats) {
+            val codec = if (format.windowsAv1Sdr) "av1" else "h265"
+            val token = "f".repeat(64)
+            val now = AtomicLong(2_000_000_000)
+            val presentation = AudioLedPresentation(estimated = true, windowsEstimated = true)
+            val lanes = ReceiverV4Lanes(36, token, setOf(1), { 1000 }, presentation)
+            val audio = Any()
+            presentation.install(2, audio)
+            for (incarnation in 1..2) {
+                val lease = lanes.claim(Message.json(Type.HELLO, JSONObject().put("role", "media")
+                    .put("channel", "video").put("token", token).put("incarnation", incarnation), 36)).lease
+                assertTrue(lanes.acknowledged(lease))
+                assertTrue(lanes.configure(lease, Message.json(Type.STREAM_CONFIG, JSONObject()
+                    .put("incarnation", incarnation).put("codec", codec).put("csd", JSONArray()), 36, 1, 1)))
+                val decoder = Decoder()
+                val player = VideoPlayer(format, PlaybackClock(now::get), { code, detail -> fail("$code $detail") }, decoder)
+                val published = mutableListOf<Message>()
+                val proof = ReceiverV4OutputProof(lanes, lease, 1, player, { message, current ->
+                    if (current()) published.add(message)
+                    true
+                }, { fail("Unexpected proof publication failure") })
+                try {
+                    assertTrue(lanes.install(lease, 1, player))
+                    assertNotNull(lanes.ready(lease, 1, player))
+                    player.audioLedPresentation = presentation
+                    proof.attachVideo(player)
+                    val keyPts = 1_000_000L + incarnation * 100_000
+                    assertTrue(proof.acceptedVideoKey(keyPts))
+                    fun packet(pts: Long, key: Boolean) = AccessUnit(pts,
+                        if (format.windowsAv1Sdr) byteArrayOf(0x32, 2, if (key) 0x10 else 0x30, 0)
+                        else byteArrayOf(0, 0, 0, 1, if (key) 0x26 else 2, 1, 0x80.toByte()), key)
+                    player.offer(packet(keyPts, true))
+                    step.invoke(player)
+                    step.invoke(player)
+                    assertEquals(listOf("stream-recovery-key"), published.map { it.json().getString("state") })
+                    assertEquals(listOf(keyPts), decoder.renderSubmitted)
+                    decoder.rendered(keyPts, now.get())
+                    assertEquals(listOf("stream-recovery-key", "stream-recovery-complete"),
+                        published.map { it.json().getString("state") })
+                    player.offer(packet(keyPts + 20_000, false))
+                    step.invoke(player)
+                    step.invoke(player)
+                    assertEquals(listOf(keyPts), decoder.renderSubmitted)
+                    assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO, player.manualAudioHold)
+                    val anchorAtNs = now.addAndGet(40_000_000)
+                    presentation.publish(audio, PlayedSourcePoint(keyPts + 20_000, anchorAtNs))
+                    step.invoke(player)
+                    assertEquals(listOf(keyPts), decoder.renderSubmitted)
+                    presentation.publish(audio, PlayedSourcePoint(keyPts + 60_000, now.addAndGet(40_000_000)))
+                    now.addAndGet(40_000_000)
+                    step.invoke(player)
+                    assertEquals(listOf(keyPts, keyPts + 20_000), decoder.renderSubmitted)
+                    presentation.invalidate(audio)
+                    player.offer(packet(keyPts + 40_000, false))
+                    step.invoke(player)
+                    step.invoke(player)
+                    assertEquals(2, decoder.renderSubmitted.size)
+                    assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO, player.manualAudioHold)
+                } finally { player.close() }
+            }
+        }
+    }
+
     @Test fun longStartupPacketDiscardStillAllowsNativePresentedSourceProof() {
         val session = 35L
         val token = "e".repeat(64)
@@ -192,6 +264,37 @@ class ReceiverV4NativeProofTest {
         } finally { player.close() }
     }
 
+    @Test fun installedAndroidRawLaneRequiresTwoNativeAnchorsForOrdinaryVideo() {
+        val session = 37L
+        val token = "c".repeat(64)
+        val startNs = 1_000_000_000L
+        val startPts = 2_000_000L
+        val policy = AudioLedPresentation(estimated = true, androidEstimated = true)
+        val lanes = ReceiverV4Lanes(session, token, setOf(2), presentation = policy)
+        val lease = lanes.claim(Message.json(Type.HELLO, JSONObject().put("role", "media")
+            .put("channel", "audio").put("token", token).put("incarnation", 1), session)).lease
+        assertTrue(lanes.acknowledged(lease))
+        assertTrue(lanes.configure(lease, Message.json(Type.STREAM_CONFIG, JSONObject()
+            .put("incarnation", 1).put("codec", "raw").put("csd", JSONArray()), session, 2, 1)))
+        val output = object : AudioOutput by VirtualDiscardAudioOutput(48000, 2) {}
+        val format = AudioFormat("pcm", 48000, 2, byteArrayOf(), estimatedSourceClock = true)
+        testAudioPlayer(format, PlaybackClock(), { code, detail -> fail("$code $detail") }, { output }).use { player ->
+            assertTrue(lanes.install(lease, 1, player))
+            val video = Any()
+            policy.install(1, video)
+            val now = startNs + 80_000_000L
+            val independent = VideoSchedulingClock(0, now, startNs, startPts)
+            policy.publish(player, PlayedSourcePoint(startPts, startNs))
+            assertFalse(policy.sourceAvailable(video, now))
+            assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO, policy.schedule(startPts, independent, false, false).mode)
+            assertTrue(policy.schedule(startPts, independent, true, false).due)
+            policy.publish(player, PlayedSourcePoint(startPts + 40_000, startNs + 40_000_000L))
+            assertTrue(policy.sourceAvailable(video, now))
+            assertTrue(policy.schedule(startPts, independent, false, false).due)
+            assertFalse(policy.schedule(startPts + 1, independent, false, false).due)
+        }
+    }
+
     @Test(timeout = 15_000) fun audioProofRequiresPresentedSourceAndFencesRetiredPlayer() {
         val session = 32L
         val token = "b".repeat(64)
@@ -309,14 +412,19 @@ class ReceiverV4NativeProofTest {
         override val supportsRenderedStatistics = true
         var rendered: (Long, Long) -> Unit = { _, _ -> }
         private var output: VideoOutput? = null
+        private val pts = mutableMapOf<Int, Long>()
+        val renderSubmitted = mutableListOf<Long>()
         override fun renderedStatistics(listener: (Long, Long) -> Unit) { rendered = listener }
         override fun dequeueInput() = 0
-        override fun input(index: Int) = ByteBuffer.allocate(16)
+        override fun input(index: Int) = ByteBuffer.allocate(4096)
         override fun queueInput(index: Int, size: Int, ptsUs: Long, keyFrame: Boolean) {
             output = VideoOutput(0, ptsUs, size, 0)
+            pts[0] = ptsUs
         }
         override fun dequeueOutput(): VideoOutput? = output.also { output = null }
-        override fun releaseOutput(index: Int, renderAtNs: Long?) {}
+        override fun releaseOutput(index: Int, renderAtNs: Long?) {
+            if (renderAtNs != null) renderSubmitted.add(checkNotNull(pts[index]))
+        }
         override fun close() {}
     }
 }

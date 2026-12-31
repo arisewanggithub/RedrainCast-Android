@@ -153,7 +153,8 @@ internal class ControlWriter(
 
     fun offerTrackWithWritten(track: Int, message: Message, current: () -> Boolean,
                               admitted: () -> Unit, onWritten: () -> Unit,
-                              onWriteCompleted: ((Long) -> Unit)? = null): Boolean {
+                              onWriteCompleted: ((Long) -> Unit)? = null,
+                              guardWriteClaim: ((() -> Boolean) -> Boolean)? = null): Boolean {
         require(track in 1..2 && message.type in setOf(Type.STREAM_READY, Type.STATUS))
         require(message.payload.size <= TrackControlQueue.MAX_PAYLOAD)
         val active = trackAdmissions[track - 1]
@@ -163,7 +164,8 @@ internal class ControlWriter(
             beforeTrackOffer()
             val queue = trackQueues[track - 1]
             val traceFrame = setupTrace?.enqueue(message) ?: 0
-            val publication = TrackControlPublication(message, current, admitted, onWritten, onWriteCompleted, traceFrame)
+            val publication = TrackControlPublication(message, current, admitted, onWritten, onWriteCompleted, traceFrame,
+                guardWriteClaim)
             if (!queue.offer(publication)) {
                 setupTrace?.queued(traceFrame, message, false)
                 val packets = queue.packets()
@@ -600,14 +602,13 @@ internal class ControlWriter(
             }
             observeReadyBoundary(publication.message, Boundary.WRITING)
             try {
-                writeSetupFrame(publication.message, publication.traceFrame)
+                writeSetupFrame(publication.message, publication.traceFrame, publication.writeCompleted)
             } catch (error: Exception) {
                 observeReadyBoundary(publication.message, Boundary.FAILED)
                 publication.finishedWrite()
                 observed(publication.message, Boundary.FAILED, -1, -1, -1)
                 throw error
             }
-            publication.writeCompleted?.invoke(clock())
             writingSince = 0
             observeReadyBoundary(publication.message, Boundary.WRITTEN)
             publication.finishedWrite()
@@ -619,7 +620,7 @@ internal class ControlWriter(
         }
     }
 
-    private fun writeSetupFrame(message: Message, frame: Long = 0) {
+    private fun writeSetupFrame(message: Message, frame: Long = 0, writeCompleted: ((Long) -> Unit)? = null) {
         val prepared = prepareFrame(message)
         val correlation = setupTrace?.writing(frame, prepared) ?: 0
         try {
@@ -628,6 +629,8 @@ internal class ControlWriter(
             setupTrace?.writeFailed(correlation, prepared, error)
             throw error
         }
+        // Deadline arbitration must see the transport result before post-write diagnostics.
+        writeCompleted?.invoke(clock())
         setupTrace?.writeCompleted(correlation, prepared)
         afterFrameWrite(socket, prepared)
     }

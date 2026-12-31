@@ -445,7 +445,8 @@ class PlaybackStatisticsOverlayTest {
             AudioStatistics(89.6, 50.0, 12.0, 135.3, 5.0, 1_049_800, 2310.2, arrivalJitterMs = 12.34),
             EncodedQueueStatistics(2, 2048, 20000, 25, 8 * 1024 * 1024),
             EncodedQueueStatistics(1, 3840, 20000, 10, 512 * 1024), 78, 266, 125, 150),
-        11.8, 11.8, 8.9, 0.04, 1.4, 25.0, 12.3, 0.0)
+        11.8, 11.8, 8.9, 0.04, 1.4, 25.0, 12.3, 0.0,
+        submittedFps = 10.1, recentRendererDiscardPercent = 20.0)
 
     private fun descendants(view: View): List<View> = listOf(view) +
         if (view is ViewGroup) (0 until view.childCount).flatMap { descendants(view.getChildAt(it)) } else emptyList()
@@ -551,14 +552,18 @@ class PlaybackStatisticsOverlayTest {
                 assertFalse(overlay.text.contains("Playback epoch:"))
                 val kpiGrid = overlay.findViewWithTag<ViewGroup>("statisticsKpis")
                 assertEquals(2, kpiGrid.childCount)
-                assertEquals(4, (kpiGrid.getChildAt(0) as ViewGroup).childCount)
-                assertEquals(4, (kpiGrid.getChildAt(1) as ViewGroup).childCount)
+                val labels = kpiGrid.getChildAt(0) as ViewGroup
+                assertEquals(5, labels.childCount)
+                assertEquals(5, (kpiGrid.getChildAt(1) as ViewGroup).childCount)
+                assertEquals("Submitted FPS", labels.getChildAt(2).contentDescription)
+                assertEquals("Render callback FPS", labels.getChildAt(3).contentDescription)
+                assertTrue(labels.getChildAt(4).tooltipText.toString().contains("submissions plus explicit discards"))
                 val totalsGrid = overlay.findViewWithTag<ViewGroup>("statisticsTotals")
                 val totalLabels = totalsGrid.getChildAt(0) as ViewGroup
                 val totalValues = totalsGrid.getChildAt(1) as ViewGroup
                 assertEquals(3, totalLabels.childCount)
                 assertEquals(3, totalValues.childCount)
-                assertEquals(listOf("Decoded", "Presented", "Skipped"),
+                assertEquals(listOf("Decoded", "Render callbacks", "Renderer discards"),
                     (0 until 3).map { (totalLabels.getChildAt(it) as TextView).text.toString() })
                 val totalWidths = (0 until 3).map { totalValues.getChildAt(it).width }
                 assertTrue(totalWidths.maxOrNull()!! - totalWidths.minOrNull()!! <= 1)
@@ -1082,9 +1087,9 @@ class PlaybackStatisticsOverlayTest {
         container.measure(View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY))
         container.layout(0, 0, 800, 800)
-        val positive = overlay.findViewWithTag<TextView>("value:skippedRecent").currentTextColor
-        overlay.show(snapshot().copy(recentSkippedPercent = 0.0), 800, 800)
-        assertNotEquals(positive, overlay.findViewWithTag<TextView>("value:skippedRecent").currentTextColor)
+        val positive = overlay.findViewWithTag<TextView>("value:recentRendererDiscardPercent").currentTextColor
+        overlay.show(snapshot().copy(recentRendererDiscardPercent = 0.0), 800, 800)
+        assertNotEquals(positive, overlay.findViewWithTag<TextView>("value:recentRendererDiscardPercent").currentTextColor)
         val event = MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, 10f, 10f, 0)
         try { container.dispatchTouchEvent(event); assertTrue(touched) } finally { event.recycle() }
         overlay.show(null, 0, 0)

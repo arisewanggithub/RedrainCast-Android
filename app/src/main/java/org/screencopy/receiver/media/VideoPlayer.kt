@@ -58,6 +58,7 @@ class VideoPlayer private constructor(
     private val supportsRenderedStatistics: Boolean
     internal fun supportsRenderedProof(): Boolean = supportsRenderedStatistics
     private val hdrAdmission = format.videoColor?.let { HdrBitstream.Admission(format) }
+    private val windowsAv1Admission = if (format.windowsAv1Sdr) WindowsAv1Video.Admission(format) else null
     private var waiting: AccessUnit? = null
     private var firstKeyFrame = false
     private var heldOutput = -1
@@ -162,6 +163,7 @@ class VideoPlayer private constructor(
         if (packet.ptsUs < 0 || packet.ptsUs < isolationValidatedPtsUs) fail(VideoFault.INPUT_PTS)
         requireSupportedRotation(format.videoColor != null, packet.rotation)
         hdrAdmission?.validate(packet.bytes)
+        windowsAv1Admission?.validate(packet)
         isolationValidatedKey = true
         isolationValidatedPtsUs = packet.ptsUs
     }
@@ -829,7 +831,7 @@ class VideoPlayer private constructor(
                         val follows = presentation?.mode == AudioLedPresentation.Mode.AUDIO
                         if (followingAudio != follows) followingAudio = follows
                     }
-                    if (audioLed?.estimated == true)
+                    if (audioLed?.estimated == true && !audioLed.androidEstimated)
                         reportPresentationBasis(checkNotNull(presentation).mode, admittedAtNs)
                     val statisticsEpoch = statisticsEpoch()
                     if (statisticsEpoch != 0L) pathStatistics.scheduled(heldPtsUs, heldPath, statisticsEpoch)
@@ -862,6 +864,8 @@ class VideoPlayer private constructor(
                     if (heldForFuture && pendingOutputAtNs != null)
                         pendingOutputAtNs = clock.monotonicNs()
                     heldOutput = -1
+                    if (audioLed?.androidEstimated == true)
+                        reportPresentationBasis(checkNotNull(presentation).mode, admittedAtNs)
                     reportPresentation()
                     promoteCatchupSuccessor()
                 }
@@ -888,7 +892,10 @@ class VideoPlayer private constructor(
             val index = decoder.dequeueInput()
             if (index >= 0) {
                 stage = VideoStage.INPUT_BUFFER
-                try { hdrAdmission?.validate(packet.bytes) }
+                try {
+                    hdrAdmission?.validate(packet.bytes)
+                    windowsAv1Admission?.validate(packet)
+                }
                 catch (error: org.screencopy.receiver.protocol.ProtocolException) {
                     throw PlaybackException(checkNotNull(error.message), error.code).apply { initCause(error) }
                 }
@@ -972,9 +979,11 @@ class VideoPlayer private constructor(
                 diagnosticVideo(DiagnosticVideoStage.DECODED, output.ptsUs, output.size.toLong())
                 if (discardOutputBeforePts?.let { output.ptsUs < it } == true) {
                     staleIsolationOutput()
-                    if (output.ptsUs >= 0 && lastOutputPtsUs?.let { output.ptsUs < it } != true)
+                    if (output.ptsUs >= 0 && lastOutputPtsUs?.let { output.ptsUs < it } != true) {
+                        decodedFrames++
                         RemoteDiagnostics.recorder.videoTiming(diagnosticSession, diagnosticGeneration)
                             ?.decoded(output.ptsUs, null, hasAvailability = false)
+                    }
                     releaseWithoutRender(output.index)
                     diagnosticVideo(DiagnosticVideoStage.SKIPPED, output.ptsUs, reason = DiagnosticReason.STALE)
                     decodedSkipped++
@@ -1147,6 +1156,8 @@ class VideoPlayer private constructor(
                 if (format.frameRate > 0) setInteger(MediaFormat.KEY_FRAME_RATE, format.frameRate)
                 setInteger(MediaFormat.KEY_ROTATION, 0)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 8 * 1024 * 1024)
+                if (format.windowsAv1Sdr)
+                    setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AV1ProfileMain8)
                 format.videoColor?.let { color ->
                     setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10)
                     setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)

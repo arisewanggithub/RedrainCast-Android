@@ -13,6 +13,7 @@ import org.robolectric.annotation.Config
 import org.screencopy.receiver.media.AudioClockSource
 import org.screencopy.receiver.media.AudioOutput
 import org.screencopy.receiver.media.AudioOutputTiming
+import org.screencopy.receiver.media.AudioPosition
 import org.screencopy.receiver.media.OpusPacketDecoder
 import org.screencopy.receiver.media.QueueLimit
 import org.screencopy.receiver.media.QueuePressure
@@ -569,12 +570,25 @@ class ReceiverSenderV4IntegrationTest {
         override fun timing(): AudioOutputTiming {
             val value = frames.get()
             val now = System.nanoTime()
-            val played = if (paced) ((now - playingSince.get()).coerceAtLeast(0) * 48000 / 1_000_000_000)
+            val startedAt = playingSince.get()
+            val played = if (paced) ((now - startedAt).coerceAtLeast(0) * 48000 / 1_000_000_000)
                 .coerceAtMost(value) else value
             if (played > 0) presented.countDown()
-            return if (hasTimestamp()) AudioOutputTiming(48000, 5760, value, played, played, 0,
+            if (!hasTimestamp()) return AudioOutputTiming(
+                48000, 5760, value, played, played, null, AudioClockSource.HEAD_STALE)
+            if (!paced) return AudioOutputTiming(48000, 5760, value, played, played, 0,
                 AudioClockSource.TIMESTAMP, timestampAtNs = now, qualifiedTimestampFrames = played)
-            else AudioOutputTiming(48000, 5760, value, played, played, null, AudioClockSource.HEAD_STALE)
+            // Repeat the same native observation between 40 ms advances, not the current poll time.
+            val framesPerAdvance = 1920
+            val nativeFrames = played / framesPerAdvance * framesPerAdvance
+            if (nativeFrames == 0L) return AudioOutputTiming(
+                48000, 5760, value, played, played, null, AudioClockSource.HEAD_WARMUP)
+            val stamp = startedAt + nativeFrames * 1_000_000_000 / 48000
+            val age = now - stamp
+            return if (age <= AudioPosition.TIMESTAMP_VALID_NS)
+                AudioOutputTiming(48000, 5760, value, played, played, age / 1000,
+                    AudioClockSource.TIMESTAMP, timestampAtNs = stamp, qualifiedTimestampFrames = nativeFrames)
+            else AudioOutputTiming(48000, 5760, value, played, played, age / 1000, AudioClockSource.HEAD_STALE)
         }
         override fun setSpeed(speed: Float) {}
         override fun close() {}
