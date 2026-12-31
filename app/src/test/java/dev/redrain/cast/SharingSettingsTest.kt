@@ -447,73 +447,41 @@ class SharingSettingsTest {
         }
     }
 
-    @Test fun perTrackQueueLimitsPersistIndependentlyAndRemainSelectedWhenDisabled() {
+    @Test fun obsoleteQueuePreferencesAreIgnoredAndRemovedOnSave() {
         val controller = activity()
-        val current = Settings().apply {
-            videoQueueLimitMs = 500
-            audioQueueLimitMs = 1000
+        val activity = controller.get()
+        val preferences = activity.getSharedPreferences(SharingSettings.PREFERENCES, Context.MODE_PRIVATE)
+        val old = Settings().apply { maxFps = 47 }.saved().apply {
+            getJSONObject("video").put("queueLimitMs", 2000)
+            getJSONObject("audio").put("queueLimitMs", "obsolete malformed value")
         }
+        assertTrue(preferences.edit().putString(SharingSettings.REQUEST, old.toString()).commit())
+        val current = SharingSettings.load(activity) { throw it }
+        assertEquals(47, current.maxFps)
         var saved: Settings? = null
-        val dialog = show(controller.get(), current, { saved = it }, {})
+        val dialog = show(activity, current, { saved = it }, {})
         try {
-            val videoLimit = field<Button>(dialog, "videoQueueLimitMs")
-            val audioLimit = field<Button>(dialog, "audioQueueLimitMs")
-            assertEquals("500 ms", videoLimit.text.toString())
-            assertEquals("1 s", audioLimit.text.toString())
-            assertTrue(videoLimit.isEnabled)
-            assertTrue(audioLimit.isEnabled)
-            field<CheckBox>(dialog, "audio").isChecked = false
-            assertFalse(audioLimit.isEnabled)
-            assertEquals("1 s", audioLimit.text.toString())
-            field<CheckBox>(dialog, "audio").isChecked = true
-            assertTrue(audioLimit.isEnabled)
+            val root = checkNotNull(dialog.window).decorView
+            assertNull(root.findViewWithTag<Button>("videoQueueLimitMs"))
+            assertNull(root.findViewWithTag<Button>("audioQueueLimitMs"))
             click(dialog, AlertDialog.BUTTON_POSITIVE)
-            assertNotNull(field<TextView>(dialog, "settingsError").text.toString(), saved)
-            assertEquals(500, current.videoQueueLimitMs)
-            assertEquals(1000, current.audioQueueLimitMs)
-            assertEquals(500, checkNotNull(saved).videoQueueLimitMs)
-            assertEquals(1000, checkNotNull(saved).audioQueueLimitMs)
-            val loaded = SharingSettings.load(controller.get()) { throw it }
-            assertEquals(500, loaded.videoQueueLimitMs)
-            assertEquals(1000, loaded.audioQueueLimitMs)
-            assertFalse(loaded.request().has("videoClock"))
+            assertEquals(47, checkNotNull(saved).maxFps)
+            val stored = org.json.JSONObject(checkNotNull(preferences.getString(SharingSettings.REQUEST, null)))
+            for (track in listOf("video", "audio")) {
+                assertFalse(stored.getJSONObject(track).has("queueLimitMs"))
+                assertFalse(current.request().getJSONObject(track).has("queueLimitMs"))
+            }
         } finally {
             dialog.dismiss()
             controller.pause().stop().destroy()
         }
     }
 
-    @Test fun missingQueueSelectionsDefaultTo250AndObsoleteSyncFieldIsIgnored() {
+    @Test fun obsoleteSyncFieldIsIgnored() {
         val saved = Settings().saved()
-        saved.getJSONObject("video").remove("queueLimitMs")
-        saved.getJSONObject("audio").remove("queueLimitMs")
-        saved.getJSONObject("video").put("syncVideoToAudio", org.json.JSONObject.NULL)
-        assertEquals(250, Settings.from(saved).videoQueueLimitMs)
-        assertEquals(250, Settings.from(saved).audioQueueLimitMs)
         saved.getJSONObject("video").remove("estimatedAudioLed")
         saved.getJSONObject("video").put("syncVideoToAudio", true)
         assertFalse(Settings.from(saved).syncVideoToAudio)
-    }
-
-    @Test fun twoSecondQueueChoicesPersistForBothTracks() {
-        val controller = activity()
-        var saved: Settings? = null
-        val dialog = show(controller.get(), Settings(), { saved = it }, {})
-        try {
-            choose(dialog, "videoQueueLimitMs", 4)
-            choose(dialog, "audioQueueLimitMs", 4)
-            assertEquals("2 s", field<Button>(dialog, "videoQueueLimitMs").text.toString())
-            assertEquals("2 s", field<Button>(dialog, "audioQueueLimitMs").text.toString())
-            click(dialog, AlertDialog.BUTTON_POSITIVE)
-            assertEquals(2000, checkNotNull(saved).videoQueueLimitMs)
-            assertEquals(2000, checkNotNull(saved).audioQueueLimitMs)
-            val loaded = SharingSettings.load(controller.get()) { throw it }
-            assertEquals(2000, loaded.videoQueueLimitMs)
-            assertEquals(2000, loaded.audioQueueLimitMs)
-        } finally {
-            dialog.dismiss()
-            controller.pause().stop().destroy()
-        }
     }
 
     class FailedWriteActivity : Activity() {
@@ -583,9 +551,7 @@ class SharingSettingsTest {
             val adopted = Settings.from(org.json.JSONObject(requests.adopt(pending.id).settings))
             val request = adopted.request()
             org.screencopy.receiver.protocol.ReceiverOptionProtocol.apply(request,
-                org.screencopy.receiver.protocol.ReceiverOptions(
-                    videoQueueLimitMs = adopted.videoQueueLimitMs,
-                    audioQueueLimitMs = adopted.audioQueueLimitMs.takeIf { adopted.audio }),
+                org.screencopy.receiver.protocol.ReceiverOptions(videoQueueLimitMs = 250),
                 videoEnabled = adopted.video, audioEnabled = adopted.audio)
             val effective = org.screencopy.receiver.protocol.Request.parse(request,
                 negotiated = org.screencopy.receiver.protocol.ReceiverOptionProtocol.IMPLEMENTED)

@@ -886,17 +886,17 @@ class ReceiverV4AvRuntimeTest {
         val retired = LinkedBlockingQueue<Pair<Int, Int>>()
         val rendered = LinkedBlockingQueue<Long>()
         val audioWrites = LinkedBlockingQueue<Int>()
-        val audioCreates = AtomicLong()
-        val videoCreates = AtomicLong()
+        val audioSpans = LinkedBlockingQueue<Long>()
+        val videoSpans = LinkedBlockingQueue<Long>()
         ReceiverServer.forProtocolTests("Receiver", protocolVersionForTests = 4,
             bindAddress = InetAddress.getLoopbackAddress(), discoveryEnabled = false,
             v4RetiredForTests = { track, incarnation -> retired.add(track to incarnation) },
-            videoFactory = { format, clock, failed, generation ->
-                videoCreates.incrementAndGet()
-                VideoPlayer(format, clock, failed, RenderDecoder(rendered), generation)
-            }, audioFactory = { format, clock, failed ->
-                audioCreates.incrementAndGet()
-                testAudioPlayer(format, clock, failed, { AudibleOutput(audioWrites) })
+            videoFactoryWithQueueLimit = { format, clock, failed, generation, spanUs ->
+                VideoPlayer(format, clock, failed, RenderDecoder(rendered), generation, videoQueueSpanUs = spanUs)
+                    .also { videoSpans.add(it.queueStatistics().maximumSpanUs) }
+            }, audioFactoryWithQueueLimit = { format, clock, failed, spanUs ->
+                testAudioPlayer(format, clock, failed, { AudibleOutput(audioWrites) }, audioQueueSpanUs = spanUs)
+                    .also { audioSpans.add(it.queueStatistics().maximumSpanUs) }
             }).use { server ->
             server.start()
             Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { control ->
@@ -911,10 +911,13 @@ class ReceiverV4AvRuntimeTest {
                     .put("receiverOptions", ReceiverOptionProtocol.IMPLEMENTED.wireValue())))
                 assertEquals(Type.HELLO, next().type)
                 val request = JSONObject("""{"video":{"codec":"h264","encoder":"","bitrate":8000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":true,"codec":"raw","encoder":"","bitrate":192000,"source":"output","codecOptions":""},"videoClock":{"version":1,"mode":"independent"}}""")
-                ReceiverOptionProtocol.apply(request, ReceiverOptions(videoQueueLimitMs = 250,
-                    audioQueueLimitMs = 250), videoEnabled = true, audioEnabled = true)
+                val options = ReceiverOptions(videoQueueLimitMs = 2000, audioQueueLimitMs = 2000)
+                ReceiverOptionProtocol.apply(request, options)
                 send(Message.json(Type.SESSION_REQUEST, request, session))
-                val token = next().json().getString("mediaToken")
+                val accepted = next()
+                assertEquals(Type.SESSION_ACCEPT, accepted.type)
+                ReceiverOptionProtocol.accepted(accepted.json(), options, videoEnabled = true, audioEnabled = true)
+                val token = accepted.json().getString("mediaToken")
                 fun attach(track: Int, incarnation: Int, cutoff: Long? = null): Socket {
                     val lane = Socket(InetAddress.getLoopbackAddress(), server.listeningPort)
                     lane.soTimeout = 5000
@@ -976,26 +979,26 @@ class ReceiverV4AvRuntimeTest {
                     rendered.clear()
                     val videoPts = video(videoLane, false)
                     assertEquals(videoPts, rendered.poll(3, TimeUnit.SECONDS))
-                    assertEquals(1L, videoCreates.get())
+                    assertEquals(listOf(2_000_000L), videoSpans.toList())
 
                     val cutoff = System.nanoTime() / 1000
                     audioLane = attach(2, 2, cutoff)
                     audio(audioLane, cutoff + 20_000)
                     proof(2, 2, "stream-recovery-complete")
-                    assertEquals(2L, audioCreates.get())
+                    assertEquals(listOf(2_000_000L, 2_000_000L), audioSpans.toList())
 
                     videoLane.close()
                     assertEquals(1 to 1, retired.poll(3, TimeUnit.SECONDS))
                     audioWrites.clear()
                     audio(audioLane, maxOf(cutoff + 40_000, System.nanoTime() / 1000))
                     assertNotNull(audioWrites.poll(3, TimeUnit.SECONDS))
-                    assertEquals(2L, audioCreates.get())
+                    assertEquals(2, audioSpans.size)
 
                     videoLane = attach(1, 2)
                     video(videoLane, true)
                     proof(1, 2, "stream-recovery-key")
                     proof(1, 2, "stream-recovery-complete")
-                    assertEquals(2L, videoCreates.get())
+                    assertEquals(listOf(2_000_000L, 2_000_000L), videoSpans.toList())
                     send(Message.json(Type.STOP, JSONObject().put("reason", "done"), session))
                     assertEquals(Type.SESSION_END, next().type)
                 } finally {

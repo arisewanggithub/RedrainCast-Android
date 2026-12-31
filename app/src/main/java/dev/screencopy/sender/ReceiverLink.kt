@@ -637,6 +637,8 @@ class ReceiverLink internal constructor(
     private val v4Control = true
     internal val usesV4 get() = v4Control
     internal companion object {
+        private const val RECEIVER_QUEUE_LIMIT_MS = 2000
+
         /** Constructs the V4 endpoint with optional internal diagnostic hooks. */
         fun v4Control(target: ReceiverTarget, senderVideoEnabled: Boolean = true,
                       helloGate: LiveCastHelloGate? = null, recordLiveAdmission: Boolean = false,
@@ -1110,11 +1112,11 @@ class ReceiverLink internal constructor(
         requireQueueLimits(settings)
         val selected = org.screencopy.receiver.protocol.ReceiverOptions(
             playbackStats = receiverOptions.playbackStats && playbackStats,
-            videoQueueLimitMs = settings.videoQueueLimitMs.takeIf { settings.video },
-            audioQueueLimitMs = settings.audioQueueLimitMs.takeIf { settings.audio }
+            videoQueueLimitMs = RECEIVER_QUEUE_LIMIT_MS.takeIf { settings.video },
+            audioQueueLimitMs = RECEIVER_QUEUE_LIMIT_MS.takeIf { settings.audio }
         )
-        selectedReceiverOptions = selected
         ReceiverOptionProtocol.apply(request, selected, settings.video, settings.audio)
+        selectedReceiverOptions = selected
     }
 
     internal fun selectDiagnosticProxy(request: JSONObject, claim: DiagnosticArmRegistry.Claim) {

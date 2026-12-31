@@ -892,29 +892,28 @@ the request does not replace either track. Without the latter capability the
 receiver reports DECODE_DROP unsupported instead of waiting for an unsolicited
 keyframe. Older receivers and senders retain their previous behavior.
 
-## Optional receiver playback statistics
+## Receiver queue limits and optional playback statistics
 
-This additive v3 extension matches Windows `ReceiverOptions.cs`; it does not
-change framing, flags, mandatory settings or the three TCP connections.
+The `receiverOptions` envelope uses revision 1 in the v4 HELLO exchange.
 Sender HELLO may offer
 `"receiverOptions":{"version":1,"supported":["playbackStats","videoQueueLimitMs","audioQueueLimitMs"]}`.
 An implementing receiver acknowledges only the intersection of offered and
 actually implemented names with the same shape. An empty intersection omits
-the entire member; old senders receive no acknowledgement.
+the entire member.
 
 Playback statistics are optional: only a checked sender preference and mutual
 acknowledgement include `"playbackStats":true` in SESSION_REQUEST. Queue limits
-are required for each enabled track and are selected independently with exact
-integer values 250, 500, 750, 1000, or 2000 ms in `videoQueueLimitMs` and
-`audioQueueLimitMs`. SESSION_ACCEPT must echo the exact selected limits for
-enabled tracks and omit disabled-track selections before media sockets attach.
+are required for each enabled track in `videoQueueLimitMs` and
+`audioQueueLimitMs`. Android receivers accept the exact integer values 250,
+500, 750, 1000 and 2000 ms, including from older senders. Android senders
+request 2000 ms on every enabled track using the existing per-track options.
+An older receiver may advertise these options but reject 2000 ms; the sender
+fails setup instead of retrying at a lower value. SESSION_ACCEPT must echo the
+exact selected limits for enabled tracks and omit disabled-track selections
+before media sockets attach.
 The limits remain immutable for a session, including native recovery
 reconfiguration. Missing queue-limit support is an explicit upgrade error, not
-a coupled-clock or default-buffer fallback. The per-track settings default to
-250 ms and persist independently; playback statistics remain default-off.
-Selections are per cast and do not change a future session's preferences.
-Older peers may advertise the same option names while rejecting 2000 ms; such
-rejection must not silently change the requested value.
+a coupled-clock or default-buffer fallback. Playback statistics remain default-off.
 Panel-specific worker observations and sampling run only while the negotiated
 panel is shown in the foreground. Reopening waits for fresh worker observations;
 playback clocks, safety counters and separately enabled LAN diagnostics continue
@@ -1106,7 +1105,7 @@ display changes.
 | Submitted FPS (Android) | Source pictures submitted to MediaCodec for rendering per second | Separate from decoder output and asynchronous render callbacks. |
 | Render callback FPS / Render callbacks (Android); Presented FPS / Presented (Windows) | Source-picture presentation progress, separate from decoded/submitted | Android counts MediaCodec frame-rendered callbacks. Windows counts successful presentation API calls. Neither measures physical scanout. |
 | Renderer discard % (Android) | Recent explicit renderer discards / (submissions + explicit renderer discards) | Unavailable with no resolved decisions; delayed/missing render callbacks and network losses do not enter this denominator. |
-| Packets / Span / Size | Waiting encoded packet count and their actual packet-start PTS span, excluding dequeued/in-flight codec work; Android Size includes queued encoded and retained input bytes | Android shows each track's packet, byte and selected timestamp ceilings (250/500/750/1000/2000 ms); retained decoded recovery is a subset, not double-counted. |
+| Packets / Span / Size | Waiting encoded packet count and their actual packet-start PTS span, excluding dequeued/in-flight codec work; Android Size includes queued encoded and retained input bytes | Android shows each track's packet, byte and negotiated timestamp ceilings; retained decoded recovery is a subset, not double-counted. |
 | Last activity | Age since last received media packet / valid control message | Not oldest queued-packet age, source freshness or a health verdict. |
 | Playback epoch | Equivalent native playback-instance lifetime, if available | Not displayed on Android; Audio instance is not a full playback epoch. |
 | Occluded | Cached platform occlusion status, if available | Not displayed on Android. |
@@ -1372,9 +1371,9 @@ reconfiguration. Android audio has 512 packet slots and a 1 MiB shared
 encoded/reservation cap; its 120 ms decoded-output bound remains unchanged. A one-second span of 20 ms
 48 kHz stereo PCM packet-start timestamps needs 51 slots and 195,840 bytes;
 smaller packets, larger payloads or retained decoded input can hit another cap
-first. Both tracks default to a 250 ms span and support 500, 750, 1000 and 2000 ms
-choices. These are maximum queued timestamp spans, not playback delays; existing
-byte and packet caps still apply. Recovery cutoffs, preservation and READY/COMPLETE
+first. Both tracks use their negotiated spans. These are maximum queued timestamp
+spans, not playback delays; existing byte and packet caps still apply. Recovery
+cutoffs, preservation and READY/COMPLETE
 proofs are unchanged. Queue statistics report the actual queued span; PTS
 rejection reports the attempted raw span.
 
