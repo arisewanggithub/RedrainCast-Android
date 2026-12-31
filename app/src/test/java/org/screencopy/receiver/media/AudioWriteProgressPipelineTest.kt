@@ -324,41 +324,6 @@ class AudioWriteProgressPipelineTest {
         }
     }
 
-    @Test fun audioStartWaitHasItsOwnTypedOperationSummaries() {
-        val diagnostics = RemoteDiagnostics.recorder
-        diagnostics.grantConsent()
-        diagnostics.sessionStarted("receiver", 73)
-        val id = diagnostics.start("receiver", 73, setOf("audio.output"), 10000, 1000).getString("captureId")
-        try {
-            Fixture { _, count, _ -> count }.use { fixture ->
-                fixture.player.diagnosticSession = 73
-                fixture.player.diagnosticGeneration = 2
-                fixture.start()
-                await { fixture.player.sourceSubmittedFrames > 0 || fixture.errors.isNotEmpty() }
-                assertTrue(fixture.errors.toString(), fixture.errors.isEmpty())
-                diagnostics.end(id)
-                val wait = capturedRecords(id).filter {
-                    it.getString("kind") == "AUDIO_OUTPUT" &&
-                        it.getJSONObject("data").optString("point") == "audio_start_wait" &&
-                        it.getJSONObject("data").optString("stage") == "sample" &&
-                        it.getJSONObject("data").optJSONObject("metrics")?.optString("schema") == "operation_summary"
-                }
-                assertTrue(wait.isNotEmpty())
-                val metrics = wait.map { it.getJSONObject("data").getJSONObject("metrics") }
-                assertTrue(metrics.all { it.getString("schema") == "operation_summary" })
-                assertEquals(1L, metrics.sumOf { it.getString("started").toLong() })
-                assertEquals(1L, metrics.sumOf { it.getString("completed").toLong() })
-                assertEquals(1L, metrics.sumOf { summary ->
-                    val durations = summary.getJSONObject("durationBuckets")
-                    listOf("under1Ms", "1To5Ms", "5To20Ms", "over20Ms").sumOf { durations.getString(it).toLong() }
-                })
-            }
-        } finally {
-            diagnostics.revoke()
-            diagnostics.sessionEnded("receiver", 73)
-        }
-    }
-
     @Test fun resumedRawOutputTrimsToPlayedAudioWithoutWaitingOrRetimingSamples() = listOf(false, true).forEach { freezeBefore ->
         val telemetry = ReceiverTelemetrySession({ true })
         TelemetryRegistry.beginReceiver(9703, telemetry)
@@ -414,42 +379,6 @@ class AudioWriteProgressPipelineTest {
         }
     }
 
-    @Test fun remoteEndCannotWaitForBlockedNativeOutputAndPreservesUnfinishedOperation() {
-        val entered = CountDownLatch(1)
-        val release = CountDownLatch(1)
-        val fixture = Fixture { _, _, _ -> entered.countDown(); release.await(); 0 }
-        val diagnostics = RemoteDiagnostics.recorder
-        diagnostics.grantConsent()
-        diagnostics.sessionStarted("receiver", 73)
-        val id = diagnostics.start("receiver", 73, setOf("audio.output", "audio.queue"), 10000, 100).getString("captureId")
-        fixture.player.diagnosticSession = 73
-        fixture.player.diagnosticGeneration = 1
-        try {
-            fixture.start()
-            assertTrue(entered.await(2, TimeUnit.SECONDS))
-            val started = System.nanoTime()
-            diagnostics.end(id)
-            assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) < 500)
-            val terminal = capturedRecords(id).single { it.getString("kind") == "CAPTURE_ENDED" }.getJSONObject("data")
-            assertTrue(terminal.getInt("inFlightCount") > 0)
-            val inFlight = terminal.getJSONArray("inFlight")
-            val write = (0 until inFlight.length()).map { inFlight.getJSONObject(it) }.single {
-                it.getString("kind") == "AUDIO_OUTPUT" && it.getString("point") == "write"
-            }
-            assertTrue(write.getString("operationId").toLong() > 0)
-            assertTrue(write.getString("ageNs").toLong() >= 0)
-            assertEquals(2, write.getInt("track"))
-            assertEquals(1, write.getInt("generation"))
-            assertEquals("1000000", write.getString("ptsUs"))
-            assertTrue(write.getString("count").toLong() > 0)
-            assertFalse(diagnostics.collecting)
-        } finally {
-            release.countDown()
-            fixture.close()
-            diagnostics.revoke()
-            diagnostics.sessionEnded("receiver", 73)
-        }
-    }
     @Test fun partialProgressAcrossLongPacketDoesNotBecomeAWriteStall() {
         val fixture = Fixture { track, count, call ->
             if (call % 2 == 0) {
@@ -655,19 +584,6 @@ class AudioWriteProgressPipelineTest {
     }
 
     companion object {
-        private fun capturedRecords(id: String): List<org.json.JSONObject> {
-            val records = ArrayList<org.json.JSONObject>()
-            var cursor = 0L
-            repeat(32) {
-                val page = RemoteDiagnostics.recorder.fetch(id, cursor, 32)
-                val batch = page.getJSONArray("records")
-                if (batch.length() == 0) return records
-                for (i in 0 until batch.length()) records.add(batch.getJSONObject(i))
-                cursor = page.getString("nextAfterSeq").toLong()
-            }
-            fail("Capture pagination did not terminate")
-            return records
-        }
 
         private fun await(condition: () -> Boolean) {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)

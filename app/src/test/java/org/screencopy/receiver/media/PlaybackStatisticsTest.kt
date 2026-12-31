@@ -25,7 +25,7 @@ class PlaybackStatisticsTest {
         } finally { player.close() }
     }
 
-    @Test fun panelDemandStopsAudioObservationsButNotPlaybackOrLiveSummaryAndReopenIsFresh() {
+    @Test fun panelDemandStopsAudioObservationsButNotPlaybackAndReopenIsFresh() {
         val now = java.util.concurrent.atomic.AtomicLong(1_000_000_000)
         val demand = java.util.concurrent.atomic.AtomicLong(1)
         val output = Output()
@@ -47,12 +47,10 @@ class PlaybackStatisticsTest {
             assertNotNull(player.audioStatistics)
             demand.set(2)
             assertNull(player.audioStatistics)
-            val request = checkNotNull(player.requestAudioSummarySample())
             repeat(10) { feed(it + 1) }
             assertSame("Hidden playback must not allocate panel observations", visible, observation.get(player))
             assertEquals(11 * 960L, player.sourceSubmittedFrames)
             assertTrue(output.samples.isNotEmpty())
-            assertTrue(checkNotNull(player.latestAudioSummarySample()).requestId >= request)
             demand.set(3)
             assertNull("Reopening must not reuse the previous observation", player.audioStatistics)
             feed(11)

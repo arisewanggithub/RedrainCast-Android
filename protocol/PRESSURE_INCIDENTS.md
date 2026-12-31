@@ -6,8 +6,7 @@ For symptom-led collection and interpretation, see the
 [troubleshooting runbook](../TROUBLESHOOTING.md). The filename remains for existing links.
 
 Automatic telemetry is bounded metadata from one cast, independent of the
-playback statistics panel and the separately consented
-[live LAN diagnostic service](REMOTE_DIAGNOSTICS.md). A compatible receiver
+playback statistics panel. A compatible receiver
 publishes on the already admitted cast control connection. The sender retains
 both endpoints' recent evidence in memory and owns the only automatic report
 store and report UI. The receiver neither persists automatic reports nor
@@ -191,10 +190,8 @@ sample times, observation sequence/time/PTS, output clock source, native
 timestamp time/frame, applied source offset and last correction sequence. It
 shares the existing slot and publication bounds. The samples are not atomic
 across the clock and queue; the output observation may reuse an unchanged
-native timestamp even when its receiver observation sequence advances. The
-live paired record exposes the same fields. Neither telemetry path guarantees
-that a terminal batch or enough observations will be delivered. See the
-[live diagnostic contract](REMOTE_DIAGNOSTICS.md) for correlation and loss.
+native timestamp even when its receiver observation sequence advances.
+Telemetry does not guarantee delivery of a terminal batch or enough observations.
 
 The sender continues reading telemetry while stopping. Sender-initiated,
 receiver-initiated and crossed stops preserve the existing media-drain and
@@ -255,6 +252,12 @@ not the unused portion of an in-flight decode reservation. Attempted bytes
 include encoded bytes, retained PCM, any unused reservation, and the incoming
 packet; queued bytes in pressure reports likewise include the reservation.
 Thus attempted bytes need not equal encoded plus retained-decoded plus incoming.
+
+The latest ordinary audio queue observation is coalesced separately in the
+receiver's current telemetry. Its value is the first queued PTS (or the
+packet's PTS when the queue is empty); its detail contains encoded queue
+bytes, an unavailable cutoff, reason, queue point, and zero operation ID.
+It does not depend on remote capture and does not replace the pinned rejection.
 
 The export's `telemetryCausalLayouts` dictionary gives the exact ordered numeric
 fields; `causalWorkerPhases`, `causalMappingReasons` and `causalOutputBoundaries`
@@ -388,14 +391,13 @@ time/frame describe its output timing; `correctionSequence` identifies the last
 packet correction. `audioOutputSource` indexes `audioClockSources`.
 Numeric telemetry uses -1
 for unavailable values except `appliedOffsetUs` (signed int64 minimum) and
-`correctionSequence` (0). Unlike these telemetry sentinels, the corresponding
-nullable fields in the live diagnostic record use JSON null.
+`correctionSequence` (0).
 
 Queue values are sampled after the clock decision, not atomically with it; join
 by generation and operation ID. The sender's slot 63 remains cleanup-failure
 evidence. The snapshot resets on generation installation. Unchanged observations
 are limited to one every 250 ms per player; changes in generation, decision,
-clock mode, flags, mapping revision, target or capture can publish immediately.
+clock mode, flags, mapping revision, or target can publish immediately.
 
 During audio recovery, a detached clock may be anchored to a future scheduled
 video release. Earlier audio still waits for its source presentation time; it
@@ -443,9 +445,3 @@ cast connection is unencrypted and not cryptographically paired; use a trusted
 LAN. A report is bounded best-effort evidence, not proof of physical
 display/scanout or an exhaustive record. Missing or omitted observations do
 not prove that a corresponding media event did or did not occur.
-
-Separately, [Remote Diagnostics](REMOTE_DIAGNOSTICS.md) is a default-off,
-consented live service with its own listener, collection and bounded
-120-second frozen retrieval. Its consent, transport, limits and retrieval
-rules do not grant an automatic telemetry fallback or imply automatic report
-availability on the receiver.

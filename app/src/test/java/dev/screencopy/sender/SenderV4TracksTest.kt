@@ -499,6 +499,10 @@ class SenderV4TracksTest {
                 server.accept().use { socket ->
                     val hello = WireV4.read(socket.inputStream)
                     assertEquals("[4]", hello.json().getJSONArray("versions").toString())
+                    assertTrue(dev.redrain.cast.diagnostics.SessionTelemetryProtocol.supported(hello.json()))
+                    for (field in listOf("liveSummary", "liveDiagnostics", "liveDiagnosticTail", "diagProxy")) {
+                        assertFalse(hello.json().has(field))
+                    }
                     writeV3Hello(socket)
                 }
             }

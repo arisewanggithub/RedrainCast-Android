@@ -346,7 +346,7 @@ class DiscoveryLifecycleTest {
             val endpoint = Discovery.Endpoint("192.0.2.${index + 1}", 27183, network,
                 "test$index", Discovery.AddressFamily.IPV4, now)
             val receiver = Discovery.ReceiverGroup("0123456789abcdef0123456789abcdef",
-                "Receiver", "available", null, null, listOf(endpoint))
+                "Receiver", "available", null, listOf(endpoint))
             directory.update(receiver, endpoint)
         }
         assertEquals(2, directory.snapshot(now).single().endpoints.size)

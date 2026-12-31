@@ -124,41 +124,6 @@ class AudioPipelineTest {
         }
     }
 
-    @Test fun retainedPacketLimitClaimsFirstAudioTimingMarker() {
-        val diagnostics = RemoteDiagnostics.recorder
-        val clock = PlaybackClock({ System.nanoTime() }).apply { audioExpected = true }
-        diagnostics.grantConsent()
-        diagnostics.sessionStarted("receiver", 9800)
-        val id = diagnostics.start("receiver", 9800, setOf("audio.timing"), 10000, 1000).getString("captureId")
-        val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf()), clock,
-            { code, detail -> fail("$code: $detail") }, { BoundedOutput(AtomicLong()) }).apply {
-            recoveryCutoffUs = 1
-            diagnosticSession = 9800
-            diagnosticGeneration = 2
-        }
-        val field = AudioPlayer::class.java.getDeclaredField("recoveryAudio").apply { isAccessible = true }
-        @Suppress("UNCHECKED_CAST")
-        val retained = field.get(player) as MutableCollection<Any>
-        val decodedClass = Class.forName("org.screencopy.receiver.media.AudioPlayer\$DecodedAudio")
-        val constructor = decodedClass.declaredConstructors.single().apply { isAccessible = true }
-        val decoded = constructor.newInstance(ShortArray(2), TrimmedAudio(0, 1, 1), 1L, 1L, 0L, null, 1L)
-        val step = AudioPlayer::class.java.getDeclaredMethod("serviceStep").apply { isAccessible = true }
-        try {
-            repeat(256) { retained.add(decoded) }
-            step.invoke(player)
-            val marker = checkNotNull(diagnostics.audioPressure(id))
-            assertEquals(2, marker.generation)
-            assertEquals(DiagnosticAudioTiming.RESERVATION_PACKETS, marker.reason)
-            checkNotNull(diagnostics.audioTiming(9800)).pressure(System.nanoTime(), 9800, 3, 0)
-            assertEquals(marker, diagnostics.audioPressure(id))
-        } finally {
-            retained.clear()
-            player.close()
-            diagnostics.revoke()
-            diagnostics.sessionEnded("receiver", 9800)
-        }
-    }
-
     @Test fun recoveryStartReportsActualDecodedBytesWhileDecodeReservationIsActive() {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -166,13 +131,9 @@ class AudioPipelineTest {
             entered.countDown()
             release.await()
         }.apply { beginRecoveryAgainstSharedClockTimeline() }
-        val diagnostics = RemoteDiagnostics.recorder
         val telemetry = ReceiverTelemetrySession({ true })
         val errors = ConcurrentLinkedQueue<String>()
-        diagnostics.grantConsent()
-        diagnostics.sessionStarted("receiver", 9801)
         TelemetryRegistry.beginReceiver(9801, telemetry)
-        val id = diagnostics.start("receiver", 9801, setOf("audio.output"), 10000, 1000).getString("captureId")
         val player = testAudioPlayer(AudioFormat("opus", 48000, 2, byteArrayOf()), clock,
             { code, detail -> errors.add("$code: $detail") }, { BoundedOutput(AtomicLong()) },
             opusFactory = { object : OpusPacketDecoder {
@@ -183,15 +144,6 @@ class AudioPipelineTest {
             player.start()
             player.offer(AccessUnit(4_000_000, byteArrayOf(1)))
             assertTrue(entered.await(3, TimeUnit.SECONDS))
-            diagnostics.end(id)
-            val records = diagnostics.fetch(id, 0, 32).getJSONArray("records")
-            val decisions = (0 until records.length()).mapNotNull { index ->
-                records.getJSONObject(index).getJSONObject("data").optJSONObject("metrics")
-                    ?.takeIf { it.optString("schema") == "audio_start_decision" }
-            }
-            assertTrue(decisions.isNotEmpty())
-            assertEquals(3840, decisions.first().getInt("retainedDecodedBytes"))
-            assertEquals(1, decisions.first().getInt("retainedDecodedPackets"))
             TelemetryRegistry.end("receiver", telemetry)
             val batch = SessionTelemetryProtocol.parse(checkNotNull(
                 telemetry.requestFinal(true, System.nanoTime() + 1_000_000_000L)).payload)
@@ -205,8 +157,6 @@ class AudioPipelineTest {
             player.close()
             TelemetryRegistry.end("receiver", telemetry)
             telemetry.requestFinal(false, System.nanoTime())
-            diagnostics.revoke()
-            diagnostics.sessionEnded("receiver", 9801)
         }
     }
 

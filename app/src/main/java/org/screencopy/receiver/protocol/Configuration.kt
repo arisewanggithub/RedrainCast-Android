@@ -11,7 +11,7 @@ data class Request(val videoCodec: String, val audioCodec: String?, val fps: Int
     val receiverOrientation: ReceiverOrientation = ReceiverOrientation.AUTO,
     val receiverOptions: ReceiverOptions = ReceiverOptions(),
     val videoBitrate: Int = 0, val audioBitrate: Int? = null,
-    val videoColor: HdrVideoColor? = null, val diagnosticRequested: Boolean = false,
+    val videoColor: HdrVideoColor? = null,
     val videoEnabled: Boolean = true, val audioLedPresentation: Boolean = false,
     val estimatedAudioLed: Boolean = false, val windowsEstimatedAudioLed: Boolean = false) {
     val tracks: List<Int> get() = listOfNotNull(1.takeIf { videoEnabled }, 2.takeIf { audioCodec != null })
@@ -23,7 +23,6 @@ data class Request(val videoCodec: String, val audioCodec: String?, val fps: Int
             audioLedNegotiated: Boolean = false, compressedAudioLedNegotiated: Boolean = false,
             estimatedAudioLedNegotiated: Boolean = false, windowsEstimatedAudioLedNegotiated: Boolean = false,
             windowsVideoCombinations: Set<String> = emptySet()): Request {
-            val diagnosticRequested = DiagnosticDelegation.requested(json)
             protocolRequire(!json.has("mediaTransport"),
                 "Only custom TCP media is supported; omit mediaTransport", "UNSUPPORTED_CONFIG")
             val receiverOrientation = if (json.has("receiverOrientation")) ReceiverOrientation.parse(json.opt("receiverOrientation"))
@@ -81,7 +80,7 @@ data class Request(val videoCodec: String, val audioCodec: String?, val fps: Int
                     (if (fps == 0) "uncapped capture FPS; " else "$fps fps max; ") else "Video disabled; ") +
                     (if (enabled) "audio $audioCodec ${audio.integer("bitrate")} bps" else "audio disabled"),
                 receiverOrientation, options, video.integer("bitrate"),
-                if (enabled && audioCodec != "raw") audio.integer("bitrate") else null, color, diagnosticRequested,
+                if (enabled && audioCodec != "raw") audio.integer("bitrate") else null, color,
                 videoEnabled, audioLed,
                 windowsEstimated || audioLed && VideoClockProtocol.estimatedAudioLedSelected(json), windowsEstimated)
         }

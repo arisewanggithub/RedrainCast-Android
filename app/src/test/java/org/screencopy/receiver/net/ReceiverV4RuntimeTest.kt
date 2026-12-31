@@ -1,6 +1,5 @@
 package org.screencopy.receiver.net
 
-import dev.redrain.cast.diagnostics.RemoteDiagnostics
 import dev.redrain.cast.diagnostics.SessionTelemetryProtocol
 import org.json.JSONArray
 import org.json.JSONObject
@@ -83,28 +82,12 @@ class ReceiverV4RuntimeTest {
                         assertEquals("PROTOCOL", V4Fixtures.expect(control, Type.ERROR).json().getString("code"))
                         return
                     }
-                    val recorder = RemoteDiagnostics.recorder
-                    recorder.grantConsent()
-                    try {
-                        val capture = recorder.start("receiver", session, setOf("video.progress"), 10_000, 100)
-                            .getString("captureId")
                         probingRetiredInput.set(true)
                         frame(1, 2_000_000L, key = false)
                         configure(2)
                         assertEquals(2L, V4Fixtures.expect(control, Type.STREAM_READY).generation)
                         assertFalse("In-flight media after the missing AU reached old admission", sawRetiredInput.get())
                         probingRetiredInput.set(false)
-                        recorder.end(capture)
-                        val records = recorder.fetch(capture, 0, 32).getJSONArray("records")
-                        val videoStages = (0 until records.length()).mapNotNull { i ->
-                            val metrics = records.getJSONObject(i).optJSONObject("data")?.optJSONObject("metrics")
-                            metrics?.takeIf { it.optString("lastPtsUs") == "2000000" }
-                        }.associateBy { it.getString("videoStage") }
-                        assertTrue(videoStages.getValue("received").getString("count").toLong() > 0)
-                        assertEquals("stale", videoStages.getValue("rejected").getString("lastReason"))
-                    } finally {
-                        recorder.revoke()
-                    }
                     frame(2, 3_000_000L, key = true)
                     assertEquals(StreamRecoveryProtocol.KEY, V4Fixtures.expect(control, Type.STATUS).json().getString("state"))
                     val complete = V4Fixtures.expect(control, Type.STATUS).json()
@@ -318,11 +301,11 @@ class ReceiverV4RuntimeTest {
         val failures = ConcurrentLinkedQueue<String>()
         val decodes = java.util.concurrent.atomic.AtomicInteger()
         val instances = java.util.concurrent.atomic.AtomicInteger()
-        val firstAudioRetired = CountDownLatch(1)
+        val retiredAudio = java.util.concurrent.LinkedBlockingQueue<Int>()
         val session = 490L
         ReceiverServer.forProtocolTests("Receiver", bindAddress = InetAddress.getLoopbackAddress(),
             discoveryEnabled = false, onFailure = { failures.add(it.code) },
-            v4RetiredForTests = { track, incarnation -> if (track == 2 && incarnation == 1) firstAudioRetired.countDown() },
+            v4RetiredForTests = { track, incarnation -> if (track == 2) retiredAudio.add(incarnation) },
             audioFactory = { format, clock, failed ->
                 val owner = instances.incrementAndGet()
                 testAudioPlayer(format, clock, failed, { object : AudioOutput {
@@ -363,7 +346,7 @@ class ReceiverV4RuntimeTest {
                 val token = V4Fixtures.expect(control, Type.SESSION_ACCEPT).json().getString("mediaToken")
                 val peers = mutableListOf<Socket>()
                 try {
-                    for (incarnation in 1..2) {
+                    for (incarnation in 1..3) {
                         val audio = Socket(InetAddress.getLoopbackAddress(), server.listeningPort)
                         peers.add(audio)
                         audio.soTimeout = 5000
@@ -393,97 +376,16 @@ class ReceiverV4RuntimeTest {
                         assertEquals(ready.json().getString("readyNonce"), complete.getString("readyNonce"))
                         assertTrue(writes.contains(incarnation))
                         assertTrue(decodes.get() > before)
-                        if (incarnation == 1) {
+                        if (incarnation < 3) {
                             audio.close()
-                            assertTrue("The first native Opus owner did not retire",
-                                firstAudioRetired.await(3, TimeUnit.SECONDS))
+                            assertEquals("The old native Opus owner did not retire",
+                                incarnation, retiredAudio.poll(3, TimeUnit.SECONDS))
                         }
                     }
                 } finally {
                     peers.forEach(Socket::close)
                 }
                 assertTrue(failures.toString(), failures.isEmpty())
-            }
-        }
-    }
-
-    @Test(timeout = 20000) fun optionalFeatureOffersNegotiateImplementedV4CutsWithoutPreventingAcceptance() {
-        for (revision in listOf(null, 1, 2)) {
-            ReceiverServer.forProtocolTests("Receiver", protocolVersionForTests = 4,
-                bindAddress = InetAddress.getLoopbackAddress(), discoveryEnabled = false).use { server ->
-                server.start()
-                Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { control ->
-                    control.soTimeout = 5000
-                    val hello = V4Fixtures.hello("sender", "test")
-                        .put("sessionTelemetry", SessionTelemetryProtocol.capability())
-                        .put("liveDiagnostics", 1)
-                    if (revision != null) hello.put("optionalFeatures", JSONObject().put("version", revision)
-                        .put("supported", JSONArray(OptionalFeatureProtocol.DIAGNOSTIC_VIDEO_DROP_POINTS +
-                            "future.feature.v1")))
-                    WireV4.write(control.outputStream, Message.json(Type.HELLO, hello))
-                    val reply = V4Fixtures.expect(control, Type.HELLO)
-                    val expected = if (revision == 1) OptionalFeatureProtocol.DIAGNOSTIC_VIDEO_DROP_POINTS
-                        else emptySet()
-                    assertEquals(expected, OptionalFeatureProtocol.supported(reply.json()))
-                    val request = JSONObject("""{"video":{"codec":"h264","encoder":"","bitrate":8000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":false,"codec":"opus","encoder":"","bitrate":192000,"source":"output","codecOptions":""}}""")
-                    request.put("sessionTelemetry", SessionTelemetryProtocol.capability())
-                        .put("liveDiagnostics", 1)
-                    ReceiverOptionProtocol.apply(request, ReceiverOptions(videoQueueLimitMs = 250),
-                        videoEnabled = true, audioEnabled = false)
-                    WireV4.write(control.outputStream, Message.json(Type.SESSION_REQUEST, request, 491))
-                    assertEquals(expected,
-                        OptionalFeatureProtocol.supported(V4Fixtures.expect(control, Type.SESSION_ACCEPT).json()))
-                }
-            }
-        }
-    }
-
-    @Test(timeout = 15000) fun sessionFeaturesRequireSelectedLiveDiagnostics() {
-        val offered = setOf("diagnostic.video.queueDrop.v1", "unknown.feature.v1")
-        for (selectLive in listOf(false, true)) {
-            ReceiverServer.forProtocolTests("Receiver", protocolVersionForTests = 4,
-                bindAddress = InetAddress.getLoopbackAddress(), discoveryEnabled = false).use { server ->
-                server.start()
-                Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { control ->
-                    control.soTimeout = 5000
-                    val hello = V4Fixtures.hello("sender", "test")
-                        .put("sessionTelemetry", SessionTelemetryProtocol.capability())
-                        .put("liveDiagnostics", 1)
-                    OptionalFeatureProtocol.apply(hello, offered)
-                    WireV4.write(control.outputStream, Message.json(Type.HELLO, hello))
-                    assertEquals(setOf("diagnostic.video.queueDrop.v1"),
-                        OptionalFeatureProtocol.supported(V4Fixtures.expect(control, Type.HELLO).json()))
-                    val request = JSONObject("""{"video":{"codec":"h264","encoder":"","bitrate":8000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":false,"codec":"opus","encoder":"","bitrate":192000,"source":"output","codecOptions":""}}""")
-                    ReceiverOptionProtocol.apply(request, ReceiverOptions(videoQueueLimitMs = 250), true, false)
-                    if (selectLive) request.put("sessionTelemetry", SessionTelemetryProtocol.capability())
-                        .put("liveDiagnostics", 1)
-                    WireV4.write(control.outputStream, Message.json(Type.SESSION_REQUEST, request, 492))
-                    val expected = if (selectLive) setOf("diagnostic.video.queueDrop.v1") else emptySet()
-                    assertEquals(expected,
-                        OptionalFeatureProtocol.supported(V4Fixtures.expect(control, Type.SESSION_ACCEPT).json()))
-                }
-            }
-        }
-    }
-
-    @Test(timeout = 15000) fun audioOnlySessionDoesNotSelectVideoCuts() {
-        ReceiverServer.forProtocolTests("Receiver", protocolVersionForTests = 4,
-            bindAddress = InetAddress.getLoopbackAddress(), discoveryEnabled = false).use { server ->
-            server.start()
-            Socket(InetAddress.getLoopbackAddress(), server.listeningPort).use { control ->
-                control.soTimeout = 5000
-                val hello = V4Fixtures.hello("sender", "test").put("audioOnlyVersion", 1)
-                    .put("sessionTelemetry", SessionTelemetryProtocol.capability()).put("liveDiagnostics", 1)
-                OptionalFeatureProtocol.apply(hello, OptionalFeatureProtocol.DIAGNOSTIC_VIDEO_DROP_POINTS)
-                WireV4.write(control.outputStream, Message.json(Type.HELLO, hello))
-                assertEquals(OptionalFeatureProtocol.DIAGNOSTIC_VIDEO_DROP_POINTS,
-                    OptionalFeatureProtocol.supported(V4Fixtures.expect(control, Type.HELLO).json()))
-                val request = JSONObject("""{"video":{"enabled":false,"codec":"h264","encoder":"","bitrate":8000000,"maxSize":1920,"maxFps":0,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":true,"codec":"raw","encoder":"","bitrate":192000,"source":"output","codecOptions":""}}""")
-                    .put("sessionTelemetry", SessionTelemetryProtocol.capability()).put("liveDiagnostics", 1)
-                ReceiverOptionProtocol.apply(request, ReceiverOptions(audioQueueLimitMs = 250), false, true)
-                WireV4.write(control.outputStream, Message.json(Type.SESSION_REQUEST, request, 493))
-                assertTrue(OptionalFeatureProtocol.supported(
-                    V4Fixtures.expect(control, Type.SESSION_ACCEPT).json()).isEmpty())
             }
         }
     }
@@ -707,11 +609,25 @@ class ReceiverV4RuntimeTest {
 
     @Test(timeout = 20000) fun replacementKeepsSourceGenerationAndProvesRenderedKey() {
         val session = 487L
-        val retired = CountDownLatch(1)
+        val retired = java.util.concurrent.LinkedBlockingQueue<Int>()
+        val settled = java.util.concurrent.LinkedBlockingQueue<String>()
+        val writingSecondProof = CountDownLatch(1)
+        val releaseSecondProof = CountDownLatch(1)
         ReceiverServer.forProtocolTests("Receiver", protocolVersionForTests = 4,
             bindAddress = InetAddress.getLoopbackAddress(), discoveryEnabled = false,
             v4RetiredForTests = { track, incarnation ->
-                if (track == 1 && incarnation == 1) retired.countDown()
+                if (track == 1) retired.add(incarnation)
+            },
+            onDiscoveryDiagnostic = {
+                if (it.startsWith("event=STREAM_RECOVERY_COMPLETE track=1 ")) settled.add(it)
+            },
+            v4ControlWriteForTests = { socket, message ->
+                if (message.type == Type.STATUS && message.json().optString("state") == StreamRecoveryProtocol.COMPLETE &&
+                    message.json().optInt("incarnation") == 2) {
+                    writingSecondProof.countDown()
+                    check(releaseSecondProof.await(3, TimeUnit.SECONDS))
+                }
+                WireV4.write(socket.outputStream, message)
             },
             videoFactory = { format, clock, failed, generation ->
                 VideoPlayer(format, clock, failed, RenderDecoder(), generation)
@@ -754,15 +670,24 @@ class ReceiverV4RuntimeTest {
                             track = 1, generation = 1, ptsUs = pts, flags = 1,
                             payload = byteArrayOf(0, 0, 0, 1, 0x65)))
                         for (state in listOf("stream-recovery-key", "stream-recovery-complete")) {
+                            if (incarnation == 2 && state == StreamRecoveryProtocol.COMPLETE) {
+                                try {
+                                    assertTrue(writingSecondProof.await(2, TimeUnit.SECONDS))
+                                    assertNull("A queued proof must not settle video recovery", settled.poll())
+                                } finally { releaseSecondProof.countDown() }
+                            }
                             val proof = next()
                             assertEquals(state, proof.json().getString("state"))
                             assertEquals(incarnation, proof.json().getInt("incarnation"))
                         }
+                        assertNotNull("A written proof must settle video recovery", settled.poll(2, TimeUnit.SECONDS))
                     }
                 }
                 lane(1, 1_000_000)
-                assertTrue(retired.await(3, TimeUnit.SECONDS))
+                assertEquals(1, retired.poll(3, TimeUnit.SECONDS))
                 lane(2, 1_020_000)
+                assertEquals(2, retired.poll(3, TimeUnit.SECONDS))
+                lane(3, 1_040_000)
                 send(Message.json(Type.STOP, JSONObject().put("reason", "done"), session))
                 assertEquals(Type.SESSION_END, next().type)
             }

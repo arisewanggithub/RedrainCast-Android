@@ -724,7 +724,7 @@ internal class StreamRecoverySender(
 
     private fun advanceReady(track: Int) {
         if (state[track] != State.WAIT_READY || !budget.trackReady(track)) return
-        RemoteDiagnostics.recorder.observe("sender", session, DiagnosticKind.RECOVERY, DiagnosticStage.READY,
+        PassiveObservations.observe("sender", session, DiagnosticKind.RECOVERY, DiagnosticStage.READY,
             track, wireGeneration[track], cutoff = minimumPts[track])
         if (track == 2 && wireGeneration[track] == 1) {
             val first = budget.firstQueuedAudioPts()
@@ -796,7 +796,7 @@ internal class StreamRecoverySender(
         state[track] = State.ACTIVE
         active.set(track, 1)
         notifyDiagnostic("event=STREAM_RECOVERY_COMPLETE track=$track generation=$generation pts_us=$pts")
-        RemoteDiagnostics.recorder.observe("sender", session, DiagnosticKind.RECOVERY, DiagnosticStage.COMPLETE,
+        PassiveObservations.observe("sender", session, DiagnosticKind.RECOVERY, DiagnosticStage.COMPLETE,
             track, generation, pts = pts, cutoff = minimumPts[track])
     }
 
@@ -907,8 +907,8 @@ internal class StreamRecoverySender(
     }
 
     private fun videoDropped(packet: Wire.Message, reason: DiagnosticReason) {
-        RemoteDiagnostics.recorder.video("sender", session, packet.generation, DiagnosticVideoStage.SOURCE_DROPPED,
-            packet.pts, packet.payload.size.toLong(), keyFrame = packet.flags and 1 != 0, reason = reason)
+        PassiveObservations.video("sender", session, packet.generation, DiagnosticVideoStage.SOURCE_DROPPED,
+            packet.pts, packet.payload.size.toLong())
     }
 
     private fun releaseAudioIfReady() {
@@ -969,7 +969,7 @@ internal class StreamRecoverySender(
                             "audio-proof-window-capacity" -> 7L
                             else -> 0L
                         }), failure = true)
-            RemoteDiagnostics.recorder.observe("sender", session, DiagnosticKind.RECOVERY, DiagnosticStage.FAILED,
+            PassiveObservations.observe("sender", session, DiagnosticKind.RECOVERY, DiagnosticStage.FAILED,
                 track, wireGeneration[track], pts = sourcePts[track], cutoff = minimumPts[track],
                 reason = DiagnosticReason.FAILURE, point = DiagnosticPoint.RECOVERY)
             throw RecoveryDeadlineException(track, wireGeneration[track], state[track].name, lastTrigger[track],
@@ -1003,12 +1003,12 @@ internal class StreamRecoverySender(
     private fun begin(track: Int, reason: String, initial: Boolean = false) {
         active.set(track, 0)
         lastTrigger[track] = reason
-        RemoteDiagnostics.recorder.observe("sender", session, DiagnosticKind.RECOVERY, DiagnosticStage.RESET,
+        PassiveObservations.observe("sender", session, DiagnosticKind.RECOVERY, DiagnosticStage.RESET,
             track, wireGeneration[track], cutoff = minimumPts[track],
             reason = when (reason) {
                 "capture" -> DiagnosticReason.CAPTURE
                 "receiver", "q1_packet_count", "q1_byte_limit", "q1_pts_span",
-                "retained_reservation_bytes", "diagnostic_isolation" -> DiagnosticReason.RECEIVER
+                "retained_reservation_bytes" -> DiagnosticReason.RECEIVER
                 "audio-source-window-lost" -> DiagnosticReason.SOURCE_WINDOW_LOST
                 "initial-audio-preroll-retired" -> DiagnosticReason.PREROLL_MISSING
                 "audio-proof-window-capacity" -> DiagnosticReason.PROOF_CAPACITY
@@ -1031,7 +1031,7 @@ internal class StreamRecoverySender(
         TelemetryRegistry.evidence("sender", session, track, wireGeneration[track],
             IncidentEvidence.Stage.DEADLINE, unresolvedAt[track] ?: -1,
             (unresolvedAt[track] ?: now()) + 10_000_000_000L, state[track].ordinal.toLong())
-        RemoteDiagnostics.recorder.observe("sender", session, DiagnosticKind.RECOVERY, DiagnosticStage.BEGIN,
+        PassiveObservations.observe("sender", session, DiagnosticKind.RECOVERY, DiagnosticStage.BEGIN,
             track, wireGeneration[track], cutoff = minimumPts[track])
         val config = JSONObject(checkNotNull(configs[track]).toString())
         TelemetryRegistry.trackConfiguration("sender", session, track, wireGeneration[track],

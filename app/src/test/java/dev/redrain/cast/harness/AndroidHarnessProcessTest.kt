@@ -1,6 +1,5 @@
 package dev.redrain.cast.harness
 
-import dev.redrain.cast.diagnostics.LiveHelloAdmission
 import dev.screencopy.sender.*
 import org.json.JSONObject
 import org.junit.Test
@@ -210,6 +209,7 @@ class AndroidHarnessProcessTest {
         val observation = SenderIntakeObservation()
         val started = java.util.concurrent.CountDownLatch(1)
         val streaming = java.util.concurrent.CountDownLatch(1)
+        val periodicWritten = java.util.concurrent.CountDownLatch(1)
         val finishing = java.util.concurrent.CountDownLatch(1)
         val releaseFinished = java.util.concurrent.CountDownLatch(1)
         val source = AtomicReference<ScrcpyAdapter.Sink>()
@@ -245,6 +245,8 @@ class AndroidHarnessProcessTest {
                     message.copy(payload = message.json().apply { remove("sessionTelemetry") }.toString().toByteArray())
                 else message
                 ReceiverWire.write(socket.outputStream, written)
+                if (written.type == Type.STATUS && written.json().optString("state") == "session-telemetry" &&
+                    !written.json().getBoolean("final")) periodicWritten.countDown()
             }).use { receiver ->
             receiver.start()
             val sender = SenderSession(RuntimeEnvironment.getApplication(), Settings().apply { audio = false },
@@ -262,6 +264,7 @@ class AndroidHarnessProcessTest {
             try {
                 assertTrue("Sender never reached modeled capture", started.await(5, TimeUnit.SECONDS))
                 assertTrue("Sender never established modeled streaming: $statuses", streaming.await(5, TimeUnit.SECONDS))
+                if (selected) assertTrue("Receiver never wrote periodic telemetry", periodicWritten.await(3, TimeUnit.SECONDS))
                 sender.stop()
                 assertTrue("Sender cleanup did not reach finished callback", finishing.await(7, TimeUnit.SECONDS))
                 assertTrue(observation.readerSettlementSucceeded)
@@ -672,8 +675,8 @@ private class HarnessProcess(private val commands: HarnessCommands, output: java
             }
             null
         }.`when`(backend).requestKeyFrame()
-        val gate = object : LiveCastHelloGate {
-            override fun createControlConnection(deadlineNs: Long, candidate: ReceiverTarget): Socket = ObservedSocket({ message ->
+        val controlSocketFactory = {
+            ObservedSocket({ message ->
                 telemetryEvidence?.observe(message.type, message.payload, false)
                 if (message.type == Wire.SESSION_END) {
                     sessionEnd.set(true)
@@ -683,9 +686,6 @@ private class HarnessProcess(private val commands: HarnessCommands, output: java
                 telemetryEvidence?.observe(message.type, message.payload, true)
                 if (message.type == Wire.STOP) event("stop-sent")
             })
-            override fun prepareHello(connection: Socket) {}
-            override fun admitHello(connection: Socket) = LiveHelloAdmission.Ordinary
-            override fun retireConnection(connection: Socket) {}
         }
         if (identity.scenario != "baseline") senderObservation = SenderIntakeObservation()
         sender = SenderSession(RuntimeEnvironment.getApplication(), Settings().apply {
@@ -703,7 +703,8 @@ private class HarnessProcess(private val commands: HarnessCommands, output: java
                 }
             }
         },
-            liveHelloGateFactory = { _, _ -> gate }, mandatoryV4 = true, captureFactory = { _, _, _, _ -> backend },
+            controlSocketFactoryForTests = controlSocketFactory, mandatoryV4 = true,
+            captureFactory = { _, _, _, _ -> backend },
             intakeObservation = senderObservation).also {
             it.projectionOwner = Mockito.mock(ProjectionOwner::class.java)
         }

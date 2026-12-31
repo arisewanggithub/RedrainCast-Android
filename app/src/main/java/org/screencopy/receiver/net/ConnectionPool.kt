@@ -13,43 +13,9 @@ internal class ConnectionPool<C>(
         ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS, SynchronousQueue())
     }
 ) : AutoCloseable {
-    private inner class Entry {
-        var ordinary = true
-        var readerExited = false
-        var writerExited = false
-    }
-    internal class DiagnosticReservation internal constructor(private val retireWriter: () -> Unit) {
-        fun writerExited() = retireWriter()
-    }
-    private val connections = mutableMapOf<C, Entry>()
+    private val connections = mutableSetOf<C>()
     private var closed = false
-    private var ordinary = 0
-    private var diagnostic: Entry? = null
     private var overflow: ExecutorService? = null
-
-    @Synchronized
-    private fun releaseDiagnosticIfRetired(connection: C, entry: Entry) {
-        if (diagnostic === entry && entry.readerExited && entry.writerExited) {
-            diagnostic = null
-            if (connections[connection] === entry) connections.remove(connection)
-        }
-    }
-
-    /** Caller must first verify the control owner, generation, session and lane token. */
-    @Synchronized
-    fun reclassifyDiagnostic(connection: C): DiagnosticReservation? {
-        val entry = connections[connection] ?: return null
-        if (closed || !entry.ordinary || diagnostic != null) return null
-        entry.ordinary = false
-        diagnostic = entry
-        ordinary--
-        return DiagnosticReservation {
-            synchronized(this) {
-                entry.writerExited = true
-                releaseDiagnosticIfRetired(connection, entry)
-            }
-        }
-    }
 
     fun submit(connection: C, run: () -> Unit): Boolean {
         val admitted = try {
@@ -65,20 +31,11 @@ internal class ConnectionPool<C>(
     /** A rejection does not close the socket; caller retains ownership. */
     @Synchronized
     fun trySubmit(connection: C, run: () -> Unit): Boolean {
-        if (closed || ordinary >= 32 || connections.containsKey(connection)) return false
-        val entry = Entry()
-        connections[connection] = entry
-        ordinary++
+        if (closed || connections.size >= 32 || !connections.add(connection)) return false
         val task = Runnable {
             try { run() } finally {
                 synchronized(this) {
-                    if (entry.ordinary) {
-                        connections.remove(connection)
-                        ordinary--
-                    } else {
-                        entry.readerExited = true
-                        releaseDiagnosticIfRetired(connection, entry)
-                    }
+                    connections.remove(connection)
                 }
             }
         }
@@ -99,15 +56,14 @@ internal class ConnectionPool<C>(
         } finally {
             if (!submitted) {
                 connections.remove(connection)
-                ordinary--
             }
         }
     }
 
     @Synchronized
-    fun snapshot(): List<C> = connections.keys.toList()
+    fun snapshot(): List<C> = connections.toList()
 
-    @Synchronized internal fun ordinaryCount(): Int = ordinary
+    @Synchronized internal fun ordinaryCount(): Int = connections.size
 
     override fun close() {
         val owned = synchronized(this) {
@@ -115,7 +71,7 @@ internal class ConnectionPool<C>(
             closed = true
             executor.shutdown()
             overflow?.shutdown()
-            connections.keys.toList()
+            connections.toList()
         }
         val errors = mutableListOf<Exception>()
         owned.forEach {

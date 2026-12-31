@@ -52,11 +52,10 @@ class VirtualDiscardAudioOutputTest {
             assertNull(AudioPresentationTimeline::class.java.getDeclaredField("playedSourceSpans")
                 .apply { isAccessible = true }.get(timeline))
             val write = AudioPlayer::class.java.getDeclaredMethod("write", ShortArray::class.java,
-                Long::class.javaPrimitiveType, dev.redrain.cast.diagnostics.DiagnosticAudioTiming::class.java,
                 Long::class.javaPrimitiveType, Int::class.javaObjectType).apply { isAccessible = true }
             val pump = AudioPlayer::class.java.getDeclaredMethod("pumpOutput", Boolean::class.javaPrimitiveType)
                 .apply { isAccessible = true }
-            write.invoke(player, ShortArray(1920), 1_000_000L, null, 0L, null)
+            write.invoke(player, ShortArray(1920), 1_000_000L, null)
             pump.invoke(player, false)
             val initial = checkNotNull(clock.currentUs())
             now.addAndGet(10_000_000)

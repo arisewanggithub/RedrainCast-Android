@@ -270,8 +270,12 @@ internal object SessionTelemetryProtocol {
             val session = DiagnosticKind.SESSION.ordinal + 1
             val recovery = DiagnosticKind.RECOVERY.ordinal + 1
             val genericKind = DiagnosticKind.entries.getOrNull(result.kind - 1)
-            val allowedRole = role == null || genericKind != null &&
-                genericKind.group in DiagnosticRecorder.capabilities[role].orEmpty()
+            val allowedRole = when (role) {
+                null -> true
+                "sender" -> genericKind != DiagnosticKind.AUDIO_OUTPUT
+                "receiver" -> genericKind != DiagnosticKind.AUDIO_CAPTURE
+                else -> false
+            }
             val allowedTrack = when (genericKind) {
                 DiagnosticKind.AUDIO_CAPTURE, DiagnosticKind.AUDIO_TRANSPORT, DiagnosticKind.AUDIO_QUEUE,
                 DiagnosticKind.AUDIO_OUTPUT -> result.track == 2

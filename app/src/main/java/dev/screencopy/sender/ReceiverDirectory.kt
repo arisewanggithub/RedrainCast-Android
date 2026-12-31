@@ -15,7 +15,6 @@ internal class ReceiverDirectory(private val ownInstanceId: String? = null) {
         var name: String,
         var state: String,
         var receiveCapabilities: org.screencopy.receiver.protocol.ReceiveCapabilities?,
-        var diagnostic: org.screencopy.receiver.protocol.DiagnosticDiscovery?,
         val endpoints: LinkedHashMap<EndpointKey, Discovery.Endpoint>
     )
 
@@ -35,11 +34,10 @@ internal class ReceiverDirectory(private val ownInstanceId: String? = null) {
             throw IOException("Discovery endpoint limit exceeded")
         }
         val entry = current ?: Entry(receiver.name, receiver.state, receiver.receiveCapabilities,
-            receiver.diagnostic, linkedMapOf()).also { receivers[id] = it }
+            linkedMapOf()).also { receivers[id] = it }
         entry.name = receiver.name
         entry.state = receiver.state
         entry.receiveCapabilities = receiver.receiveCapabilities
-        entry.diagnostic = receiver.diagnostic
         entry.endpoints[key] = source
     }
 
@@ -52,7 +50,7 @@ internal class ReceiverDirectory(private val ownInstanceId: String? = null) {
             if (entry.endpoints.isEmpty()) expired.remove()
         }
         return receivers.map { (id, entry) ->
-            Discovery.ReceiverGroup(id, entry.name, entry.state, entry.receiveCapabilities, entry.diagnostic,
+            Discovery.ReceiverGroup(id, entry.name, entry.state, entry.receiveCapabilities,
                 entry.endpoints.values.toList())
         }
     }

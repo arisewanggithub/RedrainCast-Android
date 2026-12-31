@@ -25,11 +25,9 @@ class CastService : Service() {
     private var session: SenderSession? = null
     private var projection: ProjectionOwner? = null
     private var requestId: Long? = null
-    private var liveDisplay: AutoCloseable? = null
 
     override fun onCreate() {
         super.onCreate()
-        dev.redrain.cast.diagnostics.DiagnosticAccess.initialize(this)
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel("cast", "Screen sharing", NotificationManager.IMPORTANCE_LOW))
     }
@@ -66,19 +64,7 @@ class CastService : Service() {
                 onConnected = { connected(current, request.id, it) },
                 connectionCandidates = request.connectionCandidates)
             current.projectionOwner = checkNotNull(projection)
-            dev.redrain.cast.diagnostics.LiveSummaryRuntime.configureSender(applicationContext, current, request) { error ->
-                main.post {
-                    if (session === current)
-                        android.widget.Toast.makeText(this,
-                            "Live-summary probe unavailable: ${error.message}. Ordinary casting remains independent.",
-                            android.widget.Toast.LENGTH_LONG).show()
-                }
-            }
             session = current
-            if (dev.redrain.cast.diagnostics.LiveSummaryFeature.available)
-                liveDisplay = dev.redrain.cast.diagnostics.LiveSummaryRuntime.observeDisplay(current) {
-                    main.post { if (session === current) publishNotification(CastState.message) }
-                }
             Thread(current, "RedrainCast-sender").start()
         } catch (error: Exception) {
             status("Could not send: ${error.message}")
@@ -115,19 +101,13 @@ class CastService : Service() {
         val open = PendingIntent.getActivity(this, 2, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val builder = Notification.Builder(this, "cast")
             .setSmallIcon(android.R.drawable.ic_menu_upload).setContentTitle("RedrainCast")
-            .setContentText(message + dev.redrain.cast.diagnostics.LiveSummaryRuntime.display.let {
-                if (it.isEmpty()) "" else " - $it"
-            }).setContentIntent(open).setOngoing(true)
+            .setContentText(message).setContentIntent(open).setOngoing(true)
             .addAction(Notification.Action.Builder(null, "Stop", stop).build())
         return builder.build()
     }
 
     private fun finishSession() {
-        val finished = session
         session = null
-        liveDisplay?.close()
-        liveDisplay = null
-        requestId?.let { dev.redrain.cast.diagnostics.LiveSummaryRuntime.finishRequest(it, finished) }
         try { projection?.close() } catch (error: Exception) {
             CastState.message = "Projection/audio cleanup failed: ${error.message}"
             CastState.failure = CastState.message
@@ -142,9 +122,6 @@ class CastService : Service() {
 
     override fun onDestroy() {
         session?.stop()
-        liveDisplay?.close()
-        liveDisplay = null
-        requestId?.let { dev.redrain.cast.diagnostics.LiveSummaryRuntime.finishRequest(it, session) }
         try { projection?.close() } catch (error: Exception) {
             CastState.message = "Projection/audio shutdown failed: ${error.message}"
             CastState.failure = CastState.message

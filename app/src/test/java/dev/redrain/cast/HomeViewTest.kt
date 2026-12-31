@@ -50,7 +50,7 @@ class HomeViewTest {
 
     private fun receiver(name: String, vararg endpoints: Discovery.Endpoint,
         id: String = "0123456789abcdef0123456789abcdef", state: String = "available") =
-        Discovery.ReceiverGroup(id, name, state, null, null, endpoints.toList())
+        Discovery.ReceiverGroup(id, name, state, null, endpoints.toList())
 
     private fun choose(home: HomeView, position: Int) {
         descendants(home).filterIsInstance<Button>().single {

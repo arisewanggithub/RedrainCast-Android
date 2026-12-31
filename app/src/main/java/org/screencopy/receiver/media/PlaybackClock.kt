@@ -2,11 +2,6 @@ package org.screencopy.receiver.media
 
 import dev.redrain.cast.diagnostics.CausalEvidence
 import dev.redrain.cast.diagnostics.TelemetryRegistry
-import dev.redrain.cast.diagnostics.RemoteDiagnostics
-import dev.redrain.cast.diagnostics.DiagnosticKind
-import dev.redrain.cast.diagnostics.DiagnosticStage
-import dev.redrain.cast.diagnostics.DiagnosticPoint
-import dev.redrain.cast.diagnostics.DiagnosticAudioClockObservation
 
 internal data class AudioClockObservation(
     val sequence: Long, val atNs: Long, val sampleUs: Long, val sourcePtsUs: Long,
@@ -89,8 +84,6 @@ class PlaybackClock(
         var transition: LongArray? = null
         var atNs = 0L
         var generation = 0
-        var recoveryBase: LongArray? = null
-        var recoveryObservation: AudioClockObservation? = null
         try {
             return synchronized(this) {
                 val oldRevision = mappingRevision
@@ -99,20 +92,10 @@ class PlaybackClock(
                 val oldMode = modeLocked()
                 val oldFloor = lastPositionUs
                 val oldObservation = observedAudio
-                val oldCoherentObservation = coherentObservation
                 try { block() } finally {
                     if (mappingRevision != oldRevision) {
                         atNs = nanoTime()
                         generation = diagnosticGeneration
-                        if (reason == CausalEvidence.Mapping.RECOVERY_BEGIN ||
-                            reason == CausalEvidence.Mapping.RECOVERY_END || reason == CausalEvidence.Mapping.DETACH) {
-                            RemoteDiagnostics.recorder.audioTiming(diagnosticSession)?.takeIf { it.workEnabled }?.let {
-                                // DETACH clears the observation: retain the last coherent native sample, not a new query.
-                                recoveryObservation = if (reason == CausalEvidence.Mapping.DETACH)
-                                    oldCoherentObservation else coherentObservation
-                                recoveryBase = longArrayOf(basePtsUs, baseNs, mappingRevision)
-                            }
-                        }
                         transition = longArrayOf(reason.ordinal.toLong(), oldRevision, mappingRevision,
                             oldBase, oldNs, basePtsUs, baseNs, oldMode, modeLocked(), oldFloor ?: -1,
                             lastPositionUs ?: -1, observedAudio?.ptsUs ?: -1, observedAudio?.observedAtNs ?: -1,
@@ -125,16 +108,6 @@ class PlaybackClock(
             }
         } finally {
             transition?.let { mappingObserved(it, atNs, generation) }
-            recoveryBase?.let { base ->
-                RemoteDiagnostics.recorder.observe("receiver", diagnosticSession, DiagnosticKind.AUDIO_OUTPUT,
-                    when (reason) {
-                        CausalEvidence.Mapping.RECOVERY_BEGIN -> DiagnosticStage.CONFIG
-                        CausalEvidence.Mapping.RECOVERY_END -> DiagnosticStage.SETTLED
-                        else -> DiagnosticStage.RESET
-                    }, 2, generation, pts = base[0], cutoff = base[1], count = base[2],
-                    point = DiagnosticPoint.RECOVERY,
-                    metadata = recoveryObservation?.let(::DiagnosticAudioClockObservation))
-            }
         }
     }
     @Synchronized internal fun mappingRevision(): Long = mappingRevision

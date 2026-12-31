@@ -1,6 +1,5 @@
 package dev.screencopy.sender
 
-import dev.redrain.cast.diagnostics.RemoteDiagnostics
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -100,8 +99,6 @@ class ReceiverSenderV4IntegrationTest {
         val audioAfterWithdrawal = CountDownLatch(1)
         val holdFailure = CountDownLatch(1)
         val failureDiagnostic = AtomicReference<FailureDiagnostic>()
-        val recorder = RemoteDiagnostics.recorder
-        var captureId: String? = null
         val terminalError = CountDownLatch(1)
         val admissionWaiting = CountDownLatch(1)
         val pressuredPts = AtomicLong(-1)
@@ -313,12 +310,6 @@ class ReceiverSenderV4IntegrationTest {
                     assertFalse(checkNotNull(configurations.last()).estimatedSourceClock)
                     return
                 }
-                if (scenario == Scenario.PRESSURE) {
-                    val session = control.first { it.type == Type.SESSION_ACCEPT }.session
-                    recorder.grantConsent()
-                    captureId = recorder.start("receiver", session, setOf("video.progress"), 10_000, 100)
-                        .getString("captureId")
-                }
                 timestampAvailable.set(false)
                 assertTrue("$codec did not wait for missing output timestamps: $statuses",
                     waitingAfterLoss.await(6, TimeUnit.SECONDS))
@@ -342,23 +333,6 @@ class ReceiverSenderV4IntegrationTest {
                         // TrackWorkerSchedulingTest verifies the exact boundary with a controlled clock.
                         assertTrue("Expected a bounded wait, not immediate pressure: $pressure", pressure.waitedMs > 0)
 
-                        val capture = checkNotNull(captureId)
-                        recorder.end(capture)
-                        var after = 0L
-                        var rejected: org.json.JSONObject? = null
-                        do {
-                            val page = recorder.fetch(capture, after, 32)
-                            val records = page.getJSONArray("records")
-                            for (i in 0 until records.length()) {
-                                val metrics = records.getJSONObject(i).optJSONObject("data")?.optJSONObject("metrics")
-                                if (metrics?.optString("videoStage") == "rejected") rejected = metrics
-                            }
-                            after = page.getString("nextAfterSeq").toLong()
-                        } while (page.getBoolean("hasMore"))
-                        val rejection = checkNotNull(rejected)
-                        assertEquals(pressuredPts.get().toString(), rejection.getString("lastPtsUs"))
-                        assertEquals("1", rejection.getString("count"))
-                        assertEquals("1", rejection.getJSONObject("reasons").getString("capacity"))
                     } else {
                         assertTrue("Audio resumed but video did not render: $statuses", resumedFollow.await(6, TimeUnit.SECONDS))
                         assertTrue("The exact AU that met pressure never reached the decoder",
@@ -388,10 +362,6 @@ class ReceiverSenderV4IntegrationTest {
                 producer.shutdownNow()
                 sender.stop()
                 thread.join(5000)
-                if (scenario == Scenario.PRESSURE) {
-                    captureId?.let { recorder.end(it) }
-                    recorder.revoke()
-                }
             }
             assertFalse(thread.isAlive)
         }

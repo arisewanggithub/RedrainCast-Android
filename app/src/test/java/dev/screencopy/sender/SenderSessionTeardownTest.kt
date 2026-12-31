@@ -407,7 +407,7 @@ class SenderSessionTeardownTest {
     }
 
     @Test(timeout = 10_000) fun committedStopPreventsEofFromEmittingRetryHello() {
-        val features = setOf("diagnostic.video.receiveDrop.v1")
+        val features = setOf("future.feature.v1")
         runSession { server, session, link ->
             val stopped = CountDownLatch(1)
             val inspected = CountDownLatch(1)
@@ -436,7 +436,7 @@ class SenderSessionTeardownTest {
                 negotiate(link, session)
                 assertTrue(session.sender.receiverOptionalFeatures.isEmpty())
                 session.prepare(link)
-                assertEquals(features, session.sender.receiverOptionalFeatures)
+                assertTrue(session.sender.receiverOptionalFeatures.isEmpty())
                 session.readyVideo(link)
                 session.startWorkers()
                 session.sender.stop()
@@ -541,23 +541,11 @@ class SenderSessionTeardownTest {
         }
     }
 
-    @Test(timeout = 15_000) fun blockedLiveResponseConsentDoesNotBlockHeartbeatOrRecovery() {
+    @Test(timeout = 15_000) fun retiredDiagnosticStatusesDoNotBlockHeartbeatOrRecovery() {
         runSession { server, session, link ->
-            val entered = CountDownLatch(1)
-            val release = CountDownLatch(1)
             val start = CountDownLatch(1)
             val pong = CountDownLatch(1)
             val recovery = CountDownLatch(1)
-            val block = java.util.concurrent.atomic.AtomicBoolean(false)
-            val telemetry = dev.redrain.cast.diagnostics.SenderTelemetrySession(true, {})
-            telemetry.configureLiveDiagnostics({}, dev.redrain.cast.diagnostics.LiveTrackApplicability("enabled", "disabled")) { null }
-            val bridge = telemetry.openLiveDiagnostics(ID) {
-                if (block.get()) {
-                    entered.countDown()
-                    check(release.await(5, TimeUnit.SECONDS))
-                }
-                true
-            }
             val peer = CompletableFuture.runAsync {
                 attachPeer(server, session, v2 = true) { control, video, _ ->
                     val config = Wire.read(video.inputStream)
@@ -566,10 +554,7 @@ class SenderSessionTeardownTest {
                     Wire.write(control.outputStream, Wire.Message(Wire.STREAM_READY, 0, ID, 1, 1, -1,
                         Wire.obj("ok" to true, "incarnation" to 1).toString().toByteArray()))
                     check(start.await(3, TimeUnit.SECONDS))
-                    Wire.write(control.outputStream, Wire.control(Wire.STATUS, ID,
-                        Wire.obj("state" to "session-live-diagnostic", "message" to "metadata")))
-                    check(entered.await(3, TimeUnit.SECONDS))
-                    repeat(2) {
+                    repeat(3) {
                         Wire.write(control.outputStream, Wire.control(Wire.STATUS, ID,
                             Wire.obj("state" to "session-live-diagnostic", "message" to "metadata")))
                     }
@@ -591,25 +576,13 @@ class SenderSessionTeardownTest {
             try {
                 negotiate(link, session)
                 session.prepare(link)
-                session.useTelemetry(telemetry)
                 session.configureV4Video()
                 session.startWorkers()
-                block.set(true)
                 start.countDown()
-                assertTrue(entered.await(3, TimeUnit.SECONDS))
                 assertTrue(pong.await(3, TimeUnit.SECONDS))
                 assertTrue(recovery.await(3, TimeUnit.SECONDS))
-                release.countDown()
-                val error = assertThrows(dev.redrain.cast.diagnostics.DiagnosticError::class.java) {
-                    bridge.fetch(0, null, 0)
-                }
-                assertEquals("RESPONSE_DROPPED", error.code)
             } finally {
-                release.countDown()
                 peer.get(4, TimeUnit.SECONDS)
-                telemetry.closeLiveDiagnostics(bridge)
-                dev.redrain.cast.diagnostics.TelemetryRegistry.end("sender", telemetry)
-                telemetry.finish()
             }
         }
     }
@@ -801,216 +774,6 @@ class SenderSessionTeardownTest {
             finally {
                 (field("timer").get(sender) as java.util.concurrent.ScheduledExecutorService).shutdownNow()
             }
-        }
-    }
-
-    @Test(timeout = 30_000) fun stopAndReadyCommitShareStartupOutcomeBoundary() {
-        for (mode in listOf("before_ready", "before_commit", "ready_first")) {
-            val stopFirst = mode != "ready_first"
-            val arms = dev.redrain.cast.diagnostics.DiagnosticAccess.arms
-            val recorder = dev.redrain.cast.diagnostics.RemoteDiagnostics.recorder
-            val entered = CountDownLatch(1)
-            val release = CountDownLatch(1)
-            val stopStarted = CountDownLatch(1)
-            val senderRef = AtomicReference<SenderSession>()
-            val tasks = java.util.concurrent.Executors.newFixedThreadPool(2)
-            arms.revoke()
-            recorder.grantConsent()
-            val pair = arms.start("collector", setOf("session"), setOf("session"), 20_000, 100)
-            val blocked = {
-                entered.countDown()
-                check(release.await(6, TimeUnit.SECONDS))
-            }
-            try {
-                org.screencopy.receiver.net.ReceiverServer.forProtocolTests("Receiver",
-                    proxyRecorder = dev.redrain.cast.diagnostics.DiagnosticRecorder(),
-                    proxyBeforeReady = if (mode == "before_ready") blocked else ({})).use { receiver ->
-                    receiver.start()
-                    val run = tasks.submit {
-                        Mockito.mockConstruction(ProjectionCapture::class.java) { capture, _ ->
-                            Mockito.`when`(capture.validate(Mockito.any(Settings::class.java) ?: Settings()))
-                                .thenAnswer { it.arguments[0] }
-                        }.use { captures ->
-                            Mockito.mockStatic(android.util.Log::class.java).use {
-                                val sender = SenderSession(Mockito.mock(Context::class.java),
-                                    Settings().apply { audio = false },
-                                    ReceiverTarget("127.0.0.1", receiver.listeningPort), {}, {}, {},
-                                    diagnosticBeforeReadyCommit = if (mode == "before_commit") blocked else ({}),
-                                    diagnosticAfterReadyCheck = if (mode == "ready_first") blocked else ({}))
-                                sender.projectionOwner = Mockito.mock(ProjectionOwner::class.java)
-                                senderRef.set(sender)
-                                sender.run()
-                                if (stopFirst) Mockito.verify(captures.constructed().single(), Mockito.never())
-                                    .start(Mockito.any(Settings::class.java) ?: Settings(), Mockito.anyLong(),
-                                        Mockito.any(ScrcpyAdapter.Sink::class.java) ?: sender)
-                            }
-                        }
-                    }
-                    assertTrue(entered.await(8, TimeUnit.SECONDS))
-                    val stop = tasks.submit { stopStarted.countDown(); checkNotNull(senderRef.get()).stop() }
-                    assertTrue(stopStarted.await(3, TimeUnit.SECONDS))
-                    if (stopFirst) stop.get(3, TimeUnit.SECONDS)
-                    else assertFalse(stop.isDone)
-                    release.countDown()
-                    stop.get(3, TimeUnit.SECONDS)
-                    run.get(7, TimeUnit.SECONDS)
-                    val status = arms.status("collector", pair.getString("pairId"))
-                    if (stopFirst) {
-                        assertEquals("setup_failed", status.getString("endReason"))
-                        assertTrue(status.isNull("receiverCaptureId"))
-                        assertTrue(status.isNull("bootstrap"))
-                        assertTrue(status.toString(), status.isNull("setupFailure"))
-                    } else {
-                        assertFalse(status.isNull("receiverCaptureId"))
-                        assertTrue(status.getJSONObject("bootstrap").getBoolean("complete"))
-                        assertNotEquals("setup_failed", status.optString("endReason"))
-                    }
-                }
-            } finally { release.countDown(); tasks.shutdownNow(); arms.revoke() }
-        }
-    }
-
-    @Test(timeout = 15_000) fun fatalControlBeforeReadyCommitRetainsSetupCauseAndDoesNotStartMedia() {
-        val arms = dev.redrain.cast.diagnostics.DiagnosticAccess.arms
-        val recorder = dev.redrain.cast.diagnostics.RemoteDiagnostics.recorder
-        val ready = CountDownLatch(1)
-        val release = CountDownLatch(1)
-        val failed = CountDownLatch(1)
-        val control = AtomicReference<Socket>()
-        val acceptedSession = AtomicLong()
-        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
-        arms.revoke()
-        recorder.grantConsent()
-        val id = arms.start("collector", setOf("session"), setOf("session"), 20_000, 100).getString("pairId")
-        val secret = "private-control-detail-192.0.2.1"
-        try {
-            org.screencopy.receiver.net.ReceiverServer.forProtocolTests("Receiver",
-                proxyRecorder = dev.redrain.cast.diagnostics.DiagnosticRecorder(), v4ControlWriteForTests = { socket, message ->
-                    org.screencopy.receiver.protocol.WireV4.write(socket.outputStream, message)
-                    if (message.type == org.screencopy.receiver.protocol.Type.SESSION_ACCEPT) {
-                        acceptedSession.set(message.session)
-                        control.set(socket)
-                    }
-                }).use { receiver ->
-                receiver.start()
-                val run = executor.submit {
-                    Mockito.mockConstruction(ProjectionCapture::class.java) { capture, _ ->
-                        Mockito.`when`(capture.validate(Mockito.any(Settings::class.java) ?: Settings()))
-                            .thenAnswer { it.arguments[0] }
-                    }.use { captures ->
-                      Mockito.mockStatic(android.util.Log::class.java).use {
-                        val sender = SenderSession(Mockito.mock(Context::class.java), Settings().apply { audio = false },
-                            ReceiverTarget("127.0.0.1", receiver.listeningPort), {}, {}, {
-                                if (it.startsWith("sender_session_failure ")) failed.countDown()
-                            }, diagnosticBeforeReadyCommit = {
-                                ready.countDown()
-                                check(release.await(5, TimeUnit.SECONDS))
-                            })
-                        sender.projectionOwner = Mockito.mock(ProjectionOwner::class.java)
-                        sender.run()
-                        Mockito.verify(captures.constructed().single(), Mockito.never())
-                            .start(Mockito.any(Settings::class.java) ?: Settings(), Mockito.anyLong(),
-                                Mockito.any(ScrcpyAdapter.Sink::class.java) ?: sender)
-                      }
-                    }
-                }
-                assertTrue(ready.await(7, TimeUnit.SECONDS))
-                org.screencopy.receiver.protocol.Wire.write(checkNotNull(control.get()).outputStream,
-                    org.screencopy.receiver.protocol.Message.json(org.screencopy.receiver.protocol.Type.ERROR,
-                        JSONObject().put("code", "PROTOCOL").put("message", secret).put("fatal", true),
-                        acceptedSession.get()))
-                assertTrue("control failure was not retained", failed.await(3, TimeUnit.SECONDS))
-                release.countDown()
-                run.get(5, TimeUnit.SECONDS)
-                val status = arms.status("collector", id)
-                assertEquals("setup_failed", status.getString("endReason"))
-                assertEquals("PROTOCOL", status.getJSONObject("setupFailure").getString("code"))
-                assertEquals("receiver_control", status.getJSONObject("setupFailure").getString("provenance"))
-                assertTrue(status.isNull("receiverCaptureId"))
-                val page = arms.fetch("collector", id, 0, 0, 32)
-                assertTrue(page.isNull("receiver"))
-                assertFalse(status.toString().contains(secret))
-                assertFalse(page.toString().contains(secret))
-                assertTrue((0 until page.getJSONArray("records").length()).any {
-                    page.getJSONArray("records").getJSONObject(it).getJSONObject("record")
-                        .optJSONObject("data")?.optString("stage") == "failed"
-                })
-            }
-        } finally { release.countDown(); executor.shutdownNow(); arms.revoke() }
-    }
-
-    @Test(timeout = 15_000) fun armedRequestRejectRetainsSanitizedRemoteFirstCauseAndFailureRecord() {
-        requestSetupFailure(remoteReject = true)
-    }
-
-    @Test(timeout = 15_000) fun armedRequestTimeoutRetainsLocalCauseAndFailureRecord() {
-        requestSetupFailure(remoteReject = false)
-    }
-
-    private fun requestSetupFailure(remoteReject: Boolean) {
-        val arms = dev.redrain.cast.diagnostics.DiagnosticAccess.arms
-        val recorder = dev.redrain.cast.diagnostics.RemoteDiagnostics.recorder
-        val release = CountDownLatch(1)
-        val entered = CountDownLatch(1)
-        val statuses = java.util.concurrent.CopyOnWriteArrayList<String>()
-        val diagnostics = java.util.concurrent.CopyOnWriteArrayList<String>()
-        val secret = "private-token-address-192.0.2.1"
-        arms.revoke()
-        recorder.grantConsent()
-        val pair = arms.start("collector", setOf("session"), setOf("session"), 20_000, 100)
-        val id = pair.getString("pairId")
-        try {
-            org.screencopy.receiver.net.ReceiverServer.forProtocolTests("Receiver",
-                proxyRecorder = dev.redrain.cast.diagnostics.DiagnosticRecorder(), validateRequest = {
-                entered.countDown()
-                if (remoteReject) throw org.screencopy.receiver.protocol.ProtocolException("PROTOCOL", secret)
-                check(release.await(8, TimeUnit.SECONDS))
-            }).use { receiver ->
-                try {
-                    receiver.start()
-                    Mockito.mockConstruction(ProjectionCapture::class.java) { capture, _ ->
-                        Mockito.`when`(capture.validate(Mockito.any(Settings::class.java) ?: Settings()))
-                            .thenAnswer { it.arguments[0] }
-                        if (remoteReject) Mockito.doThrow(java.io.IOException("TIMEOUT: cleanup $secret"))
-                            .`when`(capture).close()
-                    }.use {
-                        Mockito.mockStatic(android.util.Log::class.java).use {
-                            val sender = SenderSession(Mockito.mock(Context::class.java),
-                                Settings().apply { audio = false }, ReceiverTarget("127.0.0.1", receiver.listeningPort),
-                                statuses::add, {}, diagnostics::add,
-                                diagnosticSetupTimeoutNs = if (remoteReject) 5_000_000_000L else 500_000_000L)
-                            sender.projectionOwner = Mockito.mock(ProjectionOwner::class.java)
-                            sender.run()
-                        }
-                    }
-                    val status = arms.status("collector", id)
-                    assertEquals("status=$status states=$statuses diagnostics=$diagnostics", 0L, entered.count)
-                    assertEquals("frozen", status.getString("state"))
-                    assertEquals("setup_failed", status.getString("endReason"))
-                    assertEquals("request", status.getString("setupStage"))
-                    val failure = status.getJSONObject("setupFailure")
-                    assertEquals(if (remoteReject) "PROTOCOL" else "TIMEOUT", failure.getString("code"))
-                    assertEquals(if (remoteReject) "receiver_control" else "sender_local", failure.getString("provenance"))
-                    assertEquals(if (remoteReject) "receiver_reported" else "timeout", failure.getString("reason"))
-                    assertTrue(status.isNull("receiverCaptureId"))
-                    assertEquals("unknown", status.getJSONObject("receiverRole").getString("ownershipCleanup"))
-                    val page = arms.fetch("collector", id, 0, 0, 32)
-                    assertTrue(page.getBoolean("setupFailureAvailable"))
-                    assertFalse(page.has("setupFailure"))
-                    assertTrue(page.isNull("receiver"))
-                    val records = page.getJSONArray("records")
-                    assertTrue((0 until records.length()).any {
-                        records.getJSONObject(it).getJSONObject("record").optJSONObject("data")
-                            ?.optString("stage") == "failed"
-                    })
-                    assertFalse(status.toString().contains(secret))
-                    assertFalse(page.toString().contains(secret))
-                    assertEquals(failure.toString(), arms.status("collector", id).getJSONObject("setupFailure").toString())
-                } finally { release.countDown() }
-            }
-        } finally {
-            release.countDown()
-            arms.revoke()
         }
     }
 
@@ -1476,13 +1239,6 @@ class SenderSessionTeardownTest {
                     val worker = ScheduledThreadPoolExecutor(1)
                     worker.execute { entered.countDown(); release.await() }
                     val blocked = dev.redrain.cast.diagnostics.ReceiverTelemetrySession({ true }, worker = worker)
-                    val diagnostics = dev.redrain.cast.diagnostics.RemoteDiagnostics.recorder
-                    diagnostics.grantConsent()
-                    val arms = dev.redrain.cast.diagnostics.DiagnosticArmRegistry(diagnostics)
-                    val pair = arms.start("collector", setOf("session"), setOf("session"), 10_000, 100)
-                        .getString("pairId")
-                    val claim = checkNotNull(arms.claim(ID))
-                    claim.bootstrapAccepted.set(true)
                     try {
                         assertTrue(entered.await(2, TimeUnit.SECONDS))
                         link.connect()
@@ -1507,8 +1263,6 @@ class SenderSessionTeardownTest {
                             dev.redrain.cast.diagnostics.DiagnosticStage.PRESSURE.ordinal, 1, 1,
                             detail = listOf(0, 0, 0, 0, 1), pressure = true)
                         session.startWorkers()
-                        arms.receiverEnded(claim, expected = false)
-                        assertEquals("draining", arms.status("collector", pair).getString("state"))
                         val initialFailure = session.outcome.failure
                         val initialIncarnation = session.videoTransport().activeIncarnation
                         if (fatal) {
@@ -1534,26 +1288,12 @@ class SenderSessionTeardownTest {
                         assertEquals("PREPARATION_TIMEOUT", report.getJSONObject("receiver").getString("finalSkipReason"))
                         assertTrue(dev.redrain.cast.diagnostics.IncidentSummary.text(report).contains("PREPARATION_TIMEOUT"))
                         assertFalse(report.getBoolean("receiverComplete"))
-                        finishSenderDiagnostic(diagnostics, arms, claim, ID, fatal, {}, { it() })
-                        val frozen = arms.fetch("collector", pair, 0, 0, 32)
-                        assertEquals("frozen", frozen.getString("state"))
-                        val records = frozen.getJSONArray("records")
-                        val details = (0 until records.length()).map { records.getJSONObject(it) }
-                            .map { it.getJSONObject("record") }
-                            .mapNotNull { it.getJSONObject("data").optJSONObject("metrics") }
-                            .single { it.optString("schema") == "terminal_coverage" }
-                            .getJSONObject("preparationTimeout")
-                        assertEquals("QUEUED", details.getString("phase"))
-                        assertTrue(details.getString("elapsedNs").toLong() > 0)
-                        assertEquals(0, details.getInt("activeProducers"))
                     } finally {
                         release.countDown()
                         worker.shutdownNow()
                         dev.redrain.cast.diagnostics.TelemetryRegistry.end("sender", sender)
                         dev.redrain.cast.diagnostics.TelemetryRegistry.end("receiver", blocked)
                         sender.finish()
-                        arms.revoke()
-                        diagnostics.revoke()
                     }
                 }
             }
@@ -2764,65 +2504,6 @@ class SenderSessionTeardownTest {
         }
     }
 
-    @Test(timeout = 15_000) fun diagnosticTailHandoffDoesNotWaitForCollectorToDrain() {
-        org.screencopy.receiver.net.ReceiverServer.forProtocolTests("Receiver").use { receiver ->
-            receiver.start()
-            ReceiverLink(ReceiverTarget("127.0.0.1", receiver.listeningPort)).use { link ->
-                Harness(receiver.listeningPort).use { harness ->
-                    val telemetry = dev.redrain.cast.diagnostics.SenderTelemetrySession(true, {})
-                    var bridge: dev.redrain.cast.diagnostics.SenderLiveDiagnosticBridge? = null
-                    try {
-                        link.connect()
-                        link.liveControlSocket.soTimeout = 3000
-                        val request = videoOnlyRequest(link)
-                        link.selectSessionTelemetry(request)
-                        link.send(Wire.control(Wire.SESSION_REQUEST, ID, request))
-                        val accepted = link.receive()
-                        assertEquals(Wire.SESSION_ACCEPT, accepted.type)
-                        assertEquals(1, accepted.json().getInt("liveDiagnosticTail"))
-                        harness.prepare(link)
-                        harness.useTelemetry(telemetry)
-                        SenderSession::class.java.getDeclaredField("liveTailNegotiated")
-                            .apply { isAccessible = true }.setBoolean(harness.sender, true)
-                        telemetry.configureLiveDiagnostics({ frame ->
-                            link.send(Wire.control(Wire.STATUS, ID, frame))
-                        }, dev.redrain.cast.diagnostics.LiveTrackApplicability("enabled", "disabled")) { null }
-                        val handle = checkNotNull(dev.redrain.cast.diagnostics.TelemetryRegistry.liveSession { true })
-                        bridge = handle.openRecords()
-                        bridge.fetch(0, null, 0)
-                        var received = false
-                        for (i in 0 until 32) {
-                            val message = link.receive()
-                            if (message.type == Wire.STATUS &&
-                                message.json().optString("state") == "session-live-diagnostic") {
-                                assertTrue(telemetry.acceptLiveDiagnostics(message.json()))
-                                received = true
-                                break
-                            }
-                        }
-                        assertTrue(received)
-                        bridge.fetch(0, null, 0)
-                        harness.startWorkers()
-                        harness.sender.stop()
-                        harness.sender.retireTransport()
-                        assertTrue(harness.receiverTerminalSeen())
-                        assertFalse("Retired diagnostic connection was closed with media", harness.linkClosed())
-                        val tail = SenderSession::class.java.getDeclaredField("diagnosticTail")
-                            .apply { isAccessible = true }.get(harness.sender) as? SenderDiagnosticTail
-                        assertTrue("Tail owner was not installed", tail?.current() == true)
-                        dev.redrain.cast.diagnostics.TelemetryRegistry.end("sender", telemetry)
-                        telemetry.finish()
-                        handle.closeRecords(bridge)
-                    } finally {
-                        bridge?.close()
-                        dev.redrain.cast.diagnostics.TelemetryRegistry.end("sender", telemetry)
-                        telemetry.finish()
-                    }
-                }
-            }
-        }
-    }
-
     private class Harness(port: Int) : AutoCloseable {
         val diagnostics = java.util.concurrent.ConcurrentLinkedQueue<String>()
         val sender = SenderSession(Mockito.mock(Context::class.java), Settings().apply { audio = false },
@@ -2918,7 +2599,7 @@ class SenderSessionTeardownTest {
                           owner: dev.redrain.cast.diagnostics.SenderTelemetrySession) {
             field("intakeObservation").set(sender, observation)
             observation.startProducer()
-            observation.bind(link.liveControlSocket, owner, true, ID, true)
+            observation.bind(link.observedControlSocket, owner, true, ID, true)
             SenderSession::class.java.getDeclaredMethod("startReceiverReader").apply { isAccessible = true }.invoke(sender)
         }
 

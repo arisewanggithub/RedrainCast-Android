@@ -46,5 +46,5 @@ class SelfReceiversTest {
         "wlan0", Discovery.AddressFamily.IPV4, 1)
 
     private fun group(name: String, id: String, vararg endpoints: Discovery.Endpoint) =
-        Discovery.ReceiverGroup(id, name, "available", null, null, endpoints.toList())
+        Discovery.ReceiverGroup(id, name, "available", null, endpoints.toList())
 }

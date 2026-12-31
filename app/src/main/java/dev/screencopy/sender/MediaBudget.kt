@@ -135,26 +135,12 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
     private val writeAdmitted = LongArray(3)
     private val lastWriteMs = LongArray(3)
     @Volatile internal var diagnosticSession = 0L
-    private val liveQueues = arrayOf(LiveQueueSource(), LiveQueueSource())
     private val queueStates = arrayOf(SenderQueueState(1), SenderQueueState(2))
     internal fun checkActive() {
         if (ending.get()) throw SessionCancelledException()
     }
     internal fun isActive(): Boolean = !ending.get()
 
-    internal fun liveQueueSource(track: Int): LiveQueueSource? = when (track) {
-        1 -> liveQueues[0].takeIf { withVideo }
-        2 -> liveQueues[1].takeIf { withAudio }
-        else -> null
-    }
-
-    private fun sampleLiveQueue(track: Int) {
-        val source = liveQueueSource(track) ?: return
-        val request = source.beginSample() ?: return
-        val queue = if (track == 1) video else audio
-        source.publish(request, diagnosticSession, generation.get(track), clock(), queue.size, null,
-            queue.peek()?.admitted, 1024, mediaByteLimit(track))
-    }
 
     internal fun enableTrackLocalStartup() {
         check(generation.get(1) == 0 && generation.get(2) == 0) {
@@ -364,27 +350,6 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
         return acquired
     }
 
-    private fun diagnosticQueue(stage: DiagnosticStage, cutoff: Long = -1,
-                                reason: DiagnosticReason = DiagnosticReason.NONE, timing: AudioPacketTiming? = null) {
-        val diagnostics = RemoteDiagnostics.recorder
-        val session = diagnosticSession
-        val queueSelected = diagnostics.enabled("sender", session, DiagnosticKind.AUDIO_QUEUE)
-        val windowSelected = cutoff >= 0 && diagnostics.enabled("sender", session, DiagnosticKind.RECOVERY)
-        if (!queueSelected && !windowSelected) return
-        val aggregate = media[2]
-        val first = aggregate.entries.peekFirst()?.message
-        val last = aggregate.entries.peekLast()?.message
-        if (queueSelected) diagnostics.observe("sender", session, DiagnosticKind.AUDIO_QUEUE, stage, 2, generation.get(2),
-            pts = first?.pts ?: -1, endPts = last?.let { timing?.endPts(it.pts, it.payload) ?: it.pts } ?: -1,
-            count = audio.size.toLong(), bytes = (aggregate.bytes + controlBytes[2]).toLong(), cutoff = cutoff, reason = reason,
-            metadata = DiagnosticQueue(audio.size, 1024, aggregate.bytes, mediaByteLimit(2),
-                audio.peek()?.let { (clock() - it.admitted).coerceAtLeast(0) }, aggregate.span(), 500_000))
-        if (windowSelected) diagnostics.observe("sender", session, DiagnosticKind.RECOVERY, stage, 2, generation.get(2),
-            pts = first?.pts ?: -1, endPts = last?.let { timing?.endPts(it.pts, it.payload) ?: it.pts } ?: -1,
-            cutoff = cutoff, reason = reason,
-            metadata = timing?.let { DiagnosticWindow(DiagnosticCodec.from(it.codec),
-                it.prerollUs, it.windowStart(cutoff)) })
-    }
 
     fun offer(message: Wire.Message) {
         check(!v4Mode || message.type != Wire.STREAM_CONFIG)
@@ -400,7 +365,6 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
     internal fun discardMediaForRecovery(track: Int) = withLane(track.coerceIn(0, 2)) {
         require(track in 1..2 && (track != 2 || withAudio))
         checkActive()
-        if (track == 2) diagnosticQueue(DiagnosticStage.RESET)
         if (track == 2) {
             recoveryAudioHeld = true
             evictedRecoveryCutoffUs = null
@@ -411,7 +375,7 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
             while (entries.hasNext()) {
                 val entry = entries.next()
                 if (entry.message.type in setOf(Wire.VIDEO_FRAME, Wire.AUDIO_PACKET)) {
-                    if (track == 1) diagnosticVideo(entry.message, DiagnosticVideoStage.QUEUE_DROPPED, DiagnosticReason.STALE)
+                    if (track == 1) diagnosticVideo(entry.message, DiagnosticVideoStage.QUEUE_DROPPED)
                     removeMedia(entry)
                     entries.remove()
                 }
@@ -437,7 +401,6 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
                 evictedRecoveryCutoffUs = recoveryCutoffUs
             audio.remove(oldest)
             removeMedia(oldest)
-            diagnosticQueue(DiagnosticStage.EVICTED, recoveryCutoffUs ?: -1, DiagnosticReason.CAPACITY, timing)
             if (oldest.message.generation == 1) initialAudioPrefixRetired = true
             updateIncidentQueue(2)
             pressure = tryOfferMedia(message)
@@ -482,7 +445,6 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
                                      requireRawPacketAtCutoff: Boolean = false): RecoveryAudioCoverage = withLane(2) {
         checkActive()
         if (evictedRecoveryCutoffUs == cutoff) {
-            diagnosticQueue(DiagnosticStage.REJECTED, cutoff, DiagnosticReason.PREROLL_MISSING, timing)
             return@withLane RecoveryAudioCoverage.LOST
         }
         // PCM has no decode dependency; the receiver owns precise clock/sample trimming.
@@ -510,13 +472,11 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
         updateIncidentQueue(2)
         val packets = audio.filter { it.message.type == Wire.AUDIO_PACKET }
         if (packets.isEmpty()) {
-            diagnosticQueue(DiagnosticStage.HOLD, cutoff, DiagnosticReason.SOURCE_PENDING, timing)
             return@withLane RecoveryAudioCoverage.WAITING
         }
         val missingCoverage = if (timing.codec == "opus") RecoveryAudioCoverage.WAITING else RecoveryAudioCoverage.LOST
         if (timing.prerollUs > 0 && packets.first().message.pts > start)
             {
-                diagnosticQueue(DiagnosticStage.REJECTED, cutoff, DiagnosticReason.SOURCE_WINDOW_LOST, timing)
                 return@withLane missingCoverage
             }
         if (timing.prerollUs > 0) {
@@ -524,7 +484,6 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
             val sampleUs = (1_000_000L + timing.rate - 1) / timing.rate
             for (entry in packets) {
                 if (entry.message.pts > covered && entry.message.pts - covered > sampleUs) {
-                    diagnosticQueue(DiagnosticStage.REJECTED, cutoff, DiagnosticReason.WINDOW_GAP, timing)
                     return@withLane missingCoverage
                 }
                 covered = maxOf(covered, timing.endPts(entry.message.pts, entry.message.payload))
@@ -534,7 +493,6 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
         if (packets.none { timing.endPts(it.message.pts, it.message.payload) > cutoff })
             return@withLane RecoveryAudioCoverage.WAITING
         recoveryAudioHeld = false
-        diagnosticQueue(DiagnosticStage.READY, cutoff, timing = timing)
         signal(2)
         RecoveryAudioCoverage.READY
     }
@@ -564,8 +522,7 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
                 message.payload.size > mediaByteLimit(track) ||
                 message.type !in setOf(Wire.VIDEO_FRAME, Wire.AUDIO_PACKET) && message.payload.size > 256 * 1024)
                 {
-                    if (track == 2) diagnosticQueue(DiagnosticStage.PRESSURE, reason = DiagnosticReason.CAPACITY)
-                    if (track == 1) diagnosticVideo(message, DiagnosticVideoStage.REJECTED, DiagnosticReason.CAPACITY)
+                    if (track == 1) diagnosticVideo(message, DiagnosticVideoStage.REJECTED)
                     val pressure = snapshot(message, limit, (System.nanoTime() - begin) / 1_000_000)
                     TelemetryRegistry.event("sender", diagnosticSession,
                         DiagnosticKind.RECOVERY.ordinal + 1, DiagnosticStage.PRESSURE.ordinal,
@@ -599,7 +556,6 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
             val queue = if (track == 1) video else audio
             queue.add(entry); addMedia(entry)
             updateIncidentQueue(track, entry.admitted)
-            if (track == 2) diagnosticQueue(DiagnosticStage.ADMITTED)
             if (track == 1) diagnosticVideo(message, DiagnosticVideoStage.QUEUED)
         }
         signal(laneFor(message))
@@ -607,7 +563,6 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
     }
 
     private fun updateIncidentQueue(track: Int, at: Long = Long.MIN_VALUE) {
-        sampleLiveQueue(track)
         if (!TelemetryRegistry.has("sender", diagnosticSession)) return
         val now = if (at == Long.MIN_VALUE) clock() else at
         val queue = if (track == 1) video else audio
@@ -642,10 +597,9 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
             if (message.type == Wire.STREAM_CONFIG) current + 1 else if (message.type == Wire.STREAM_READY && valid) announced[track] else current,
             current, if (valid) announced[track] else 0, if (valid) ready.get(track) else 0, delta))
     }
-    private fun diagnosticVideo(message: Wire.Message, stage: DiagnosticVideoStage,
-                                reason: DiagnosticReason = DiagnosticReason.NONE) {
-        RemoteDiagnostics.recorder.video("sender", diagnosticSession, message.generation, stage,
-            message.pts, message.payload.size.toLong(), keyFrame = message.flags and 1 != 0, reason = reason)
+    private fun diagnosticVideo(message: Wire.Message, stage: DiagnosticVideoStage) {
+        PassiveObservations.video("sender", diagnosticSession, message.generation, stage,
+            message.pts, message.payload.size.toLong())
     }
 
     private fun violation(message: Wire.Message): SenderLimit? {
@@ -811,12 +765,9 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
 
     private fun retireLane(track: Int) {
         if (retired.get(track) != 0 || !laneLocks[track].tryLock()) return
-        var dropped: List<Wire.Message> = emptyList()
         try {
             if (retired.get(track) != 0) return
             val queue = if (track == 1) video else audio
-            if (track == 1 && RemoteDiagnostics.recorder.enabled("sender", diagnosticSession, DiagnosticKind.VIDEO_PROGRESS))
-                dropped = queue.mapNotNull { it.message.takeIf { message -> message.type == Wire.VIDEO_FRAME } }
             mediaBytes.addAndGet(-media[track].bytes)
             media[track].clear()
             queue.clear()
@@ -830,7 +781,6 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
             laneLocks[track].unlock()
             if (notify) wake(track)
         }
-        dropped.forEach { diagnosticVideo(it, DiagnosticVideoStage.QUEUE_DROPPED, DiagnosticReason.STOPPED) }
     }
 
     private fun publishTerminal() {
@@ -879,7 +829,6 @@ class MediaBudget internal constructor(private val withAudio: Boolean, private v
             pendingWrites.set(0, entry); signal(0)
             return@withLane entry.message
         }
-        sampleLiveQueue(lane)
         if (ending.get()) return@withLane null
         val queue = if (lane == 1) video else audio
         val entry = queue.peek() ?: return@withLane null

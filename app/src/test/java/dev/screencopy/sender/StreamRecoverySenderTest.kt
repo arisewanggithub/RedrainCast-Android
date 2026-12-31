@@ -819,44 +819,6 @@ class StreamRecoverySenderTest {
         assertTrue(sender.isStreaming())
     }
 
-    @Test fun remoteVideoDistinguishesSourceFilteringQueueAdmissionRemovalAndRecoveryDiscard() {
-        val diagnostics = RemoteDiagnostics.recorder
-        diagnostics.grantConsent()
-        diagnostics.sessionStarted("sender", 73)
-        val id = diagnostics.start("sender", 73, setOf("video.progress", "recovery"), 10000, 1000)
-            .getString("captureId")
-        mux.diagnosticSession = 73
-        try {
-            configure()
-            recovery.packet(video(1_000_000))
-            recovery.packet(video(1_020_000, true))
-            assertEquals(1_020_000L, finishWrite(1).pts)
-            recovery.packet(video(1_040_000))
-            mux.discardMediaForRecovery(1)
-            diagnostics.end(id)
-            val all = ArrayList<org.json.JSONObject>()
-            var cursor = 0L
-            do {
-                val page = diagnostics.fetch(id, cursor, 32)
-                val records = page.getJSONArray("records")
-                repeat(records.length()) { all.add(records.getJSONObject(it)) }
-                cursor = page.getString("nextAfterSeq").toLong()
-            } while (page.getBoolean("hasMore"))
-            val progress = all.filter { it.getString("kind") == "VIDEO_PROGRESS" }
-                .associate { it.getJSONObject("data").getJSONObject("metrics").let { metrics ->
-                    metrics.getString("videoStage") to metrics
-                } }
-            assertEquals("1", progress.getValue("source_dropped").getString("count"))
-            assertEquals("2", progress.getValue("queued").getString("count"))
-            assertEquals("1", progress.getValue("queue_removed").getString("count"))
-            assertEquals("1020000", progress.getValue("queue_removed").getString("lastPtsUs"))
-            assertEquals("1", progress.getValue("queue_dropped").getJSONObject("reasons").getString("stale"))
-            assertEquals("1040000", progress.getValue("queue_dropped").getString("lastPtsUs"))
-        } finally {
-            diagnostics.revoke()
-            diagnostics.sessionEnded("sender", 73)
-        }
-    }
     @Test fun delayedRawReadinessReleasesFreshSuffixWithoutRestartingOrRebasingProofs() {
         activate()
         recovery.request(2, 1)

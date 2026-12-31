@@ -6,22 +6,6 @@ import java.io.EOFException
 import java.io.IOException
 
 class SessionOutcomeTest {
-    @Test fun setupCauseUsesTypedLocalReasonsWithoutPromotingPrivateTextToPeerEvidence() {
-        val cases = listOf(
-            EOFException("private") to "eof",
-            java.net.ConnectException("private") to "connect",
-            java.net.SocketTimeoutException("private") to "timeout",
-            IOException("TIMEOUT: private") to "timeout",
-            IOException("PROTOCOL: private") to "setup"
-        )
-        for ((error, reason) in cases) {
-            val failure = setupFailure(DiagnosticProxySetupException("lane", error), false).json()
-            assertEquals("sender_local", failure.getString("provenance"))
-            assertEquals(reason, failure.getString("reason"))
-            assertFalse(failure.toString().contains("private"))
-        }
-    }
-
     @Test fun receiverErrorSupersedesOnlyProvisionalMediaDisconnect() {
         val outcome = SessionOutcome()
         assertTrue(outcome.record(MediaConnectionFailure(EOFException()), SessionOutcome.Origin.RECEIVER_READ))
