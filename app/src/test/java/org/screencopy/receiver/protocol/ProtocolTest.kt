@@ -9,8 +9,22 @@ import java.io.EOFException
 import java.io.InputStream
 
 class ProtocolTest {
+    @Test fun aacIsRejectedAtRequestAndActualConfigurationBoundaries() {
+        val request = dev.screencopy.sender.Settings().request().apply {
+            getJSONObject("audio").put("codec", "aac")
+        }
+        val requestError = assertThrows(ProtocolException::class.java) { Request.parse(request) }
+        assertEquals("UNSUPPORTED_CONFIG", requestError.code)
+
+        val config = org.json.JSONObject("""{"codec":"aac","sampleRate":48000,"channels":2,"csd":["EZA="]}""")
+        val configError = assertThrows(ProtocolException::class.java) {
+            Configuration.audio(config, Request("h264", "aac", 60, ""))
+        }
+        assertEquals("UNSUPPORTED_CONFIG", configError.code)
+    }
+
     @Test fun receiverPreservesPeerProvidedCompressedAudioRates() {
-        for (codec in listOf("opus", "aac")) {
+        for (codec in listOf("opus")) {
             for (rate in listOf(1, 128_000, 192_000, 256_000, 320_000, 512_000)) {
                 val request = dev.screencopy.sender.Settings().request().apply {
                     getJSONObject("audio").put("codec", codec).put("bitrate", rate)

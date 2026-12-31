@@ -12,23 +12,6 @@ class AdditionalCodecsTest {
     // AndroidX Media3 Apache-2.0 AV1 sequence-header test vector, 854x480.
     private val sequence = WireTest.unhex("0a0e00000024c6abdf3efe2404040410")
 
-    @Test fun aacActualAscRetainsRateChannelsAndFrameLength() {
-        val asc = WireTest.unhex("1190")
-        val actual = AacConfiguration.parse(asc)
-        assertEquals(AacConfiguration(48000, 2, 1024), actual)
-        assertEquals(960, AacConfiguration.parse(WireTest.unhex("1194")).samplesPerFrame)
-        val config = CodecConfig.audio("aac", asc)
-        assertEquals(48000, config.getInt("sampleRate"))
-        assertEquals(2, config.getInt("channels"))
-    }
-
-    @Test fun malformedOrUnsupportedAacNeverFallsBackOrAcceptsAdts() {
-        for (bytes in listOf(byteArrayOf(), byteArrayOf(0x11), WireTest.unhex("2990"),
-            WireTest.unhex("1192"), WireTest.unhex("1191"), WireTest.unhex("119001")))
-            assertThrows(IOException::class.java) { AacConfiguration.parse(bytes) }
-        assertThrows(IOException::class.java) { AacConfiguration.accessUnit(WireTest.unhex("fff150")) }
-    }
-
     @Test fun av1AdapterRetainsRealObusDimensionsKeysAndRawPtsWithoutAvcParsing() {
         assertEquals(854 to 480, Av1Configuration.dimensions(sequence))
         val config = CodecConfig.video("av1", sequence)

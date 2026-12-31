@@ -102,11 +102,7 @@ class ProjectionPacketsTest {
         val opus = EncodedOutput(2, "opus", 1, sink)
         opus.configure(section("AOPUSHDR", head))
         assertEquals("opus", sink.configs.single().third.getString("codec"))
-        val aac = EncodedOutput(2, "aac", 1, Sink())
-        aac.configure(WireTest.unhex("1190"))
-        aac.packet(byteArrayOf(1, 2, 3), 1_000_000, false)
-        assertThrows(IOException::class.java) { aac.packet(WireTest.unhex("fff150"), 2_000_000, false) }
-        assertThrows(IOException::class.java) { aac.configure(WireTest.unhex("2990")) }
+        assertThrows(IOException::class.java) { EncodedOutput(2, "aac", 1, Sink()).configure(byteArrayOf(0x11, 0x90.toByte())) }
     }
 
     @Test fun rejectedConfigurationDoesNotCommitSourceGenerationOrCsd() {

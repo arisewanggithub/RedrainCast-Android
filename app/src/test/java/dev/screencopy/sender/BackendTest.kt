@@ -13,15 +13,15 @@ import java.nio.file.Path
 class BackendTest {
     @Test fun defaultsPersistExactlyAndInvalidCodecOptionsFail() {
         val settings = Settings()
-        assertTrue(settings.audio); assertEquals("raw", settings.audioCodec)
-        assertEquals(192000, settings.audioBitrate); assertEquals("h264", settings.videoCodec)
+        assertTrue(settings.audio); assertEquals("opus", settings.audioCodec)
+        assertEquals(256_000, settings.audioBitrate); assertEquals("h264", settings.videoCodec)
         assertEquals(0, settings.maxFps)
         assertEquals(1920, settings.maxSize)
         settings.cropWidth = 400; settings.cropHeight = 600; settings.cropX = 10; settings.cropY = 20
         settings.orientation = "@90"; settings.displayId = 2
         settings.videoEncoder = "c2.android.avc.encoder"; settings.videoOptions = "profile=1,level:int=4"
         val restored = Settings.from(settings.request())
-        assertEquals("raw", settings.request().getJSONObject("audio").getString("codec"))
+        assertEquals("opus", settings.request().getJSONObject("audio").getString("codec"))
         assertEquals(settings.request().toString(), restored.request().toString())
         for (invalid in listOf("profile=1;id", "max-bframes=1", "profile:float=1.5,profile:int=2")) {
             settings.videoOptions = invalid
@@ -35,8 +35,7 @@ class BackendTest {
         assertEquals(6_500_000L, config.getLong("codecDelayNs")); assertEquals(80_000_000L, config.getLong("seekPrerollNs"))
         assertThrows(IOException::class.java) { CodecConfig.audio("opus", ByteArray(16)) }
         assertEquals("s16le", CodecConfig.audio("raw", byteArrayOf()).getString("sampleFormat"))
-        assertEquals("aac", CodecConfig.audio("aac", byteArrayOf(0x11, 0x90.toByte())).getString("codec"))
-        assertThrows(IOException::class.java) { CodecConfig.audio("aac", byteArrayOf(0x12, 0x10)) }
+        assertThrows(IOException::class.java) { CodecConfig.audio("aac", byteArrayOf(0x11, 0x90.toByte())) }
     }
     @Test fun actualEncoderRestartWithIdenticalCsdAdvancesGenerationAndResetsFirstAuIdentity() {
         val configurations = mutableListOf<Int>()

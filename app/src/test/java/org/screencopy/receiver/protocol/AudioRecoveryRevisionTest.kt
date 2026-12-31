@@ -102,13 +102,12 @@ class AudioRecoveryRevisionTest {
     }
 
     @Test fun deferredConfigDoesNotCommitCutoffOrChangeCodecIdentity() {
-        for (codec in listOf("aac", "opus")) {
-            val config = json("""{"codec":"$codec","incarnation":2,"audioRecovery":"deferred-v1"}""")
+        val codec = "opus"
+        val config = json("""{"codec":"$codec","incarnation":2,"audioRecovery":"deferred-v1"}""")
+        WireV4.write(ByteArrayOutputStream(), Message.json(Type.STREAM_CONFIG, config, 19, 2, 1))
+        config.put("recoveryPtsUs", "1")
+        assertThrows(ProtocolException::class.java) {
             WireV4.write(ByteArrayOutputStream(), Message.json(Type.STREAM_CONFIG, config, 19, 2, 1))
-            config.put("recoveryPtsUs", "1")
-            assertThrows(ProtocolException::class.java) {
-                WireV4.write(ByteArrayOutputStream(), Message.json(Type.STREAM_CONFIG, config, 19, 2, 1))
-            }
         }
     }
 

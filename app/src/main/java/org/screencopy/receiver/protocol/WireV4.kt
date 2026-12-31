@@ -95,7 +95,7 @@ data class LaneV4(val session: Long, val track: Int, val token: String, val inca
                         protocolRequire(message.track == 2, "Audio recovery on non-audio track")
                         AudioRecoveryCommit.deferred(json)
                     }
-                    if (message.type == Type.STREAM_CONFIG && json.opt("codec") in setOf("aac", "opus"))
+                    if (message.type == Type.STREAM_CONFIG && json.opt("codec") == "opus")
                         protocolRequire(!json.has("recoveryPtsUs"), "V4 CONFIG cannot commit an audio cutoff")
                     if (message.type == Type.STREAM_READY && json.has("readyNonce")) {
                         protocolRequire(message.track == 2, "Audio nonce on non-audio track")

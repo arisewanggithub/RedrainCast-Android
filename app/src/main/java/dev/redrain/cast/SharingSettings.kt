@@ -54,7 +54,14 @@ object SharingSettings {
         return try {
             val preferences = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
             if (!preferences.contains(REQUEST)) Settings()
-            else Settings.from(JSONObject(checkNotNull(preferences.getString(REQUEST, null)))).apply {
+            else Settings.from(JSONObject(checkNotNull(preferences.getString(REQUEST, null))).apply {
+                val audio = getJSONObject("audio")
+                if (audio.opt("codec") == "aac") {
+                    audio.put("codec", Settings().audioCodec)
+                    audio.put("encoder", "")
+                    audio.put("codecOptions", "")
+                }
+            }).apply {
                 videoEncoder = ""
                 audioEncoder = ""
             }
@@ -451,14 +458,13 @@ object SharingSettings {
             options.map(Int::toString) to labels
         }
 
-        val audioCodecs = (listOf("raw", "opus", "aac") + current.audioCodec).distinct()
+        val audioCodecs = (Settings.audioCodecs() + current.audioCodec).distinct()
         val audioCodec = choice(
             audioControls, R.string.rc_audio_codec, audioCodecs,
             audioCodecs.map {
                 when (it) {
                     "raw" -> activity.getString(R.string.rc_audio_raw)
                     "opus" -> activity.getString(R.string.rc_audio_opus)
-                    "aac" -> activity.getString(R.string.rc_audio_aac)
                     else -> "$it (${activity.getString(R.string.rc_current_unsupported)})"
                 }
             },

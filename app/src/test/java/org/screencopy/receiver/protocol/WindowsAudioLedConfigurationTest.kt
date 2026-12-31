@@ -112,31 +112,28 @@ class WindowsAudioLedConfigurationTest {
         assertFalse(parse().audioLedPresentation)
     }
 
-    @Test fun aacRequiresCanonicalOriginKnownPrimingAndDeferredModeButAndroidCanOmitMapping() {
-        val aac = coded("aac", "EZA=").put("sourcePrimingFrames", 2112)
-        val expected = windows("aac")
-        val format = Configuration.audio(aac, expected)
-        assertEquals(2112, format.preSkip)
+    @Test fun windowsOpusRequiresCanonicalOriginAndDeferredModeButAndroidCanOmitMapping() {
+        val config = opus(312)
+        val expected = windows("opus")
+        val format = Configuration.audio(config, expected)
         assertEquals(5_000_007L, format.sourcePcmOriginUs)
         assertTrue(format.windowsEstimatedSourceClock)
         assertThrows(ProtocolException::class.java) {
-            Configuration.audio(aac, expected.copy(estimatedAudioLed = false, windowsEstimatedAudioLed = false))
+            Configuration.audio(config, expected.copy(estimatedAudioLed = false, windowsEstimatedAudioLed = false))
         }
         for ((key, badValues) in mapOf(
             "estimatedSourcePcmOriginUs" to listOf(null, "05000007", "0", "1", 5000007, " 5000007",
                 (Long.MAX_VALUE / 48000).toString()),
-            "sourcePrimingFrames" to listOf(null, 0, 8193, "2112"),
             "audioRecovery" to listOf(null, "deferred-v2"),
             "recoveryPtsUs" to listOf("5000007"),
             "sourceClockQualified" to listOf(true),
             "csd" to listOf(JSONArray().put("EZQ="))
         )) for (value in badValues) {
-            val invalid = JSONObject(aac.toString()).put(key, value)
+            val invalid = JSONObject(config.toString()).put(key, value)
             assertThrows("$key=$value", ProtocolException::class.java) { Configuration.audio(invalid, expected) }
         }
-        aac.remove("estimatedSourcePcmOriginUs")
-        aac.remove("sourcePrimingFrames")
-        assertFalse(Configuration.audio(aac, expected.copy(windowsEstimatedAudioLed = false)).estimatedSourceClock)
+        config.remove("estimatedSourcePcmOriginUs")
+        assertFalse(Configuration.audio(config, expected.copy(windowsEstimatedAudioLed = false)).estimatedSourceClock)
     }
 
     @Test fun opusPreservesHeaderGainAndAcceptsOnlyMatchingBoundedPadding() {
@@ -151,8 +148,7 @@ class WindowsAudioLedConfigurationTest {
         }
         assertThrows(ProtocolException::class.java) { Configuration.audio(opus(9601), expected) }
         val config = opus(312)
-        for ((field, value) in listOf("estimatedSourcePcmOriginUs" to null, "sourcePrimingFrames" to 312,
-            "audioRecovery" to null, "seekPrerollNs" to 1, "channels" to 1)) {
+        for ((field, value) in listOf("sourcePrimingFrames" to 312, "seekPrerollNs" to 1, "channels" to 1)) {
             assertThrows(ProtocolException::class.java) {
                 Configuration.audio(JSONObject(config.toString()).put(field, value), expected)
             }

@@ -336,8 +336,8 @@ proxy and collector traffic budgets.
 Types are: 1 receipt (`ptsUs`, bytes); 2 admission check (queue packets,
 retained input bytes); 3 admitted (same measurements); 4 admission pressure
 (same measurements); 5 dequeue (`ptsUs`, bytes); 6/7 RAW decode
-begin/end (`ptsUs`, input bytes/output samples); 8 AAC input (`ptsUs`, bytes);
-9 AAC output (`ptsUs`, bytes); 10 trim (input frames, remaining frames);
+begin/end (`ptsUs`, input bytes/output samples); 8/9 reserved for historical AAC
+events; 10 trim (input frames, remaining frames);
 11 preroll replacement (old/new PTS); 12/13 output write request/result and
 14/15 silence write request/result (requested samples and buffered
 frames/accepted samples); 16 stale or trimmed drop (`ptsUs`, bytes or zero);
@@ -403,7 +403,7 @@ locate accumulated lag. Missing/stale records are not proof of a clock fault.
 Without detail, strict older work-v2 validators accept the same envelope and
 stage range.
 
-Detail v3 adds work stage 13 (PCM/Opus decoder or AAC pump) and 14 (actual
+Detail v3 adds work stage 13 (PCM/Opus decode) and 14 (actual
 AudioTrack write call); stage 6 times the overall output timing query and stage
 2 the startup gate. Event 25 is queue PTS span in microseconds and oldest
 admission age in nanoseconds at admission check; -1 means unavailable or empty.
@@ -440,7 +440,7 @@ An older sender selecting only `audio.timing` from a new receiver gets v1,
 never automatic work events. Updated peers can still select legacy v1 timing;
 there is no silent downgrade of an explicit work request. Unarmed casts,
 non-opt-in captures and original event meanings are unchanged. Packet ID zero is
-unknown: AAC output and device writes do not establish source-packet
+unknown: device writes do not establish source-packet
 attribution. Resampling and output work also use zero when the caller has no
 retained packet identity; adjacency to a packet is not write attribution.
 Existing output progress remains separate; no event proves sound
@@ -539,6 +539,9 @@ encoded/retained-decoded byte split while holding the admission monitor. Its
 first-fault causal cache is frozen at detection, with each checkpoint's own
 identity and timestamp. The independently produced worker, clock and output
 checkpoints are not a globally atomic snapshot.
+
+Telemetry codec ID 6 and causal phase IDs 5 through 7 are reserved for historical
+AAC records. Current producers do not use or renumber these IDs.
 
 Audio startup decisions emit the first sample of each capture and each
 reason/mode/flag, target, mapping-revision or generation transition,
@@ -704,7 +707,7 @@ Optional `data.metrics` is exactly one enumerated typed schema:
 
 | `schema` | Fields |
 |---|---|
-| `configuration` | controlled `codec` (`pcm`, `opus`, `aac`, `h264`, `h265`, `av1`, `unknown`); integer `sampleRate`, `channels`; nullable decimal `prerollUs` |
+| `configuration` | controlled `codec` (`pcm`, `opus`, `h264`, `h265`, `av1`, `unknown`); integer `sampleRate`, `channels`; nullable decimal `prerollUs` |
 | `queue` | integer `packets`, `maxPackets`, `bytes`, `maxBytes`; nullable decimal `oldestAgeNs`; decimal `spanUs`, `maxSpanUs` |
 | `window` | controlled `codec`; decimal `prerollUs`, `windowStartUs`; enclosing event supplies requested `cutoffUs` and queued `ptsUs`/`endPtsUs` |
 | `output` | decimal `submittedFrames`, `consumedFrames`, `presentedFrames`; nullable decimal `timestampAgeUs`; controlled `clockSource`; nullable integer `underruns` |
@@ -1009,9 +1012,8 @@ clock/recovery policy. Output frame counts and existing underrun diagnostics
 come from the normal output worker's already-observed state. An absent/null
 underrun observation is unavailable, not zero. Sender AudioTimestamp sampling
 is enabled only for selected `audio.capture`, at the requested sample period.
-An ordinary sender AAC configuration reports null preroll rather than reparsing
-CSD solely for diagnostics; recovery-window records report the validated
-codec-specific preroll. Receiver queue age is null if the existing playback
+Recovery-window records report the validated codec-specific preroll.
+Receiver queue age is null if the existing playback
 statistics path did not retain a matching oldest admission timestamp.
 
 Successful READ/WRITE/decode/resample operation begin/complete events are

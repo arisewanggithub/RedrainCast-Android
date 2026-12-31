@@ -578,7 +578,7 @@ class PlaybackStatisticsTest {
             val display = PlaybackStatisticsText.display(PlaybackStatisticsSampler().sample(1000, input().copy(videoCodec = raw)), 1, 1)
             assertEquals(label, display.video.first().value)
         }
-        for ((raw, label) in listOf("raw" to "PCM", "pcm" to "PCM", "opus" to "Opus", "aac" to "AAC")) {
+        for ((raw, label) in listOf("raw" to "PCM", "pcm" to "PCM", "opus" to "Opus")) {
             val display = PlaybackStatisticsText.display(PlaybackStatisticsSampler().sample(1000, input().copy(audioCodec = raw)), 1, 1)
             assertEquals(label, display.audio.first().value)
         }

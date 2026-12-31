@@ -318,9 +318,11 @@ class ReceiverV4RuntimeTest {
         val failures = ConcurrentLinkedQueue<String>()
         val decodes = java.util.concurrent.atomic.AtomicInteger()
         val instances = java.util.concurrent.atomic.AtomicInteger()
+        val firstAudioRetired = CountDownLatch(1)
         val session = 490L
         ReceiverServer.forProtocolTests("Receiver", bindAddress = InetAddress.getLoopbackAddress(),
             discoveryEnabled = false, onFailure = { failures.add(it.code) },
+            v4RetiredForTests = { track, incarnation -> if (track == 2 && incarnation == 1) firstAudioRetired.countDown() },
             audioFactory = { format, clock, failed ->
                 val owner = instances.incrementAndGet()
                 testAudioPlayer(format, clock, failed, { object : AudioOutput {
@@ -391,6 +393,11 @@ class ReceiverV4RuntimeTest {
                         assertEquals(ready.json().getString("readyNonce"), complete.getString("readyNonce"))
                         assertTrue(writes.contains(incarnation))
                         assertTrue(decodes.get() > before)
+                        if (incarnation == 1) {
+                            audio.close()
+                            assertTrue("The first native Opus owner did not retire",
+                                firstAudioRetired.await(3, TimeUnit.SECONDS))
+                        }
                     }
                 } finally {
                     peers.forEach(Socket::close)

@@ -72,7 +72,7 @@ class SenderAudioSelectionTest {
         val requests = CopyOnWriteArrayList<Request>()
         val acceptedTracks = CopyOnWriteArrayList<List<Int>>()
         var audioPlayers = 0
-        val original = Settings().apply { maxFps = 47 }
+        val original = Settings().apply { maxFps = 47; audioCodec = "raw" }
         for (enabled in listOf(true, false)) {
             ReceiverServer.forProtocolTests("Receiver", validateRequest = requests::add,
                 audioFactory = { _, _, _ -> audioPlayers++; error("Audio must not be configured during this test") },

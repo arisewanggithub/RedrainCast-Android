@@ -468,7 +468,6 @@ internal class ReceiverAudioIsolation(
                 snapshot.rawPcmOutputDiscardedFrames > 0 || snapshot.codecOutputDiscardedFrames > 0)
         val predecode = snapshot?.takeIf { it.mode == "RECEIVE_DROP" || it.mode == "QUEUE_DROP" }
         val decoded = snapshot?.takeIf { it.mode == "DECODE_DROP" || it.mode == "OUTPUT_DROP" }
-        val aac = decoded?.takeIf { owner?.isolationCodec == "aac" }
         return JSONObject().put("session", session.toString())
             .put("state", if (ownerLost) "BLOCKED:OWNER_CHANGED" else if (faulted) "BLOCKED:WORKER_FAILED" else s.result)
             .put("effectiveMode", if (ownerLost || faulted || s.effective == "NORMAL" && !normal) "UNKNOWN" else s.effective)
@@ -517,12 +516,6 @@ internal class ReceiverAudioIsolation(
             .put("codecDecodedUnits", decoded?.codecDecodedUnits ?: JSONObject.NULL)
             .put("codecOutputDiscardedFrames", decoded?.codecOutputDiscardedFrames ?: JSONObject.NULL)
             .put("decodedDiscardAttempts", decoded?.decoded ?: JSONObject.NULL)
-            .put("aacOutputBuffers", aac?.aacOutputs ?: JSONObject.NULL)
-            .put("aacConfigurationBuffers", aac?.aacConfiguration ?: JSONObject.NULL)
-            .put("aacEmptyBuffers", aac?.aacEmpty ?: JSONObject.NULL)
-            .put("aacReleaseAttempts", aac?.aacReleaseAttempts ?: JSONObject.NULL)
-            .put("aacReleaseSuccesses", aac?.aacReleaseSuccesses ?: JSONObject.NULL)
-            .put("aacReleaseFailures", aac?.aacReleaseFailures ?: JSONObject.NULL)
             .put("firstDecodedSourcePtsUs", decoded?.firstDecodedPtsUs?.toString() ?: JSONObject.NULL)
             .put("lastDecodedSourcePtsUs", decoded?.lastDecodedPtsUs?.toString() ?: JSONObject.NULL)
             .put("lastDecodedLocalProgressAtNs", decoded?.lastDecodedNs?.toString() ?: JSONObject.NULL)

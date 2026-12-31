@@ -31,19 +31,14 @@ class ProjectionEncoderFormatTest {
             setString("complexity-range", "0-10")
             setString("feature-bitrate-modes", "VBR,CBR")
         }
-        val profiles: Array<MediaCodecInfo.CodecProfileLevel> = if (codec == "aac") arrayOf(MediaCodecInfo.CodecProfileLevel().apply {
-            profile = MediaCodecInfo.CodecProfileLevel.AACObjectLC
-            level = 0
-        }) else emptyArray()
+        val profiles = emptyArray<MediaCodecInfo.CodecProfileLevel>()
         return MediaCodecInfoBuilder.CodecCapabilitiesBuilder.newBuilder()
             .setMediaFormat(limits).setIsEncoder(true).setProfileLevels(profiles).build()
     }
 
     @Test fun typedAudioOptionsRemainUnchangedWhenExactProbeCannotInspectTheirTypes() {
         for ((codec, option) in listOf(
-            "opus" to "complexity:float=1.5",
-            "aac" to "bitrate-mode:long=1",
-            "aac" to "aac-profile:long=2"
+            "opus" to "complexity:float=1.5"
         )) {
             val settings = Settings().apply { video = false; audioCodec = codec; audioOptions = option }
             settings.validate()
@@ -65,7 +60,7 @@ class ProjectionEncoderFormatTest {
     }
 
     @Test fun exactProbeAndBitrateDiscoveryUseAdvertisedMimeWhileEncoderFormatRemainsCanonical() {
-        for ((codec, advertisedType) in listOf("opus" to "AUDIO/OPUS", "aac" to "Audio/MP4A-LATM")) {
+        for ((codec, advertisedType) in listOf("opus" to "AUDIO/OPUS")) {
             val encoder = Mockito.mock(MediaCodecInfo::class.java)
             val capabilities = audioCapabilities(codec)
             Mockito.`when`(encoder.name).thenReturn("mixed.case")
@@ -90,7 +85,7 @@ class ProjectionEncoderFormatTest {
     }
 
     @Test fun compressedEncoderAndRequestUseExactCodecRatesDespiteLegacySettingsAndOptions() {
-        for ((codec, expected) in listOf("opus" to 256_000, "aac" to 320_000)) {
+        for ((codec, expected) in listOf("opus" to 256_000)) {
             for (legacy in listOf(128_000, 192_000, 512_000)) {
                 val saved = Settings().saved().apply {
                     getJSONObject("audio").put("codec", codec).put("bitrate", legacy)
@@ -104,8 +99,6 @@ class ProjectionEncoderFormatTest {
                 assertEquals(48000, format.getInteger(MediaFormat.KEY_SAMPLE_RATE))
                 assertEquals(2, format.getInteger(MediaFormat.KEY_CHANNEL_COUNT))
                 assertEquals(1, format.getInteger(MediaFormat.KEY_BITRATE_MODE))
-                if (codec == "aac") assertEquals(MediaCodecInfo.CodecProfileLevel.AACObjectLC,
-                    format.getInteger(MediaFormat.KEY_AAC_PROFILE))
             }
         }
     }

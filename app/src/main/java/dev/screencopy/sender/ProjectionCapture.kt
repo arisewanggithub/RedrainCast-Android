@@ -533,7 +533,6 @@ internal class ProjectionCapture(
             MediaFormat.createAudioFormat(checkNotNull(HardwareEncoderPolicy.mimeTypes[settings.audioCodec]), 48000, 2).apply {
                 setInteger(MediaFormat.KEY_BIT_RATE, settings.audioBitrate)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 3840)
-                if (settings.audioCodec == "aac") setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
                 ProjectionPackets.options(this, settings.audioOptions)
             }
 
@@ -851,7 +850,6 @@ internal class EncodedOutput(
     var submittedAudioFrames = 0L
     private var pendingCodedConfig: ByteArray? = null
     private var codedTiming: EstimatedCodedTiming? = null
-    private var aacPrimingFrames = 0
     var generation = 0
         private set
     fun restart() {
@@ -862,19 +860,12 @@ internal class EncodedOutput(
         submittedAudioFrames = 0
         pendingCodedConfig = null
         codedTiming = null
-        aacPrimingFrames = 0
     }
     fun drain(encoder: MediaCodec, timeout: Long) {
         val info = MediaCodec.BufferInfo()
         val index = encoder.dequeueOutputBuffer(info, timeout)
         if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
             val format = encoder.outputFormat
-            if (estimatedAudioLed && codec == "aac") {
-                val delay = if (format.containsKey(MediaFormat.KEY_ENCODER_DELAY))
-                    format.getInteger(MediaFormat.KEY_ENCODER_DELAY) else 0
-                if (delay != aacPrimingFrames && codedTiming != null) previous = null
-                aacPrimingFrames = delay
-            }
             val keys = if (track == 1) listOf("csd-0", "csd-1") else listOf("csd-0")
             val bytes = keys.fold(byteArrayOf()) { data, key ->
                 val buffer = format.getByteBuffer(key)?.duplicate()
@@ -905,7 +896,7 @@ internal class EncodedOutput(
         active()
         val bytes = if (codec == "opus") ProjectionPackets.opusHead(raw) else raw
         if (previous?.contentEquals(bytes) == true) { progress(); return }
-        if (estimatedAudioLed && codec != "raw") {
+        if (estimatedAudioLed && codec == "opus") {
             pendingCodedConfig = bytes
             progress()
             return
@@ -929,10 +920,9 @@ internal class EncodedOutput(
         if (pending != null) {
             val config = CodecConfig.audio(codec, pending)
             val origin = captureOriginUs
-            val priming = if (codec == "opus") Configuration.opusHead(pending, config.getInt("channels")).first
-                else aacPrimingFrames
+            val priming = Configuration.opusHead(pending, config.getInt("channels")).first
             codedTiming = if (audioFirstPacket && origin != null && priming in 0..8192)
-                EstimatedCodedTiming(codec, origin, config, priming) else null
+                EstimatedCodedTiming(origin, config, priming) else null
             val mappedPts = codedTiming?.packet(config, bytes, encoderPts, submittedAudioFrames)
             if (mappedPts == null) codedTiming = null else pts = mappedPts
             publishConfiguration(config, pending)
@@ -955,7 +945,6 @@ internal class EncodedOutput(
                 !(bytes[2] == 1.toByte() || bytes[2] == 0.toByte() && bytes[3] == 1.toByte())))
             throw IOException("CAPTURE_FAILED: encoder did not produce Annex B access units")
         if (codec == "raw" && bytes.size % 4 != 0) throw IOException("AUDIO_FAILED: unaligned PCM packet")
-        if (codec == "aac") AacConfiguration.accessUnit(bytes)
         val degrees = if (track == 1) rotation(pts) else 0
         if (degrees !in listOf(0, 90, 180, 270)) throw IOException("CAPTURE_FAILED: invalid video rotation")
         val flags = (if (track == 1 && key) 1 else 0) or (degrees / 90 shl 1)

@@ -21,7 +21,7 @@ class Settings {
     var cropX = 0
     var cropY = 0
     var audio = true
-    var audioCodec = "raw"
+    var audioCodec = "opus"
     var audioEncoder = ""
     var audioSource = "playback"
     var audioOptions = ""
@@ -30,7 +30,6 @@ class Settings {
     var audioBitrate: Int
         get() = when (audioCodec) {
             "opus" -> 256_000
-            "aac" -> 320_000
             else -> savedAudioBitrate
         }
         set(value) { savedAudioBitrate = value }
@@ -117,7 +116,7 @@ class Settings {
     }
 
     companion object {
-        fun audioCodecs(): List<String> = listOf("raw", "opus", "aac")
+        fun audioCodecs(): List<String> = listOf("raw", "opus")
 
         private val name = Regex("[A-Za-z0-9._-]{1,160}")
         fun require(valid: Boolean, message: String) { if (!valid) throw IllegalArgumentException(message) }
@@ -127,7 +126,7 @@ class Settings {
             require(options.length <= 1024, "Codec options too long")
             if (options.isEmpty()) return
             val allowed = if (video) setOf("i-frame-interval", "profile", "level", "bitrate-mode", "max-bframes", "repeat-previous-frame-after")
-                else setOf("complexity", "bitrate-mode", "aac-profile", "flac-compression-level")
+                else setOf("complexity", "bitrate-mode", "flac-compression-level")
             val seen = mutableSetOf<String>()
             for (part in options.split(',')) {
                 val kv = part.split('=')

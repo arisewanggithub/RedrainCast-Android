@@ -1,6 +1,5 @@
 package org.screencopy.receiver.media
 
-import android.media.MediaCodec
 import dev.redrain.cast.diagnostics.CausalEvidence
 import dev.redrain.cast.diagnostics.ReceiverTelemetrySession
 import dev.redrain.cast.diagnostics.SessionTelemetryProtocol
@@ -9,7 +8,6 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.mockito.ArgumentMatchers.*
-import org.mockito.Mockito.*
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.nio.ByteBuffer
@@ -24,7 +22,6 @@ import java.util.concurrent.atomic.AtomicReference
 class AudioStalePipelineTest {
     @Test fun pcmBacklogReachesDecodedTrimWithoutRecovery() = backlog("pcm")
     @Test fun opusBacklogRetainsEveryDecoderDependency() = backlog("opus")
-    @Test fun aacBacklogRetainsEveryDecoderDependency() = backlog("aac")
     @Test fun normalOperationAfterRecoveryUsesPlayedCutoff() = backlog("opus", recovered = true)
     @Test fun staleOpusExceedingTheExistingDecodeBoundStillFails() = backlog("opus", oversizedStale = true)
 
@@ -172,91 +169,6 @@ class AudioStalePipelineTest {
             assertEquals(0L, player.staleDiscardedSourceFrames)
             assertEquals(0 to 960, converted.last())
         }
-    }
-
-    @Test fun roundedAacEndpointsKeepPartialNativePlaybackUseful() {
-        var now = 0L
-        var submitted = 0L
-        var head = 0L
-        var stamp = FrameTimestamp(0, 0)
-        val position = AudioPosition(48000, 5760, { now }, { stamp }, { head.toInt() })
-        val clock = PlaybackClock({ now }, { now += it * 1_000_000 }).apply { audioExpected = true }
-        val codec = mock(MediaCodec::class.java)
-        val input = ByteBuffer.allocate(1)
-        var packet: Pair<Int, Long>? = null
-        val decoded = mutableListOf<Int>()
-        val converted = mutableListOf<Pair<Int, Int>>()
-        val written = mutableListOf<Short>()
-        doReturn(0).`when`(codec).dequeueInputBuffer(anyLong())
-        doReturn(input).`when`(codec).getInputBuffer(anyInt())
-        doAnswer { call ->
-            val id = input.get(0).toInt()
-            decoded.add(id)
-            packet = id to call.getArgument<Long>(3)
-            null
-        }.`when`(codec).queueInputBuffer(anyInt(), anyInt(), anyInt(), anyLong(), anyInt())
-        doAnswer { call ->
-            packet?.let { (id, pts) ->
-                call.getArgument<MediaCodec.BufferInfo>(0).set(0, 1024 * 4, pts, 0)
-                packet = null
-                id
-            } ?: MediaCodec.INFO_TRY_AGAIN_LATER
-        }.`when`(codec).dequeueOutputBuffer(any(MediaCodec.BufferInfo::class.java), anyLong())
-        doAnswer { call -> pcm(ShortArray(1024 * 2) { (call.getArgument<Int>(0) + 1).toShort() }) }
-            .`when`(codec).getOutputBuffer(anyInt())
-        val output = object : AudioOutput {
-            override val underrunCount = 0
-            override fun play() {}
-            override fun pause() {}
-            override fun close() {}
-            override fun setSpeed(speed: Float) { fail("Native speed must not change") }
-            override fun timing() = position.current()
-            override fun write(samples: ShortArray, offset: Int, count: Int): Int {
-                written.addAll(samples.slice(offset until offset + count))
-                submitted += count / 2
-                position.written(count / 2)
-                return count
-            }
-        }
-        val player = testAudioPlayer(AudioFormat("aac", 48000, 2, byteArrayOf(1)), clock,
-            { code, detail -> fail("$code: $detail") }, { output },
-            resamplerFactory = { _, _ -> object : PcmResampler {
-                override val delayFrames = 0
-                override fun convert(samples: ShortArray, offsetFrames: Int, frames: Int): ShortArray {
-                    converted.add(offsetFrames to frames)
-                    return samples.copyOfRange(offsetFrames * 2, (offsetFrames + frames) * 2)
-                }
-                override fun compensate(deltaFrames: Int, distanceFrames: Int) {}
-                override fun close() {}
-            } }, aacFactory = { codec })
-        val step = AudioPlayer::class.java.getDeclaredMethod("serviceStep").apply { isAccessible = true }
-        fun service() { step.invoke(player) }
-        fun progress(frame: Long) {
-            head = frame
-            now += 1_000_000
-            stamp = FrameTimestamp(frame, now)
-        }
-        try {
-            val pts = listOf(1_000_000L, 1_021_333L, 1_042_666L, 1_064_000L)
-            var fourthStart = 0L
-            pts.forEachIndexed { id, time ->
-                if (id == 3) fourthStart = submitted
-                assertNull(player.tryOffer(AccessUnit(time, byteArrayOf(id.toByte()))))
-                service()
-                if (id < 3) progress(submitted)
-            }
-            progress(fourthStart + 512)
-            service()
-            assertNull("A scalar cutoff must not cross the unproved gap", clock.cachedAudioDiscardCutoffUs())
-            assertNull(player.tryOffer(AccessUnit(1_064_000, byteArrayOf(4))))
-            service()
-            assertEquals(listOf(0, 1, 2, 3, 4), decoded)
-            assertEquals(512L, player.staleDiscardedSourceFrames)
-            assertEquals(512 to 512, converted.last())
-            assertEquals(512 * 2, written.count { it == 5.toShort() })
-            assertEquals(1024 * 2, written.count { it == 4.toShort() })
-            verify(codec, never()).flush()
-        } finally { player.close() }
     }
 
     @Test fun playbackHeadAheadOfDacCannotTrimAnUntouchedReorderedOpusInterval() {
@@ -427,28 +339,6 @@ class AudioStalePipelineTest {
         val source = listOf(2880, 2880, 960, 960, 960).map { frames ->
             ShortArray(frames * 2) { (it + 1).toShort() }
         }
-        val codec = if (codecName == "aac") mock(MediaCodec::class.java) else null
-        val inputBuffer = ByteBuffer.allocate(1)
-        var aacPacket: Pair<Int, Long>? = null
-        codec?.let {
-            doReturn(0).`when`(it).dequeueInputBuffer(anyLong())
-            doAnswer { inputBuffer }.`when`(it).getInputBuffer(anyInt())
-            doAnswer { call ->
-                val id = inputBuffer.get(0).toInt()
-                assertEquals(inputs.size, id)
-                inputs.add(id)
-                aacPacket = id to call.getArgument<Long>(3)
-                null
-            }.`when`(it).queueInputBuffer(anyInt(), anyInt(), anyInt(), anyLong(), anyInt())
-            doAnswer { call ->
-                aacPacket?.let { (id, pts) ->
-                    call.getArgument<MediaCodec.BufferInfo>(0).set(0, source[id].size * 2, pts, 0)
-                    aacPacket = null
-                    id
-                } ?: MediaCodec.INFO_TRY_AGAIN_LATER
-            }.`when`(it).dequeueOutputBuffer(any(MediaCodec.BufferInfo::class.java), anyLong())
-            doAnswer { call -> pcm(source[call.getArgument<Int>(0)]) }.`when`(it).getOutputBuffer(anyInt())
-        }
         val output = object : AudioOutput {
             override val underrunCount = 0
             override fun play() {}
@@ -484,7 +374,7 @@ class AudioStalePipelineTest {
                     }
                 override fun compensate(deltaFrames: Int, distanceFrames: Int) {}
                 override fun close() {}
-            } }, aacFactory = codec?.let { { _: AudioFormat -> it } }).apply {
+            } }).apply {
                 diagnosticSession = 9915
                 diagnosticGeneration = 1
             }
@@ -544,7 +434,6 @@ class AudioStalePipelineTest {
             assertEquals(processed + 960 + 960, player.processedSourceFrames)
             assertEquals(960L, player.staleDiscardedSourceFrames)
             if (codecName != "pcm") assertEquals(listOf(0, 1, 2, 3, 4), inputs)
-            codec?.let { verify(it, never()).flush() }
             assertNull("Future source gap disables normal trimming", clock.cachedAudioDiscardCutoffUs())
             telemetry?.let {
                 TelemetryRegistry.freezeReceiver(9915, 1)

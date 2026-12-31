@@ -126,7 +126,7 @@ class SenderV4TracksTest {
     }
 
     @Test fun preattachedFirstNativeStartKeepsInitialCompressedConfigurationOnIncarnationOne() {
-        for (codec in listOf("aac", "opus")) NativeStartHarness().use { h ->
+        for (codec in listOf("opus")) NativeStartHarness().use { h ->
             h.attach(1)
             assertFalse(h.tracks.sourceStarted(2, 1))
             assertTrue(h.tracks.sourceStarting(2, 1))
@@ -212,7 +212,7 @@ class SenderV4TracksTest {
     }
 
     @Test fun laterNativeEpochRetiresAndConcurrentStaleRetirementCannotClearFreshLane() {
-        for (codec in listOf("aac", "opus")) NativeStartHarness().use { h ->
+        for (codec in listOf("opus")) NativeStartHarness().use { h ->
             h.attach(1)
             assertTrue(h.tracks.sourceStarting(2, 1))
             assertTrue(h.tracks.sourceStarted(2, 1))
@@ -249,7 +249,7 @@ class SenderV4TracksTest {
     }
 
     @Test fun compressedReadyAndCompleteRequireExactBodiesBeforeAdmission() {
-        for (codec in listOf("aac", "opus")) NativeStartHarness().use { h ->
+        for (codec in listOf("opus")) NativeStartHarness().use { h ->
             h.attach(1)
             assertTrue(h.tracks.sourceStarting(2, 1))
             assertTrue(h.tracks.sourceStarted(2, 1))
@@ -350,8 +350,7 @@ class SenderV4TracksTest {
             onAttached(identity)
         }
 
-        fun config(codec: String) = CodecConfig.audio(codec, if (codec == "aac")
-            byteArrayOf(0x11, 0x90.toByte()) else "OpusHead".toByteArray() +
+        fun config(codec: String) = CodecConfig.audio(codec, "OpusHead".toByteArray() +
                 byteArrayOf(1, 2, 0x38, 1, 0x80.toByte(), 0xbb.toByte(), 0, 0, 0, 0, 0))
 
         fun ready(incarnation: Int, generation: Int = 1) = Wire.Message(Wire.STREAM_READY, 0, 19, 2,

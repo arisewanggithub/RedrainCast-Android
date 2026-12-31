@@ -357,7 +357,7 @@ internal object TelemetryRegistry {
     }
 
     private fun codec(value: String?): Long = when (value) {
-        "h264" -> 1; "h265" -> 2; "av1" -> 3; "raw", "pcm" -> 4; "opus" -> 5; "aac" -> 6; else -> 0
+        "h264" -> 1; "h265" -> 2; "av1" -> 3; "raw", "pcm" -> 4; "opus" -> 5; else -> 0
     }
     private fun row(kind: Int, stage: Int, track: Int, generation: Int, value: Long, detail: List<Long>) =
         TelemetryRow(kind, stage, track, generation, System.nanoTime().coerceAtLeast(0), value, detail)

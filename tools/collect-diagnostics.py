@@ -2200,7 +2200,7 @@ def validate_isolation_inspection(result):
                 exact_long(proof["audioPtsUs"])
                 if any(proof[key] is not None for key in ("audioOrigin", "audioOriginEpoch")):
                     raise DiagnosticError("Retired audio origin identity")
-                if track["codec"] in ("aac", "opus"):
+                if track["codec"] == "opus":
                     if not isinstance(proof["readyNonce"], str) or \
                             not re.fullmatch(r"[0-9a-f]{32}", proof["readyNonce"]):
                         raise DiagnosticError("Invalid compressed audio lifecycle nonce")
@@ -2225,7 +2225,7 @@ def validate_isolation_inspection(result):
                 for key, value in eligibility.items()):
             raise DiagnosticError("Incoherent isolation eligibility")
         if index == 1:
-            if track["codec"] not in (None, "pcm", "aac", "opus") or \
+            if track["codec"] not in (None, "pcm", "opus") or \
                     type(track["normalRecoveryConfirmed"]) is not bool:
                 raise DiagnosticError("Invalid audio isolation state")
             if track["normalRecoveryConfirmed"] and (

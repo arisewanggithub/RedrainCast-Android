@@ -268,7 +268,6 @@ object PlaybackStatisticsText {
         "av1" -> "AV1"
         "raw", "pcm" -> "PCM"
         "opus" -> "Opus"
-        "aac" -> "AAC"
         null -> "Off"
         else -> value
     }

@@ -33,7 +33,7 @@ object AudioRecoveryCommit {
     fun deferred(config: JSONObject): Boolean {
         if (!config.has("audioRecovery")) return false
         protocolRequire(config.opt("audioRecovery") == MODE && !config.has("recoveryPtsUs") &&
-            config.opt("codec") in setOf("aac", "opus"), "Invalid deferred audio configuration")
+            config.opt("codec") == "opus", "Invalid deferred audio configuration")
         return true
     }
 

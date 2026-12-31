@@ -516,7 +516,7 @@ available throughout a preceding stall.
 512-event history; tuples are `relative_us,kind,a,b` relative to the header's
 local monotonic timestamp. Receipt means validated worker receipt, not physical
 network arrival. `receive` holds PTS/bytes; `admit`/`dequeue` PTS/queue count;
-`decode_begin`/`aac_input` PTS/bytes; `decode_end` PTS/current regulator
+`decode_begin` PTS/bytes; `decode_end` PTS/current regulator
 buffered PCM frames (not decoded packet count, and excluding retained recovery
 slices); `refill`
 pre-refill padding microseconds/PCM frames; `silence` accepted frames/PCM
@@ -804,7 +804,7 @@ at most 768 KiB of these raw batches, favoring receiver timestamps from five
 seconds before to ten seconds after the marker. A missing marker, eviction,
 producer or proxy loss, disconnect, or unknown tail means incomplete evidence;
 the window is not guaranteed. Packet ID zero means unknown attribution, notably
-AAC output and device writes. An accepted write is not proof of audible output.
+device writes. An accepted write is not proof of audible output.
 See the [protocol](protocol/REMOTE_DIAGNOSTICS.md#audio-timing) for the event
 schema and actual retained bounds.
 

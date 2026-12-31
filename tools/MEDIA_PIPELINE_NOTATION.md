@@ -39,7 +39,7 @@ not a shared in-process queue.
 
 ```text
 [Android playback capture] -> [AudioRecord]
-  -> [raw PCM packetizer / AAC or Opus encoder] -> SQ1: sender audio
+  -> [raw PCM packetizer / Opus encoder] -> SQ1: sender audio
   -> [sender audio lane writer] -> [TCP audio]
 
 [Android display / projection] -> [GPU capture / renderer]
@@ -67,12 +67,7 @@ Receiver protocol parsing / validation
   |    limits: packets / bytes / PTS span
   |    full: admission waits or pressure/recovery occurs
   |
-  +-- PCM / Opus --> decode to PCM samples
-  |
-  +-- AAC --------> [ Q2: waiting/input held by MediaCodec ]
-                     |
-                     v
-                    AAC output PCM
+  +-- PCM unpacking / Opus decoding
   |
   v
 PCM samples
@@ -108,7 +103,6 @@ AudioTrack / device playback
 | ID | What it holds | What it does not mean |
 |---|---|---|
 | Q1 | Waiting encoded packets in `TrackWorker` | Dequeued codec work is no longer here. |
-| Q2 | AAC waiting/input held by `MediaCodec` | Not receiver-queued encoded packets or output PCM. |
 | Q3 | Pending and recovery-retained decoded PCM | Not the steady-state regulator FIFO; shares the input budget. |
 | Q4 | Resampler source/history and native filter delay | Not native AudioTrack padding; source mapping is retained here. |
 | Q5 | Decoded/resampled PCM waiting for output | Not native padding or encoded packets; adaptive target applies here. |

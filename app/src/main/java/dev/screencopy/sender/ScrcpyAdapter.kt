@@ -30,7 +30,7 @@ object ScrcpyAdapter {
         val codec = if (track == 1) settings.videoCodec else settings.audioCodec
         val expected = when (codec) {
             "h264" -> 0x68323634; "h265" -> 0x68323635; "av1" -> 0x00617631; "opus" -> 0x6f707573
-            "aac" -> 0x00616163; "raw" -> 0x00726177
+            "raw" -> 0x00726177
             else -> throw IOException("UNSUPPORTED_CONFIG: codec adapter unavailable")
         }
         if (id == 0 || id == 1) throw IOException(if (track == 2)

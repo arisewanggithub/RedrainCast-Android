@@ -1,12 +1,8 @@
 package dev.screencopy.sender
 
-import android.media.MediaCodec
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.mockito.ArgumentMatchers.any
-import org.mockito.ArgumentMatchers.anyInt
-import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.Mockito
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -22,8 +18,6 @@ import org.screencopy.receiver.protocol.Request
 import org.screencopy.receiver.protocol.Type
 import org.screencopy.receiver.protocol.WireV4
 import java.io.ByteArrayOutputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.net.InetAddress
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
@@ -35,24 +29,21 @@ import java.util.concurrent.atomic.AtomicReference
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30], manifest = Config.NONE, application = android.app.Application::class)
 class SenderReceiverInitialCodecProofTest {
-    @Test(timeout = 15000) fun initialAacPreservesDecodedSamplesAndCompletesAfterOutputWrite() = initialProof("aac")
-    @Test(timeout = 15000) fun initialOpusPreservesPreSkipAndCompletesAfterOutputWrite() = initialProof("opus")
-    @Test(timeout = 25000) fun initialAacProofReachesLiveSenderOverLoopback() = loopback("aac")
-    @Test(timeout = 25000) fun initialOpusProofReachesLiveSenderOverLoopback() = loopback("opus")
+    @Test(timeout = 15000) fun initialOpusPreservesPreSkipAndCompletesAfterOutputWrite() = initialProof()
+    @Test(timeout = 25000) fun initialOpusProofReachesLiveSenderOverLoopback() = loopback()
 
     @Test fun initialCompressedProofRacingWriteWaitsForWriteCompletion() {
-        for (codec in listOf("aac", "opus")) {
+        for (codec in listOf("opus")) {
             val now = AtomicLong(1_000_000_000)
             val budget = MediaBudget(true, now::get, 1)
             val sender = StreamRecoverySenderV4(61, budget, now::get,
                 withVideo = false, withAudio = true, retireLane = { _, _, reason -> fail(reason) })
             sender.attached(2, 1)
-            sender.config(2, 1, CodecConfig.audio(codec, header(codec)))
+            sender.config(2, 1, CodecConfig.audio(codec, header()))
             val config = checkNotNull(budget.takeV4(2, 1))
             assertTrue(budget.endWriteV4(2, 1, config))
-            val pts = if (codec == "opus") listOf(920_000L, 940_000L, 960_000L, 980_000L, 1_000_000L)
-                else listOf(980_000L, 1_001_333L)
-            val bytes = if (codec == "opus") byteArrayOf(0xf8.toByte()) else byteArrayOf(1)
+            val pts = listOf(920_000L, 940_000L, 960_000L, 980_000L, 1_000_000L)
+            val bytes = byteArrayOf(0xf8.toByte())
             pts.forEachIndexed { index, timestamp ->
                 sender.packet(Wire.Message(Wire.AUDIO_PACKET, 0, 61, 2, 1, timestamp, bytes,
                     encoderStart = index == 0))
@@ -88,7 +79,7 @@ class SenderReceiverInitialCodecProofTest {
         return message
     }
 
-    private fun initialProof(codecName: String) {
+    private fun initialProof() {
         val now = AtomicLong(1_000_000_000)
         val session = 61L
         val budget = MediaBudget(true, now::get, 1)
@@ -96,15 +87,13 @@ class SenderReceiverInitialCodecProofTest {
         val sender = StreamRecoverySenderV4(session, budget, now::get,
             withVideo = false, withAudio = true, retireLane = { _, _, reason -> retired.add(reason) })
         sender.attached(2, 1)
-        sender.config(2, 1, CodecConfig.audio(codecName, header(codecName)))
+        sender.config(2, 1, CodecConfig.audio("opus", header()))
         val wireConfig = checkNotNull(budget.takeV4(2, 1))
         assertTrue(budget.endWriteV4(2, 1, wireConfig))
         assertFalse(wireConfig.json().has("recoveryPtsUs"))
 
-        val pts = if (codecName == "opus")
-            listOf(920_000L, 940_000L, 960_000L, 980_000L, 1_000_000L)
-        else listOf(980_000L, 1_001_333L)
-        val packet = if (codecName == "opus") byteArrayOf(0xf8.toByte()) else byteArrayOf(1)
+        val pts = listOf(920_000L, 940_000L, 960_000L, 980_000L, 1_000_000L)
+        val packet = byteArrayOf(0xf8.toByte())
         pts.forEachIndexed { index, timestamp ->
             sender.packet(Wire.Message(Wire.AUDIO_PACKET, 0, session, 2, 1, timestamp, packet,
                 encoderStart = index == 0))
@@ -115,8 +104,8 @@ class SenderReceiverInitialCodecProofTest {
             "token" to "a".repeat(64), "incarnation" to 1), session)).lease
         assertTrue(receiver.acknowledged(lease))
         assertTrue(receiver.configure(lease, Message.json(Type.STREAM_CONFIG, wireConfig.json(), session, 2, 1)))
-        val format = Configuration.audio(wireConfig.json(), Request("h264", codecName, 60, "test"))
-        assertEquals(if (codecName == "opus") 312 else 0, format.preSkip)
+        val format = Configuration.audio(wireConfig.json(), Request("h264", "opus", 60, "test"))
+        assertEquals(312, format.preSkip)
         val writeEntered = CountDownLatch(1)
         val releaseWrite = CountDownLatch(1)
         val proof = CountDownLatch(1)
@@ -141,14 +130,13 @@ class SenderReceiverInitialCodecProofTest {
             override fun setSpeed(speed: Float) {}
             override fun close() {}
         }
-        val codec = fakeAac()
         val player = testAudioPlayer(format, PlaybackClock().apply {
             audioExpected = true; audioOwnsPlayback = true
         }, { code, detail -> throw AssertionError("$code: $detail") }, { output },
             opusFactory = { object : OpusPacketDecoder {
                 override fun decode(packet: ByteArray) = ShortArray(1920) { (it / 2).toShort() }
                 override fun close() {}
-            } }, aacFactory = { codec })
+            } })
         val proofPts = AtomicLong(-1)
         val failure = AtomicReference<Throwable>()
         try {
@@ -204,7 +192,7 @@ class SenderReceiverInitialCodecProofTest {
             assertTrue(writeEntered.await(3, TimeUnit.SECONDS))
             assertFalse(sender.isActive(2))
             assertEquals(1L, proof.count)
-            assertEquals(if (codecName == "opus") 312 else 11, firstSample.get())
+            assertEquals(312, firstSample.get())
             releaseWrite.countDown()
             assertTrue(proof.await(3, TimeUnit.SECONDS))
             assertNull(failure.get()?.toString(), failure.get())
@@ -217,9 +205,7 @@ class SenderReceiverInitialCodecProofTest {
             val retryConfig = checkNotNull(budget.takeV4(2, 2))
             assertFalse(retryConfig.json().has("recoveryPtsUs"))
             assertTrue(budget.endWriteV4(2, 2, retryConfig))
-            val retryPts = if (codecName == "opus")
-                listOf(2_000_000L, 2_020_000L, 2_040_000L, 2_060_000L, 2_080_000L)
-            else listOf(2_000_000L, 2_021_333L)
+            val retryPts = listOf(2_000_000L, 2_020_000L, 2_040_000L, 2_060_000L, 2_080_000L)
             retryPts.forEach { sender.packet(Wire.Message(Wire.AUDIO_PACKET, 0, session, 2, 1, it, packet,
                 encoderStart = false)) }
             val retryNonce = "c".repeat(32)
@@ -251,7 +237,7 @@ class SenderReceiverInitialCodecProofTest {
         }
     }
 
-    private fun loopback(codecName: String) {
+    private fun loopback() {
         val sourceQueued = CountDownLatch(1)
         val streaming = CountDownLatch(1)
         val proofWritten = CountDownLatch(1)
@@ -269,11 +255,11 @@ class SenderReceiverInitialCodecProofTest {
             try {
                 val session = it.getArgument<Long>(1)
                 val sink = it.getArgument<ScrcpyAdapter.Sink>(2)
-                sink.config(2, 1, CodecConfig.audio(codecName, header(codecName)))
+                sink.config(2, 1, CodecConfig.audio("opus", header()))
                 val start = System.nanoTime() / 1000 + 1_000_000
                 base.set(start)
-                val duration = if (codecName == "opus") 20_000L else 21_333L
-                val bytes = if (codecName == "opus") byteArrayOf(0xf8.toByte()) else byteArrayOf(1)
+                val duration = 20_000L
+                val bytes = byteArrayOf(0xf8.toByte())
                 repeat(6) { index ->
                     sink.packet(Wire.Message(Wire.AUDIO_PACKET, 0, session, 2, 1, start + index * duration, bytes,
                         encoderStart = index == 0))
@@ -295,12 +281,12 @@ class SenderReceiverInitialCodecProofTest {
             }, audioFactory = { format, clock, failed ->
                 try {
                     check(sourceQueued.await(5, TimeUnit.SECONDS))
-                    assertEquals(if (codecName == "opus") 312 else 0, format.preSkip)
+                    assertEquals(312, format.preSkip)
                     testAudioPlayer(format, clock, failed, { ImmediateOutput() },
                         opusFactory = { object : OpusPacketDecoder {
                             override fun decode(packet: ByteArray) = ShortArray(1920) { (it / 2).toShort() }
                             override fun close() {}
-                        } }, aacFactory = { fakeAac() })
+                        } })
                 } catch (error: Throwable) {
                     diagnostics.add("audio factory: $error ${error.stackTrace.joinToString(" <- ")}")
                     throw error
@@ -308,13 +294,13 @@ class SenderReceiverInitialCodecProofTest {
             }).use { receiver ->
             receiver.start()
             val sender = SenderSession(RuntimeEnvironment.getApplication(), Settings().apply {
-                video = false; audio = true; audioCodec = codecName
+                video = false
             }, ReceiverTarget("127.0.0.1", receiver.listeningPort),
                 status = { statuses.add(it); if (it == "Streaming") streaming.countDown() },
                 finished = { finished.countDown() }, diagnostic = { diagnostics.add(it) },
                 mandatoryV4 = true, captureFactory = { _, _, _, _ -> backend })
             sender.projectionOwner = Mockito.mock(ProjectionOwner::class.java)
-            val thread = Thread(sender, "initial-$codecName-loopback-test").apply { start() }
+            val thread = Thread(sender, "initial-opus-loopback-test").apply { start() }
             try {
                 val active = streaming.await(8, TimeUnit.SECONDS)
                 assertTrue("statuses=$statuses diagnostics=$diagnostics", active)
@@ -352,31 +338,8 @@ class SenderReceiverInitialCodecProofTest {
         override fun close() {}
     }
 
-    private fun header(codec: String) = if (codec == "opus") byteArrayOf(
+    private fun header() = byteArrayOf(
         79, 112, 117, 115, 72, 101, 97, 100, 1, 2, 0x38, 0x01, 0x80.toByte(), 0xbb.toByte(), 0, 0, 0, 0, 0
-    ) else byteArrayOf(0x11, 0x90.toByte())
+    )
 
-    private fun fakeAac(): MediaCodec {
-        val codec = Mockito.mock(MediaCodec::class.java)
-        val pts = ConcurrentLinkedQueue<Long>()
-        Mockito.doReturn("fixture-aac").`when`(codec).name
-        Mockito.doAnswer { 0 }.`when`(codec).dequeueInputBuffer(anyLong())
-        Mockito.doAnswer { ByteBuffer.allocate(16) }.`when`(codec).getInputBuffer(anyInt())
-        Mockito.doAnswer { invocation -> pts.add(invocation.getArgument(3)); null }.`when`(codec)
-            .queueInputBuffer(anyInt(), anyInt(), anyInt(), anyLong(), anyInt())
-        Mockito.doAnswer { invocation ->
-            val next = pts.poll()
-            if (next == null) MediaCodec.INFO_TRY_AGAIN_LATER else {
-                invocation.getArgument<MediaCodec.BufferInfo>(0).set(0, 4096, next, 0)
-                0
-            }
-        }.`when`(codec).dequeueOutputBuffer(any(MediaCodec.BufferInfo::class.java), anyLong())
-        Mockito.doAnswer {
-            ByteBuffer.allocate(4096).order(ByteOrder.LITTLE_ENDIAN).apply {
-                repeat(2048) { putShort(11) }
-                flip()
-            }
-        }.`when`(codec).getOutputBuffer(anyInt())
-        return codec
-    }
 }

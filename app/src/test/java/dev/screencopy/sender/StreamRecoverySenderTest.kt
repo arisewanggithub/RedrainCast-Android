@@ -120,13 +120,13 @@ class StreamRecoverySenderTest {
             }
             1_000_000_000L
         }, withVideo = false, retireLane = { _, _, _ -> fail("Healthy audio was retired") })
-        sender.config(2, 1, CodecConfig.audio("aac", byteArrayOf(0x11, 0x90.toByte())))
+        sender.config(2, 1, CodecConfig.audio("opus", WireTest.unhex("4f707573486561640102380180bb0000000000")))
         sender.attached(2, 1)
         val config = checkNotNull(budget.takeV4(2, 1))
         assertTrue(budget.endWriteV4(2, 1, config))
         repeat(8) { index ->
             sender.packet(Wire.Message(Wire.AUDIO_PACKET, 0, 73, 2, 1,
-                1_000_000L + index * 21_334L, byteArrayOf(1, 2), encoderStart = index == 0))
+                1_000_000L + index * 20_000L, byteArrayOf(0xf8.toByte()), encoderStart = index == 0))
         }
         repeat(64) { budget.offer(Wire.control(Wire.PING, 73, Wire.obj("nonce" to it))) }
         val first = checkNotNull(budget.pollLane(0, 0))
@@ -918,52 +918,6 @@ class StreamRecoverySenderTest {
         assertEquals("10000000000", retained.getString("elapsed_ns"))
     }
 
-    @Test fun diagnosticsRetainRepeatedAacWindowRejectionsBeforeResetWithoutChangingRecovery() {
-        val diagnostics = RemoteDiagnostics.recorder
-        diagnostics.grantConsent()
-        diagnostics.sessionStarted("sender", 73)
-        val id = diagnostics.start("sender", 73, setOf("recovery", "audio.queue"), 10000, 1000).getString("captureId")
-        mux.diagnosticSession = 73
-        try {
-            recovery.config(1, 1, Wire.obj("codec" to "h264"))
-            recovery.config(2, 1, Wire.obj("codec" to "aac", "sampleRate" to 48000, "channels" to 2,
-                "csd" to org.json.JSONArray().put("EZA=")))
-            for (track in 1..2) { finishWrite(track); mux.ready(track, 1) }
-            recovery.ready()
-            recovery.request(2, 1)
-            repeat(3) { index ->
-                val config = finishWrite(2)
-                assertEquals(index + 2, config.generation)
-                mux.ready(2, config.generation)
-                recovery.ready()
-                recovery.packet(audio(now.get() / 1000 + 300_001))
-                now.addAndGet(100_000_000)
-            }
-            val all = ArrayList<org.json.JSONObject>()
-            var cursor = 0L
-            repeat(4) {
-                val page = diagnostics.fetch(id, cursor, 32)
-                val records = page.getJSONArray("records")
-                for (i in 0 until records.length()) all.add(records.getJSONObject(i))
-                cursor = page.getString("nextAfterSeq").toLong()
-            }
-            val rejected = all.filter {
-                it.getString("kind") == "RECOVERY" &&
-                    it.getJSONObject("data").optString("reason") == "source_window_lost" &&
-                    it.getJSONObject("data").optString("stage") == "rejected"
-            }
-            assertEquals(3, rejected.size)
-            rejected.forEach {
-                val data = it.getJSONObject("data")
-                assertTrue(data.getString("ptsUs").toLong() - data.getString("cutoffUs").toLong() > 250_000)
-                assertEquals("aac", data.getJSONObject("metrics").getString("codec"))
-                assertEquals("21334", data.getJSONObject("metrics").getString("prerollUs"))
-            }
-        } finally {
-            diagnostics.revoke()
-            diagnostics.sessionEnded("sender", 73)
-        }
-    }
     private val now = AtomicLong(1_000_000_000)
     private val mux = MediaBudget(true, now::get, 1)
     private val recovery = StreamRecoverySender(73, mux, now::get)
@@ -1574,21 +1528,4 @@ class StreamRecoverySenderTest {
         assertNull(mux.pollLane(2, 1))
     }
 
-    @Test fun aProvablyLostAacPrerollRestartsOnlyAudio() {
-        val sender = StreamRecoverySender(73, mux, now::get)
-        sender.config(1, 1, Wire.obj("codec" to "h264"))
-        sender.config(2, 1, Wire.obj("codec" to "aac", "sampleRate" to 48000, "channels" to 2,
-            "csd" to org.json.JSONArray().put("EZA=")))
-        for (track in 1..2) { finishWrite(track); mux.ready(track, 1) }
-        assertTrue(sender.ready())
-        sender.packet(video(1_000_000, true)); finishWrite(1)
-        sender.keyProved(1, 1_000_000); sender.completed(1, 1, 1_000_000)
-        sender.request(2, 1)
-        finishWrite(2); mux.ready(2, 2); sender.ready()
-        sender.packet(audio(1_001_000).copy(payload = byteArrayOf(1)))
-        assertEquals(3, finishWrite(2).generation)
-        assertNull(mux.pollLane(1, 1))
-        now.set(11_000_000_000)
-        assertThrows(IOException::class.java) { sender.checkDeadline() }
-    }
 }

@@ -8,7 +8,7 @@ internal class WindowsCodedAudioTiming(format: AudioFormat) {
     private val rate = format.sampleRate.toLong()
     private val priming = format.preSkip
     val sourceFrameForAuZero = -priming.toLong()
-    val framesPerAu = if (format.codec == "aac") AAC_FRAMES else 960
+    val framesPerAu = 960
 
     fun supportsInitialMapping(): Boolean {
         val firstPts = origin + Math.floorDiv(-priming * FRAME_UNITS, rate)
@@ -39,6 +39,5 @@ internal class WindowsCodedAudioTiming(format: AudioFormat) {
 
     companion object {
         private const val FRAME_UNITS = 1_000_000L
-        const val AAC_FRAMES = 1024
     }
 }

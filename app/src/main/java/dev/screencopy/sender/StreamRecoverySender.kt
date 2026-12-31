@@ -262,7 +262,7 @@ internal class StreamRecoverySender(
             val config = JSONObject(checkNotNull(lane.config).toString())
             config.put("incarnation", lane.incarnation)
             if (track == 2) {
-                lane.deferred = checkNotNull(lane.timing).codec in setOf("aac", "opus")
+                lane.deferred = checkNotNull(lane.timing).codec == "opus"
                 config.remove("recoveryPtsUs")
                 config.remove("audioRecovery")
                 if (lane.deferred)
@@ -389,7 +389,7 @@ internal class StreamRecoverySender(
                     message.pts < 0 || (track == 1 || lane.timing?.codec != "opus") && message.pts < lane.sourcePts)
                     throw IOException("PROTOCOL: invalid capture media during v4 recovery")
                 if (expireLocked(track, lane) && lane.unavailable) return@withLock
-                if (track == 2 && (lane.timing?.codec == "aac" || lane.timing?.codec == "opus"))
+                if (track == 2 && lane.timing?.codec == "opus")
                     requireEncoderStart(lane, message)
                 lane.sourcePts = message.pts
                 if (track == 2 && lane.phase != Phase.ACTIVE && lane.phase != Phase.WAIT_PROOF) {

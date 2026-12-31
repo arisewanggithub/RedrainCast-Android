@@ -1742,7 +1742,7 @@ class MainActivityTest {
                 wire.write(peer.outputStream, org.screencopy.receiver.protocol.Message.json(Type.HELLO,
                     org.screencopy.receiver.protocol.V4Fixtures.hello("sender", "Test").put("audioOnlyVersion", 1)))
                 assertEquals(Type.HELLO, wire.read(peer.inputStream).type)
-                val request = Settings().apply { video = false; audio = true }.request()
+                val request = Settings().apply { video = false; audioCodec = "raw" }.request()
                 org.screencopy.receiver.protocol.ReceiverOptionProtocol.apply(request,
                     org.screencopy.receiver.protocol.ReceiverOptions(audioQueueLimitMs = 250),
                     videoEnabled = false, audioEnabled = true)
@@ -1815,7 +1815,7 @@ class MainActivityTest {
                 wire.write(peer.outputStream, org.screencopy.receiver.protocol.Message.json(Type.HELLO,
                     org.screencopy.receiver.protocol.V4Fixtures.hello("sender", "Test").put("audioOnlyVersion", 1)))
                 assertEquals(Type.HELLO, wire.read(peer.inputStream).type)
-                val request = Settings().apply { video = false; audio = true }.request()
+                val request = Settings().apply { video = false; audioCodec = "raw" }.request()
                 org.screencopy.receiver.protocol.ReceiverOptionProtocol.apply(request,
                     org.screencopy.receiver.protocol.ReceiverOptions(audioQueueLimitMs = 250),
                     videoEnabled = false, audioEnabled = true)

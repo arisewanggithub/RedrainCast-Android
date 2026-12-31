@@ -18,9 +18,7 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.LinkedBlockingQueue
 
 class DeferredAudioSenderTest {
-    private fun config(codec: String) = if (codec == "aac")
-        CodecConfig.audio(codec, byteArrayOf(0x11, 0x90.toByte()))
-    else CodecConfig.audio(codec, "OpusHead".toByteArray() +
+    private fun config(codec: String) = CodecConfig.audio(codec, "OpusHead".toByteArray() +
         byteArrayOf(1, 2, 0x38, 1, 0x80.toByte(), 0xbb.toByte(), 0, 0, 0, 0, 0))
 
     @Test fun senderControlHandshakeRejectsMissingOrCoercedRevisionAcknowledgement() {
@@ -50,9 +48,8 @@ class DeferredAudioSenderTest {
     }
 
     @Test fun initialAndUnsuccessfulAttachRetryUseOrdinaryCommitWithoutSourceMapping() {
-        for ((codec, failedAttach) in listOf("aac", "opus").flatMap { codec ->
-            listOf(codec to false, codec to true)
-        }) {
+        val codec = "opus"
+        for (failedAttach in listOf(false, true)) {
             val incarnation = if (failedAttach) 2 else 1
             val now = AtomicLong(1_000_000_000)
             val budget = MediaBudget(true, now::get, 1)
@@ -138,35 +135,34 @@ class DeferredAudioSenderTest {
     }
 
     @Test fun unknownCompressedEncoderStartFailsAudioWithoutCommittingOrDisablingVideo() {
-        for (codec in listOf("aac", "opus")) {
-            val now = { 1_000_000_000L }
-            val budget = MediaBudget(true, now, 1)
-            val retired = mutableListOf<Triple<Int, Int, String>>()
-            val recovery = StreamRecoverySenderV4(19, budget, now,
-                retireLane = { track, incarnation, reason -> retired.add(Triple(track, incarnation, reason)) })
-            recovery.config(2, 1, config(codec))
-            recovery.attached(2, 1)
-            budget.endWriteV4(2, 1, checkNotNull(budget.takeV4(2, 1)))
-            assertTrue(recovery.ready(2, 1, 1, "b".repeat(32)))
-            val unknown = Wire.Message(Wire.AUDIO_PACKET, 0, 19, 2, 1,
-                now() / 1000, byteArrayOf(0xf8.toByte(), 1, 2))
-            val error = assertThrows(IOException::class.java) { recovery.packet(unknown) }
-            assertEquals("AUDIO_FAILED: Compressed audio encoder-start identity is unknown", error.message)
-            assertEquals(Triple(2, 1, error.message), retired.single())
-            assertFalse(recovery.isActive(2))
-            assertNull(budget.pollLane(0, 20))
-            assertNull(budget.takeV4(2, 1))
-            recovery.attached(2, 2)
-            assertNull(budget.takeV4(2, 2))
+        val codec = "opus"
+        val now = { 1_000_000_000L }
+        val budget = MediaBudget(true, now, 1)
+        val retired = mutableListOf<Triple<Int, Int, String>>()
+        val recovery = StreamRecoverySenderV4(19, budget, now,
+            retireLane = { track, incarnation, reason -> retired.add(Triple(track, incarnation, reason)) })
+        recovery.config(2, 1, config(codec))
+        recovery.attached(2, 1)
+        budget.endWriteV4(2, 1, checkNotNull(budget.takeV4(2, 1)))
+        assertTrue(recovery.ready(2, 1, 1, "b".repeat(32)))
+        val unknown = Wire.Message(Wire.AUDIO_PACKET, 0, 19, 2, 1,
+            now() / 1000, byteArrayOf(0xf8.toByte(), 1, 2))
+        val error = assertThrows(IOException::class.java) { recovery.packet(unknown) }
+        assertEquals("AUDIO_FAILED: Compressed audio encoder-start identity is unknown", error.message)
+        assertEquals(Triple(2, 1, error.message), retired.single())
+        assertFalse(recovery.isActive(2))
+        assertNull(budget.pollLane(0, 20))
+        assertNull(budget.takeV4(2, 1))
+        recovery.attached(2, 2)
+        assertNull(budget.takeV4(2, 2))
 
-            recovery.config(1, 1, Wire.obj("codec" to "h264"))
-            recovery.attached(1, 1)
-            budget.endWriteV4(1, 1, checkNotNull(budget.takeV4(1, 1)))
-            assertTrue(recovery.ready(1, 1, 1))
-            recovery.packet(Wire.Message(Wire.VIDEO_FRAME, 1, 19, 1, 1,
-                now() / 1000, byteArrayOf(0, 0, 0, 1, 0x65)))
-            assertEquals(Wire.VIDEO_FRAME, checkNotNull(budget.takeV4(1, 1)).type)
-        }
+        recovery.config(1, 1, Wire.obj("codec" to "h264"))
+        recovery.attached(1, 1)
+        budget.endWriteV4(1, 1, checkNotNull(budget.takeV4(1, 1)))
+        assertTrue(recovery.ready(1, 1, 1))
+        recovery.packet(Wire.Message(Wire.VIDEO_FRAME, 1, 19, 1, 1,
+            now() / 1000, byteArrayOf(0, 0, 0, 1, 0x65)))
+        assertEquals(Wire.VIDEO_FRAME, checkNotNull(budget.takeV4(1, 1)).type)
     }
 
     @Test fun firstActualConfigOnReplacementSocketIsAlsoDeferred() {

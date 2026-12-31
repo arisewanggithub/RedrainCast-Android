@@ -60,7 +60,6 @@ class ReceiverAudioIsolationTest {
                 assertEquals(1L, status.getLong("queueIntentionalDisposals"))
                 assertTrue(status.isNull("decodedBuffers"))
                 assertTrue(status.isNull("decodedDiscardAttempts"))
-                assertTrue(status.isNull("aacOutputBuffers"))
                 assertTrue(status.isNull("pendingQueueOffers"))
                 ingress.validated(packet)
                 status = controller.status()
@@ -95,7 +94,7 @@ class ReceiverAudioIsolationTest {
             assertEquals(0L, status.getLong("queueIntentionalDisposals"))
             for (field in listOf("queueDequeuedUnits", "queueDequeuedBytes", "firstDequeuedSourcePtsUs",
                 "lastDequeuedSourcePtsUs", "lastDequeueLocalProgressAtNs", "maxDequeueLocalProgressGapNs",
-                "aacOutputBuffers", "aacReleaseAttempts", "pendingQueueOffers")) {
+                "pendingQueueOffers")) {
                 assertTrue("$field should be unknown", status.isNull(field))
             }
         } finally {

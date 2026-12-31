@@ -270,7 +270,7 @@ internal class SenderLiveDiagnosticBridge(
                         LiveSummaryWire.positive(identity.opt("epoch"))
                         LiveSummaryWire.count(identity.opt("audioPtsUs")) ?: return false
                         if (!identity.isNull("audioOrigin") || !identity.isNull("audioOriginEpoch")) return false
-                        if (track.opt("codec") in setOf("aac", "opus")) {
+                        if (track.opt("codec") == "opus") {
                             if ((identity.opt("readyNonce") as? String)?.matches(Regex("[0-9a-f]{32}")) != true)
                                 return false
                         } else if (!identity.isNull("readyNonce")) return false
@@ -299,7 +299,7 @@ internal class SenderLiveDiagnosticBridge(
                                 index == 1 && track.opt("codec") != "pcm")
                     }) return false
                 if (index == 1) {
-                    if (track.opt("codec") !in setOf("pcm", "aac", "opus", JSONObject.NULL)) return false
+                    if (track.opt("codec") !in setOf("pcm", "opus", JSONObject.NULL)) return false
                     if (track.optBoolean("normalRecoveryConfirmed") &&
                         (owner === JSONObject.NULL || track.opt("mode") != "NORMAL" ||
                             track.opt("normalProof") == "none")) return false

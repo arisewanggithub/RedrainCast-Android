@@ -12,7 +12,7 @@ internal data class EncoderMetadata(
 internal object HardwareEncoderPolicy {
     val mimeTypes = linkedMapOf(
         "h264" to "video/avc", "h265" to "video/hevc", "av1" to "video/av01",
-        "opus" to "audio/opus", "aac" to "audio/mp4a-latm"
+        "opus" to "audio/opus"
     )
 
     fun requiresHardware(codec: String): Boolean = mimeTypes[codec]?.startsWith("video/") == true
@@ -42,7 +42,7 @@ internal class HardwareEncoders(private val metadata: List<EncoderMetadata>) {
         }
         return candidates.distinctBy { it.canonicalName }.firstOrNull()?.name
             ?: throw IOException("UNSUPPORTED_CONFIG: No ${if (hardware) "hardware" else "compatible"} $codec encoder. Choose another codec" +
-                (if (codec in setOf("opus", "aac")) " or explicitly disable audio" else "") +
+                (if (codec == "opus") " or explicitly disable audio" else "") +
                 (if (hardware) "; no software/codec fallback." else "; no codec fallback."))
     }
 

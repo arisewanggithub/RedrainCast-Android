@@ -131,7 +131,7 @@ class TerminalAudioCaptureTest {
                 tracks.config(2, 1, Wire.obj("codec" to "raw", "sampleRate" to 48000, "channels" to 2))
                 tracks.config(2, 2, Wire.obj("codec" to "raw", "sampleRate" to 48000, "channels" to 2))
                 tracks.start()
-                capture.start(Settings().apply { audioSource = source }, 19, tracks)
+                capture.start(Settings().apply { audioCodec = "raw"; audioSource = source }, 19, tracks)
                 assertTrue(audioStarted.await(3, TimeUnit.SECONDS))
                 assertTrue(videoStarted.await(3, TimeUnit.SECONDS))
                 val received = listOf(checkNotNull(configs.poll(3, TimeUnit.SECONDS)),
