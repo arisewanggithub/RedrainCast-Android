@@ -2,7 +2,6 @@ package dev.screencopy.sender
 
 import org.junit.Assert.*
 import org.junit.Test
-import java.nio.file.Path
 import java.util.Locale
 
 class BitratesTest {
@@ -42,92 +41,54 @@ class BitratesTest {
             "0.1000001", "2147.483648", "9999999999999999999999999999999999999999999"))
             assertThrows("Accepted invalid Mbps $input", IllegalArgumentException::class.java) { Bitrates.videoBps(input) }
     }
-    @Test fun codecRecommendationsAreDiscreteIncludeDefaultAndDoNotInventFlacSupport() {
-        assertTrue(192_000 in Bitrates.audioPresets("opus"))
-        assertTrue(24_000 in Bitrates.audioPresets("opus"))
-        assertFalse(24_000 in Bitrates.audioPresets("aac"))
-        assertTrue(Bitrates.audioPresets("raw").isEmpty())
-        assertThrows(IllegalArgumentException::class.java) { Bitrates.audioPresets("flac") }
-    }
-    @Test fun actualListProviderMarksOnlyCodecRecommendationAndLeavesOtherPresetsPlain() {
-        for (codec in listOf("opus", "aac")) {
-            val expected = if (codec == "aac") 128_000 else 192_000
-            val options = Bitrates.audioChoices(codec, "encoder", 128_000, ranges(codec, min = 16_000, max = 512_000))
-            val recommended = options.filter { it.label.contains("recommended") }
-            assertEquals(1, recommended.size)
-            assertEquals(expected, recommended.single().bps)
-            assertEquals("${expected / 1000} kbps (recommended)", recommended.single().label)
-            assertTrue(options.filter { it.bps != expected }.all { it.label == "${it.bps!! / 1000} kbps" })
-            assertEquals(128_000, options.single { it.bps == 128_000 }.bps)
-        }
-    }
-    @Test fun filteredRecommendationIsNotReassignedAndInvalidCurrentDoesNotGetItsMarker() {
-        for (codec in listOf("opus", "aac")) {
-            val current = if (codec == "aac") 128_000 else 192_000
-            for (metadata in listOf(ranges(codec, min = 64_000, max = if (codec == "aac") 96_000 else 128_000),
-                ranges(codec, min = 256_000, max = 512_000))) {
-                val options = Bitrates.audioChoices(codec, "encoder", current, metadata)
-                assertTrue(options.none { it.label.contains("recommended") })
-                val retained = options.single { it.bps == current }
-                assertFalse(retained.valid); assertTrue(retained.label.contains("invalid"))
+    @Test fun savedAndAssignedUserRatesCannotOverrideCodecPolicyOrRequest() {
+        for ((codec, expected) in listOf("opus" to 256_000, "aac" to 320_000)) {
+            for (legacy in listOf(0, 16_000, 128_000, 192_000, 150_500, 512_000, Int.MAX_VALUE)) {
+                val root = Settings().saved().apply {
+                    getJSONObject("audio").put("codec", codec).put("bitrate", legacy)
+                }
+                val settings = Settings.from(root)
+                settings.audioBitrate = legacy
+                assertEquals(expected, settings.audioBitrate)
+                assertEquals(legacy, settings.saved().getJSONObject("audio").getInt("bitrate"))
+                assertEquals(expected, Settings.from(settings.saved()).audioBitrate)
+                assertEquals(expected, settings.request().getJSONObject("audio").getInt("bitrate"))
+                settings.audioCodec = if (codec == "opus") "aac" else "opus"
+                assertEquals(if (codec == "opus") 320_000 else 256_000,
+                    settings.request().getJSONObject("audio").getInt("bitrate"))
             }
         }
     }
-    @Test fun rawAndRetainedCustomValueAreNeverMarkedRecommended() {
+    @Test fun rawPlaceholderAndDisabledAudioRequestRemainUnchanged() {
+        val settings = Settings().apply { audioBitrate = 123_456 }
+        val raw = Settings.from(settings.saved())
+        assertEquals(123_456, raw.request().getJSONObject("audio").getInt("bitrate"))
         for (codec in listOf("opus", "aac")) {
-            val options = Bitrates.audioChoices(codec, "encoder", 150_500, ranges(codec))
-            assertEquals(1, options.count { it.label.contains("recommended") })
-            val retained = options.single { it.bps == 150_500 }
-            assertTrue(retained.valid); assertTrue(retained.label.contains("existing"))
-            assertFalse(retained.label.contains("recommended"))
+            raw.audioCodec = codec
+            val restored = Settings.from(raw.saved())
+            restored.audioCodec = "raw"
+            assertEquals(123_456, restored.audioBitrate)
         }
-        assertTrue(Bitrates.audioChoices("raw", "", 192_000, CodecBitrates()).none { it.label.contains("recommended") })
+        raw.audioCodec = "opus"; raw.audio = false
+        val disabled = raw.request().getJSONObject("audio")
+        assertFalse(disabled.getBoolean("enabled"))
+        assertEquals("raw", disabled.getString("codec"))
+        assertEquals(192_000, disabled.getInt("bitrate"))
+        assertEquals("", disabled.getString("encoder"))
     }
-    @Test fun aac128RecommendationDoesNotRelabel192OrChangeSelectedOrSerializedRates() {
-        val settings = Settings().apply { audioCodec = "aac"; audioBitrate = 128_000 }
-        for (rate in listOf(128_000, 192_000)) {
-            settings.audioBitrate = rate
-            val before = settings.request().toString()
-            val options = Bitrates.audioChoices("aac", "encoder", settings.audioBitrate, ranges("aac"))
-            assertEquals("128 kbps (recommended)", options.single { it.bps == 128_000 }.label)
-            assertEquals("192 kbps", options.single { it.bps == 192_000 }.label)
-            assertTrue(options.single { it.bps == rate }.valid)
-            assertEquals(before, settings.request().toString())
-            assertEquals(rate, Settings.from(settings.request()).audioBitrate)
+    @Test fun encoderCapabilityValidationUsesFixedRateInsteadOfSavedOverride() {
+        for ((codec, fixed) in listOf("opus" to 256_000, "aac" to 320_000)) {
+            val settings = Settings().apply { audioCodec = codec; audioBitrate = 128_000 }
+            val error = assertThrows(IllegalArgumentException::class.java) {
+                Bitrates.validate(settings, ranges(codec, min = 64_000, max = fixed - 1))
+            }
+            assertTrue(error.message!!.contains("$fixed bits/s"))
+            assertFalse(error.message!!.contains("choose a rate"))
+            assertEquals("UNSUPPORTED_CONFIG", SessionOutcome.errorCode(error))
+            Bitrates.validate(settings, ranges(codec, min = fixed, max = fixed))
+            settings.audio = false
+            Bitrates.validate(settings, ranges(codec, max = 128_000))
         }
-        assertEquals("raw", Settings().audioCodec)
-        assertEquals(192_000, Settings().audioBitrate)
-        assertTrue(Settings().audio)
-        val filtered = Bitrates.audioChoices("aac", "encoder", 192_000, ranges("aac", min = 160_000, max = 256_000))
-        assertTrue(filtered.none { it.label.contains("recommended") })
-        assertEquals("192 kbps", filtered.single { it.bps == 192_000 }.label)
-        assertTrue(filtered.single { it.bps == 192_000 }.valid)
-    }
-    @Test fun explicitEncoderRangeFiltersPresetsButNeverReplacesInvalidCurrentChoice() {
-        val options = Bitrates.audioChoices("aac", "encoder", 256_000, ranges("aac", min = 96_000))
-        assertEquals(256_000, options.first().bps)
-        assertFalse(options.first().valid)
-        assertEquals(listOf(96_000, 128_000, 160_000, 192_000), options.drop(1).map { it.bps })
-        val s = Settings().apply { audioCodec = "aac"; audioEncoder = "encoder"; audioBitrate = 256_000 }
-        assertThrows(IllegalArgumentException::class.java) { Bitrates.validate(s, ranges("aac")) }
-        assertEquals(256_000, s.audioBitrate)
-    }
-    @Test fun existingNonPresetIsRetainedExactlyWhenInRangeAndSurvivesPersistence() {
-        val options = Bitrates.audioChoices("opus", "encoder", 150_500, ranges())
-        assertEquals(150_500, options.first().bps); assertTrue(options.first().valid)
-        assertTrue(options.first().label.contains("150.5 kbps"))
-        val settings = Settings().apply { audioEncoder = "encoder"; audioBitrate = 150_500 }
-        Bitrates.validate(settings, ranges())
-        assertEquals(150_500, Settings.from(settings.request()).audioBitrate)
-    }
-    @Test fun codecAndEncoderSwitchKeepRateUntilExplicitlyChangedIncludingRawRoundTrip() {
-        val metadata = CodecBitrates(listOf(EncoderBitrate("opus", "opus.encoder", 16_000, 512_000),
-            EncoderBitrate("aac", "aac.encoder", 64_000, 128_000)))
-        assertTrue(Bitrates.audioChoices("opus", "opus.encoder", 192_000, metadata).single { it.bps == 192_000 }.valid)
-        assertFalse(Bitrates.audioChoices("aac", "aac.encoder", 192_000, metadata).single { it.bps == 192_000 }.valid)
-        val raw = Bitrates.audioChoices("raw", "", 192_000, metadata).single()
-        assertNull(raw.bps); assertTrue(raw.label.startsWith("N/A"))
-        assertEquals(192_000, Bitrates.audioChoices("opus", "opus.encoder", 192_000, metadata).single { it.bps == 192_000 }.bps)
     }
     @Test fun automaticEncoderRangeNeverUsesCompatibleSecondCandidateAsFallback() {
         val metadata = CodecBitrates(listOf(EncoderBitrate("opus", "a", 16_000, 128_000),
@@ -151,7 +112,8 @@ class BitratesTest {
         assertThrows(IllegalArgumentException::class.java) { Bitrates.validate(restored, metadata) }
         restored.videoBitrate = 4_000_000; restored.audioCodec = "aac"; restored.audioEncoder = "audio"
         assertThrows(IllegalArgumentException::class.java) { Bitrates.validate(restored, metadata) }
-        restored.audioBitrate = 128_000; Bitrates.validate(restored, metadata)
+        restored.audioBitrate = 128_000
+        assertThrows(IllegalArgumentException::class.java) { Bitrates.validate(restored, metadata) }
         restored.audioCodec = "raw"; restored.audioBitrate = 1
         Bitrates.validate(restored, metadata)
         restored.audioBitrate = 0

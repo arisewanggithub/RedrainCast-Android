@@ -9,6 +9,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
+import org.robolectric.shadows.MediaCodecInfoBuilder
 import org.screencopy.receiver.media.VideoFormat
 import org.screencopy.receiver.media.VideoPlayer
 import org.mockito.Mockito
@@ -22,6 +23,93 @@ import java.util.concurrent.atomic.AtomicReference
 @Config(sdk = [30])
 @ConscryptMode(ConscryptMode.Mode.OFF)
 class ProjectionEncoderFormatTest {
+    private fun audioCapabilities(codec: String): MediaCodecInfo.CodecCapabilities {
+        val limits = MediaFormat.createAudioFormat(checkNotNull(HardwareEncoderPolicy.mimeTypes[codec]), 48000, 2).apply {
+            setString("sample-rate-ranges", "48000")
+            setString("max-channel-count", "2")
+            setString("bitrate-range", "64000-320000")
+            setString("complexity-range", "0-10")
+            setString("feature-bitrate-modes", "VBR,CBR")
+        }
+        val profiles: Array<MediaCodecInfo.CodecProfileLevel> = if (codec == "aac") arrayOf(MediaCodecInfo.CodecProfileLevel().apply {
+            profile = MediaCodecInfo.CodecProfileLevel.AACObjectLC
+            level = 0
+        }) else emptyArray()
+        return MediaCodecInfoBuilder.CodecCapabilitiesBuilder.newBuilder()
+            .setMediaFormat(limits).setIsEncoder(true).setProfileLevels(profiles).build()
+    }
+
+    @Test fun typedAudioOptionsRemainUnchangedWhenExactProbeCannotInspectTheirTypes() {
+        for ((codec, option) in listOf(
+            "opus" to "complexity:float=1.5",
+            "aac" to "bitrate-mode:long=1",
+            "aac" to "aac-profile:long=2"
+        )) {
+            val settings = Settings().apply { video = false; audioCodec = codec; audioOptions = option }
+            settings.validate()
+            val format = ProjectionCapture.audioEncoderFormat(settings)
+            val capabilities = audioCapabilities(codec)
+            val encoder = MediaCodecInfoBuilder.newBuilder().setName("typed.options")
+                .setIsEncoder(true).setIsSoftwareOnly(true).setCapabilities(capabilities).build()
+            assertThrows(ClassCastException::class.java) { capabilities.isFormatSupported(format) }
+            val supported = ProjectionInventory.audioFormatSupported(encoder, codec, format)
+            assertNull(supported)
+            val inventory = HardwareEncoders(listOf(HardwareEncoderDiscovery.metadata(encoder)))
+            assertEquals("typed.options", inventory.resolve(settings) { supported }.audioEncoder)
+            assertEquals(HardwareEncoderPolicy.mimeTypes[codec], format.getString(MediaFormat.KEY_MIME))
+            assertEquals(if (codec == "opus") 256_000 else 320_000, format.getInteger(MediaFormat.KEY_BIT_RATE))
+            if (codec == "opus") assertEquals(1.5f, format.getFloat("complexity"), 0f)
+            else assertEquals(if (option.startsWith("bitrate-mode")) 1L else 2L,
+                format.getLong(option.substringBefore(':')))
+        }
+    }
+
+    @Test fun exactProbeAndBitrateDiscoveryUseAdvertisedMimeWhileEncoderFormatRemainsCanonical() {
+        for ((codec, advertisedType) in listOf("opus" to "AUDIO/OPUS", "aac" to "Audio/MP4A-LATM")) {
+            val encoder = Mockito.mock(MediaCodecInfo::class.java)
+            val capabilities = audioCapabilities(codec)
+            Mockito.`when`(encoder.name).thenReturn("mixed.case")
+            Mockito.`when`(encoder.supportedTypes).thenReturn(arrayOf("video/avc", advertisedType))
+            Mockito.`when`(encoder.getCapabilitiesForType(advertisedType)).thenReturn(capabilities)
+            val format = ProjectionCapture.audioEncoderFormat(Settings().apply { audioCodec = codec })
+            assertEquals(true, ProjectionInventory.audioFormatSupported(encoder, codec, format))
+            assertEquals(EncoderBitrate(codec, "mixed.case", 64_000, 320_000), CodecBitrateDiscovery.bitrate(codec, encoder))
+            assertEquals(HardwareEncoderPolicy.mimeTypes[codec], format.getString(MediaFormat.KEY_MIME))
+            Mockito.verify(encoder, Mockito.times(2)).getCapabilitiesForType(advertisedType)
+        }
+    }
+
+    @Test fun exactProbeDoesNotSwallowClassCastOutsideTypedFormatInspection() {
+        val encoder = Mockito.mock(MediaCodecInfo::class.java)
+        Mockito.`when`(encoder.supportedTypes).thenReturn(arrayOf("audio/opus"))
+        Mockito.`when`(encoder.getCapabilitiesForType("audio/opus")).thenThrow(ClassCastException("unexpected capability query"))
+        assertThrows(ClassCastException::class.java) {
+            ProjectionInventory.audioFormatSupported(encoder, "opus",
+                ProjectionCapture.audioEncoderFormat(Settings().apply { audioCodec = "opus" }))
+        }
+    }
+
+    @Test fun compressedEncoderAndRequestUseExactCodecRatesDespiteLegacySettingsAndOptions() {
+        for ((codec, expected) in listOf("opus" to 256_000, "aac" to 320_000)) {
+            for (legacy in listOf(128_000, 192_000, 512_000)) {
+                val saved = Settings().saved().apply {
+                    getJSONObject("audio").put("codec", codec).put("bitrate", legacy)
+                        .put("codecOptions", "bitrate-mode=1")
+                }
+                val settings = Settings.from(saved)
+                val format = ProjectionCapture.audioEncoderFormat(settings)
+                assertEquals(expected, format.getInteger(MediaFormat.KEY_BIT_RATE))
+                assertEquals(expected, settings.request().getJSONObject("audio").getInt("bitrate"))
+                assertEquals(HardwareEncoderPolicy.mimeTypes[codec], format.getString(MediaFormat.KEY_MIME))
+                assertEquals(48000, format.getInteger(MediaFormat.KEY_SAMPLE_RATE))
+                assertEquals(2, format.getInteger(MediaFormat.KEY_CHANNEL_COUNT))
+                assertEquals(1, format.getInteger(MediaFormat.KEY_BITRATE_MODE))
+                if (codec == "aac") assertEquals(MediaCodecInfo.CodecProfileLevel.AACObjectLC,
+                    format.getInteger(MediaFormat.KEY_AAC_PROFILE))
+            }
+        }
+    }
+
     @Test fun audioDisabledSkipsRecordingAndAudioConfigurationAtActualCaptureStartup() {
         val context = RuntimeEnvironment.getApplication()
         assertEquals(PackageManager.PERMISSION_DENIED,

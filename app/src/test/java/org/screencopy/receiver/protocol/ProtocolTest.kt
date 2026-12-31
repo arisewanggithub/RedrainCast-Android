@@ -9,6 +9,21 @@ import java.io.EOFException
 import java.io.InputStream
 
 class ProtocolTest {
+    @Test fun receiverPreservesPeerProvidedCompressedAudioRates() {
+        for (codec in listOf("opus", "aac")) {
+            for (rate in listOf(1, 128_000, 192_000, 256_000, 320_000, 512_000)) {
+                val request = dev.screencopy.sender.Settings().request().apply {
+                    getJSONObject("audio").put("codec", codec).put("bitrate", rate)
+                }
+                val parsed = Request.parse(withQueueLimits(request),
+                    negotiated = ReceiverOptionCapabilities(videoQueueLimitMs = true, audioQueueLimitMs = true),
+                    videoClockNegotiated = true)
+                assertEquals(codec, parsed.audioCodec)
+                assertEquals(rate, parsed.audioBitrate)
+            }
+        }
+    }
+
     private fun fixture(name: String): ByteArray =
         checkNotNull(javaClass.classLoader?.getResourceAsStream(name)).use { it.readBytes() }
     private fun hex(text: String) = text.trim().chunked(2).map { it.toInt(16).toByte() }.toByteArray()

@@ -71,30 +71,6 @@ internal object Bitrates {
         Settings.range(bps, 100_000, 200_000_000, "Video bitrate (bits/s; 0.1..200 Mbps)")
         return bps
     }
-    data class AudioChoice(val bps: Int?, val label: String, val valid: Boolean) {
-        override fun toString() = label
-    }
-    fun audioPresets(codec: String): List<Int> = when (codec) {
-        "opus" -> listOf(16, 24, 32, 48, 64, 96, 128, 160, 192, 256, 320, 384, 512)
-        "aac" -> listOf(64, 96, 128, 160, 192, 256, 320, 384, 512)
-        "raw" -> emptyList()
-        else -> throw IllegalArgumentException("Unsupported audio codec")
-    }.map { it * 1000 }
-    fun audioChoices(codec: String, encoder: String, existing: Int, ranges: CodecBitrates): List<AudioChoice> {
-        if (codec == "raw") return listOf(AudioChoice(null, "N/A - PCM rate = sample rate x channels x bits/sample", true))
-        val presets = audioPresets(codec).filter { ranges.permits(codec, encoder, it) }
-        val recommended = if (codec == "aac") 128_000 else 192_000
-        val choices = presets.map {
-            AudioChoice(it, "${it / 1000} kbps" + if (it == recommended) " (recommended)" else "", true)
-        }.toMutableList()
-        if (existing !in presets) {
-            val valid = existing in 16_000..512_000 && ranges.permits(codec, encoder, existing)
-            val rate = BigDecimal(existing).divide(BigDecimal(1000)).stripTrailingZeros().toPlainString()
-            choices.add(0, AudioChoice(existing, "$rate kbps (existing; " +
-                if (valid) "not a preset)" else "invalid for selection - choose another rate)", valid))
-        }
-        return choices
-    }
     fun validate(settings: Settings, ranges: CodecBitrates) {
         settings.validate()
         if (settings.video) require(ranges.permits(settings.videoCodec, settings.videoEncoder, settings.videoBitrate)) {
@@ -102,7 +78,7 @@ internal object Bitrates {
         }
         if (settings.audio && settings.audioCodec != "raw")
             require(ranges.permits(settings.audioCodec, settings.audioEncoder, settings.audioBitrate)) {
-                "Audio bitrate is outside the advertised encoder range; choose a rate explicitly. " +
+                "UNSUPPORTED_CONFIG: Fixed ${settings.audioCodec} bitrate (${settings.audioBitrate} bits/s) is outside the advertised encoder range. " +
                     ranges.describe(settings.audioCodec, settings.audioEncoder)
             }
     }

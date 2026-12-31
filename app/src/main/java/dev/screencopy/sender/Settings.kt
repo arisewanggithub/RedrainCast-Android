@@ -25,7 +25,15 @@ class Settings {
     var audioEncoder = ""
     var audioSource = "playback"
     var audioOptions = ""
-    var audioBitrate = 192_000
+    private var savedAudioBitrate = 192_000
+    // Compressed sender rates are codec policy, never a saved user override.
+    var audioBitrate: Int
+        get() = when (audioCodec) {
+            "opus" -> 256_000
+            "aac" -> 320_000
+            else -> savedAudioBitrate
+        }
+        set(value) { savedAudioBitrate = value }
     var showPlaybackStatistics = false
     internal var invalidSavedError: String? = null
 
@@ -42,7 +50,7 @@ class Settings {
         ),
         "audio" to Wire.obj(
             "enabled" to audio, "codec" to audioCodec, "encoder" to audioEncoder,
-            "bitrate" to audioBitrate, "source" to audioSource, "codecOptions" to audioOptions
+            "bitrate" to savedAudioBitrate, "source" to audioSource, "codecOptions" to audioOptions
         ),
         "ShowPlaybackStatistics" to showPlaybackStatistics
     )

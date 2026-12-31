@@ -540,6 +540,7 @@ class SharingSettingsTest {
             val inactiveAudio = selected.request().getJSONObject("audio")
             assertFalse(inactiveAudio.getBoolean("enabled"))
             assertEquals("raw", inactiveAudio.getString("codec"))
+            assertEquals(192_000, inactiveAudio.getInt("bitrate"))
             assertEquals("playback", inactiveAudio.getString("source"))
             assertTrue(selected.showPlaybackStatistics)
             assertTrue("Editing a draft must not mutate a prior session's settings", current.audio)
@@ -651,37 +652,36 @@ class SharingSettingsTest {
                 val audioDialog = show(controller.get(), Settings(), { audioSaved = it }, {})
                 choose(audioDialog, "audioCodec", 1)
                 choose(audioDialog, "audioSource", 1)
-                field<EditText>(audioDialog, "audioBitrate").setText("128")
                 field<CheckBox>(audioDialog, "audio").performClick()
                 click(audioDialog, AlertDialog.BUTTON_POSITIVE)
                 val audioOff = checkNotNull(audioSaved)
                 assertEquals("opus", audioOff.audioCodec)
                 assertEquals("mic", audioOff.audioSource)
-                assertEquals(128_000, audioOff.audioBitrate)
+                assertEquals(256_000, audioOff.audioBitrate)
                 assertEquals("raw", audioOff.request().getJSONObject("audio").getString("codec"))
                 var audioRestored: Settings? = null
                 val reopenedAudio = show(controller.get(), SharingSettings.load(controller.get()) { throw it },
                     { audioRestored = it }, {})
                 field<CheckBox>(reopenedAudio, "audio").performClick()
                 click(reopenedAudio, AlertDialog.BUTTON_POSITIVE)
-                assertEquals(128_000, checkNotNull(audioRestored).audioBitrate)
+                assertEquals(256_000, checkNotNull(audioRestored).audioBitrate)
                 assertEquals("opus", checkNotNull(audioRestored).audioCodec)
             } finally {
                 controller.pause().stop().destroy()
             }
         }
 
-        @Test fun invalidHiddenAudioDraftDoesNotReplacePriorValidBitrate() {
+        @Test fun disabledAudioHasNoBitrateDraftAndKeepsFixedCodecRate() {
             val controller = activity()
             try {
                 var saved: Settings? = null
                 val dialog = show(controller.get(), Settings().apply {
                     audioCodec = "opus"; audioBitrate = 128_000
                 }, { saved = it }, {})
-                field<EditText>(dialog, "audioBitrate").setText("unfinished")
+                assertNull(dialog.window!!.decorView.findViewWithTag<View>("audioBitrate"))
                 field<CheckBox>(dialog, "audio").performClick()
                 click(dialog, AlertDialog.BUTTON_POSITIVE)
-                assertEquals(128_000, checkNotNull(saved).audioBitrate)
+                assertEquals(256_000, checkNotNull(saved).audioBitrate)
             } finally { controller.pause().stop().destroy() }
         }
 
@@ -1089,7 +1089,7 @@ class SharingSettingsTest {
         try {
             field<Button>(dialog, "advancedToggle").performClick()
             shadowOf(Looper.getMainLooper()).idle()
-            val keys = listOf("cropWidth", "cropHeight", "cropX", "cropY", "audioBitrate")
+            val keys = listOf("cropWidth", "cropHeight", "cropX", "cropY")
             for (key in keys) {
                 val input = field<EditText>(dialog, key)
                 assertTrue(key, input.requestFocus())
@@ -1546,7 +1546,7 @@ class SharingSettingsTest {
             assertNull(dialog.window!!.decorView.findViewWithTag<View>("videoEncoder"))
             choose(dialog, "audioCodec", 1)
             choose(dialog, "audioSource", 1)
-            field<EditText>(dialog, "audioBitrate").setText("128")
+            assertNull(dialog.window!!.decorView.findViewWithTag<View>("audioBitrate"))
             assertNull(dialog.window!!.decorView.findViewWithTag<View>("audioEncoder"))
             click(dialog, AlertDialog.BUTTON_POSITIVE)
             assertFalse(dialog.isShowing)
@@ -1558,7 +1558,7 @@ class SharingSettingsTest {
             assertEquals("", result.videoEncoder)
             assertEquals("opus", result.audioCodec)
             assertEquals("mic", result.audioSource)
-            assertEquals(128_000, result.audioBitrate)
+            assertEquals(256_000, result.audioBitrate)
             assertEquals("", result.audioEncoder)
         } finally {
             dialog.dismiss()
@@ -1589,9 +1589,8 @@ class SharingSettingsTest {
             fullscreen.isChecked = false
             assertEquals("120", field<EditText>(dialog, "cropWidth").text.toString())
             fullscreen.isChecked = true
-            assertFalse(field<EditText>(dialog, "audioBitrate").isEnabled)
-            assertEquals(View.GONE, field<View>(dialog, "audioBitrate").visibility)
-            assertEquals(View.GONE, field<View>(dialog, "audioBitrateLabel").visibility)
+            assertNull(dialog.window!!.decorView.findViewWithTag<View>("audioBitrate"))
+            assertNull(dialog.window!!.decorView.findViewWithTag<View>("audioBitrateLabel"))
             click(dialog, AlertDialog.BUTTON_POSITIVE)
             val result = checkNotNull(saved)
             assertEquals(listOf(120, 100, 10, 20), listOf(result.cropWidth, result.cropHeight, result.cropX, result.cropY))
@@ -1618,32 +1617,30 @@ class SharingSettingsTest {
         val dialog = latestDialog()
         try {
             field<Button>(dialog, "advancedToggle").performClick()
-            val bitrate = field<EditText>(dialog, "audioBitrate")
-            val label = field<TextView>(dialog, "audioBitrateLabel")
+            fun assertNoBitrateControl() {
+                assertNull(dialog.window!!.decorView.findViewWithTag<View>("audioBitrate"))
+                assertNull(dialog.window!!.decorView.findViewWithTag<View>("audioBitrateLabel"))
+            }
             val body = field<TextView>(dialog, "settingsError").parent as LinearLayout
             val scroll = body.parent as ScrollView
             scroll.measure(View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(500, View.MeasureSpec.EXACTLY))
             scroll.layout(0, 0, 400, 500)
             scroll.scrollTo(0, 200)
-            assertEquals(View.GONE, bitrate.visibility)
-            assertEquals(View.GONE, label.visibility)
+            assertNoBitrateControl()
             choose(dialog, "audioCodec", 1)
             assertEquals(controller.get().getString(R.string.rc_audio_opus), field<Button>(dialog, "audioCodec").text)
             assertFalse(dialog.currentFocus is EditText)
             assertEquals(200, scroll.scrollY)
-            assertEquals(View.VISIBLE, bitrate.visibility)
-            assertEquals(View.VISIBLE, label.visibility)
+            assertNoBitrateControl()
             choose(dialog, "audioCodec", 2)
             assertFalse(dialog.currentFocus is EditText)
-            bitrate.requestFocus()
-            assertTrue(bitrate.hasFocus())
+            assertNoBitrateControl()
             val previousScroll = scroll.scrollY
             choose(dialog, "audioCodec", 0)
             assertFalse(dialog.currentFocus is EditText)
             assertEquals(previousScroll, scroll.scrollY)
-            assertEquals(View.GONE, bitrate.visibility)
-            assertEquals(View.GONE, label.visibility)
+            assertNoBitrateControl()
             choose(dialog, "audioSource", 1)
             assertFalse(dialog.currentFocus is EditText)
             assertEquals(previousScroll, scroll.scrollY)
@@ -1756,14 +1753,77 @@ class SharingSettingsTest {
             audioBitrate = 128_000
         }
         context.getSharedPreferences(SharingSettings.PREFERENCES, Context.MODE_PRIVATE).edit()
-            .putString(SharingSettings.REQUEST, stored.request().toString()).commit()
+            .putString(SharingSettings.REQUEST, stored.request().apply {
+                getJSONObject("audio").put("bitrate", 128_000)
+            }.toString()).commit()
         val loaded = SharingSettings.load(context) { fail(it.message) }
         assertEquals("", loaded.videoEncoder)
         assertEquals("", loaded.audioEncoder)
         assertEquals("h265", loaded.videoCodec)
         assertEquals("opus", loaded.audioCodec)
         assertEquals(12_000_000, loaded.videoBitrate)
-        assertEquals(128_000, loaded.audioBitrate)
+        assertEquals(256_000, loaded.audioBitrate)
+    }
+
+    @Test fun legacyCompressedBitrateIsIgnoredOnLoadSaveAndCodecSwitchWithoutAControl() {
+        val controller = activity()
+        try {
+            val activity = controller.get()
+            for ((codec, expected) in listOf("opus" to 256_000, "aac" to 320_000)) {
+                val legacy = Settings().saved().apply {
+                    getJSONObject("audio").put("codec", codec).put("bitrate", 128_000)
+                }
+                activity.getSharedPreferences(SharingSettings.PREFERENCES, Context.MODE_PRIVATE).edit()
+                    .putString(SharingSettings.REQUEST, legacy.toString()).commit()
+                val loaded = SharingSettings.load(activity) { throw it }
+                assertEquals(expected, loaded.audioBitrate)
+                var saved: Settings? = null
+                val dialog = show(activity, loaded, { saved = it }, {})
+                assertNull(dialog.window!!.decorView.findViewWithTag<View>("audioBitrate"))
+                assertNull(dialog.window!!.decorView.findViewWithTag<View>("audioBitrateLabel"))
+                choose(dialog, "audioCodec", if (codec == "opus") 2 else 1)
+                click(dialog, AlertDialog.BUTTON_POSITIVE)
+                assertFalse(dialog.isShowing)
+                val nextRate = if (codec == "opus") 320_000 else 256_000
+                assertEquals(nextRate, checkNotNull(saved).request().getJSONObject("audio").getInt("bitrate"))
+                assertEquals(128_000, checkNotNull(saved).saved().getJSONObject("audio").getInt("bitrate"))
+                assertEquals(nextRate, SharingSettings.load(activity) { throw it }.audioBitrate)
+            }
+        } finally { controller.pause().stop().destroy() }
+    }
+
+    @Test fun dialogCodecSwitchesPreserveHistoricalRawPlaceholderAcrossSaveAndReload() {
+        val controller = activity()
+        try {
+            val activity = controller.get()
+            val preferences = activity.getSharedPreferences(SharingSettings.PREFERENCES, Context.MODE_PRIVATE)
+            for ((codec, placeholder) in listOf("opus" to 128_000, "raw" to 123_456)) {
+                val original = Settings().saved().apply {
+                    getJSONObject("audio").put("codec", codec).put("bitrate", placeholder)
+                }
+                preferences.edit().putString(SharingSettings.REQUEST, original.toString()).commit()
+                if (codec == "raw") {
+                    val compressed = show(activity, SharingSettings.load(activity) { throw it }, {}, {})
+                    choose(compressed, "audioCodec", 2)
+                    click(compressed, AlertDialog.BUTTON_POSITIVE)
+                    assertFalse(compressed.isShowing)
+                    val loaded = SharingSettings.load(activity) { throw it }
+                    assertEquals("aac", loaded.audioCodec)
+                    assertEquals(320_000, loaded.request().getJSONObject("audio").getInt("bitrate"))
+                    assertEquals(placeholder, loaded.saved().getJSONObject("audio").getInt("bitrate"))
+                }
+                var saved: Settings? = null
+                val pcm = show(activity, SharingSettings.load(activity) { throw it }, { saved = it }, {})
+                choose(pcm, "audioCodec", 0)
+                click(pcm, AlertDialog.BUTTON_POSITIVE)
+                assertFalse(pcm.isShowing)
+                assertEquals("raw", checkNotNull(saved).audioCodec)
+                assertEquals(placeholder, checkNotNull(saved).audioBitrate)
+                val restored = SharingSettings.load(activity) { throw it }
+                assertEquals(placeholder, restored.saved().getJSONObject("audio").getInt("bitrate"))
+                assertEquals(placeholder, restored.request().getJSONObject("audio").getInt("bitrate"))
+            }
+        } finally { controller.pause().stop().destroy() }
     }
 
     @Test fun invalidPersistedDataWarnsExplicitlyAndOnlyThenReturnsDefaults() {

@@ -3,6 +3,8 @@ package dev.screencopy.sender
 import android.content.Context
 import android.hardware.display.DisplayManager
 import android.graphics.Point
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
 import android.view.Display
 import java.io.IOException
 
@@ -41,8 +43,18 @@ object ProjectionInventory {
     fun validate(context: Context, settings: Settings, natural: Boolean = true): Settings {
         require(natural) { "UNSUPPORTED_CONFIG: fixed-natural capture is required" }
         settings.validate()
-        val resolved = HardwareEncoderDiscovery.read().resolve(settings)
-        Bitrates.validate(resolved, CodecBitrateDiscovery.read())
+        val ranges = CodecBitrateDiscovery.read()
+        val audioFormat = if (settings.audio && settings.audioCodec != "raw")
+            ProjectionCapture.audioEncoderFormat(settings) else null
+        val audioEncoders = if (audioFormat != null) HardwareEncoderDiscovery.codecs(settings.audioCodec) else emptyList()
+        val resolved = HardwareEncoderDiscovery.read().resolve(settings, ranges) { name ->
+            val encoder = audioEncoders.firstOrNull { it.name == name }
+            if (encoder == null) {
+                android.util.Log.w("ScreenCopyShell", "Audio capability metadata unavailable: $name")
+                null
+            } else audioFormatSupported(encoder, settings.audioCodec, checkNotNull(audioFormat))
+        }
+        Bitrates.validate(resolved, ranges)
         if (resolved.video) {
             check(resolved.displayId == Display.DEFAULT_DISPLAY) {
                 "UNSUPPORTED_CONFIG: MediaProjection captures the default display only. Choose Main screen."
@@ -52,5 +64,22 @@ object ProjectionInventory {
             VideoEncoderPreflight.validate(resolved, inventory)
         }
         return resolved
+    }
+
+    internal fun audioFormatSupported(encoder: MediaCodecInfo, codec: String, format: MediaFormat): Boolean? = try {
+        val advertisedType = checkNotNull(HardwareEncoderPolicy.advertisedType(codec, encoder.supportedTypes.asIterable()))
+        val capabilities = encoder.getCapabilitiesForType(advertisedType)
+        try {
+            capabilities.isFormatSupported(format)
+        } catch (error: ClassCastException) {
+            android.util.Log.w("ScreenCopyShell", "Audio configuration metadata cannot inspect typed options: ${encoder.name}", error)
+            null
+        }
+    } catch (error: IllegalArgumentException) {
+        android.util.Log.w("ScreenCopyShell", "Audio configuration metadata query rejected: ${encoder.name}", error)
+        null
+    } catch (error: IllegalStateException) {
+        android.util.Log.w("ScreenCopyShell", "Audio configuration metadata query failed: ${encoder.name}", error)
+        null
     }
 }

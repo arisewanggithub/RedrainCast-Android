@@ -436,12 +436,7 @@ internal class ProjectionCapture(
             MediaCodec.createByCodecName(settings.audioEncoder).also { encoder ->
                 audio = encoder
                 checkOpen()
-                val format = MediaFormat.createAudioFormat(checkNotNull(HardwareEncoderPolicy.mimeTypes[settings.audioCodec]), 48000, 2).apply {
-                    setInteger(MediaFormat.KEY_BIT_RATE, settings.audioBitrate)
-                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 3840)
-                    if (settings.audioCodec == "aac") setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                    ProjectionPackets.options(this, settings.audioOptions)
-                }
+                val format = audioEncoderFormat(settings)
                 encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 checkOpen()
                 encoder.start(); audioStarted = true
@@ -534,6 +529,14 @@ internal class ProjectionCapture(
     }
 
     companion object {
+        internal fun audioEncoderFormat(settings: Settings): MediaFormat =
+            MediaFormat.createAudioFormat(checkNotNull(HardwareEncoderPolicy.mimeTypes[settings.audioCodec]), 48000, 2).apply {
+                setInteger(MediaFormat.KEY_BIT_RATE, settings.audioBitrate)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 3840)
+                if (settings.audioCodec == "aac") setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                ProjectionPackets.options(this, settings.audioOptions)
+            }
+
         internal fun videoEncoderFormat(settings: Settings, size: VideoSize): MediaFormat {
             val mime = checkNotNull(HardwareEncoderPolicy.mimeTypes[settings.videoCodec])
             return MediaFormat.createVideoFormat(mime, size.width, size.height).apply {

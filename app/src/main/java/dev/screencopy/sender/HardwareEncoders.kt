@@ -17,10 +17,13 @@ internal object HardwareEncoderPolicy {
 
     fun requiresHardware(codec: String): Boolean = mimeTypes[codec]?.startsWith("video/") == true
 
+    fun advertisedType(codec: String, supportedTypes: Iterable<String>): String? =
+        mimeTypes[codec]?.let { mime -> supportedTypes.firstOrNull { it.equals(mime, true) } }
+
     fun eligible(metadata: EncoderMetadata, codec: String): Boolean =
         metadata.encoder &&
             (!requiresHardware(codec) || metadata.hardwareAccelerated && !metadata.softwareOnly) &&
-            mimeTypes[codec]?.let { mime -> metadata.supportedTypes.any { it.equals(mime, true) } } == true
+            advertisedType(codec, metadata.supportedTypes) != null
 }
 
 internal class HardwareEncoders(private val metadata: List<EncoderMetadata>) {
@@ -43,9 +46,37 @@ internal class HardwareEncoders(private val metadata: List<EncoderMetadata>) {
                 (if (hardware) "; no software/codec fallback." else "; no codec fallback."))
     }
 
-    fun resolve(settings: Settings): Settings = Settings.from(settings.saved()).apply {
+    fun resolve(settings: Settings, ranges: CodecBitrates = CodecBitrates(),
+                audioFormatSupported: (String) -> Boolean? = { null }): Settings = Settings.from(settings.saved()).apply {
         if (video) videoEncoder = resolve(videoCodec, videoEncoder)
-        if (audio && audioCodec != "raw") audioEncoder = resolve(audioCodec, audioEncoder)
+        if (audio && audioCodec != "raw") {
+            if (audioEncoder.isNotEmpty()) {
+                audioEncoder = resolve(audioCodec, audioEncoder)
+                require(audioFormatSupported(audioEncoder) != false) {
+                    "UNSUPPORTED_CONFIG: Selected $audioCodec encoder '$audioEncoder' rejects the fixed $audioBitrate bits/s audio configuration."
+                }
+            } else {
+                var selected: String? = null
+                var selectedRank = 0
+                // Prefer exact-format proof, then a known bitrate range, then unknown metadata.
+                for (candidate in candidates(audioCodec).distinctBy { it.canonicalName }) {
+                    if (!ranges.permits(audioCodec, candidate.name, audioBitrate)) continue
+                    val rank = when (audioFormatSupported(candidate.name)) {
+                        true -> 3
+                        false -> continue
+                        null -> if (ranges.candidates(audioCodec, candidate.name).any { it.min != null }) 2 else 1
+                    }
+                    if (rank > selectedRank) {
+                        selected = candidate.name
+                        selectedRank = rank
+                    }
+                    if (rank == 3) break
+                }
+                audioEncoder = selected ?: throw IOException(
+                    "UNSUPPORTED_CONFIG: No compatible $audioCodec encoder supports the fixed $audioBitrate bits/s audio configuration. " +
+                        "Choose another codec or explicitly disable audio; no codec/rate fallback.")
+            }
+        }
     }
 
     fun listedBy(backend: String): HardwareEncoders {
