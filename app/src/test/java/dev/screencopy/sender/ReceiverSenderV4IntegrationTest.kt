@@ -1,7 +1,5 @@
 package dev.screencopy.sender
 
-import android.media.MediaCodec
-import android.media.MediaFormat
 import dev.redrain.cast.diagnostics.RemoteDiagnostics
 import org.junit.Assert.*
 import org.junit.Test
@@ -11,6 +9,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.screencopy.receiver.media.AudioClockSource
+import org.screencopy.receiver.media.AudioFormat
+import org.screencopy.receiver.media.AudioPlayer
 import org.screencopy.receiver.media.AudioOutput
 import org.screencopy.receiver.media.AudioOutputTiming
 import org.screencopy.receiver.media.AudioPosition
@@ -46,11 +46,8 @@ import java.util.concurrent.atomic.AtomicReference
 class ReceiverSenderV4IntegrationTest {
     @Test(timeout = 20000) fun estimatedRawWaitsAndResumesWithFreshCapture() = estimatedPresentation("raw", 960)
     @Test(timeout = 20000) fun estimatedOpusWaitsAndResumes() = estimatedPresentation("opus", 960)
-    @Test(timeout = 20000) fun estimatedAacWithoutPrimingWaitsAndResumes() = estimatedPresentation("aac", 1024)
-    @Test(timeout = 20000) fun estimatedAacWithdrawsTimingWhenAnOnCadenceAuExceedsSubmittedPcm() =
-        estimatedPresentation("aac", 1024, Scenario.WITHDRAW)
-    @Test(timeout = 25000) fun estimatedAacWithReportedPrimingCommitsAndSyncsAcrossReplacement() =
-        estimatedPresentation("aac", 1024, Scenario.PRIMED)
+    @Test(timeout = 25000) fun estimatedOpusReplacementProvesWrittenPcmAndResumesAudioLedVideo() =
+        estimatedPresentation("opus", 960, Scenario.REPLACE_AUDIO)
     @Test(timeout = 25000) fun persistentManualHoldEndsAtExistingAdmissionDeadlineWithoutLaneRestart() =
         estimatedPresentation("raw", 960, Scenario.PRESSURE)
     @Test(timeout = 20000) fun manualHoldBackpressureClearsWithoutDroppingTheAuOrRestartingVideo() =
@@ -69,12 +66,21 @@ class ReceiverSenderV4IntegrationTest {
         }
     }
 
-    private enum class Scenario { RESUME, WITHDRAW, PRIMED, PRESSURE, TRANSIENT_PRESSURE }
+    @Test(timeout = 20000) fun estimatedOpusWithdrawsTimingWhenAnOnCadencePacketExceedsSubmittedPcm() =
+        estimatedPresentation("opus", 960, Scenario.WITHDRAW)
+
+    private enum class Scenario { RESUME, REPLACE_AUDIO, WITHDRAW, PRESSURE, TRANSIENT_PRESSURE }
+    private data class AudioAttempt(val session: Long, val generation: Long, val incarnation: Int)
+    private data class AudioOwnerOutput(val format: AudioFormat, val writes: AtomicLong)
+    private data class WrittenAudioProof(val ready: Message?, val complete: Message, val writes: Long?)
+
+    private fun audioAttempt(ready: Message) =
+        AudioAttempt(ready.session, ready.generation, ready.json().getInt("incarnation"))
 
     private fun estimatedPresentation(codec: String, packetFrames: Int, scenario: Scenario = Scenario.RESUME) {
         val statuses = ConcurrentLinkedQueue<String>()
         val events = LinkedBlockingQueue<String>()
-        val configurations = ConcurrentLinkedQueue<org.screencopy.receiver.media.AudioFormat>()
+        val configurations = ConcurrentLinkedQueue<AudioFormat>()
         val producer = Executors.newSingleThreadScheduledExecutor()
         val timestampAvailable = AtomicBoolean(true)
         val restartCapture = AtomicBoolean()
@@ -84,6 +90,12 @@ class ReceiverSenderV4IntegrationTest {
         val resumedFollow = CountDownLatch(1)
         val measuringResume = AtomicBoolean()
         val audioWrites = AtomicLong()
+        val outputByOwner = ConcurrentHashMap<AudioPlayer, AudioOwnerOutput>()
+        val readyOwners = ConcurrentHashMap<AudioAttempt, AudioPlayer>()
+        val writtenAudioReady = ConcurrentHashMap<AudioAttempt, Message>()
+        val writtenAudioProof = LinkedBlockingQueue<WrittenAudioProof>()
+        val replacingAudio = AtomicReference<AudioAttempt>()
+        val replacementProofWritten = AtomicBoolean()
         val control = ConcurrentLinkedQueue<Message>()
         val audioAfterWithdrawal = CountDownLatch(1)
         val holdFailure = CountDownLatch(1)
@@ -96,11 +108,6 @@ class ReceiverSenderV4IntegrationTest {
         val pressuredFrameDecoded = CountDownLatch(1)
         val laterFrameDecoded = CountDownLatch(1)
         val decoderInputs = ConcurrentHashMap<Long, Int>()
-        val audioProofs = LinkedBlockingQueue<Message>()
-        val aacFirstInputs = ConcurrentLinkedQueue<AtomicLong>()
-        val audioOwner = AtomicReference<org.screencopy.receiver.media.AudioPlayer>()
-        val configuredOrigin = AtomicLong()
-        val wireAudioPts = ConcurrentLinkedQueue<Long>()
         val boundedDecoder = scenario == Scenario.PRESSURE || scenario == Scenario.TRANSIENT_PRESSURE
         val backend = Mockito.mock(ProjectionCapture::class.java)
         val unusedSink = Mockito.mock(ScrcpyAdapter.Sink::class.java)
@@ -108,37 +115,19 @@ class ReceiverSenderV4IntegrationTest {
             .validate(Mockito.any(Settings::class.java) ?: Settings())
         Mockito.doAnswer { call ->
             val id = call.getArgument<Long>(1)
-            val transport = call.getArgument<ScrcpyAdapter.Sink>(2)
-            val sink = if (scenario != Scenario.PRIMED) transport else object : ScrcpyAdapter.Sink by transport {
-                override fun packet(packet: Wire.Message) {
-                    if (packet.track == 2) wireAudioPts.add(packet.pts)
-                    transport.packet(packet)
-                }
-            }
+            val sink = call.getArgument<ScrcpyAdapter.Sink>(2)
             assertTrue(call.getArgument(3))
             var originUs = System.nanoTime() / 1000
             fun elapsedUs(frames: Long) = frames * 1_000_000L / 48000
             var audioOrdinal = 0L
             val audio = EncodedOutput(2, codec, id, sink, estimatedAudioLed = true)
             audio.captureOriginUs = originUs
-            configuredOrigin.set(originUs)
-            if (scenario == Scenario.PRIMED) {
-                val encoder = Mockito.mock(MediaCodec::class.java)
-                Mockito.`when`(encoder.outputFormat).thenReturn(MediaFormat.createAudioFormat("audio/mp4a-latm", 48000, 2).apply {
-                    setInteger(MediaFormat.KEY_ENCODER_DELAY, 2112)
-                    setByteBuffer("csd-0", ByteBuffer.wrap(byteArrayOf(0x11, 0x90.toByte())))
-                })
-                Mockito.`when`(encoder.dequeueOutputBuffer(Mockito.any(MediaCodec.BufferInfo::class.java), Mockito.anyLong()))
-                    .thenReturn(MediaCodec.INFO_OUTPUT_FORMAT_CHANGED)
-                audio.drain(encoder, 0)
-            } else audio.configure(when (codec) {
+            audio.configure(when (codec) {
                 "opus" -> WireTest.unhex("4f707573486561640102380180bb0000000000")
-                "aac" -> byteArrayOf(0x11, 0x90.toByte())
                 else -> byteArrayOf()
             })
             val payload = when (codec) {
                 "opus" -> byteArrayOf(0xf8.toByte(), 0xff.toByte(), 0xfe.toByte())
-                "aac" -> byteArrayOf(1)
                 else -> ByteArray(packetFrames * 4)
             }
             sink.config(1, 1, CodecConfig.video("h264", BackendTest().sps(640, 480)))
@@ -176,29 +165,45 @@ class ReceiverSenderV4IntegrationTest {
             },
             onFailure = failureDiagnostic::set,
             onDiscoveryDiagnostic = { events.offer(it) },
+            v4AudioReadyOwnerForTests = { ready, owner ->
+                if (scenario == Scenario.REPLACE_AUDIO) readyOwners[audioAttempt(ready)] = owner
+            },
             controlObservedForTests = { message, stage ->
                 if (stage == "WRITTEN") {
                     control.add(message)
-                    if (message.type == Type.STREAM_READY && message.track == 2 ||
-                        message.type == Type.STATUS && message.json().optInt("track") == 2 &&
-                        message.json().optString("state") == StreamRecoveryProtocol.COMPLETE)
-                        audioProofs.offer(message)
+                    if (scenario == Scenario.REPLACE_AUDIO) {
+                        if (message.type == Type.STREAM_READY && message.track == 2)
+                            writtenAudioReady[audioAttempt(message)] = message
+                        if (message.type == Type.STATUS) {
+                            val proof = message.json()
+                            if (proof.optInt("track") == 2 && proof.optString("state") == StreamRecoveryProtocol.COMPLETE) {
+                                val attempt = AudioAttempt(message.session, proof.getLong("generation"), proof.getInt("incarnation"))
+                                val ready = writtenAudioReady[attempt]
+                                val writes = readyOwners[attempt]?.let { outputByOwner[it]?.writes?.get() }
+                                val previous = replacingAudio.get()
+                                if (previous != null && previous.session == attempt.session &&
+                                    previous.generation == attempt.generation && previous.incarnation < attempt.incarnation &&
+                                    writes != null && writes > 0 &&
+                                    ready?.json()?.getString("readyNonce") == proof.getString("readyNonce"))
+                                    replacementProofWritten.set(true)
+                                writtenAudioProof.add(WrittenAudioProof(ready, message, writes))
+                            }
+                        }
+                    }
                 }
             },
             audioFactory = { format, clock, failed ->
                 configurations.add(format)
-                val firstInput = AtomicLong(-1)
-                if (scenario == Scenario.PRIMED) aacFirstInputs.add(firstInput)
+                val writes = AtomicLong()
                 testAudioPlayer(format, clock, failed, {
                     PresentedAudio(if (format.estimatedSourceClock) CountDownLatch(0) else audioAfterWithdrawal,
                         paced = true, hasTimestamp = timestampAvailable::get,
-                        onWrite = { audioWrites.incrementAndGet() })
+                        onWrite = { audioWrites.incrementAndGet(); writes.incrementAndGet() })
                 },
                     opusFactory = { object : OpusPacketDecoder {
                         override fun decode(packet: ByteArray) = ShortArray(packetFrames * format.channels)
                         override fun close() {}
-                    } }, aacFactory = { decodedAac(packetFrames) { pts -> firstInput.compareAndSet(-1, pts) } })
-                    .also(audioOwner::set)
+                    } }).also { if (scenario == Scenario.REPLACE_AUDIO) outputByOwner[it] = AudioOwnerOutput(format, writes) }
             }, videoFactory = { format, clock, failed, generation ->
                 lateinit var player: VideoPlayer
                 player = VideoPlayer(format, clock, failed, Decoder(
@@ -214,7 +219,7 @@ class ReceiverSenderV4IntegrationTest {
                 ) {
                     if (player.followingAudio() && timestampAvailable.get()) {
                         if (!measuringResume.get()) firstFollow.countDown()
-                        else if (scenario != Scenario.PRIMED || (aacFirstInputs.elementAtOrNull(1)?.get() ?: -1L) >= 0)
+                        else if (scenario != Scenario.REPLACE_AUDIO || replacementProofWritten.get())
                             resumedFollow.countDown()
                     }
                 }, generation)
@@ -262,38 +267,43 @@ class ReceiverSenderV4IntegrationTest {
                 val format = checkNotNull(configurations.peek())
                 assertTrue(format.estimatedSourceClock)
                 assertFalse(format.sourceClockQualified)
-                if (scenario == Scenario.PRIMED) {
-                    assertEquals(2112, format.preSkip)
-                    fun proof(index: Int): Pair<Message, Message> {
-                        val ready = checkNotNull(audioProofs.poll(4, TimeUnit.SECONDS)) { "No AAC READY: $statuses" }
-                        assertEquals(Type.STREAM_READY, ready.type)
-                        val complete = checkNotNull(audioProofs.poll(4, TimeUnit.SECONDS)) { "No AAC COMPLETE: $statuses" }
-                        assertEquals(StreamRecoveryProtocol.COMPLETE, complete.json().getString("state"))
-                        assertEquals(ready.json().getInt("incarnation"), complete.json().getInt("incarnation"))
-                        assertEquals(ready.json().getString("readyNonce"), complete.json().getString("readyNonce"))
-                        // COMPLETE repeats the validated COMMIT PTS; the first decoded AU must match it.
-                        val committedPts = complete.json().getString("audioPtsUs").toLong()
-                        assertEquals(committedPts, aacFirstInputs.elementAt(index).get())
-                        assertTrue(wireAudioPts.contains(committedPts))
-                        val offset = committedPts - configuredOrigin.get()
-                        val frame = -Math.floorDiv(-offset * 48000, 1_000_000L)
-                        assertEquals(0L, (frame + 2112) % 1024)
-                        assertEquals(offset, Math.floorDiv(frame * 1_000_000L, 48000L))
-                        return ready to complete
+                if (scenario == Scenario.REPLACE_AUDIO) {
+                    assertEquals(312, format.preSkip)
+                    val originUs = checkNotNull(format.sourcePcmOriginUs)
+                    fun proof(): Pair<Message, Long> {
+                        val (readyMessage, complete, writes) = checkNotNull(writtenAudioProof.poll(4, TimeUnit.SECONDS)) {
+                            "No Opus COMPLETE: $statuses"
+                        }
+                        val ready = checkNotNull(readyMessage) { "No written READY for Opus COMPLETE: $statuses" }
+                        assertTrue("COMPLETE preceded a PCM write for its exact owner", writes != null && writes > 0)
+                        val readyBody = ready.json()
+                        val completeBody = complete.json()
+                        assertEquals(ready.generation, completeBody.getLong("generation"))
+                        assertEquals(readyBody.getInt("incarnation"), completeBody.getInt("incarnation"))
+                        assertEquals(readyBody.getString("readyNonce"), completeBody.getString("readyNonce"))
+                        val markerUs = completeBody.getString("audioPtsUs").toLong()
+                        val fromFirstAuUs = markerUs - (originUs - 6_500)
+                        assertTrue(fromFirstAuUs >= 0)
+                        assertEquals(0L, fromFirstAuUs % 20_000)
+                        return ready to markerUs
                     }
-                    val (firstReady, _) = proof(0)
+                    val (first, firstMarkerUs) = proof()
+                    val firstAttempt = audioAttempt(first)
+                    replacingAudio.set(firstAttempt)
                     measuringResume.set(true)
-                    checkNotNull(audioOwner.get()).onRecoveryPressure(
+                    checkNotNull(readyOwners[firstAttempt]).onRecoveryPressure(
                         QueuePressure(2, QueueLimit.PACKETS, 1, 1, 2, 2, 0, 1, 512 * 1024, 250_000))
-                    val (replacement, _) = proof(1)
-                    assertEquals(firstReady.generation, replacement.generation)
-                    assertTrue(replacement.json().getInt("incarnation") > firstReady.json().getInt("incarnation"))
-                    assertTrue("Replacement AAC did not resume audio-led rendering: $statuses",
+                    val (replacement, replacementMarkerUs) = proof()
+                    assertEquals(first.generation, replacement.generation)
+                    val replacementAttempt = audioAttempt(replacement)
+                    assertTrue(replacementAttempt.incarnation > firstAttempt.incarnation)
+                    assertNotEquals(first.json().getString("readyNonce"), replacement.json().getString("readyNonce"))
+                    assertTrue(replacementMarkerUs > firstMarkerUs)
+                    val replacementOwner = checkNotNull(readyOwners[replacementAttempt])
+                    assertEquals(originUs, checkNotNull(outputByOwner[replacementOwner]?.format?.sourcePcmOriginUs))
+                    assertTrue("Replacement Opus did not resume audio-led rendering: $statuses",
                         resumedFollow.await(5, TimeUnit.SECONDS))
                     return
-                } else if (codec == "aac") {
-                    assertEquals(0, format.preSkip)
-                    awaitEvent { "mapping=approximate-no-aac-priming" in it }
                 }
                 if (scenario == Scenario.WITHDRAW) {
                     exceedSubmittedPcm.set(true)
@@ -385,30 +395,6 @@ class ReceiverSenderV4IntegrationTest {
             }
             assertFalse(thread.isAlive)
         }
-    }
-
-    private fun decodedAac(frames: Int, onInput: (Long) -> Unit): MediaCodec {
-        val codec = Mockito.mock(MediaCodec::class.java)
-        val queued = ArrayDeque<Long>()
-        Mockito.`when`(codec.name).thenReturn("loopback-test-aac")
-        Mockito.`when`(codec.dequeueInputBuffer(Mockito.anyLong())).thenReturn(0)
-        Mockito.`when`(codec.getInputBuffer(0)).thenAnswer { ByteBuffer.allocate(16) }
-        Mockito.doAnswer {
-            val pts = it.getArgument<Long>(3)
-            onInput(pts)
-            queued.addLast(pts)
-            null
-        }.`when`(codec).queueInputBuffer(Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt(),
-            Mockito.anyLong(), Mockito.anyInt())
-        Mockito.doAnswer {
-            val pts = queued.removeFirstOrNull()
-            if (pts == null) MediaCodec.INFO_TRY_AGAIN_LATER else {
-                it.getArgument<MediaCodec.BufferInfo>(0).set(0, frames * 4, pts, 0)
-                0
-            }
-        }.`when`(codec).dequeueOutputBuffer(Mockito.any(MediaCodec.BufferInfo::class.java), Mockito.anyLong())
-        Mockito.`when`(codec.getOutputBuffer(0)).thenAnswer { ByteBuffer.allocate(frames * 4) }
-        return codec
     }
 
     @Test(timeout = 25000) fun senderStreamsBothTracksToReceiverWithOutputProof() {
@@ -564,7 +550,7 @@ class ReceiverSenderV4IntegrationTest {
         override fun pause() {}
         override fun write(samples: ShortArray, offset: Int, count: Int): Int {
             frames.addAndGet(count / 2L)
-            onWrite()
+            if (count > 0) onWrite()
             return count
         }
         override fun timing(): AudioOutputTiming {

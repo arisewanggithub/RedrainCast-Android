@@ -179,36 +179,36 @@ class ReceiverV4AvRuntimeTest {
         } finally { returnWrite.countDown() }
     }
 
-    @Test(timeout = 20000) fun aacNativeConstructionFailureWithSuccessfulCleanupRetiresOnlyAudio() {
-        aacNativeConstructionFailure(cleanupFails = false)
+    @Test(timeout = 20000) fun opusNativeConstructionFailureWithSuccessfulCleanupRetiresOnlyAudio() {
+        opusNativeConstructionFailure(cleanupFails = false)
     }
 
-    @Test(timeout = 20000) fun aacNativeConstructionCleanupFailureRemainsSessionFatal() {
-        aacNativeConstructionFailure(cleanupFails = true)
+    @Test(timeout = 20000) fun opusNativeConstructionCleanupFailureRemainsSessionFatal() {
+        opusNativeConstructionFailure(cleanupFails = true)
     }
 
-    @Test(timeout = 20000) fun unrelatedAacPlayerFactoryStateFailureRemainsSessionFatal() {
-        aacNativeConstructionFailure(cleanupFails = false, boundary = "factory")
+    @Test(timeout = 20000) fun unrelatedOpusPlayerFactoryStateFailureRemainsSessionFatal() {
+        opusNativeConstructionFailure(cleanupFails = false, boundary = "factory")
     }
 
-    @Test(timeout = 20000) fun unrelatedAacOutputFactoryStateFailureRemainsSessionFatal() {
-        aacNativeConstructionFailure(cleanupFails = false, boundary = "output")
+    @Test(timeout = 20000) fun unrelatedOpusOutputFactoryStateFailureRemainsSessionFatal() {
+        opusNativeConstructionFailure(cleanupFails = false, boundary = "output")
     }
 
-    @Test(timeout = 20000) fun unrelatedAacResamplerFactoryStateFailureRemainsSessionFatal() {
-        aacNativeConstructionFailure(cleanupFails = false, boundary = "resampler")
+    @Test(timeout = 20000) fun unrelatedOpusResamplerFactoryStateFailureRemainsSessionFatal() {
+        opusNativeConstructionFailure(cleanupFails = false, boundary = "resampler")
     }
 
-    @Test(timeout = 20000) fun aacDecoderConstructionCleanupFailureRemainsSessionFatal() {
-        aacNativeConstructionFailure(cleanupFails = false, boundary = "codecCleanup")
+    @Test(timeout = 20000) fun opusDecoderConstructionCleanupFailureRemainsSessionFatal() {
+        opusNativeConstructionFailure(cleanupFails = false, boundary = "codecCleanup")
     }
 
-    @Test(timeout = 20000) fun aacPlaybackConstructionCleanupFailureRemainsSessionFatal() {
-        aacNativeConstructionFailure(cleanupFails = true, boundary = "playback")
-        aacNativeConstructionFailure(cleanupFails = false, boundary = "factoryPlayback")
+    @Test(timeout = 20000) fun opusPlaybackConstructionCleanupFailureRemainsSessionFatal() {
+        opusNativeConstructionFailure(cleanupFails = true, boundary = "playback")
+        opusNativeConstructionFailure(cleanupFails = false, boundary = "factoryPlayback")
     }
 
-    private fun aacNativeConstructionFailure(cleanupFails: Boolean, boundary: String = "codec") {
+    private fun opusNativeConstructionFailure(cleanupFails: Boolean, boundary: String = "codec") {
         val terminal = cleanupFails || boundary != "codec"
         val session = 499L
         val retired = LinkedBlockingQueue<Pair<Int, Int>>()
@@ -222,11 +222,11 @@ class ReceiverV4AvRuntimeTest {
             videoFactory = { format, clock, failed, generation ->
                 VideoPlayer(format, clock, failed, RenderDecoder(rendered), generation)
             }, audioFactory = { format, clock, failed ->
-                if (boundary == "factory") throw IllegalStateException("Unrelated player factory failure")
+                if (boundary == "factory") throw IllegalArgumentException("Unrelated player factory failure")
                 if (boundary == "factoryPlayback") throw PlaybackException("Injected player factory failure")
                     .also { it.addSuppressed(IllegalStateException("Injected factory cleanup failure")) }
                 testAudioPlayer(format, clock, failed, {
-                    if (boundary == "output") throw IllegalStateException("Unrelated output factory failure")
+                    if (boundary == "output") throw IllegalArgumentException("Unrelated output factory failure")
                     object : AudioOutput by AudibleOutput(writes) {
                         override fun close() {
                             closes.incrementAndGet()
@@ -234,17 +234,18 @@ class ReceiverV4AvRuntimeTest {
                         }
                     }
                 }, resamplerFactory = { _, channels ->
-                    if (boundary == "resampler") throw IllegalStateException("Unrelated resampler factory failure")
+                    if (boundary == "resampler") throw IllegalArgumentException("Unrelated resampler factory failure")
                     object : PcmResampler by IdentityPcmResampler(channels) {
                         override fun close() { resamplerCloses.incrementAndGet() }
                     }
-                }, aacFactory = {
-                    // Same native-construction exception family as MediaCodec.CodecException,
-                    // without loading a host Android codec or pretending decoding succeeded.
-                    if (boundary == "playback") throw PlaybackException("Injected AAC decoder unavailable")
-                    if (boundary == "codecCleanup") throw IllegalStateException("Injected AAC configure failure")
-                        .also { it.addSuppressed(IllegalStateException("Injected codec release failure")) }
-                    throw IllegalStateException("Injected AAC native decoder construction failure")
+                }, opusFactory = {
+                    if (boundary == "playback") throw PlaybackException("Injected Opus decoder unavailable")
+                    constructNativeOpusDecoder {
+                        throw IllegalArgumentException("Injected JNI Opus create failure").also {
+                            if (boundary == "codecCleanup")
+                                it.addSuppressed(IllegalStateException("Injected codec release failure"))
+                        }
+                    }
                 })
             }).use { server ->
             server.start()
@@ -254,7 +255,7 @@ class ReceiverV4AvRuntimeTest {
                 fun next() = V4Fixtures.readControl(control)
                 send(Message.json(Type.HELLO, V4Fixtures.hello("sender", "test")))
                 assertEquals(Type.HELLO, next().type)
-                val request = JSONObject("""{"video":{"codec":"h264","encoder":"","bitrate":8000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":true,"codec":"aac","encoder":"","bitrate":192000,"source":"output","codecOptions":""},"videoClock":{"version":1,"mode":"independent"}}""")
+                val request = JSONObject("""{"video":{"codec":"h264","encoder":"","bitrate":8000000,"maxSize":1920,"maxFps":60,"displayId":0,"orientation":"0","crop":null,"codecOptions":""},"audio":{"enabled":true,"codec":"opus","encoder":"","bitrate":256000,"source":"output","codecOptions":""},"videoClock":{"version":1,"mode":"independent"}}""")
                 ReceiverOptionProtocol.apply(request, ReceiverOptions(videoQueueLimitMs = 250,
                     audioQueueLimitMs = 250), videoEnabled = true, audioEnabled = true)
                 send(Message.json(Type.SESSION_REQUEST, request, session))
@@ -286,7 +287,7 @@ class ReceiverV4AvRuntimeTest {
                     for (incarnation in 1..if (terminal) 1 else 2) {
                         attach(2, incarnation).use { audio ->
                             WireV4.write(audio.outputStream, Message.json(Type.STREAM_CONFIG,
-                                dev.screencopy.sender.CodecConfig.audio("aac", byteArrayOf(0x11, 0x90.toByte()))
+                                dev.screencopy.sender.CodecConfig.audio("opus", java.util.Base64.getDecoder().decode("T3B1c0hlYWQBAjgBgLsAAAAAAA=="))
                                     .put("incarnation", incarnation).put("audioRecovery", AudioRecoveryCommit.MODE),
                                 session, 2, 1))
                             assertEquals(-1, audio.inputStream.read())

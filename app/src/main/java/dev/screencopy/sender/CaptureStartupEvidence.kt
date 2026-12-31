@@ -100,6 +100,6 @@ internal class CaptureReadProgress(track: Int, codec: String) {
 }
 internal fun captureFormat(codec: String) = when (codec) {
     "h264" -> CaptureFormat.H264; "h265" -> CaptureFormat.H265; "av1" -> CaptureFormat.AV1
-    "opus" -> CaptureFormat.OPUS; "aac" -> CaptureFormat.AAC; "raw" -> CaptureFormat.PCM
+    "opus" -> CaptureFormat.OPUS; "raw" -> CaptureFormat.PCM
     else -> CaptureFormat.UNKNOWN
 }

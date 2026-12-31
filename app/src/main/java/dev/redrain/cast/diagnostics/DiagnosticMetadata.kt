@@ -5,10 +5,10 @@ import org.screencopy.receiver.media.AudioClockSource
 import org.screencopy.receiver.media.AudioStartDecision
 
 enum class DiagnosticCodec {
-    PCM, OPUS, AAC, H264, H265, AV1, UNKNOWN;
+    PCM, OPUS, H264, H265, AV1, UNKNOWN;
     companion object {
         fun from(value: String): DiagnosticCodec = when (value) {
-            "raw", "pcm" -> PCM; "opus" -> OPUS; "aac" -> AAC
+            "raw", "pcm" -> PCM; "opus" -> OPUS
             "h264", "video/avc" -> H264; "h265", "video/hevc" -> H265; "av1", "video/av01" -> AV1
             else -> UNKNOWN
         }

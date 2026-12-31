@@ -27,7 +27,7 @@ Independent presentation is the default. V4 peers may negotiate
 [optional audio-led presentation](#optional-audio-led-presentation) without
 changing track startup, recovery, or output proof. Cross-platform and device
 interoperability have not been established.
-The Android sender retains ordinary generic AAC/Opus selection. A higher CONFIG
+The Android sender retains ordinary generic Opus selection. A higher CONFIG
 count, incarnation or generation is not a source-mapping requirement or a reason
 to permanently silence compressed audio. RAW retains its existing packet cutoff
 and timestamp-based completion. Saved codec choices are never silently changed
@@ -45,11 +45,11 @@ selection. An unsupported explicit selection is rejected.
 Each qualified audio `STREAM_CONFIG` (RAW or coded) must set
 `sourceClockQualified:true`. Negotiation alone does not qualify a source
 generation; omit the flag when evidence is unavailable. RAW packet PTS
-identifies its first PCM frame directly, so RAW omits both
-`sourcePcmOriginUs` and `sourcePrimingFrames`.
+identifies its first PCM frame directly, so RAW omits
+`sourcePcmOriginUs`.
 
 The Android MediaProjection sender does not offer these **qualified** capabilities,
-and by default it sends independent timing for RAW, AAC and Opus. `AudioRecord.getTimestamp()`
+and by default it sends independent timing for RAW and Opus. `AudioRecord.getTimestamp()`
 does not identify the first source frame of a `read()` or expose a dropped-frame
 counter. In AOSP, [RecordTrack timestamps][record-track-timestamps] translate
 capture timing to the track's released-frame count, while the
@@ -81,10 +81,8 @@ the timestamp of decoded frame zero for that AU, **including** the codec
 priming offset. In microseconds it is
 `sourcePcmOriginUs + floor((auStartOrdinal - primingFrames) * 1_000_000 / sampleRate)`,
 where `auStartOrdinal` is the cumulative decoded frame count before the AU
-from encoder start, and `primingFrames` is AAC `sourcePrimingFrames` or OpusHead
-pre-skip. Apply mathematical floor to the signed offset, not truncation toward
-zero: at 48 kHz, ordinal 2048 with 2112 priming frames starts at
-`sourcePcmOriginUs - 1334`, not `sourcePcmOriginUs - 1333`.
+from encoder start, and `primingFrames` is the OpusHead pre-skip. Apply
+mathematical floor to the signed offset, not truncation toward zero.
 
 * Opus qualification is for the ordinary TCP stream from
   `c2.android.opus.encoder` with empty `codecOptions`: AOSP uses cumulative
@@ -93,20 +91,12 @@ zero: at 48 kHz, ordinal 2048 with 2112 priming frames starts at
   duration against submitted capture frames before normalizing it. The native
   receiver decodes without implicit pre-skip and checks the actual frame
   count against packet duration.
-* AAC qualification requires an explicit positive `KEY_ENCODER_DELAY` in
-  encoder output metadata, transmitted as `sourcePrimingFrames`, and validates
-  that the encoder AU timestamp represents the input start ordinal. The
-  receiver only uses that mapping when decoder outputs match submitted AU PTS
-  and the AAC-LC frame count. In particular AOSP C2SoftAacEnc reads FDK
-  encoder info but does not export its delay in the examined implementation;
-  ASC, packet cadence, and frame size cannot substitute for this evidence.
-  Encoders that omit delay or that do not match this timing remain independent.
 
 The receiver removes only coded samples before the attested origin, including
 on a replacement lane that starts within priming, and applies its existing
 decoder warmup separately on midstream recovery. A new lane must establish its
 own decoder output evidence and native AudioTrack timestamp. Without source
-attestation, playback remains independent. If attested AAC or Opus output
+attestation, playback remains independent. If attested Opus output
 does not match the declared timing or is not contiguous within the lane, the receiver fails the audio lane
 before submitting that PCM or using it as recovery proof. A sender losing
 qualification midstream retires that source generation and returns to
@@ -135,8 +125,8 @@ In the sender's Video settings, check **Sync video to audio** (off by default;
 applies to the next cast). This setting is available in ordinary debug and
 release builds. For A/V playback capture, capable peers exchange
 `estimatedAudioLedPresentationVersion:2` and select
-`mode:"audio-led", sourceTiming:"android-projection-estimated-pcm"` for RAW,
-Opus or AAC. Unchecked and single-track casts remain independent. A checked
+`mode:"audio-led", sourceTiming:"android-projection-estimated-pcm"` for RAW
+or Opus. Unchecked and single-track casts remain independent. A checked
 dual-track cast fails explicitly if the receiver lacks this revision or the
 source is not playback capture. Receivers using the virtual or hybrid audio
 experiment do not negotiate this profile. It never sends `sourceClockQualified`.
@@ -149,29 +139,21 @@ of `AudioRecord`.
 
 RAW uses the existing first-PCM-frame PTS. Opus checks the encoder's start- or
 end-of-packet PTS cadence against the submitted frames and uses OpusHead pre-skip.
-AAC with a compatible start-of-AU PTS and positive reported delay uses that
-delay. When AAC reports no delay, alignment uses the observed first AU time and
-validated cadence, with **unknown priming** and possibly a residual offset.
-It never assumes a fixed AAC delay. Coded configurations use
+Opus configurations use
 `estimatedSourcePcmOriginUs` when this mapping is available. If the sender later
 cannot map an AU (including one whose duration exceeds submitted PCM even though
 its timestamp is on cadence), it uses a fresh audio configuration without the
 estimated origin before sending subsequent AUs at ordinary encoder PTS. Audio
 continues after the usual decoder recovery; video waits without sync authority.
 A receiver-side decoded frame count/PTS mismatch also prevents audio-led presentation.
-For AAC with reported priming, the sender compares the end of each queued AU
-with the freshness cutoff on the capture frame timeline, including on lane
-replacement. COMMIT still identifies the selected AU by its exact wire PTS.
 
-The receiver interpolates its existing native played-PCM mapping for RAW,
-Opus and AAC with reported priming, 80 ms behind local monotonic time. The
+The receiver interpolates its existing native played-PCM mapping for RAW
+and Opus, 80 ms behind local monotonic time. The
 same bounds described for the Windows profile below apply: only fresh
 native observations in the same contiguous mapped region can bracket that
 position, and the receiver never extrapolates beyond a confirmed observation.
 The approximately 40 ms cadence observed on Android informed the delay; it is
-not a setting or a capture-loss correction. AAC with unknown priming keeps the
-prior approximate stepped estimate rather than interpolating a guessed
-priming offset. Ordinary video waits when the applicable mapping or a
+not a setting or a capture-loss correction. Ordinary video waits when the applicable mapping or a
 fresh native output timestamp is unavailable,
 and follows usable audio regardless of its skew from the independent video
 clock. Only the first picture and protected recovery pictures may bypass
@@ -195,8 +177,7 @@ when the latest admitted video used fresh played-audio timing,
 video paused** when an audio configuration cannot provide a mapping, **Audio lost — video paused**
 for terminal audio failure, or **Independent** when not selected. For transitions without the panel, filter receiver logcat
 on `ScreenCopyReceiver`: `VIDEO_PRESENTATION_SELECTED` reports selection,
-`AUDIO_PRESENTATION_MAPPING` reports the mapping (including unknown AAC
-priming), and rate-limited `VIDEO_PRESENTATION_BASIS profile=estimated` events
+`AUDIO_PRESENTATION_MAPPING` reports the mapping, and rate-limited `VIDEO_PRESENTATION_BASIS profile=estimated` events
 report `basis=AUDIO` on actual video admission or `basis=WAIT_AUDIO` when ordinary video is held.
 Neither the panel nor these logs measure physical display/speaker alignment.
 
@@ -239,11 +220,9 @@ scanout, live sender interoperability or device decoder evidence.
 
 Audio is 48 kHz stereo. RAW uses each packet's first-frame QPC PTS and carries
 no coded origin or priming metadata. Captured silent samples still belong to
-that packet's source span; receiver padding does not. AAC-LC (1024 frames per
-AU) and Opus (960 frames per AU) require canonical positive decimal string
+that packet's source span; receiver padding does not. Opus (960 frames per AU) requires canonical positive decimal string
 `estimatedSourcePcmOriginUs`, within `1..floor(Int64.MaxValue / 48000)` and
-consistent with the usable timestamp range. AAC requires known integer
-`sourcePrimingFrames` in `1..8192`. Opus omits that field and requires canonical
+consistent with the usable timestamp range. It requires canonical
 OpusHead with matching pre-skip `0..9600`, `codecDelayNs` equal to the floor of
 pre-skip in nanoseconds, and `seekPrerollNs:80000000`. Coded CONFIG must use
 `audioRecovery:"deferred-v1"`, omitting `recoveryPtsUs`. Invalid mapping is
@@ -257,7 +236,7 @@ attempt fails audio with track-local `AUDIO_FAILED`. Replacement CONFIG replays
 immutable audio source metadata; audio source or codec restart requires a new
 cast. The receiver verifies
 decoded PTS, sample count and continuity, distinguishes encoder AU0 from
-midstream bootstrap, and removes one AAC AU or four Opus AUs of midstream
+midstream bootstrap, and removes four Opus AUs of midstream
 warmup separately from origin-relative priming. READY or COMMIT alone does
 not confer played-source authority or prove the sender's capture cutoff.
 
@@ -313,7 +292,7 @@ or Windows hardware interoperability.
 
 ### Ordinary compressed-audio recovery revision 2
 
-Every AAC/Opus CONFIG, including initial startup and an unsuccessful first attach
+Every Opus CONFIG, including initial startup and an unsuccessful first attach
 followed by retry, uses `audioRecovery:"deferred-v1"` and omits `recoveryPtsUs`.
 The mode is an ordinary admission/bootstrap barrier, not qualified origin proof.
 Codec equality within a source generation excludes exactly `incarnation`,
@@ -361,8 +340,7 @@ still retain the encoder's first AU.
 A fresh decoder uses valid codec configuration. Apply initial OpusHead pre-skip
 once only when the actual encoder-start AU is selected; midstream reconstruction
 does not repeat initial pre-skip. The bundled Opus decoder does not implicitly
-apply it. Retain bounded genuine codec warmup (Opus seek preroll; AAC-LC's
-codec-specific frame/configuration), not fabricated Opus delay for AAC.
+apply it. Retain the negotiated Opus seek preroll for codec warmup.
 Normal recovery tolerates a brief discontinuity. Frequent restarts remain bugs.
 
 After a positive actual current-owner decoded-PCM output write, the receiver
@@ -526,11 +504,11 @@ Sender streaming-status checks observe the track's published active phase
 without taking its recovery lock, so a full control queue can drain while a
 buffered compressed-audio COMMIT is admitted. FIFO ordering, current-owner
 validation and release only after the successful COMMIT write are unchanged.
-A state failure specifically from AAC decoder creation, configuration or start
-retires only that audio lane after successful codec and player-resource cleanup,
-and permits another incarnation; it does not imply READY or PCM output.
-Unrelated player/output/resampler factory state failures and protocol errors are
-not reclassified. Constructor cleanup failures remain fatal, including failures
+A playback exception during audio construction with successful resource cleanup
+retires only that audio lane and permits another incarnation. It does not imply
+READY or PCM output. After Opus input validation, native Opus decoder creation
+errors are reported as `AUDIO_FAILED`; unrelated factory errors and protocol
+errors are not reclassified. Constructor cleanup failures remain fatal, including failures
 suppressed on an existing PlaybackException.
 
 For V4 terminal telemetry, `cleanupSucceeded:true` requires every admitted
@@ -799,7 +777,7 @@ replacement output, followed by the matching written recovery proof. A RAW
 COMPLETE is legacy lifecycle progress, not qualified captured-source or
 acoustic proof. An initial NORMAL state is not a confirmed post-cut recovery.
 Failed or unsettled cleanup cannot confirm restoration, and audio-only
-recovery does not require video recovery. Generic AAC/Opus mapping is not
+recovery does not require video recovery. Generic Opus mapping is not
 established by these diagnostics.
 
 An accepted cut that definitively fails before its worker claims it releases
@@ -1113,7 +1091,7 @@ display changes.
 | Android track fields | Video generation, Scheduled frames, Audio instance, Device played | Device played is cumulative device duration in seconds (one decimal), includes silence and is not source content time. App view size is diagnostic-only, not rendered pixel resolution. |
 
 Common video codec labels are H.264, H.265 (HEVC), AV1; audio labels are PCM,
-Opus, AAC, Off. Android does not display unmeasured network loss; renderer
+Opus, Off. Android does not display unmeasured network loss; renderer
 skips are not network loss. Silence/discard totals and their last positive 1-Hz
 increases are sample-frame-derived milliseconds: e.g. `470.0 (last +5.0) ms`.
 Zero increases retain the last positive value independently per field; before
@@ -1350,7 +1328,7 @@ The extra original-source write history
 has the existing presentation-history bound; exhaustion disables trimming rather
 than growing a ledger or evicting compressed packets. Conservative mapping loss
 uses the original admission/recovery/failure bounds, not a substitute clock.
-AAC/Opus packets remain FIFO-decoded, including entirely stale dependencies;
+Opus packets remain FIFO-decoded, including entirely stale dependencies;
 PCM uses the same decoded trimming path. Played-audio trimming removes only
 whole proved source frames (all channels), before resampling and source-unit accounting.
 The TRIM reason `PLAYED_AUDIO` reports the discarded source range from the
@@ -1436,7 +1414,7 @@ are further limited to 8192 original UTF-8 bytes. Media payloads cannot be empty
 Video configuration carries requested `codec`, fixed `width`/`height`, and
 canonical Base64 `csd` buffers (Annex B for H.264/H.265). Audio configuration
 matches the accepted codec at 48 kHz; RAW is stereo `s16le` with empty CSD.
-Canonical OpusHead delay/preroll and AAC AudioSpecificConfig are validated.
+Canonical OpusHead delay and preroll are validated.
 PTS, dependencies and codec choices are not rewritten to conceal congestion.
 
 ## Fixed-natural rotation extension
@@ -1530,7 +1508,7 @@ readiness, equal PTS, generation changes, unnegotiated rejection and STOP/cleanu
 It also verifies a rotation-capable headless factory declines a valid recovery
 v1 offer rather than acknowledging playback recovery it does not implement.
 Shared recovery helper checks match Android's PCM 120 ms packet boundary,
-malformed Opus duration checks, AAC ceiling preroll, PCM sample trim and exact
+malformed Opus duration checks, PCM sample trim and exact
 first/subsequent continuity rules.
 These establish framing/lifecycle behavior, **not native/GPU playback or live
 Android-to-Windows hardware media acceptance**, which remains unverified.
@@ -1680,15 +1658,14 @@ Original packet PTS/bytes are never retimed. Opus pre-skip is initial-only.
 Only recovering audio is held in its bounded mux while awaiting audio READY
 and its own preroll coverage. Healthy audio is never held for a video proof.
 
-Retain enough **duration-aware** prefix around `recoveryPtsUs` for PCM (zero preroll), Opus
-(negotiated 80 ms), or AAC-LC (one 960/1024-sample AU). Derive Opus durations from
-TOC (including 60/120 ms packets), AAC from ASC and PCM from aligned sample count.
+Retain enough **duration-aware** prefix around `recoveryPtsUs` for PCM (zero preroll) and Opus
+(negotiated 80 ms). Derive Opus durations from the TOC (including 60/120 ms
+packets) and PCM from the aligned sample count.
 Release compressed audio only with contiguous preroll coverage (one sample of
 timestamp rounding tolerance) and a packet extending past the audio cutoff. If audio has
 not arrived or has not yet reached that cutoff, continue bounded buffering under the
 original deadline. Do not reset just because 250 ms of wall-clock time elapsed.
-A present AAC prefix starting after its required preroll start or a known gap in
-that monotonic prefix requires a new bounded attempt. RAW has no decoder
+A proven loss of required Opus preroll requires a new bounded attempt. RAW has no decoder
 dependency: after delayed READY, select the newest retained complete PCM packet,
 retiring the older unsent PCM prefix without changing the configured cutoff.
 Use the available source timestamps, not an assumed receiver clock offset.
@@ -1716,7 +1693,7 @@ under the original deadline. Evictions ending at/before the preroll start do not
 count. Clear the evidence when retiring the attempt, and collect fresh preroll
 before selecting the next audio cutoff. No packet reordering is allowed.
 Discard packets whose **end** is at/before the preroll window, not just by
-start PTS. Decode retained Opus/AAC packets in order to preserve overlap/state,
+start PTS. Decode retained Opus packets in order to preserve overlap/state,
 then discard decoded samples strictly before the audio cutoff. Before admitting
 the first retained packet, the receiver may advance the cutoff to its continuing
 clock and discard an obsolete complete prefix before that new preroll window.
@@ -1737,7 +1714,7 @@ for another packet. A repeated request does not extend the unresolved deadline.
 Trim PCM on sample-frame
 boundaries, including packets straddling the cutoff. Initial pre-skip is not
 reapplied during resets. The preroll is intentionally inaudible (80 ms for Opus,
-one AU for AAC, plus the straddling prefix); the whole retired backlog is skipped,
+plus the straddling prefix); the whole retired backlog is skipped,
 not synthesized as silence. Normal small underrun handling remains unchanged.
 Android applies bounded FFmpeg compensation after source-domain trimming.
 Filter lookahead and converted frame ratios retain their original source spans;
@@ -1757,16 +1734,8 @@ actually been presented. At an encoded-queue empty observation under the
 admission lock, Opus/PCM mark the end of the recovery source history. They
 return to normal trimming only once that history has been mapped through the
 resampler and its source units submitted. Newer decoded FIFO contents and filter
-lookahead need not become empty. AAC also marks the latest submitted
-input at such an observation, but an empty queue or unavailable output is not
-a codec drain proof. It waits for both a later input and a later decoded output
-past that input boundary by more than the greater of 120 ms and 1024 source
-samples (up to 128 ms at 8 kHz), then maps and submits all preceding source spans,
-including decoded slices still awaiting resampling, before returning to normal
-trimming. Decoded output remains
-timestamp ordered. If no such later audio arrives, preservation remains bounded
-and no drain is inferred. Compensation, network admission and their bounds
-remain in force.
+lookahead need not become empty. Decoded output remains timestamp ordered.
+Compensation, network admission and their bounds remain in force.
 
 Audio COMPLETE proves actual source-audio sample submission (not inserted
 silence), with its sample-aligned original `audioPtsUs` at/after the audio cutoff.

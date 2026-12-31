@@ -6,7 +6,7 @@ internal enum class CaptureProtocolReason { CONFIG_SEQUENCE, MEDIA_GENERATION, P
 internal enum class CaptureProtocolStage { MUX_CONFIG, MUX_MEDIA, MUX_READY, CAPTURE_CALLBACK }
 internal enum class CapturePacketKind { CONFIG, KEY_FRAME, MEDIA, READY, UNKNOWN }
 internal enum class CaptureTrack { VIDEO, AUDIO, UNKNOWN }
-internal enum class CaptureFormat { H264, H265, AV1, OPUS, AAC, PCM, UNKNOWN }
+internal enum class CaptureFormat { H264, H265, AV1, OPUS, PCM, UNKNOWN }
 internal data class AdapterProtocolContext(
     val kind: CapturePacketKind, val configPackets: Long, val mediaPackets: Long,
     val repeatedConfig: Boolean, val packetBytes: Int, val sourceStepUs: Long

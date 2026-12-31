@@ -1,8 +1,5 @@
 package org.screencopy.receiver.media
 
-import android.media.AudioFormat as PlatformAudioFormat
-import android.media.MediaCodec
-import android.media.MediaFormat
 import dev.redrain.cast.MediaThreadDiagnostic
 import dev.redrain.cast.MediaThreadRole
 import java.nio.ByteBuffer
@@ -13,11 +10,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import dev.redrain.cast.diagnostics.*
-
-internal fun aacPastRecoveryBoundary(boundaryUs: Long, ptsUs: Long, rate: Int): Boolean {
-    val guardUs = maxOf(120_000L, (1024 * 1_000_000L + rate - 1) / rate)
-    return ptsUs > boundaryUs && ptsUs - boundaryUs > guardUs
-}
 
 const val DEFAULT_AUDIO_QUEUE_SPAN_US = 250_000L
 // Packet count and byte caps remain independent safety bounds.
@@ -70,7 +62,6 @@ class AudioPlayer(
     private val onServiceDiagnostic: ((String) -> Unit)? = null,
     private val threadCpuNs: () -> Long = android.os.Debug::threadCpuTimeNanos,
     prepareThread: () -> Unit = { MediaThreadDiagnostic.report(MediaThreadRole.AUDIO) },
-    aacFactory: ((AudioFormat) -> MediaCodec)? = null,
     audioQueueSpanUs: Long = DEFAULT_AUDIO_QUEUE_SPAN_US
 ) : TrackWorker("ScreenCopy-audio", 1024 * 1024, { code, detail -> failure(if (code == "DECODER_FAILED") "AUDIO_FAILED" else code, detail) },
     track = 2, prepareThread = prepareThread, maxPackets = AUDIO_QUEUE_MAX_PACKETS, maxSpanUs = audioQueueSpanUs) {
@@ -110,17 +101,11 @@ class AudioPlayer(
     private var isolationLastDecodedPts = -1L
     private var isolationLastDecodedNs = 0L
     private var isolationMaxDecodedGapNs = 0L
-    private var isolationAacOutputs = 0L
-    private var isolationAacConfiguration = 0L
-    private var isolationAacEmpty = 0L
-    private var isolationAacReleaseAttempts = 0L
-    private var isolationAacReleaseSuccesses = 0L
-    private var isolationAacReleaseFailures = 0L
     private var isolationBoundaryQueue = 0
     private var isolationBoundaryHeld = false
     private var isolationSnapshotAt = Long.MIN_VALUE
 
-    internal fun supportsCompressedIsolation(): Boolean = format.codec == "aac" || format.codec == "opus"
+    internal fun supportsCompressedIsolation(): Boolean = format.codec == "opus"
     internal val isolationCodec: String get() = format.codec
     internal fun supportsIsolationOutputFence(): Boolean = output is AudioIsolationOutputFence
     internal fun isolationActive(): Boolean = isolationMode != IsolationMode.NORMAL
@@ -160,8 +145,6 @@ class AudioPlayer(
             isolationDecoded, isolationDecodedBytes,
             isolationFirstDecodedPts.takeIf { it >= 0 }, isolationLastDecodedPts.takeIf { it >= 0 },
             isolationLastDecodedNs.takeIf { isolationDecoded > 0 }, isolationMaxDecodedGapNs,
-            isolationAacOutputs, isolationAacConfiguration, isolationAacEmpty,
-            isolationAacReleaseAttempts, isolationAacReleaseSuccesses, isolationAacReleaseFailures,
             isolationBoundaryQueue, isolationBoundaryHeld, queuedPackets(),
             isolationRawPreparedUnits, isolationRawDiscardedFrames,
             isolationCodecDecodedUnits, isolationCodecDiscardedFrames)
@@ -196,7 +179,6 @@ class AudioPlayer(
                         clearPending()
                         recoveryAudio.clear()
                         clearInputRetention()
-                        waiting = null
                         audioObservationGeneration++
                         audioObservation = null
                         regulator.clear()
@@ -232,14 +214,8 @@ class AudioPlayer(
                 isolationLastDecodedPts = -1
                 isolationLastDecodedNs = 0
                 isolationMaxDecodedGapNs = 0
-                isolationAacOutputs = 0
-                isolationAacConfiguration = 0
-                isolationAacEmpty = 0
-                isolationAacReleaseAttempts = 0
-                isolationAacReleaseSuccesses = 0
-                isolationAacReleaseFailures = 0
                 isolationBoundaryQueue = queuedPackets()
-                isolationBoundaryHeld = waiting != null || pending != null || recoveryAudio.isNotEmpty() ||
+                isolationBoundaryHeld = pending != null || recoveryAudio.isNotEmpty() ||
                     regulator.bufferedFrames > 0
                 isolationSnapshotAt = Long.MIN_VALUE
                 isolationSnapshotRequested = true
@@ -292,7 +268,6 @@ class AudioPlayer(
         dev.redrain.cast.BuildConfig.DEBUG && dev.redrain.cast.BuildConfig.VIRTUAL_AUDIO_EXPERIMENT &&
             output is VirtualDiscardAudioOutput
     private val opus: OpusPacketDecoder?
-    private val aac: MediaCodec?
     private var resampler: PcmResampler
     private val audioCommit = AtomicReference<org.screencopy.receiver.protocol.AudioRecoveryCommit.Commit?>()
     private val deferredCommitApplied = CountDownLatch(1)
@@ -314,8 +289,6 @@ class AudioPlayer(
     private var contiguousSourceStartUs: Long? = null
     private var contiguousSourceEndUnits: Long? = null
     @Volatile private var discardCoverage: AudioPresentationTimeline.Coverage? = null
-    private val info = if (format.codec == "aac") MediaCodec.BufferInfo() else null
-    private var waiting: AccessUnit? = null
     private var pending: DecodedAudio? = null
     private val recoveryAudio = ArrayDeque<DecodedAudio>()
     private var decodeReservation = 0
@@ -323,7 +296,7 @@ class AudioPlayer(
     private val codedPcmEvidence = format.sourcePcmOriginUs?.let { CodedPcmEvidence(format, it) }
     internal val supportsAndroidInterpolation: Boolean
         get() = format.estimatedSourceClock && !format.windowsEstimatedSourceClock &&
-            (format.codec == "pcm" || codedPcmEvidence != null && (format.codec != "aac" || format.preSkip > 0))
+            (format.codec == "pcm" || codedPcmEvidence != null)
     private var startup = StartupTrim(format.preSkip, format.sampleRate)
     private var codecWarmup = StartupTrim(0, format.sampleRate)
     @Volatile private var totalFrames = 0L
@@ -393,10 +366,6 @@ class AudioPlayer(
         private set
     @Volatile internal var recoverySourceBoundary: Long? = null
         private set
-    @Volatile internal var aacRecoveryInputBoundaryUs: Long? = null
-        private set
-    private var latestAacInputPtsUs: Long? = null
-    private var aacInputPastBoundary = false
     private var cachedOutputTiming: AudioOutputTiming? = null
     private var cachedOutputAtNs = -1L
     private var cachedUnderruns = -1L
@@ -568,7 +537,6 @@ class AudioPlayer(
     val decoderDescription: String
         get() = when (format.codec) {
             "opus" -> "bundled libopus 1.5.2"
-            "aac" -> checkNotNull(aac).name
             else -> "PCM s16le direct"
         } + if (output is VirtualDiscardAudioOutput)
             "; FFmpeg PCM compensation, virtual discard (no audio playback)"
@@ -578,7 +546,7 @@ class AudioPlayer(
         require(format.channels in 1..2) { "Only mono/stereo audio is supported" }
         require(format.sampleRate in listOf(8000, 12000, 16000, 24000, 32000, 44100, 48000, 96000)) { "Unsupported audio sample rate" }
         require(format.preSkip in 0..65535) { "Invalid audio pre-skip" }
-        require(format.codec in listOf("opus", "aac", "pcm")) { "Unsupported audio codec ${format.codec}" }
+        require(format.codec in setOf("opus", "pcm")) { "Unsupported audio codec ${format.codec}" }
         require(format.codec != "opus" || format.sampleRate == 48000) { "Opus output clock must be 48000 Hz" }
         output = outputFactory()
         presentation = AudioPresentationTimeline(format.sampleRate,
@@ -593,15 +561,11 @@ class AudioPlayer(
             android.util.Log.i("ScreenCopyReceiver", "event=AUDIO_MODE mode=1 output=AudioTrack video_timeline=independent")
         (output as? AudioTimingDiagnostic)?.timingCheckpoint = ::outputCheckpoint
         var createdResampler: PcmResampler? = null
-        var createdOpus: OpusPacketDecoder? = null
         try {
             createdResampler = resamplerFactory(format.sampleRate, format.channels)
             resampler = createdResampler
-            createdOpus = if (format.codec == "opus") opusFactory(format) else null
-            opus = createdOpus
-            aac = if (format.codec == "aac") createAac(format, aacFactory) else null
+            opus = if (format.codec == "opus") opusFactory(format) else null
         } catch (e: Exception) {
-            try { createdOpus?.close() } catch (cleanup: Exception) { e.addSuppressed(cleanup) }
             try { createdResampler?.close() } catch (cleanup: Exception) { e.addSuppressed(cleanup) }
             try { output.close() } catch (cleanup: Exception) { e.addSuppressed(cleanup) }
             if (e.suppressed.isNotEmpty())
@@ -714,11 +678,7 @@ class AudioPlayer(
                 val initial = checkNotNull(audioCommit.get()).bootstrap ==
                     org.screencopy.receiver.protocol.AudioRecoveryCommit.Bootstrap.INITIAL
                 startup = StartupTrim(if (initial) format.preSkip else 0, format.sampleRate)
-                val warmup = if (initial) 0 else when (format.codec) {
-                    "opus" -> format.sampleRate * 80 / 1000
-                    "aac" -> org.screencopy.receiver.protocol.AacSpecificConfig.parse(format.configuration).samplesPerFrame
-                    else -> 0
-                }
+                val warmup = if (!initial && format.codec == "opus") format.sampleRate * 80 / 1000 else 0
                 codecWarmup = StartupTrim(warmup, format.sampleRate)
                 bootstrapApplied = true
             }
@@ -764,8 +724,7 @@ class AudioPlayer(
             } else {
                 if (retaining) decodeReservation = maxDecodedBytes
                 try {
-                    if (format.codec == "aac") diagnosticCall(DiagnosticPoint.DECODE) { stepAac() }
-                    else measured("input") {
+                    measured("input") {
                         next { recoveryQueueEmpty() }
                     }?.let { packet ->
                         measured("decode") {
@@ -804,22 +763,13 @@ class AudioPlayer(
         }
     }
 
-    private fun stepAac() {
-        stage = "AAC_INPUT"
-        if (waiting == null) waiting = measured("input") { next { recoveryQueueEmpty() } }
-        measured("decode") { timedAudioWork(DiagnosticAudioTiming.DECODE) { pumpAac() } }
-    }
-
     private fun recoveryQueueEmpty() {
         if (!preservingRecovery || pending != null || recoveryAudio.isNotEmpty()) return
         val boundary = recoveryInputBoundary ?: return
         // Recovery protects the backlog present at first output, not indefinitely
         // arriving live audio. Counts also preserve Opus packets with overlapping PTS.
-        if (!dequeuedThrough(boundary) || waiting != null) return
-        if (format.codec == "aac") {
-            if (aacRecoveryInputBoundaryUs == null)
-                aacRecoveryInputBoundaryUs = latestAacInputPtsUs
-        } else if (recoverySourceBoundary == null) {
+        if (!dequeuedThrough(boundary)) return
+        if (recoverySourceBoundary == null) {
             recoverySourceBoundary = resampledTimeline.acceptedFrames
         }
         finishRecoveryPreservation()
@@ -829,92 +779,6 @@ class AudioPlayer(
         val boundary = recoverySourceBoundary ?: return
         if (sourceWrittenUnits / 1_000_000 >= boundary)
             preservingRecovery = false
-    }
-
-    private fun pumpAac() {
-        val decoder = checkNotNull(aac)
-        val info = checkNotNull(info)
-        waiting?.let { packet ->
-            val index = decoder.dequeueInputBuffer(0)
-            if (index >= 0) {
-                packet.diagnosticAudioTiming?.record(clock.monotonicNs(), diagnosticGeneration,
-                    packet.diagnosticPacketId, DiagnosticAudioTiming.AAC_INPUT, packet.ptsUs, packet.bytes.size.toLong())
-                eventHistory?.record(clock.monotonicNs(), "aac_input", packet.ptsUs, packet.bytes.size.toLong())
-                val input = checkNotNull(decoder.getInputBuffer(index))
-                require(input.capacity() >= packet.bytes.size) { "AAC packet exceeds decoder capacity" }
-                input.clear()
-                input.put(packet.bytes)
-                decoder.queueInputBuffer(index, 0, packet.bytes.size, packet.ptsUs, 0)
-                if (codedPcmEvidence?.aacInput(packet.ptsUs, packet.bytes) == false)
-                    audioLedPresentation?.invalidate(this)
-                latestAacInputPtsUs = maxOf(latestAacInputPtsUs ?: packet.ptsUs, packet.ptsUs)
-                aacRecoveryInputBoundaryUs?.let { boundary ->
-                    if (aacPastRecoveryBoundary(boundary, packet.ptsUs, format.sampleRate))
-                        aacInputPastBoundary = true
-                }
-                waiting = null
-            }
-        }
-        val index = decoder.dequeueOutputBuffer(info, 0)
-        if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-            stage = "AAC_FORMAT"
-            val actual = decoder.outputFormat
-            require(actual.getInteger(MediaFormat.KEY_SAMPLE_RATE) == format.sampleRate &&
-                actual.getInteger(MediaFormat.KEY_CHANNEL_COUNT) == format.channels &&
-                (!actual.containsKey(MediaFormat.KEY_PCM_ENCODING) ||
-                    actual.getInteger(MediaFormat.KEY_PCM_ENCODING) == PlatformAudioFormat.ENCODING_PCM_16BIT)
-            ) { "AAC decoder changed requested PCM output format" }
-        } else if (index >= 0) {
-            stage = "AAC_OUTPUT"
-            val isolationOutput = isolationMode == IsolationMode.DECODE_DROP ||
-                isolationMode == IsolationMode.OUTPUT_DROP
-            if (isolationOutput) {
-                isolationAacOutputs++
-                if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) isolationAacConfiguration++
-                else if (info.size == 0) isolationAacEmpty++
-            }
-            try {
-                if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
-                    validatePcmLength(info.size)
-                    val priming = codedPcmEvidence?.aacOutput(info.presentationTimeUs,
-                        info.size / (format.channels * 2), audioCommit.get()?.bootstrap)
-                    validateCodedPcmTiming(priming)
-                    val boundary = aacRecoveryInputBoundaryUs
-                    // A later input AND later output are required: TRY_AGAIN_LATER
-                    // says nothing about buffers held by MediaCodec. AAC-LC input
-                    // AUs cover at most 1024 samples; the 120 ms minimum also
-                    // covers a maximum-sized decoded output buffer.
-                    if (preservingRecovery && recoverySourceBoundary == null && boundary != null &&
-                        aacInputPastBoundary &&
-                        aacPastRecoveryBoundary(boundary, info.presentationTimeUs, format.sampleRate)) {
-                        recoverySourceBoundary = recoveryAudio.fold(resampledTimeline.acceptedFrames) { total, audio ->
-                            Math.addExact(total, audio.slice.frames.toLong())
-                        }
-                        finishRecoveryPreservation()
-                    }
-                    val buffer = checkNotNull(decoder.getOutputBuffer(index))
-                    buffer.position(info.offset)
-                    buffer.limit(info.offset + info.size)
-                    val bytes = ByteArray(info.size)
-                    buffer.get(bytes)
-                    val timing = RemoteDiagnostics.recorder.audioTiming(diagnosticSession)
-                    timing?.record(clock.monotonicNs(), diagnosticGeneration, 0, DiagnosticAudioTiming.AAC_OUTPUT,
-                        info.presentationTimeUs, info.size.toLong())
-                    write(pcm16(bytes), info.presentationTimeUs, timing, 0, priming)
-                    eventHistory?.record(clock.monotonicNs(), "decode_end", info.presentationTimeUs,
-                        regulator.bufferedFrames.toLong())
-                }
-            } finally {
-                if (isolationOutput) isolationAacReleaseAttempts++
-                try {
-                    decoder.releaseOutputBuffer(index, false)
-                    if (isolationOutput) isolationAacReleaseSuccesses++
-                } catch (error: Exception) {
-                    if (isolationOutput) isolationAacReleaseFailures++
-                    throw error
-                }
-            }
-        }
     }
 
     private fun validateCodedPcmTiming(priming: Int?) {
@@ -1183,7 +1047,7 @@ class AudioPlayer(
             (timing.submittedFrames - timing.consumedFrames) * 1_000_000 / format.sampleRate,
             regulator.bufferedFrames, lastAudioAdmissionNs?.let { (now - it).coerceAtLeast(0) / 1000 })
         regulator.observeRefill(now, timing.submittedFrames - timing.consumedFrames,
-            regulator.bufferedFrames, queuedPackets() > 0 || pending != null || waiting != null)
+            regulator.bufferedFrames, queuedPackets() > 0 || pending != null)
         val statisticsEpoch = statisticsEpoch()
         if (output !is VirtualDiscardAudioOutput && statisticsEpoch != 0L &&
             (statisticsAtEpoch != statisticsEpoch || statisticsAtNs == Long.MIN_VALUE ||
@@ -1412,18 +1276,18 @@ class AudioPlayer(
             IncidentEvidence.Stage.AUDIO_STATE, regulator.bufferedFrames.toLong(), count.toLong(),
             timing.submittedFrames, timing.consumedFrames, timing.presentedFrames, timing.timestampAgeUs ?: -1,
             timing.clockSource.ordinal.toLong(), queued.toLong(),
-            if (pending != null) 1 else 0, if (waiting != null) 1 else 0, lastOutputProgressNs)
+            if (pending != null) 1 else 0, 0, lastOutputProgressNs)
         eventHistory?.record(now, "observe", count.toLong(), queued.toLong())
         eventHistory?.capture(now, count)?.let { report ->
             onServiceDiagnostic?.let { diagnosticReports?.publish(report, it) }
         }
         serviceDiagnostic.observe(count, timing.submittedFrames - timing.consumedFrames,
-            regulator.bufferedFrames, queued, pending != null || waiting != null)
+            regulator.bufferedFrames, queued, pending != null)
         cachedUnderruns = count.toLong()
         TelemetryRegistry.causal(diagnosticSession, CausalEvidence.Stage.SERVICE, diagnosticGeneration,
             *serviceDiagnostic.snapshot(), atNs = clock.monotonicNs())
         underruns.observe(now, count, timing, queued,
-            pending != null || waiting != null, output.playbackActive)?.let {
+            pending != null, output.playbackActive)?.let {
             reportDiagnostic(it, onUnderrunRecovery)
             if (RemoteDiagnostics.recorder.enabled("receiver", diagnosticSession, DiagnosticKind.AUDIO_OUTPUT))
                 RemoteDiagnostics.recorder.observe("receiver", diagnosticSession, DiagnosticKind.AUDIO_OUTPUT,
@@ -1451,18 +1315,14 @@ class AudioPlayer(
                 }
             }
         } finally {
-            try {
-                aac?.let { try { it.stop() } finally { it.release() } }
-            } finally {
-                try { opus?.close() } finally {
-                    pending = null
-                    recoveryAudio.clear()
-                    clearInputRetention()
-                    reportService(final = true)
-                    regulator.clear()
-                    presentation.clear()
-                    try { resampler.close() } finally { output.close() }
-                }
+            try { opus?.close() } finally {
+                pending = null
+                recoveryAudio.clear()
+                clearInputRetention()
+                reportService(final = true)
+                regulator.clear()
+                presentation.clear()
+                try { resampler.close() } finally { output.close() }
             }
         }
     }
@@ -1547,39 +1407,5 @@ class AudioPlayer(
                 Math.addExact(slice.audiblePtsUs, skip * 1_000_000L / rate))
         }
 
-        private fun createAac(format: AudioFormat, factory: ((AudioFormat) -> MediaCodec)?): MediaCodec {
-            fun constructionFailure(error: IllegalStateException): IllegalStateException =
-                if (error.suppressed.isNotEmpty())
-                    IllegalStateException("AAC decoder construction cleanup failed", error)
-                else PlaybackException(error.message ?: "AAC native decoder construction failed",
-                    "AUDIO_FAILED").also { it.initCause(error) }
-            if (factory != null) {
-                // The injection replaces codec creation/configuration/start, not player resources.
-                return try { factory(format) }
-                catch (error: IllegalStateException) { throw constructionFailure(error) }
-            }
-            require(format.configuration.isNotEmpty()) { "AAC AudioSpecificConfig is required" }
-            val mediaFormat = MediaFormat.createAudioFormat("audio/mp4a-latm", format.sampleRate, format.channels).apply {
-                setByteBuffer("csd-0", ByteBuffer.wrap(format.configuration))
-                setInteger(MediaFormat.KEY_PCM_ENCODING, PlatformAudioFormat.ENCODING_PCM_16BIT)
-            }
-            val name = findPreferredDecoder(mediaFormat)
-                ?: throw PlaybackException("No compatible AAC decoder")
-            val codec = try { MediaCodec.createByCodecName(name) }
-            catch (error: IllegalStateException) { throw constructionFailure(error) }
-            return codec.also {
-                try {
-                    it.configure(mediaFormat, null, null, 0)
-                    it.start()
-                } catch (e: Exception) {
-                    try { it.release() } catch (cleanup: Exception) {
-                        e.addSuppressed(cleanup)
-                        throw IllegalStateException("AAC decoder construction cleanup failed", e)
-                    }
-                    if (e is IllegalStateException) throw constructionFailure(e)
-                    throw e
-                }
-            }
-        }
     }
 }

@@ -362,9 +362,9 @@ statistics.
   settings. Video codec, size, Maximum capture FPS,
   bitrate and receiver orientation are grouped under Video; audio codec and source
   are grouped under Audio. Encoded audio bitrate is not selectable: the Android
-  sender always uses exactly 256,000 bits/s for Opus and 320,000 bits/s for AAC
+  sender always uses exactly 256,000 bits/s for Opus
   in both its encoder configuration and outgoing request. Previously saved user
-  bitrate values cannot override these rates. Preference storage retains the
+  bitrate values cannot override this rate. Preference storage retains the
   historical PCM bitrate placeholder across codec switches without using it for
   compressed encoding. Receiver support for peer-provided
   bitrates and the protocol schema remain unchanged.
@@ -424,14 +424,11 @@ statistics.
   or inserted silence.
   New video settings default to uncapped H.264 capture at 8 Mbps with a
   1920-pixel maximum size; existing saved codec, bitrate and FPS selections
-  are preserved. New audio settings default to raw PCM at 48 kHz stereo s16le
-  (1.536 Mbps payload plus transport overhead), subject to the receiver accepting
-  the actual request and configuration. Saved Opus, AAC and raw PCM choices remain
-  unchanged. When HELLO negotiates stream recovery, generic compressed encoders
-  without verified captured-source and encoder-delay mapping fail before capture
-  or SESSION_REQUEST with an explicit choose-PCM-or-disable-audio error. No codec
-  fallback, mid-track switch or prepared software profile is enabled. Generic
-  compressed encoding without negotiated recovery remains unchanged.
+  are preserved. New audio settings default to Opus. Raw PCM at 48 kHz stereo s16le
+  (1.536 Mbps payload plus transport overhead) and Audio Off are also available.
+  Android no longer sends or receives AAC; a saved AAC selection loads as Opus.
+  If a peer does not accept the requested codec, choose PCM or disable audio.
+  The sender does not substitute a codec during a cast.
   Uncapped capture requires a receiver advertising
   `uncappedFps:true` in HELLO. Older Android/Windows receivers need an explicit
   FPS cap until updated; unsupported uncapped selections fail clearly without
@@ -448,8 +445,8 @@ statistics.
   priority, one-frame requested latency and a 100-ms unchanged-frame repeat.
   The hint is not a throttle. Hardware behavior and throughput remain
   device-dependent. Explicit codec options still override supported defaults.
-  Zero B-frames remain an explicit receiver/protocol safeguard. Audio encoder
-  settings, including AAC-LC and the 3840-byte input hint, are unchanged.
+  Zero B-frames remain an explicit receiver/protocol safeguard. The Opus encoder
+  retains the 3840-byte input hint.
 - Android's screen-sharing consent is required for every new sending session.
   Audio permission is requested only when sending with audio enabled. Playback
   capture is subject to Android's source-app capture policy; DRM/protected content
@@ -591,7 +588,7 @@ Video pressure discards only the obsolete video chain, configures a fresh video
 decoder, and requests a verified fresh keyframe. Healthy audio keeps playing
 without being held for video readiness or decode proof.
 Audio pressure reconstructs only audio with the same negotiated format and a
-source-timestamp cutoff. It preserves Opus's 80 ms/AAC's one-AU preroll, trims
+source-timestamp cutoff. It preserves Opus's 80 ms preroll, trims
 decoded samples on frame boundaries, and does not reapply initial Opus pre-skip.
 Healthy video continues decoding without another keyframe or decoder reset.
 
@@ -1016,7 +1013,7 @@ locked receiver. Compilation is not a valid native pixel-rendering baseline.
   ReceiverServer loopback negotiation/admission and strict reader/writer flags.
   Playback is explicitly fake/headless; no native/GPU or live casting is claimed.
   Shared Windows recovery helper checks independently cover Android's PCM 120 ms
-  cap, malformed Opus packet boundaries, AAC preroll rounding, sample-frame
+  cap, malformed Opus packet boundaries, sample-frame
   cutoff and first/subsequent coverage tolerance. They also call
   `RecoveryDeadline.Complete(monotonicMs)` at the original deadline boundary,
   require late completion to retain pending state, and distinguish absent audio,

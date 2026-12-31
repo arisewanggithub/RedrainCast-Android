@@ -47,28 +47,6 @@ class AudioPipelineTest {
         }
     }
 
-    @Test fun windowsAacRequiresExactSignedFloorAndMatchingDecodedCountsAndPts() {
-        val origin = 5_000_007L
-        val format = AudioFormat("aac", 48000, 2, byteArrayOf(0x11, 0x90.toByte()), preSkip = 2112,
-            sourcePcmOriginUs = origin, estimatedSourceClock = true, windowsEstimatedSourceClock = true)
-        fun evidence() = CodedPcmEvidence(format, origin)
-        val input = byteArrayOf(1)
-        val valid = evidence()
-        assertTrue(valid.aacInput(4_998_673, input))
-        assertEquals(64, valid.aacOutput(4_998_673, 1024, AudioRecoveryCommit.Bootstrap.MIDSTREAM))
-        assertEquals(origin * 48000, valid.sourceUnits(4_998_673, 64))
-        assertTrue(valid.aacInput(5_020_007, input))
-        assertEquals(0, valid.aacOutput(5_020_007, 1024, AudioRecoveryCommit.Bootstrap.MIDSTREAM))
-        for ((inPts, outPts, frames) in listOf(
-            Triple(4_998_674L, 4_998_674L, 1024), Triple(4_998_673L, 4_998_674L, 1024),
-            Triple(4_998_673L, 4_998_673L, 960))) {
-            val witness = evidence()
-            assertTrue(witness.aacInput(inPts, input))
-            assertNull(witness.aacOutput(outPts, frames, AudioRecoveryCommit.Bootstrap.MIDSTREAM))
-            assertFalse(witness.valid)
-        }
-    }
-
     @Test fun windowsRawUsesEachPacketAnchorAndOnlyMappedNativeSamplesCanDriveAdmission() {
         val timeline = AudioPresentationTimeline(48000, trackPlayedSource = true)
         val first = 5_000_007L

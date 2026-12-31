@@ -732,7 +732,7 @@ class SenderSession internal constructor(
             }
             val format = when (codec) {
                 "h264" -> CaptureFormat.H264; "h265" -> CaptureFormat.H265; "av1" -> CaptureFormat.AV1
-                "opus" -> CaptureFormat.OPUS; "aac" -> CaptureFormat.AAC; "raw" -> CaptureFormat.PCM
+                "opus" -> CaptureFormat.OPUS; "raw" -> CaptureFormat.PCM
                 else -> CaptureFormat.UNKNOWN
             }
             trace.captureProtocol(evidence, format, atFailure, origin)

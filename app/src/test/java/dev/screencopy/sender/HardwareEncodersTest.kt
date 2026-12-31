@@ -27,7 +27,7 @@ class HardwareEncodersTest {
             assertTrue(HardwareEncoderPolicy.eligible(good.copy(supportedTypes =
                 good.supportedTypes.map { it.uppercase() }), codec))
         }
-        assertFalse(HardwareEncoderPolicy.eligible(encoder("raw", "aac"), "raw"))
+        assertFalse(HardwareEncoderPolicy.eligible(encoder("raw", "opus"), "raw"))
     }
 
     @Test fun reportRetainsSoftwareAudioFlagsWithoutMakingItsVideoMimeEligible() {
@@ -35,11 +35,12 @@ class HardwareEncodersTest {
             supportedTypes = listOf("audio/opus", "video/avc"))
         val inventory = HardwareEncoders(listOf(encoder("hardware"), encoder("software", hardware = false, software = true),
             encoder("unknown", hardware = false), encoder("inconsistent", software = true),
-            encoder("decoder", isEncoder = false), mixed, encoder("aac.software", "aac", false, true)))
+            encoder("decoder", isEncoder = false), mixed,
+            encoder("aac.software", "opus", false, true).copy(supportedTypes = listOf("audio/mp4a-latm"))))
         val restored = HardwareEncoders.fromReport(inventory.report())
         assertEquals(listOf("hardware"), restored.names("h264"))
         assertEquals(listOf("mixed.software"), restored.names("opus"))
-        assertEquals(listOf("aac.software"), restored.names("aac"))
+        assertTrue(restored.names("aac").isEmpty())
         assertEquals(listOf(mixed), restored.candidates("opus"))
         assertTrue(restored.names("raw").isEmpty())
     }
@@ -85,8 +86,7 @@ class HardwareEncodersTest {
 
     @Test fun softwareAudioAutomaticAndManualAreAcceptedWithoutChangingCodecOrSavedChoices() {
         val hardware = HardwareEncoders(listOf(encoder("video"), encoder("old.software", hardware = false, software = true),
-            encoder("aac.hardware", "aac"),
-            encoder("opus.software", "opus", false, true)))
+            encoder("opus.software", "opus", false, true), encoder("opus.hardware", "opus")))
         val settings = Settings().apply { audioCodec = "opus" }
         val before = settings.request().toString()
         val automatic = hardware.resolve(settings)
@@ -100,18 +100,19 @@ class HardwareEncodersTest {
         settings.videoEncoder = "old.software"
         assertThrows(IOException::class.java) { hardware.resolve(settings) }
         settings.videoEncoder = ""
-        settings.audioCodec = "aac"
+        settings.audioCodec = "opus"
         settings.audioEncoder = ""
         val resolved = hardware.resolve(settings)
         assertEquals("video", resolved.videoEncoder)
-        assertEquals("aac.hardware", resolved.audioEncoder)
+        assertEquals("opus.software", resolved.audioEncoder)
         assertEquals("", settings.videoEncoder)
         assertEquals("", settings.audioEncoder)
         assertTrue(settings.audio)
     }
 
-    @Test fun absentOrWrongMimeAudioFailsWithoutAacAudioOffOrEncoderSubstitution() {
-        val inventory = HardwareEncoders(listOf(encoder("video"), encoder("aac.software", "aac", false, true)))
+    @Test fun absentOrWrongMimeAudioFailsWithoutCodecOrEncoderSubstitution() {
+        val unsupported = encoder("aac.software", "opus", false, true).copy(supportedTypes = listOf("audio/mp4a-latm"))
+        val inventory = HardwareEncoders(listOf(encoder("video"), unsupported))
         val settings = Settings().apply { audioCodec = "opus" }
         val before = settings.request().toString()
         val failure = assertThrows(IOException::class.java) { inventory.resolve(settings) }
@@ -120,37 +121,37 @@ class HardwareEncodersTest {
         settings.audioEncoder = "aac.software"
         assertThrows(IOException::class.java) { inventory.resolve(settings) }
         settings.audioCodec = "aac"
-        assertEquals("aac.software", inventory.resolve(settings).audioEncoder)
+        assertThrows(IllegalArgumentException::class.java) { inventory.resolve(settings) }
     }
 
     @Test fun audioAutomaticPreservesBackendPriorityAndUsesTheSameSoftwareBitrateRangeAsManual() {
-        val inventory = HardwareEncoders(listOf(encoder("video"), encoder("aac.hardware", "aac"),
-            encoder("aac.software", "aac", false, true)))
-        val listing = backend("h264", "video") + "\n" + backend("aac", "aac.software") +
-            "\n" + backend("aac", "aac.hardware")
+        val inventory = HardwareEncoders(listOf(encoder("video"), encoder("opus.hardware", "opus"),
+            encoder("opus.software", "opus", false, true)))
+        val listing = backend("h264", "video") + "\n" + backend("opus", "opus.software") +
+            "\n" + backend("opus", "opus.hardware")
         val listed = HardwareEncoders.fromReport(inventory.report()).listedBy(listing)
-        val settings = Settings().apply { audioCodec = "aac"; audioBitrate = 128_000 }
+        val settings = Settings().apply { audioCodec = "opus"; audioBitrate = 128_000 }
         val ranges = CodecBitrates(listOf(EncoderBitrate("h264", "video", 100_000, 20_000_000),
-            EncoderBitrate("aac", "aac.software", 64_000, 320_000),
-            EncoderBitrate("aac", "aac.hardware", 64_000, 512_000)))
+            EncoderBitrate("opus", "opus.software", 64_000, 320_000),
+            EncoderBitrate("opus", "opus.hardware", 64_000, 512_000)))
         val automatic = listed.resolve(settings, ranges)
-        assertEquals("aac.software", automatic.audioEncoder)
+        assertEquals("opus.software", automatic.audioEncoder)
         Bitrates.validate(automatic, ranges)
-        settings.audioEncoder = "aac.software"
+        settings.audioEncoder = "opus.software"
         Bitrates.validate(listed.resolve(settings), ranges)
         settings.audioEncoder = ""; settings.audioBitrate = 192_000
         Bitrates.validate(listed.resolve(settings), ranges)
-        val tooLow = CodecBitrates(listOf(EncoderBitrate("aac", "aac.software", 64_000, 192_000),
-            EncoderBitrate("aac", "aac.hardware", 64_000, 512_000)))
+        val tooLow = CodecBitrates(listOf(EncoderBitrate("opus", "opus.software", 64_000, 192_000),
+            EncoderBitrate("opus", "opus.hardware", 64_000, 512_000)))
         val compatible = listed.resolve(settings, tooLow)
-        assertEquals("aac.hardware", compatible.audioEncoder)
+        assertEquals("opus.hardware", compatible.audioEncoder)
         Bitrates.validate(compatible, tooLow)
-        settings.audioEncoder = "aac.software"
+        settings.audioEncoder = "opus.software"
         assertThrows(IllegalArgumentException::class.java) { Bitrates.validate(listed.resolve(settings, tooLow), tooLow) }
     }
 
     @Test fun automaticAudioSkipsKnownRateAndFormatRejectionsForLaterSameCodecSupport() {
-        for ((codec, fixed) in listOf("opus" to 256_000, "aac" to 320_000)) {
+        for ((codec, fixed) in listOf("opus" to 256_000)) {
             val inventory = HardwareEncoders(listOf(encoder("video"), encoder("capped", codec),
                 encoder("wrong.format", codec), encoder("unknown", codec), encoder("supported", codec),
                 encoder("later.supported", codec)))
@@ -174,9 +175,9 @@ class HardwareEncodersTest {
     }
 
     @Test fun automaticAudioRetainsEqualSupportRankAndUsesHonestUnknownFallback() {
-        val inventory = HardwareEncoders(listOf(encoder("video"), encoder("first", "aac"), encoder("second", "aac")))
-        val settings = Settings().apply { audioCodec = "aac" }
-        val ranges = CodecBitrates(listOf(EncoderBitrate("aac", "second", 16_000, 320_000)))
+        val inventory = HardwareEncoders(listOf(encoder("video"), encoder("first", "opus"), encoder("second", "opus")))
+        val settings = Settings().apply { audioCodec = "opus" }
+        val ranges = CodecBitrates(listOf(EncoderBitrate("opus", "second", 16_000, 320_000)))
         assertEquals("first", inventory.resolve(settings) { true }.audioEncoder)
         assertEquals("second", inventory.resolve(settings) { if (it == "first") null else true }.audioEncoder)
         assertEquals("second", inventory.resolve(settings, ranges).audioEncoder)
@@ -184,14 +185,13 @@ class HardwareEncodersTest {
         assertThrows(IOException::class.java) { inventory.resolve(settings) { false } }
         assertTrue(settings.audio)
         assertEquals("", settings.audioEncoder)
-        assertEquals("aac", settings.audioCodec)
+        assertEquals("opus", settings.audioCodec)
     }
 
     @Test fun allKnownRateRejectionsAndExplicitAudioChoiceNeverFallback() {
-        for ((codec, fixed) in listOf("opus" to 256_000, "aac" to 320_000)) {
-            val other = if (codec == "opus") "aac" else "opus"
+        for ((codec, fixed) in listOf("opus" to 256_000)) {
             val inventory = HardwareEncoders(listOf(encoder("video"), encoder("first", codec),
-                encoder("second", codec), encoder("other.codec", other)))
+                encoder("second", codec), encoder("other.codec", codec).copy(supportedTypes = listOf("audio/mp4a-latm"))))
             val settings = Settings().apply { audioCodec = codec }
             val rejected = CodecBitrates(listOf(EncoderBitrate(codec, "first", 16_000, fixed - 1),
                 EncoderBitrate(codec, "second", 16_000, fixed - 1)))

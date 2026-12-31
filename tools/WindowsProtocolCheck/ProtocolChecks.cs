@@ -39,7 +39,7 @@ internal static class ProtocolChecks
         Require(RecoveryAudio.Covers(new[] { (0L, 960), (20021L, 960) }, 0, 40000) &&
             !RecoveryAudio.Covers(new[] { (0L, 960), (20022L, 960) }, 0, 40000) &&
             !RecoveryAudio.Covers(new[] { (1L, 960) }, 0, 19000), "Preroll first/subsequent coverage differs.");
-        Pass("shared recovery matches Android AAC/sample-trim/coverage rounding");
+        Pass("Windows AAC preroll and shared sample-trim/coverage rounding");
         {
             var deadline = new RecoveryDeadline();
             deadline.Begin(100);

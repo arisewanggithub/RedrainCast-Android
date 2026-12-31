@@ -201,7 +201,7 @@ internal class ReceiverV4Lanes(
         val json = configuration.json()
         val deferred = AudioRecoveryCommit.deferred(json)
         val windowsAudio = windowsAudio(lease)
-        protocolRequire(json.opt("codec") !in setOf("aac", "opus") || !json.has("recoveryPtsUs"),
+        protocolRequire(json.opt("codec") != "opus" || !json.has("recoveryPtsUs"),
             "Compressed V4 CONFIG cannot commit an audio cutoff")
         val source = JSONObject(json.toString()).also {
             it.remove("incarnation"); it.remove("recoveryPtsUs"); it.remove("audioRecovery")
@@ -211,7 +211,7 @@ internal class ReceiverV4Lanes(
         }
         val windowsTiming = if (windowsAudio && deferred) WindowsCodedAudioTiming(checkNotNull(audioFormat)) else null
         return PreparedConfiguration(lease, configuration, canonical(source),
-            json.opt("codec") in setOf("aac", "opus"), deferred,
+            json.opt("codec") == "opus", deferred,
             listOf("codec", "sampleRate", "channels").map { source.opt(it) }, windowsTiming)
     }
 

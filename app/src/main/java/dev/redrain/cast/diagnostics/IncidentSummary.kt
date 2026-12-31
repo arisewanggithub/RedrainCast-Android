@@ -103,7 +103,7 @@ internal object IncidentSummary {
                 "uncertain counts ambiguity instances, not distinct messages. Missing is unknown.")
             .put("values", JSONObject()
                 .put("FORMAT_OBSERVED", "codecCode,width,height,sampleRate,channels")
-                .put("codecCodes", "0 unknown,1 H264,2 H265,3 AV1,4 PCM,5 Opus,6 AAC")
+                .put("codecCodes", "0 unknown,1 H264,2 H265,3 AV1,4 PCM,5 Opus,6 reserved (historical AAC)")
                 .put("RECOVERY_QUEUED", "cooldownDelayMs")
                 .put("RECOVERY_RUNNING", "cooldownDelayMs")
                 .put("RECOVERY_CANCELLED", "cooldownDelayMs; recovery scheduler cancellation only")

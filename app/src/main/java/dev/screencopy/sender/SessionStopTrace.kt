@@ -24,7 +24,7 @@ internal class SessionStopTrace(private val log: (String) -> Unit, private val c
         val recoveryDeadline = chain.filterIsInstance<RecoveryDeadlineException>().firstOrNull()
         val causes = SenderFailureDiagnostics.causes(chain)
         val stack = SenderFailureDiagnostics.stack(chain)
-        fun codec(value: String) = value.takeIf { it in setOf("h264", "h265", "av1", "opus", "aac", "raw") } ?: "UNKNOWN"
+        fun codec(value: String) = value.takeIf { it in setOf("h264", "h265", "av1", "opus", "raw") } ?: "UNKNOWN"
         // Wire JSON numbers are int32; local diagnostic identifiers/times are decimal int64 strings.
         log("sender_session_failure ${Wire.obj(
             "session" to session.toString(), "timestamp_ms" to timestampMs.toString(), "phase" to atFailure.name, "origin" to origin.name,

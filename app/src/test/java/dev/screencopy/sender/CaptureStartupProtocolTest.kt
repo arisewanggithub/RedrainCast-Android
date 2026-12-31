@@ -43,10 +43,9 @@ class CaptureStartupProtocolTest {
     }.toByteArray()
     private fun audio(codec: String, descending: Boolean = false): ByteArray = ByteArrayOutputStream().also { bytes ->
         DataOutputStream(bytes).use { out ->
-            out.writeInt(when (codec) { "opus" -> 0x6f707573; "aac" -> 0x00616163; else -> 0x00726177 })
+            out.writeInt(when (codec) { "opus" -> 0x6f707573; else -> 0x00726177 })
             if (codec != "raw") {
-                val csd = if (codec == "opus") WireTest.unhex("4f707573486561640102380180bb0000000000")
-                    else byteArrayOf(0x11, 0x90.toByte())
+                val csd = WireTest.unhex("4f707573486561640102380180bb0000000000")
                 packet(out, 0, csd, config = true); packet(out, 0, csd, config = true)
             }
             repeat(4) { index ->
@@ -69,7 +68,7 @@ class CaptureStartupProtocolTest {
         assertEquals(CaptureProtocolReason.READY_MISMATCH, ready.evidence.reason)
     }
     @Test fun actualAdapterPtsDecreaseRetainsTrackFormatGenerationPacketContextAndNoAbsolutePts() {
-        for (codec in listOf("aac", "raw")) {
+        for (codec in listOf("raw")) {
             val settings = Settings().apply { videoCodec = "h265"; audioCodec = codec }
             val mux = MediaBudget(true)
             val error = assertThrows(SenderProtocolException::class.java) {
@@ -87,7 +86,7 @@ class CaptureStartupProtocolTest {
                 SessionStopTrace.Phase.CAPTURE_START, SessionOutcome.Origin.CAPTURE)
             val diagnostic = logs.single { it.startsWith("sender_capture_failure ") }
             assertTrue(diagnostic.contains("reason=PTS_DECREASE"))
-            assertTrue(diagnostic.contains("format=${when (codec) { "opus" -> "OPUS"; "aac" -> "AAC"; else -> "PCM" }}"))
+            assertTrue(diagnostic.contains("format=${when (codec) { "opus" -> "OPUS"; else -> "PCM" }}"))
             assertFalse(diagnostic.contains("1000000")); assertFalse(diagnostic.contains("999999"))
         }
     }

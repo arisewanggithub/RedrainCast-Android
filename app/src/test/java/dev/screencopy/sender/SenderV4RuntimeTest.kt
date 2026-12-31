@@ -82,10 +82,6 @@ class SenderV4RuntimeTest {
         runRuntime(blockAudioAcknowledgement = false, audioCodec = "opus")
     }
 
-    @Test fun aacConfigStaysUnattestedOverV4EvenWithAudioLedCapablePeer() {
-        runRuntime(blockAudioAcknowledgement = false, audioCodec = "aac")
-    }
-
     private fun runRuntime(blockAudioAcknowledgement: Boolean, audioCodec: String? = null) {
         val withAudio = blockAudioAcknowledgement || audioCodec != null
         ServerSocket(0, 50, InetAddress.getLoopbackAddress()).use { server ->
@@ -201,7 +197,6 @@ class SenderV4RuntimeTest {
                     val csd = when (audioCodec) {
                         "opus" -> "OpusHead".toByteArray() +
                             byteArrayOf(1, 2, 0x38, 1, 0x80.toByte(), 0xbb.toByte(), 0, 0, 0, 0, 0)
-                        "aac" -> byteArrayOf(0x11, 0x90.toByte())
                         else -> byteArrayOf()
                     }
                     sink.get().config(2, 1, CodecConfig.audio(audioCodec, csd))

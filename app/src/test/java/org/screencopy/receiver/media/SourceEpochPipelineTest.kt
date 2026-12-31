@@ -52,15 +52,6 @@ class SourceEpochPipelineTest {
             format = metadata.copy(codec = "pcm"), expectedOffset = 64_112)
     }
 
-    @Test fun decodedAacFrameCadenceUsesTheSameRecoverableSourceMapping() {
-        val metadata = Configuration.audio(
-            StrictJson.decode("""{"codec":"aac","sampleRate":48000,"channels":2,"csd":["EZA="]}""".toByteArray()),
-            Request("h264", "aac", 60, "")
-        )
-        scenario(400, { if (it >= 10) 64_112 else 0 }, frames = 1024,
-            format = metadata.copy(codec = "pcm"), expectedOffset = 64_112)
-    }
-
     @Test fun interleavedVideoAndRealAudioWorkerFollowTheSlewedSourceMaster() =
         scenario(400, { if (it >= 10) 64_112 else 0 }, expectedOffset = 64_112, withVideo = true)
 

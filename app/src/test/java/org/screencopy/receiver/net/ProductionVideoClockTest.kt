@@ -1,6 +1,5 @@
 package org.screencopy.receiver.net
 
-import android.media.MediaCodec
 import android.view.Surface
 import dev.redrain.cast.BuildConfig
 import org.json.JSONArray
@@ -205,9 +204,7 @@ class ProductionVideoClockTest {
             constructions.incrementAndGet()
             check(!missingOrigin) { "Malformed Windows CONFIG reached audio construction" }
             testAudioPlayer(format, clock, failed, { Mockito.mock(AudioOutput::class.java) },
-                aacFactory = {
-                    Mockito.mock(MediaCodec::class.java).also { Mockito.`when`(it.name).thenReturn("test AAC") }
-                })
+                opusFactory = { Mockito.mock(org.screencopy.receiver.media.OpusPacketDecoder::class.java) })
         }).use { server ->
             server.start()
             fun socket() = Socket(InetAddress.getLoopbackAddress(), server.listeningPort).apply { soTimeout = 5000 }
@@ -222,7 +219,7 @@ class ProductionVideoClockTest {
                 val request = JSONObject("""{
                     "video":{"codec":"h264","encoder":"","bitrate":8000000,"maxSize":1920,"maxFps":60,
                         "displayId":0,"orientation":"0","crop":null,"codecOptions":""},
-                    "audio":{"enabled":true,"codec":"aac","encoder":"aac","bitrate":192000,"source":"output","codecOptions":""},
+                    "audio":{"enabled":true,"codec":"opus","encoder":"","bitrate":192000,"source":"output","codecOptions":""},
                     "receiverOptions":{"version":1,"videoQueueLimitMs":250,"audioQueueLimitMs":250},
                     "videoClock":{"version":1,"mode":"audio-led","sourceTiming":"windows-wgc-process-loopback-estimated-pcm-v1"}
                 }""")
@@ -234,8 +231,8 @@ class ProductionVideoClockTest {
                         .put("token", accept.json().getString("mediaToken")).put("incarnation", incarnation)
                     WireV4.write(lane.outputStream, Message.json(Type.HELLO, attach, 19))
                     assertEquals(Type.HELLO, WireV4.read(lane.inputStream).type)
-                    val config = JSONObject("""{"codec":"aac","sampleRate":48000,"channels":2,"csd":["EZA="],
-                        "audioRecovery":"deferred-v1","sourcePrimingFrames":2112}""").put("incarnation", incarnation)
+                    val config = dev.screencopy.sender.CodecConfig.audio("opus", java.util.Base64.getDecoder().decode("T3B1c0hlYWQBAjgBgLsAAAAAAA=="))
+                        .put("audioRecovery", "deferred-v1").put("incarnation", incarnation)
                     if (!missingOrigin) config.put("estimatedSourcePcmOriginUs", "5000007")
                     WireV4.write(lane.outputStream, Message.json(Type.STREAM_CONFIG, config, 19, 2, 1))
                 }

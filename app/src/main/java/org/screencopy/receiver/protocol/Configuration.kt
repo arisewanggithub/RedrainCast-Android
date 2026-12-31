@@ -57,7 +57,7 @@ data class Request(val videoCodec: String, val audioCodec: String?, val fps: Int
             protocolRequire(videoEnabled || enabled, "Enable audio or video; a cast cannot send no tracks")
             val options = ReceiverOptionProtocol.selection(json, negotiated, videoEnabled, enabled)
             val audioCodec = audio.string("codec")
-            protocolRequire(audioCodec in listOf("opus", "aac", "raw"), "Unsupported audio codec", "UNSUPPORTED_CONFIG")
+            protocolRequire(audioCodec in setOf("opus", "raw"), "Unsupported audio codec", "UNSUPPORTED_CONFIG")
             val audioEncoder = audio.string("encoder", 256)
             protocolRequire(audio.integer("bitrate") > 0, "Invalid audio bitrate")
             val audioSource = audio.string("source", 80)
@@ -112,6 +112,7 @@ object Configuration {
         protocolRequire(requested.audioCodec != null, "Audio configuration was sent for a disabled track")
         val codec = json.string("codec")
         protocolRequire(codec == requested.audioCodec, "Actual audio codec differs from accepted settings", "UNSUPPORTED_CONFIG")
+        protocolRequire(codec in setOf("opus", "raw"), "Unsupported audio codec", "UNSUPPORTED_CONFIG")
         protocolRequire(!json.has("audioOrigin") && !json.has("audioOriginEpoch"),
             "Retired audio origin profile", "UNSUPPORTED_CONFIG")
         val windows = requested.windowsEstimatedAudioLed
@@ -122,7 +123,7 @@ object Configuration {
         protocolRequire(!json.has("estimatedSourcePcmOriginUs") || (requested.estimatedAudioLed || windows) && codec != "raw",
             "Unexpected estimated PCM origin", "UNSUPPORTED_CONFIG")
         val originField = if (estimated && codec != "raw") "estimatedSourcePcmOriginUs" else "sourcePcmOriginUs"
-        protocolRequire(!json.has("sourcePcmOriginUs") || sourceClockQualified && codec in setOf("aac", "opus"),
+        protocolRequire(!json.has("sourcePcmOriginUs") || sourceClockQualified && codec == "opus",
             "Unexpected coded PCM origin", "UNSUPPORTED_CONFIG")
         val sourcePcmOriginUs = if (json.has(originField)) {
             StreamRecoveryProtocol.timestamp(json, originField).also {
@@ -137,14 +138,7 @@ object Configuration {
         }
         protocolRequire(!sourceClockQualified || codec == "raw" || sourcePcmOriginUs != null,
             "Missing coded PCM origin", "UNSUPPORTED_CONFIG")
-        val aacPriming = if (json.has("sourcePrimingFrames")) {
-            protocolRequire(codec == "aac" && sourcePcmOriginUs != null, "Unexpected coded PCM priming")
-            json.integer("sourcePrimingFrames").also {
-                protocolRequire(it in 1..8192, "Unsupported AAC priming", "UNSUPPORTED_CONFIG")
-            }
-        } else null
-        protocolRequire(codec != "aac" || !(sourceClockQualified || windows) || aacPriming != null,
-            "AAC source clock requires explicit priming", "UNSUPPORTED_CONFIG")
+        protocolRequire(!json.has("sourcePrimingFrames"), "Unexpected coded PCM priming")
         val rate = json.integer("sampleRate")
         val channels = json.integer("channels")
         protocolRequire(rate == 48000 && channels in 1..2 && (!windows || channels == 2),
@@ -160,15 +154,6 @@ object Configuration {
                 protocolRequire(json.integer("seekPrerollNs") == 80_000_000, "Invalid Opus seek preroll")
                 AudioFormat(codec, rate, channels, csd[0], header.first, header.second,
                     sourceClockQualified, sourcePcmOriginUs, estimated, windows)
-            }
-            "aac" -> {
-                protocolRequire(channels == 2 && csd.size == 1 && csd[0].isNotEmpty(), "AAC requires stereo and AudioSpecificConfig", "UNSUPPORTED_CONFIG")
-                val actual = AacSpecificConfig.parse(csd[0])
-                protocolRequire(actual.sampleRate == rate && actual.channels == channels, "AAC ASC differs from actual metadata", "UNSUPPORTED_CONFIG")
-                protocolRequire(!windows || actual.samplesPerFrame == WindowsCodedAudioTiming.AAC_FRAMES,
-                    "Windows AAC requires 1024-frame access units", "UNSUPPORTED_CONFIG")
-                AudioFormat(codec, rate, channels, csd[0], preSkip = aacPriming ?: 0, sourceClockQualified = sourceClockQualified,
-                    sourcePcmOriginUs = sourcePcmOriginUs, estimatedSourceClock = estimated, windowsEstimatedSourceClock = windows)
             }
             "raw" -> {
                 protocolRequire(channels == 2 && csd.isEmpty() && json.string("sampleFormat") == "s16le", "Raw audio requires stereo s16le", "UNSUPPORTED_CONFIG")

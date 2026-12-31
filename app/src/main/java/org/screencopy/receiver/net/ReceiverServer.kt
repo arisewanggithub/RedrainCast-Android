@@ -244,6 +244,7 @@ class ReceiverServer private constructor(
     private val discoveryMaintenanceForTests: () -> Unit = {},
     private val discoveryAdvertisedForTests: (String, List<ReceiverDisplayAddress>) -> Unit = { _, _ -> },
     private val controlObservedForTests: (Message, String) -> Unit = { _, _ -> },
+    private val v4AudioReadyOwnerForTests: ((Message, AudioPlayer) -> Unit)? = null,
     private val beforeSessionAcceptClaimForTests: () -> Unit = {},
     private val controlQueuedForTests: ((Message) -> Unit)? = null,
     private val beforeTrackPollForTests: () -> Unit = {},
@@ -4254,6 +4255,7 @@ class ReceiverServer private constructor(
                     val worker: Any = createdVideo ?: checkNotNull(createdAudio)
                     val ready = v4Lanes?.ready(lease, message.generation, worker, checkNotNull(laneReady))
                         ?: return
+                    createdAudio?.let { v4AudioReadyOwnerForTests?.invoke(ready, it) }
                     publishTrackControl(ready, message.track, message.generation, lane)
                 }
                 if (playing && current()) {
@@ -4605,7 +4607,6 @@ class ReceiverServer private constructor(
                         !format.estimatedSourceClock -> "missing"
                         format.windowsEstimatedSourceClock && format.codec == "pcm" -> "windows-packet-qpc"
                         format.windowsEstimatedSourceClock -> "windows-coded-origin"
-                        format.codec == "aac" && format.preSkip == 0 -> "approximate-no-aac-priming"
                         else -> "capture-estimate"
                     }
                     onDiscoveryDiagnostic("event=AUDIO_PRESENTATION_MAPPING session=$session generation=$generation mapping=$mapping")
@@ -5582,6 +5583,7 @@ class ReceiverServer private constructor(
             discoveryMaintenanceForTests: () -> Unit = {},
             discoveryAdvertisedForTests: (String, List<ReceiverDisplayAddress>) -> Unit = { _, _ -> },
             controlObservedForTests: (Message, String) -> Unit = { _, _ -> },
+            v4AudioReadyOwnerForTests: ((Message, AudioPlayer) -> Unit)? = null,
             beforeSessionAcceptClaimForTests: () -> Unit = {},
             controlQueuedForTests: ((Message) -> Unit)? = null,
             beforeTrackPollForTests: () -> Unit = {},
@@ -5623,6 +5625,7 @@ class ReceiverServer private constructor(
                 discoveryMaintenanceForTests = discoveryMaintenanceForTests,
                 discoveryAdvertisedForTests = discoveryAdvertisedForTests,
                 controlObservedForTests = controlObservedForTests,
+                v4AudioReadyOwnerForTests = v4AudioReadyOwnerForTests,
                 beforeSessionAcceptClaimForTests = beforeSessionAcceptClaimForTests,
                 controlQueuedForTests = controlQueuedForTests,
                 beforeTrackPollForTests = beforeTrackPollForTests,
@@ -5642,7 +5645,6 @@ class ReceiverServer private constructor(
             val types = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { !it.isEncoder }.flatMap { it.supportedTypes.toList() }
             if (settings.videoEnabled)
                 protocolRequire(types.any { it.equals(Configuration.mime(settings.videoCodec), true) }, "No decoder for selected video codec", "UNSUPPORTED_CONFIG")
-            if (settings.audioCodec == "aac") protocolRequire(types.any { it.equals("audio/mp4a-latm", true) }, "No AAC decoder", "UNSUPPORTED_CONFIG")
             if (settings.audioCodec == "opus") {
                 try {
                     org.screencopy.receiver.media.OpusDecoder(2).use { }

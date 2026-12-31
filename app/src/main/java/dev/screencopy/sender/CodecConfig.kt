@@ -47,13 +47,10 @@ object CodecConfig {
                 throw IOException("AUDIO_FAILED: invalid/unsupported canonical OpusHead")
             val skip = ByteBuffer.wrap(config, 10, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 65535
             return Wire.obj("codec" to "opus", "sampleRate" to 48000, "channels" to config[9].toInt(),
-                "csd" to csd, "codecDelayNs" to skip * 1_000_000_000L / 48000, "seekPrerollNs" to 80_000_000)
+                "csd" to csd, "codecDelayNs" to (skip * 1_000_000_000L / 48000).toInt(),
+                "seekPrerollNs" to 80_000_000)
         }
-        if (codec != "aac") throw IOException("AUDIO_FAILED: unsupported audio codec")
-        val actual = AacConfiguration.parse(config)
-        if (actual.sampleRate != 48000 || actual.channels != 2)
-            throw IOException("AUDIO_FAILED: scrcpy AAC requires actual AAC-LC stereo 48 kHz; selected encoder/options differ")
-        return Wire.obj("codec" to "aac", "sampleRate" to actual.sampleRate, "channels" to actual.channels, "csd" to csd)
+        throw IOException("AUDIO_FAILED: unsupported audio codec")
     }
 
     internal fun annexB(bytes: ByteArray): List<ByteArray> {

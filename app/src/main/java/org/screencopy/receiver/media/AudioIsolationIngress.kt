@@ -7,8 +7,6 @@ internal data class AudioIsolationSnapshot(
     val lastDequeueNs: Long?, val maxDequeueGapNs: Long,
     val decoded: Long, val decodedBytes: Long, val firstDecodedPtsUs: Long?,
     val lastDecodedPtsUs: Long?, val lastDecodedNs: Long?, val maxDecodedGapNs: Long,
-    val aacOutputs: Long, val aacConfiguration: Long, val aacEmpty: Long,
-    val aacReleaseAttempts: Long, val aacReleaseSuccesses: Long, val aacReleaseFailures: Long,
     val boundaryQueue: Int, val boundaryHeld: Boolean, val pendingQueue: Int,
     val rawPcmPreparedUnits: Long, val rawPcmOutputDiscardedFrames: Long,
     val codecDecodedUnits: Long, val codecOutputDiscardedFrames: Long

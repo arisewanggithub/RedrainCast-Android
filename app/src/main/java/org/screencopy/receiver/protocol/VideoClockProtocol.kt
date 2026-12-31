@@ -123,7 +123,7 @@ object VideoClockProtocol {
             protocolRequire(windowsEstimatedAudioLedNegotiated,
                 "Windows estimated audio-led presentation v1 was not negotiated", "UNSUPPORTED_CONFIG")
             protocolRequire(mode == "audio-led" && audioSource == "output" && audioOptions == "" &&
-                audioCodec in setOf("raw", "aac", "opus") && keys == setOf("version", "mode", "sourceTiming"),
+                audioCodec in setOf("raw", "opus") && keys == setOf("version", "mode", "sourceTiming"),
                 "Unsupported Windows estimated audio-led presentation settings", "UNSUPPORTED_CONFIG")
             return true
         }
@@ -133,9 +133,8 @@ object VideoClockProtocol {
         }
         val sourceTiming = when {
             estimatedAudioLedSelected(root) && estimatedAudioLedNegotiated &&
-                audioCodec in setOf("raw", "aac", "opus") -> ANDROID_ESTIMATED
+                audioCodec in setOf("raw", "opus") -> ANDROID_ESTIMATED
             audioCodec == "raw" && audioLedNegotiated -> ANDROID_PCM
-            audioCodec == "aac" && compressedAudioLedNegotiated -> ANDROID_COMPRESSED
             audioCodec == "opus" && compressedAudioLedNegotiated &&
                 audioEncoder == "c2.android.opus.encoder" && audioOptions == "" -> ANDROID_COMPRESSED
             else -> null

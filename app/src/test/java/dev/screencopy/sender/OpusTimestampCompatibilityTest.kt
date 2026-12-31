@@ -183,7 +183,7 @@ class OpusTimestampCompatibilityTest {
     }
 
     @Test fun codecPolicyFollowsAcceptedGenerationWithoutWeakeningGenerationOrReadyRules() {
-        val mux = configured("aac")
+        val mux = configured("raw")
         mux.offer(packet(1_000_000))
         mux.offer(Wire.config(1, 2, 2, Wire.obj("codec" to "opus")))
         mux.offer(packet(1_000_000, 2)); mux.offer(packet(999_551, 2))
@@ -196,7 +196,7 @@ class OpusTimestampCompatibilityTest {
         assertEquals(CaptureProtocolReason.CONFIG_SEQUENCE, skipped.evidence.reason)
         val unannounced = assertThrows(SenderProtocolException::class.java) { mux.ready(2, 2) }
         assertEquals(CaptureProtocolReason.READY_MISMATCH, unannounced.evidence.reason)
-        mux.offer(Wire.config(1, 2, 3, Wire.obj("codec" to "aac")))
+        mux.offer(Wire.config(1, 2, 3, Wire.obj("codec" to "raw")))
         mux.offer(packet(1_000_000, 3))
         assertThrows(SenderProtocolException::class.java) { mux.offer(packet(999_999, 3)) }
     }

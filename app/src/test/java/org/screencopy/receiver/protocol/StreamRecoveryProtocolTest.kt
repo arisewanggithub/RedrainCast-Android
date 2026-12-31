@@ -99,7 +99,7 @@ class StreamRecoveryProtocolTest {
             assertNull(opus.diagnosticDurationUs(packet))
     }
 
-    @Test fun pcmAndAacDurationAndOverflowAreValidated() {
+    @Test fun pcmDurationAndOverflowAreValidated() {
         val pcm = AudioPacketTiming("raw")
         assertEquals(1_020_000, pcm.endPts(1_000_000, ByteArray(3840)))
         assertEquals(20_000L, pcm.diagnosticDurationUs(ByteArray(3840)))
@@ -110,14 +110,6 @@ class StreamRecoveryProtocolTest {
         assertEquals(250_000L, pcm.diagnosticDurationUs(ByteArray(48000)))
         assertNull(pcm.diagnosticDurationUs(ByteArray(3)))
         assertNull(pcm.diagnosticDurationUs(byteArrayOf()))
-        for ((asc, frames) in listOf(byteArrayOf(0x11, 0x90.toByte()) to 1024,
-            byteArrayOf(0x11, 0x94.toByte()) to 960)) {
-            val timing = AudioPacketTiming.fromConfig(JSONObject().put("codec", "aac").put("sampleRate", 48000)
-                .put("channels", 2).put("csd", org.json.JSONArray().put(java.util.Base64.getEncoder().encodeToString(asc))))
-            assertEquals(1_000_000 + frames * 1_000_000L / 48000, timing.endPts(1_000_000, byteArrayOf(1)))
-            assertEquals(frames * 1_000_000L / 48000, timing.diagnosticDurationUs(byteArrayOf(1)))
-            assertEquals((frames * 1_000_000L + 47999) / 48000, timing.prerollUs)
-        }
     }
 
     @Test fun overlappingDecodedSamplesAreTrimmedOnFrameBoundariesWithInitialSkipPreserved() {

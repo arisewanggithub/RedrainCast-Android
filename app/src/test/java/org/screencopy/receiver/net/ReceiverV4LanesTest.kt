@@ -185,56 +185,55 @@ class ReceiverV4LanesTest {
     }
 
     @Test fun compressedCommitBindsFirstAuAndFreshLaneWithoutDecodedSourcePositionProof() {
-        for (codec in listOf("aac", "opus")) {
-            val registry = ReceiverV4Lanes(session, token, setOf(2))
-            fun compressed(incarnation: Int, generation: Long, rate: Int = 48000) =
-                config(2, incarnation, generation, codec).let {
-                    it.copy(payload = it.json().put("sampleRate", rate).put("channels", 2)
-                        .put("audioRecovery", "deferred-v1").toString().toByteArray())
-                }
-            val first = registry.claim(hello(2, 1)).lease
-            assertTrue(registry.acknowledged(first))
-            assertTrue(registry.configure(first, compressed(1, 1)))
-            assertThrows(ProtocolException::class.java) { registry.configure(first, compressed(1, 1)) }
-            assertThrows(ProtocolException::class.java) { registry.configure(first, compressed(1, 2)) }
-            val worker = Any()
-            assertTrue(registry.install(first, 1, worker))
-            val ready = checkNotNull(registry.ready(first, 1, worker))
-            assertTrue(registry.readyWritten(ready))
-            assertThrows(ProtocolException::class.java) { registry.configure(first, compressed(1, 2)) }
-            val packet = frame(2, 1)
-            assertTrue(registry.accepts(first, packet, worker))
-            assertTrue(registry.audiblySubmitted(first, 1, worker, 3000).isEmpty())
-            fun commit(marker: Long, bootstrap: String = "initial") = Message.json(Type.AUDIO_RECOVERY_COMMIT,
-                JSONObject().put("incarnation", 1).put("readyNonce", ready.json().getString("readyNonce"))
-                    .put("recoveryPtsUs", marker.toString()).put("bootstrap", bootstrap), session, 2, 1)
-            assertThrows(ProtocolException::class.java) {
-                registry.validateCommit(first, commit(packet.ptsUs + 1), worker) {}
+        val codec = "opus"
+        val registry = ReceiverV4Lanes(session, token, setOf(2))
+        fun compressed(incarnation: Int, generation: Long, rate: Int = 48000) =
+            config(2, incarnation, generation, codec).let {
+                it.copy(payload = it.json().put("sampleRate", rate).put("channels", 2)
+                    .put("audioRecovery", "deferred-v1").toString().toByteArray())
             }
-            assertThrows(ProtocolException::class.java) {
-                registry.validateCommit(first, commit(packet.ptsUs, "unknown"), worker) {}
-            }
-            val settlement = checkNotNull(registry.validateCommit(first, commit(packet.ptsUs), worker) {})
-            assertTrue(settlement.isDone)
-            settlement.join()
-            val complete = registry.audiblySubmitted(first, 1, worker, 3000).single().message()
-            assertEquals(packet.ptsUs.toString(), complete.json().getString("audioPtsUs"))
-            assertEquals(ready.json().getString("readyNonce"), complete.json().getString("readyNonce"))
-            assertFalse(complete.json().has("audioOrigin"))
-            assertSame(first, registry.audioProofWritten(complete))
-            val resume = registry.claim(hello(2, 2)).lease
-            assertTrue(registry.acknowledged(resume))
-            assertTrue(registry.configure(resume, compressed(2, 1)))
-            assertFalse(registry.accepts(first, packet, worker))
-            assertTrue(registry.audiblySubmitted(first, 1, worker, 3000).isEmpty())
-            assertNull(registry.audioProofWritten(complete))
-            val newEncoder = registry.claim(hello(2, 3)).lease
-            assertTrue(registry.acknowledged(newEncoder))
-            assertTrue(registry.configure(newEncoder, compressed(3, 2)))
-            val changedFormat = registry.claim(hello(2, 4)).lease
-            assertTrue(registry.acknowledged(changedFormat))
-            assertThrows(ProtocolException::class.java) { registry.configure(changedFormat, compressed(4, 3, 24000)) }
+        val first = registry.claim(hello(2, 1)).lease
+        assertTrue(registry.acknowledged(first))
+        assertTrue(registry.configure(first, compressed(1, 1)))
+        assertThrows(ProtocolException::class.java) { registry.configure(first, compressed(1, 1)) }
+        assertThrows(ProtocolException::class.java) { registry.configure(first, compressed(1, 2)) }
+        val worker = Any()
+        assertTrue(registry.install(first, 1, worker))
+        val ready = checkNotNull(registry.ready(first, 1, worker))
+        assertTrue(registry.readyWritten(ready))
+        assertThrows(ProtocolException::class.java) { registry.configure(first, compressed(1, 2)) }
+        val packet = frame(2, 1)
+        assertTrue(registry.accepts(first, packet, worker))
+        assertTrue(registry.audiblySubmitted(first, 1, worker, 3000).isEmpty())
+        fun commit(marker: Long, bootstrap: String = "initial") = Message.json(Type.AUDIO_RECOVERY_COMMIT,
+            JSONObject().put("incarnation", 1).put("readyNonce", ready.json().getString("readyNonce"))
+                .put("recoveryPtsUs", marker.toString()).put("bootstrap", bootstrap), session, 2, 1)
+        assertThrows(ProtocolException::class.java) {
+            registry.validateCommit(first, commit(packet.ptsUs + 1), worker) {}
         }
+        assertThrows(ProtocolException::class.java) {
+            registry.validateCommit(first, commit(packet.ptsUs, "unknown"), worker) {}
+        }
+        val settlement = checkNotNull(registry.validateCommit(first, commit(packet.ptsUs), worker) {})
+        assertTrue(settlement.isDone)
+        settlement.join()
+        val complete = registry.audiblySubmitted(first, 1, worker, 3000).single().message()
+        assertEquals(packet.ptsUs.toString(), complete.json().getString("audioPtsUs"))
+        assertEquals(ready.json().getString("readyNonce"), complete.json().getString("readyNonce"))
+        assertFalse(complete.json().has("audioOrigin"))
+        assertSame(first, registry.audioProofWritten(complete))
+        val resume = registry.claim(hello(2, 2)).lease
+        assertTrue(registry.acknowledged(resume))
+        assertTrue(registry.configure(resume, compressed(2, 1)))
+        assertFalse(registry.accepts(first, packet, worker))
+        assertTrue(registry.audiblySubmitted(first, 1, worker, 3000).isEmpty())
+        assertNull(registry.audioProofWritten(complete))
+        val newEncoder = registry.claim(hello(2, 3)).lease
+        assertTrue(registry.acknowledged(newEncoder))
+        assertTrue(registry.configure(newEncoder, compressed(3, 2)))
+        val changedFormat = registry.claim(hello(2, 4)).lease
+        assertTrue(registry.acknowledged(changedFormat))
+        assertThrows(ProtocolException::class.java) { registry.configure(changedFormat, compressed(4, 3, 24000)) }
     }
 
     @Test fun pendingCommitRejectsDuplicatesAndExpiresBeforeLateReadySettlement() {

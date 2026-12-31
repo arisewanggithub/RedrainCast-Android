@@ -8,18 +8,15 @@ class AndroidConfirmedPositionTest {
     @Test fun codedPcmBracketsStartAfterKnownPrimingAndCannotBridgePaddingOrDecoderGaps() {
         val origin = 2_000_000L
         val rate = 48_000
-        for ((codec, frames, priming) in listOf(Triple("aac", 1024, 2112), Triple("opus", 960, 312))) {
-            val format = AudioFormat(codec, rate, 2, if (codec == "aac") byteArrayOf(0x11, 0x90.toByte())
-                else byteArrayOf(), preSkip = priming, sourcePcmOriginUs = origin, estimatedSourceClock = true)
+        for ((codec, frames, priming) in listOf(Triple("opus", 960, 312))) {
+            val format = AudioFormat(codec, rate, 2, byteArrayOf(), preSkip = priming, sourcePcmOriginUs = origin, estimatedSourceClock = true)
             val evidence = CodedPcmEvidence(format, origin)
             val timeline = AudioPresentationTimeline(rate, trackPlayedSource = true)
-            val packet = if (codec == "aac") byteArrayOf(1) else byteArrayOf(0x08, 1)
+            val packet = byteArrayOf(0x08, 1)
             fun decode(ordinal: Int, witness: CodedPcmEvidence = evidence, bootstrap: Bootstrap = Bootstrap.INITIAL) :
                 Pair<Long, Int?> {
                 val pts = origin + Math.floorDiv((ordinal * frames - priming) * 1_000_000L, rate.toLong())
-                val trim = if (codec == "aac") {
-                    if (witness.aacInput(pts, packet)) witness.aacOutput(pts, frames, bootstrap) else null
-                } else witness.opusOutput(pts, frames, packet, bootstrap)
+                val trim = witness.opusOutput(pts, frames, packet, bootstrap)
                 return pts to trim
             }
             var written = 0L

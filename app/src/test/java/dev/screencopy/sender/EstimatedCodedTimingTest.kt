@@ -5,45 +5,37 @@ import org.junit.Test
 import org.screencopy.receiver.protocol.AudioPacketTiming
 
 class EstimatedCodedTimingTest {
-    @Test fun recoveryFreshnessUsesExactCaptureFrameEndEvenWithFractionalPrimingOffset() {
+    private fun config(priming: Int) = CodecConfig.audio("opus",
+        "OpusHead".toByteArray() + byteArrayOf(1, 2, priming.toByte(), (priming shr 8).toByte(),
+            0x80.toByte(), 0xbb.toByte(), 0, 0, 0, 0, 0))
+
+    @Test fun normalizesOpusStartPtsWithSignedFloorEvenWithFractionalPreskip() {
         val origin = 3_000_000L
-        val payload = byteArrayOf(1)
-        for (priming in listOf(2112, 2113)) {
-            val config = CodecConfig.audio("aac", byteArrayOf(0x11, 0x90.toByte()))
-            val coded = EstimatedCodedTiming("aac", origin, config, priming)
-            for (ordinal in 0L..3072L step 1024) {
+        val payload = byteArrayOf(0xf8.toByte(), 0xff.toByte(), 0xfe.toByte())
+        for (priming in listOf(312, 313)) {
+            val config = config(priming)
+            val coded = EstimatedCodedTiming(origin, config, priming)
+            for (ordinal in 0L..2880L step 960) {
                 val capturePts = origin + ordinal * 1_000_000 / 48000
                 val wirePts = checkNotNull(coded.packet(config.takeIf { ordinal == 0L },
-                    payload, capturePts, ordinal + 1024))
+                    payload, capturePts, ordinal + 960))
                 val timing = AudioPacketTiming.fromConfig(config)
                 assertEquals(origin + Math.floorDiv((ordinal - priming) * 1_000_000, 48000L), wirePts)
-                assertEquals(origin + (ordinal + 1024) * 1_000_000 / 48000,
-                    timing.recoverySelectionEndPts(wirePts, payload))
-                val strict = AudioPacketTiming.fromConfig(org.json.JSONObject(config.toString()).apply {
-                    remove("estimatedSourcePcmOriginUs")
-                    put("sourcePcmOriginUs", origin.toString())
-                    put("sourceClockQualified", true)
-                })
-                assertEquals(strict.endPts(wirePts, payload), strict.recoverySelectionEndPts(wirePts, payload))
+                assertEquals(origin + Math.floorDiv((ordinal + 960 - priming) * 1_000_000, 48000L),
+                    timing.endPts(wirePts, payload))
             }
         }
     }
 
-    @Test fun aacUsesReportedPrimingOnlyWhileMappingIsValid() {
+    @Test fun opusAcceptsEncoderEndPtsButWithdrawsMappingWhenOutputExceedsSubmittedPcm() {
         val origin = 3_000_000L
-        val asc = byteArrayOf(0x11, 0x90.toByte())
-        val payload = byteArrayOf(1)
-        val exact = CodecConfig.audio("aac", asc)
-        val reportedDelay = EstimatedCodedTiming("aac", origin, exact, 2112)
-        assertEquals(origin - 44_000, checkNotNull(reportedDelay.packet(exact, payload, origin, 1024)))
-        assertEquals(origin - 22_667, checkNotNull(reportedDelay.packet(null, payload, origin + 21_333, 2048)))
-        assertNull(reportedDelay.packet(null, payload, origin + 60_000, 3072))
-        assertEquals(2112, exact.getInt("sourcePrimingFrames"))
-        assertFalse(exact.has("sourceClockQualified"))
-        val approximate = CodecConfig.audio("aac", asc)
-        val noDelay = EstimatedCodedTiming("aac", origin, approximate, 0)
-        assertEquals(origin, checkNotNull(noDelay.packet(approximate, payload, origin, 1024)))
-        assertFalse(approximate.has("sourcePrimingFrames"))
-        assertNull(noDelay.packet(null, payload, origin + 21_333, 1024))
+        val config = config(312)
+        val payload = byteArrayOf(0xf8.toByte(), 0xff.toByte(), 0xfe.toByte())
+        val timing = EstimatedCodedTiming(origin, config, 312)
+        assertEquals(origin - 6_500, timing.packet(config, payload, origin + 20_000, 960))
+        assertEquals(origin + 13_500, timing.packet(null, payload, origin + 40_000, 1920))
+        assertEquals(origin.toString(), config.getString("estimatedSourcePcmOriginUs"))
+        assertFalse(config.has("sourceClockQualified"))
+        assertNull(timing.packet(null, payload, origin + 60_000, 1920))
     }
 }

@@ -4,8 +4,21 @@ interface OpusPacketDecoder : AutoCloseable {
     fun decode(packet: ByteArray): ShortArray
 }
 
+internal inline fun <T> constructNativeOpusDecoder(create: () -> T): T = try {
+    create()
+} catch (error: IllegalArgumentException) {
+    if (error.suppressed.isNotEmpty()) throw error
+    throw PlaybackException(error.message ?: "Native Opus decoder construction failed", "AUDIO_FAILED")
+        .also { it.initCause(error) }
+}
+
 class OpusDecoder(private val channels: Int, gainQ8: Int = 0) : OpusPacketDecoder {
-    private var handle = create(channels, gainQ8)
+    init {
+        require(channels in 1..2) { "Opus requires one or two channels" }
+        require(gainQ8 in Short.MIN_VALUE.toInt()..Short.MAX_VALUE.toInt()) { "Invalid Opus output gain" }
+    }
+
+    private var handle = constructNativeOpusDecoder { create(channels, gainQ8) }
 
     override fun decode(packet: ByteArray): ShortArray {
         check(handle != 0L) { "Opus decoder is closed" }

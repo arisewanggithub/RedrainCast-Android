@@ -38,7 +38,7 @@ class SenderSocketTest {
 
     @Test(timeout = 20_000) fun genericCompressedSelectionDoesNotRequirePreparedProducerCapability() {
         for (recovery in listOf(false, true)) {
-            for (codec in listOf("opus", "aac")) ServerSocket(0).use { server ->
+            for (codec in listOf("opus")) ServerSocket(0).use { server ->
                 val peer = CompletableFuture.runAsync {
                     server.accept().use { control ->
                         control.soTimeout = 3000

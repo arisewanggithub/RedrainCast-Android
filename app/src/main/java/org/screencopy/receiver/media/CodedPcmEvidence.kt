@@ -8,27 +8,9 @@ import org.screencopy.receiver.protocol.WindowsCodedAudioTiming
 internal class CodedPcmEvidence(private val format: AudioFormat, private val originUs: Long) {
     private val timing = AudioPacketTiming.from(format)
     private val windowsTiming = if (format.windowsEstimatedSourceClock) WindowsCodedAudioTiming(format) else null
-    private val inputs = ArrayDeque<Pair<Long, Int>>()
     private var previousEndFrame: Long? = null
     var valid = true
         private set
-
-    fun aacInput(ptsUs: Long, bytes: ByteArray): Boolean {
-        if (!valid) return false
-        val frames = timing.packetFrames(bytes)
-        if (frames == null || inputs.size >= 64) valid = false
-        else inputs.addLast(ptsUs to frames)
-        return valid
-    }
-
-    fun aacOutput(ptsUs: Long, frames: Int, bootstrap: Bootstrap? = null): Int? {
-        if (!valid) return null
-        if (inputs.removeFirstOrNull() != (ptsUs to frames)) {
-            valid = false
-            return null
-        }
-        return decoded(ptsUs, frames, bootstrap)
-    }
 
     fun opusOutput(ptsUs: Long, frames: Int, bytes: ByteArray, bootstrap: Bootstrap? = null): Int? {
         if (!valid) return null
@@ -48,7 +30,7 @@ internal class CodedPcmEvidence(private val format: AudioFormat, private val ori
         }
         val ordinal = frame + format.preSkip
         val aligned = windowsTiming != null || (ordinal >= 0 &&
-            ordinal % (if (format.codec == "aac") frames else 120) == 0L &&
+            ordinal % 120 == 0L &&
             ptsUs - originUs == Math.floorDiv(frame * 1_000_000, format.sampleRate.toLong()))
         val wrongBootstrap = previousEndFrame == null &&
             (if (bootstrap == null) windowsTiming != null else (bootstrap == Bootstrap.INITIAL) != (ordinal == 0L))

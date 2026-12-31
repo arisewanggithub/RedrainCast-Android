@@ -112,17 +112,16 @@ events, not intentional disposals. Predecode cuts require negotiated V3 stream
 recovery. Audio and its native clock continue unchanged.
 Use `--audio-cut RECEIVE_DROP`, `QUEUE_DROP`, or `DECODE_DROP` to select audio
 instead. Audio cuts require negotiated V3 recovery and independent video timing.
-PCM has no compressed decoder and rejects DECODE_DROP; AAC and Opus use their
-real decoded PCM boundary. The receiver retires the audio owner before requesting
+PCM has no compressed decoder and rejects DECODE_DROP; Opus uses its decoded
+PCM boundary. The receiver retires the audio owner before requesting
 recovery and confirms NORMAL only after the new generation and audio epoch prove
 fresh source progress. Audio and video scheduling remain independent.
 Receive evidence describes packet timing validation, not full compressed
 bitstream validation. Counts and byte sizes do not establish audio audibility.
 Native output may contain work from before activation; cross-boundary and
-cross-writer alignment remain unknown. Decode-drop counts are disposal attempts;
-AAC buffer release attempts, successes and failures are separate. Audio queue-dequeue
-metrics are unknown in DECODE_DROP; decoder metrics are unknown in predecode modes,
-and AAC metrics are unknown for non-AAC audio. `pendingQueueOffers` is unknown for
+cross-writer alignment remain unknown. Decode-drop counts are disposal attempts.
+Audio queue-dequeue metrics are unknown in DECODE_DROP; decoder metrics are unknown
+in predecode modes. `pendingQueueOffers` is unknown for
 both tracks because completed, rate-limited snapshots cannot reliably describe a live
 offer. During an audio cut, the statistics
 panel labels audio isolated and reports audio observations unavailable/stale

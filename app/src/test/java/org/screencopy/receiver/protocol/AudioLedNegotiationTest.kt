@@ -13,7 +13,7 @@ class AudioLedNegotiationTest {
         assertFalse(VideoClockProtocol.estimatedAudioLedSupported(JSONObject().put("estimatedAudioLedPresentationVersion", 1)))
         assertFalse(VideoClockProtocol.audioLedSupported(hello))
         assertFalse(VideoClockProtocol.compressedAudioLedSupported(hello))
-        for (codec in listOf("raw", "opus", "aac")) {
+        for (codec in listOf("raw", "opus")) {
             val request = VideoClockProtocol.apply(Settings().apply { audioCodec = codec }.request(),
                 true, true, true, audioLed = true, estimated = true)
             ReceiverOptionProtocol.apply(request, ReceiverOptions(videoQueueLimitMs = 250, audioQueueLimitMs = 250),
@@ -24,15 +24,15 @@ class AudioLedNegotiationTest {
             assertThrows(ProtocolException::class.java) { parse(false) }
             assertTrue(parse(true).estimatedAudioLed)
         }
-        val experiment = Request("h264", "aac", 60, "", audioLedPresentation = true, estimatedAudioLed = true)
-        val aac = CodecConfig.audio("aac", byteArrayOf(0x11, 0x90.toByte()))
+        val experiment = Request("h264", "opus", 60, "", audioLedPresentation = true, estimatedAudioLed = true)
+        val opus = dev.screencopy.sender.CodecConfig.audio("opus", java.util.Base64.getDecoder().decode("T3B1c0hlYWQBAjgBgLsAAAAAAA=="))
             .put("estimatedSourcePcmOriginUs", "3000000")
-        val approximate = Configuration.audio(aac, experiment)
+        val approximate = Configuration.audio(opus, experiment)
         assertTrue(approximate.estimatedSourceClock)
         assertFalse(approximate.sourceClockQualified)
-        assertThrows(ProtocolException::class.java) { Configuration.audio(aac, experiment.copy(estimatedAudioLed = false)) }
-        aac.put("sourceClockQualified", true)
-        assertThrows(ProtocolException::class.java) { Configuration.audio(aac, experiment) }
+        assertThrows(ProtocolException::class.java) { Configuration.audio(opus, experiment.copy(estimatedAudioLed = false)) }
+        opus.put("sourceClockQualified", true)
+        assertThrows(ProtocolException::class.java) { Configuration.audio(opus, experiment) }
     }
 
     @Test fun estimatedProfileRequiresCheckedSettingAndBothPlaybackTracks() {
@@ -50,7 +50,7 @@ class AudioLedNegotiationTest {
         val hello = JSONObject().also(VideoClockProtocol::offerAudioLed)
         assertFalse(VideoClockProtocol.compressedAudioLedSupported(hello))
         VideoClockProtocol.offerCompressedAudioLed(hello)
-        for (codec in listOf("aac", "opus")) {
+        for (codec in listOf("opus")) {
             val request = VideoClockProtocol.apply(Settings().apply {
                 audioCodec = codec
                 if (codec == "opus") audioEncoder = "c2.android.opus.encoder"
@@ -64,15 +64,13 @@ class AudioLedNegotiationTest {
             }
             assertTrue(parse(VideoClockProtocol.compressedAudioLedSupported(hello)).audioLedPresentation)
         }
-        val aac = CodecConfig.audio("aac", byteArrayOf(0x11, 0x90.toByte()))
-        val selected = Request("h264", "aac", 60, "", audioLedPresentation = true)
-        assertFalse(Configuration.audio(aac, selected).sourceClockQualified)
-        aac.put("sourceClockQualified", true).put("sourcePcmOriginUs", "3000000")
-        assertThrows(ProtocolException::class.java) { Configuration.audio(aac, selected) }
-        aac.put("sourcePrimingFrames", 2112)
-        assertEquals(2112, Configuration.audio(aac, selected).preSkip)
+        val opus = dev.screencopy.sender.CodecConfig.audio("opus", java.util.Base64.getDecoder().decode("T3B1c0hlYWQBAjgBgLsAAAAAAA=="))
+        val selected = Request("h264", "opus", 60, "", audioLedPresentation = true)
+        assertFalse(Configuration.audio(opus, selected).sourceClockQualified)
+        opus.put("sourceClockQualified", true).put("sourcePcmOriginUs", "3000000")
+        assertEquals(312, Configuration.audio(opus, selected).preSkip)
         assertThrows(ProtocolException::class.java) {
-            Configuration.audio(aac, selected.copy(audioLedPresentation = false))
+            Configuration.audio(opus, selected.copy(audioLedPresentation = false))
         }
     }
 
@@ -86,7 +84,7 @@ class AudioLedNegotiationTest {
     @Test fun onlyMutuallyNegotiatedProjectionPcmMayAttestItsSourceClock() {
         val capabilities = JSONObject().also(VideoClockProtocol::offerAudioLed)
         assertTrue(VideoClockProtocol.audioLedSupported(capabilities))
-        val settings = Settings()
+        val settings = Settings().apply { audioCodec = "raw" }
         val request = VideoClockProtocol.apply(settings.request(), true, true, true, audioLed = true)
         ReceiverOptionProtocol.apply(request, ReceiverOptions(videoQueueLimitMs = 250, audioQueueLimitMs = 250),
             videoEnabled = true, audioEnabled = true)
@@ -102,7 +100,7 @@ class AudioLedNegotiationTest {
         assertThrows(ProtocolException::class.java) {
             Configuration.audio(raw, selected.copy(audioLedPresentation = false))
         }
-        request.getJSONObject("audio").put("codec", "aac")
+        request.getJSONObject("audio").put("codec", "opus")
         assertThrows(ProtocolException::class.java) { parse() }
         request.getJSONObject("audio").put("codec", "raw").put("source", "mic")
         assertThrows(ProtocolException::class.java) { parse() }

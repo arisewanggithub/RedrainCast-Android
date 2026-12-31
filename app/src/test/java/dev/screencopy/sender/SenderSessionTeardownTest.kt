@@ -178,7 +178,7 @@ class SenderSessionTeardownTest {
     }
 
     @Test(timeout = 20_000) fun savedCompressedSelectionReachesInitialSessionAndConfig() {
-        for (codec in listOf("opus", "aac")) ServerSocket(0).use { server ->
+        for (codec in listOf("opus")) ServerSocket(0).use { server ->
             val senderRef = AtomicReference<SenderSession>()
             val peer = CompletableFuture.runAsync {
                 server.accept().use { control ->
@@ -253,7 +253,7 @@ class SenderSessionTeardownTest {
         }
     }
 
-    @Test(timeout = 20_000) fun freshAudioSelectionUsesAcceptedRawConfigReadyAndCapturedPcmOrigin() {
+    @Test(timeout = 20_000) fun explicitPcmUsesAcceptedRawConfigReadyAndCapturedPcmOrigin() {
         ServerSocket(0).use { server ->
             val origin = AtomicLong()
             val requestedCodec = AtomicReference<String>()
@@ -342,7 +342,7 @@ class SenderSessionTeardownTest {
                     Mockito.any(ScrcpyAdapter.Sink::class.java) ?: unusedSink)
             }.use {
                 Mockito.mockStatic(android.util.Log::class.java).use {
-                    val sender = SenderSession(context, Settings().apply { video = false },
+                    val sender = SenderSession(context, Settings().apply { video = false; audioCodec = "raw" },
                         ReceiverTarget("127.0.0.1", server.localPort), {
                             statuses.add(it)
                             if (it == "Streaming") streaming.countDown()
@@ -359,7 +359,7 @@ class SenderSessionTeardownTest {
         }
     }
 
-    @Test(timeout = 15_000) fun peerRejectionOfFreshRawRequestNeverStartsCaptureOrSubstitutesCodec() {
+    @Test(timeout = 15_000) fun peerRejectionOfExplicitRawRequestNeverStartsCaptureOrSubstitutesCodec() {
         ServerSocket(0).use { server ->
             val peer = CompletableFuture.runAsync {
                 server.accept().use { control ->
@@ -392,7 +392,7 @@ class SenderSessionTeardownTest {
                     .thenAnswer { it.arguments[0] }
             }.use { captures ->
                 Mockito.mockStatic(android.util.Log::class.java).use {
-                    val sender = SenderSession(context, Settings().apply { video = false },
+                    val sender = SenderSession(context, Settings().apply { video = false; audioCodec = "raw" },
                         ReceiverTarget("127.0.0.1", server.localPort), statuses::add, {}, diagnostic = {})
                     sender.projectionOwner = Mockito.mock(ProjectionOwner::class.java)
                     sender.run()

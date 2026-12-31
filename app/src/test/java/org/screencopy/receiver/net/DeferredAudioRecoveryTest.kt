@@ -37,17 +37,16 @@ class DeferredAudioRecoveryTest {
             .put("readyNonce", ready.json().getString("readyNonce"))
             .put("recoveryPtsUs", marker).put("bootstrap", bootstrap), 19, 2, 1)
     private fun packet(pts: Long = 1_000_000) =
-        Message(Type.AUDIO_PACKET, 19, 2, 1, pts, payload = byteArrayOf(0))
+        Message(Type.AUDIO_PACKET, 19, 2, 1, pts, payload = byteArrayOf(0xf8.toByte(), 0xff.toByte(), 0xfe.toByte()))
 
     private fun configureWindows(lanes: ReceiverV4Lanes, lease: ReceiverV4Lanes.Lease,
                                  origin: String = "5000007", generation: Long = 1): Boolean {
-        val json = JSONObject().put("codec", "aac").put("sampleRate", 48000).put("channels", 2)
-            .put("csd", org.json.JSONArray().put("EZA=")).put("estimatedSourcePcmOriginUs", origin)
-            .put("sourcePrimingFrames", 2112).put("audioRecovery", "deferred-v1")
+        val json = dev.screencopy.sender.CodecConfig.audio("opus", java.util.Base64.getDecoder().decode("T3B1c0hlYWQBAjgBgLsAAAAAAA=="))
+            .put("estimatedSourcePcmOriginUs", origin).put("audioRecovery", "deferred-v1")
             .put("incarnation", lease.identity.incarnation)
-        val format = Configuration.audio(json, Request("h264", "aac", 60, "", audioLedPresentation = true,
-            estimatedAudioLed = true, windowsEstimatedAudioLed = true))
         val message = Message.json(Type.STREAM_CONFIG, json, 19, 2, generation)
+        val format = Configuration.audio(message.json(), Request("h264", "opus", 60, "", audioLedPresentation = true,
+            estimatedAudioLed = true, windowsEstimatedAudioLed = true))
         return lanes.configureGeneration(lease, lanes.prepareConfiguration(lease, message, format)) != null
     }
 
@@ -108,9 +107,9 @@ class DeferredAudioRecoveryTest {
             assertTrue(lanes.install(lease, 1, worker))
             val ready = checkNotNull(lanes.ready(lease, 1, worker))
             assertTrue(lanes.readyWritten(ready))
-            assertTrue(lanes.accepts(lease, packet(4_956_007), worker))
-            checkNotNull(lanes.validateCommit(lease, commit(ready, "4956007", "initial"), worker) {}).join()
-            val proof = lanes.audiblySubmitted(lease, 1, worker, 5_020_007).single().message()
+            assertTrue(lanes.accepts(lease, packet(4_993_507), worker))
+            checkNotNull(lanes.validateCommit(lease, commit(ready, "4993507", "initial"), worker) {}).join()
+            val proof = lanes.audiblySubmitted(lease, 1, worker, 5_053_507).single().message()
             val prepared = checkNotNull(lanes.prepareAudioWrite(lease, 1, worker, proof))
             val observerEntered = CountDownLatch(1)
             val releaseObserver = CountDownLatch(1)
@@ -134,7 +133,7 @@ class DeferredAudioRecoveryTest {
                     assertTrue((if (writeAt == null) failed else observerEntered).await(2, TimeUnit.SECONDS))
                     assertFalse(settled.isDone)
                     now.set(11_000)
-                    val next = packet(5_020_007)
+                    val next = packet(5_053_507)
                     if (writeAt == 10_999L) {
                         assertTrue(lanes.accepts(lease, next, worker))
                     } else {
@@ -169,17 +168,17 @@ class DeferredAudioRecoveryTest {
             assertTrue(lanes.install(lease, 1, worker))
             val ready = checkNotNull(lanes.ready(lease, 1, worker))
             assertTrue(lanes.readyWritten(ready))
-            val initial = packet(4_956_007)
+            val initial = packet(4_993_507)
             assertTrue(lanes.accepts(lease, initial, worker))
-            checkNotNull(lanes.validateCommit(lease, commit(ready, "4956007", "initial"), worker) {}).join()
-            val proof = lanes.audiblySubmitted(lease, 1, worker, 5_020_007).single().message()
+            checkNotNull(lanes.validateCommit(lease, commit(ready, "4993507", "initial"), worker) {}).join()
+            val proof = lanes.audiblySubmitted(lease, 1, worker, 5_053_507).single().message()
             val prepared = checkNotNull(lanes.prepareAudioWrite(lease, 1, worker, proof))
             val publication = TrackControlPublication(proof, { true }, {},
                 guardWriteClaim = { claim -> lanes.claimWindowsAudioWrite(prepared, claim) })
             now.set(10_999)
             assertTrue(publication.claimWrite())
             if (completeFirst) lanes.audioWriteCompleted(prepared, now.get())
-            val next = packet(5_020_007)
+            val next = packet(5_053_507)
             assertTrue(lanes.accepts(lease, next, worker))
             now.set(11_000)
             val enqueued = AtomicInteger()
@@ -205,7 +204,7 @@ class DeferredAudioRecoveryTest {
     }
 
     @Test fun everyCompressedConfigRequiresDeferredMode() {
-        for (codec in listOf("aac", "opus")) {
+        for (codec in listOf("opus")) {
             val lanes = ReceiverV4Lanes(19, token, setOf(2))
             val lease = lanes.claim(hello(1)).lease
             assertTrue(lanes.acknowledged(lease))
@@ -285,11 +284,11 @@ class DeferredAudioRecoveryTest {
         assertTrue(lanes.install(old, 1, oldWorker))
         val oldReady = checkNotNull(lanes.ready(old, 1, oldWorker))
         assertThrows(ProtocolException::class.java) {
-            lanes.validateCommit(old, commit(oldReady, "4956007"), oldWorker) {} // AU0 cannot be midstream.
+            lanes.validateCommit(old, commit(oldReady, "4993507"), oldWorker) {} // AU0 cannot be midstream.
         }
         val accepted = AtomicInteger()
         val pending = checkNotNull(lanes.validateCommit(old,
-            commit(oldReady, "4956007", "initial"), oldWorker) { accepted.incrementAndGet() })
+            commit(oldReady, "4993507", "initial"), oldWorker) { accepted.incrementAndGet() })
         now.set(2_000)
         val replacement = attach(2)
         pending.join()
@@ -301,28 +300,28 @@ class DeferredAudioRecoveryTest {
         assertTrue(lanes.install(replacement, 1, worker))
         val ready = checkNotNull(lanes.ready(replacement, 1, worker))
         assertTrue(lanes.readyWritten(ready))
-        assertTrue(lanes.accepts(replacement, packet(4_998_673), worker))
+        assertTrue(lanes.accepts(replacement, packet(5_033_507), worker))
         assertEquals("AUDIO_FAILED", assertThrows(ProtocolException::class.java) {
-            lanes.validateCommit(replacement, commit(ready, "4998674"), worker) {}
+            lanes.validateCommit(replacement, commit(ready, "5033508"), worker) {}
         }.code)
         assertEquals("PROTOCOL", assertThrows(ProtocolException::class.java) {
-            lanes.validateCommit(replacement, commit(ready, "5020007"), worker) {}
+            lanes.validateCommit(replacement, commit(ready, "5053507"), worker) {}
         }.code)
-        checkNotNull(lanes.validateCommit(replacement, commit(ready, "4998673"), worker) {
+        checkNotNull(lanes.validateCommit(replacement, commit(ready, "5033507"), worker) {
             accepted.incrementAndGet()
         }).join()
         assertEquals(1, accepted.get())
-        val proof = lanes.audiblySubmitted(replacement, 1, worker, 5_020_007).single()
-        assertEquals(4_998_673L, proof.ptsUs)
+        val proof = lanes.audiblySubmitted(replacement, 1, worker, 5_053_507).single()
+        assertEquals(5_033_507L, proof.ptsUs)
         val prepared = checkNotNull(lanes.prepareAudioWrite(replacement, 1, worker, proof.message()))
-        assertTrue(lanes.accepts(replacement, packet(5_020_007), worker))
+        assertTrue(lanes.accepts(replacement, packet(5_053_507), worker))
         now.set(11_000)
         assertFalse(lanes.claimWindowsAudioWrite(prepared) { error("Expired claim must not run") })
         assertEquals("TIMEOUT", assertThrows(PlaybackException::class.java) {
             lanes.admitWindowsAudio(replacement, 1, worker) { error("Expired packet must not enqueue") }
         }.code)
         assertEquals("TIMEOUT", assertThrows(PlaybackException::class.java) {
-            lanes.accepts(replacement, packet(5_020_007), worker)
+            lanes.accepts(replacement, packet(5_053_507), worker)
         }.code)
     }
 }
