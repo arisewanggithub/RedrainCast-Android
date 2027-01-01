@@ -562,7 +562,11 @@ reproduction. Wire `raw` negotiates 48 kHz stereo s16le and decodes as `pcm`;
 an estimated capability with sync enabled selects Android estimated timing.
 Stream recovery capability alone does not select that clock mode.
 
-Standard debug and release builds share these provisional rules:
+Checked-in candidates are listed below. Standard debug and release builds
+use the same default policy: only entries with recorded release evidence
+can be selected. No entry currently has such evidence, so automatic Q5
+catch-up is inactive. Tests exercise provisional paths by injecting rules
+explicitly; test rules do not change the runtime defaults.
 
 | Negotiated clock | Raw PCM, built-in media speaker | Opus, built-in media speaker |
 | --- | --- | --- |
@@ -651,9 +655,9 @@ remain lifecycle events, not played-source proof. No extra catch-up candidate
 is enabled for either strict profile.
 
 The padding check uses a provisional 2 ms head uncertainty allowance, not a
-measured route bound. `releaseEvidenceId = null` denotes an unqualified rule;
-JVM fixtures are not release evidence. Do not publish a build with this rule
-enabled until the paired capture/presentation rig is qualified and fixed-window
+measured route bound. `releaseEvidenceId = null` excludes an unqualified rule
+from the default policy. JVM fixtures are not release evidence. Do not add
+an evidence ID until the paired capture/presentation rig is qualified and fixed-window
 traces plus speech/music against the current release on the actual route pass
 the backlog, source loss, marker latency/coverage, underrun, silence, perceptual
 and A/V gates above. Record the build, route class, measured head-update

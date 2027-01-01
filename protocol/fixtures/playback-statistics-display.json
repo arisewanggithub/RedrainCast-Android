@@ -40,6 +40,7 @@
     {"id":"arrivalJitterMs","label":"Arrival jitter","unit":"ms","meaning":"Receiver arrival timing variation after accounting for source PTS cadence; unavailable when audio statistics or the measurement are absent."},
     {"id":"insertedSilence","label":"Inserted silence","unit":"total ms and last positive increase ms","meaning":"Cumulative inserted silence plus the last positive 1-Hz increase; N/A for the increase until first positive, independent of discarded PCM."},
     {"id":"discardedPcm","label":"Discarded PCM","unit":"total ms and last positive increase ms","meaning":"Cumulative discarded PCM plus the last positive 1-Hz increase; N/A for the increase until first positive, independent of inserted silence."},
+    {"id":"requestedQ5Speed","label":"Requested Q5 speed","unit":"source speed multiplier","meaning":"Receiver request, not measured device playback speed; 1.00 at nominal, Catching up when above nominal, N/A without current audio statistics."},
     {"id":"audioEpoch","label":"Audio instance","unit":"local audio instance counter; not protocol generation"},
     {"id":"devicePlayed","label":"Device played","unit":"cumulative device seconds, including silence"}
   ],

@@ -21,6 +21,7 @@ class AudioRefillPipelineTest {
         var lost = false
         var samples = 0
         Fixture().use { f ->
+            f.enableCatchUp()
             f.output.catchUpRouteQuery = {
                 tracker.observe {
                     if (contended) {
@@ -86,6 +87,8 @@ class AudioRefillPipelineTest {
                 if (line.contains("at_ns=${finalAtNs.get()}")) finalRecord.countDown()
             }
         }).use { f ->
+            f.enableCatchUp()
+            f.output.catchUpRoute = null
             f.packet(2880)
             f.step()
             val firstAtNs = f.now()
@@ -116,7 +119,7 @@ class AudioRefillPipelineTest {
 
     @Test fun configuredRefillsDoNotCaptureSnapshotsUnlessTheTestExplicitlyOptsIn() {
         Fixture(captureCatchUpRefill = false).use { f ->
-            f.output.catchUpRoute = AudioCatchUpRoute(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, 1)
+            f.enableCatchUp()
             f.primeBurst()
             repeat(12) { f.realtimePacket(960) }
             assertNull(f.player.catchUpRefill)
@@ -270,14 +273,20 @@ class AudioRefillPipelineTest {
         }
     }
 
-    @Test fun defaultSpeakerRuleEntersCatchUpWithoutAnInjectedRule() {
+    @Test fun defaultSpeakerPlaybackDoesNotRunUnqualifiedCatchUp() {
         Fixture().use { f ->
-            f.output.catchUpRoute = AudioCatchUpRoute(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, 1)
-            f.buildCatchUpBacklog()
-            val refill = checkNotNull(f.player.catchUpRefill)
-            assertTrue(refill.eligible)
-            assertTrue(refill.qualified)
-            assertTrue(refill.extraRate > 0)
+            var routeReads = 0
+            f.output.catchUpRouteQuery = {
+                routeReads++
+                AudioCatchUpRoute(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, 1)
+            }
+            f.primeBurst()
+            repeat(12) { f.realtimePacket(960) }
+            assertTrue(f.regulation().bufferedFrames >= 8640)
+            assertTrue(f.player.sourceSubmittedFrames > 0)
+            assertTrue(f.resampler.compensations.isNotEmpty())
+            assertEquals(0, routeReads)
+            assertNull(f.player.catchUpRefill)
         }
     }
 
@@ -412,7 +421,7 @@ class AudioRefillPipelineTest {
         }
     }
 
-    @Test fun defaultAndroidEstimatedPcmDrainsQ5WhileVideoFollowsPresentedSource() {
+    @Test fun injectedAndroidEstimatedPcmDrainsQ5WhileVideoFollowsPresentedSource() {
         Fixture(maximumWrite = 137, estimatedSourceClock = true).use { f ->
             val video = Any()
             val led = AudioLedPresentation(estimated = true, androidEstimated = true).apply {
@@ -422,7 +431,7 @@ class AudioRefillPipelineTest {
             fun schedulingClock() = VideoSchedulingClock(0, f.now(), 0, 1_000_000)
             fun mode() = led.schedule(1_000_000, schedulingClock(), false, false).mode
             f.player.audioLedPresentation = led
-            f.output.catchUpRoute = AudioCatchUpRoute(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, 1)
+            f.enableCatchUp(AudioCatchUpClock.ESTIMATED, headUncertaintyNs = 2_000_000)
             f.output.provideAudibleProof = true
             f.buildCatchUpBacklog()
             val before = checkNotNull(f.player.catchUpRefill)
@@ -1374,10 +1383,10 @@ class AudioRefillPipelineTest {
         }
         var streamFrames = 0
             private set
-        fun enableCatchUp() {
+        fun enableCatchUp(mode: AudioCatchUpClock = AudioCatchUpClock.LEGACY, headUncertaintyNs: Long = 0) {
             output.catchUpRoute = AudioCatchUpRoute(2, 1)
-            player.injectCatchUpRulesForTest(listOf(AudioCatchUpRule("pcm", AudioCatchUpClock.LEGACY,
-                2, 0, releaseEvidenceId = null)))
+            player.injectCatchUpRulesForTest(listOf(AudioCatchUpRule("pcm", mode,
+                2, headUncertaintyNs, releaseEvidenceId = null)))
         }
         fun realtimePacket(frames: Int, mix: Int = 960, discontinuityUs: Long = 0) {
             if (mix > 0) output.mix(mix)

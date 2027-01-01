@@ -78,13 +78,17 @@ internal data class AudioCatchUpRule(
             route != null && route.deviceCount == 1 && route.deviceType == deviceType
 }
 
-// A null evidence ID denotes a local candidate. Do not publish it without paired device qualification.
-internal val defaultAudioCatchUpRules = listOf("pcm", "opus").flatMap { codec ->
+internal val audioCatchUpCandidates = listOf("pcm", "opus").flatMap { codec ->
     listOf(AudioCatchUpClock.LEGACY, AudioCatchUpClock.ESTIMATED).map { mode ->
         AudioCatchUpRule(codec, mode, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
             headUncertaintyNs = 2_000_000, releaseEvidenceId = null)
     }
 }
+
+internal fun qualifiedAudioCatchUpRules(candidates: List<AudioCatchUpRule>) =
+    candidates.filter { it.releaseEvidenceId != null }
+
+internal val defaultAudioCatchUpRules = qualifiedAudioCatchUpRules(audioCatchUpCandidates)
 
 internal data class AudioCatchUpRefill(
     val atNs: Long,

@@ -40,9 +40,9 @@ class AudioCatchUpTest {
         val external = checkNotNull(AudioCatchUpRouteTracker {}.apply { setActive(true) }
             .observe { listOf(headset) })
         val pcm = AudioFormat("pcm", 48_000, 2, byteArrayOf())
-        assertFalse(defaultAudioCatchUpRules.any { it.matches(pcm, multiple) })
+        assertFalse(audioCatchUpCandidates.any { it.matches(pcm, multiple) })
         assertEquals(2, multiple.deviceCount)
-        assertFalse(defaultAudioCatchUpRules.any { it.matches(pcm, external) })
+        assertFalse(audioCatchUpCandidates.any { it.matches(pcm, external) })
         assertEquals(AudioDeviceInfo.TYPE_WIRED_HEADSET, external.deviceType)
         assertNull(AudioCatchUpRouteTracker {}.apply { setActive(true) }.observe { emptyList() })
         val lost = AudioCatchUpRouteTracker { failures++ }
@@ -169,7 +169,7 @@ class AudioCatchUpTest {
         val pcm = AudioFormat("pcm", 48_000, 2, byteArrayOf())
         val speaker = AudioCatchUpRoute(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, 1)
         fun eligible(format: AudioFormat, route: AudioCatchUpRoute?) =
-            defaultAudioCatchUpRules.any { it.matches(format, route) }
+            audioCatchUpCandidates.any { it.matches(format, route) }
 
         for (codec in listOf("pcm", "opus")) {
             val legacy = pcm.copy(codec = codec)
@@ -190,6 +190,14 @@ class AudioCatchUpTest {
             }
         }
         assertFalse(eligible(pcm.copy(codec = "opus", estimatedSourceClock = true), speaker))
+    }
+
+    @Test fun defaultPolicyKeepsOnlyRulesWithRecordedReleaseEvidence() {
+        val candidate = audioCatchUpCandidates.first()
+        val fixtureQualified = candidate.copy(releaseEvidenceId = "test-evidence")
+        assertEquals(listOf(fixtureQualified),
+            qualifiedAudioCatchUpRules(listOf(candidate, fixtureQualified)))
+        assertTrue(defaultAudioCatchUpRules.isEmpty())
     }
 
     @Test fun speakerRuleCannotEnableAnExactClockWithTheCurrentSpliceRenderer() {
