@@ -334,7 +334,7 @@ abstract class TrackWorker(
         if (pressure == null) {
             if (guardAdmission == null) enqueue()
             publishRetention()
-            if (track == 2) lastAudioAdmissionNs = System.nanoTime()
+            if (track == 2 && packet.bytes.isNotEmpty()) lastAudioAdmissionNs = causalNowNs()
             if (activeCapture != null) {
                 val now = causalNowNs()
                 val checkpoint = InputCheckpoint(session, generation, now, ++causalQueueSequence,

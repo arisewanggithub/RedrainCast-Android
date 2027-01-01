@@ -4,6 +4,28 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AudioAdaptiveJitterBufferTest {
+    @Test fun copiedPcmChargeSurvivesPartialTrimAndConsumptionUntilTheFinalSpanOrClear() {
+        val fifo = AudioRegulator(48_000, 1)
+        fifo.startAfterPreroll()
+        val samples = ShortArray(6000)
+        val charge = AudioPcmCharge(samples.size * Short.SIZE_BYTES)
+        fifo.stageBatch(samples, listOf(MappedPcm(0, 200, 0, 200_000_000, 0),
+            MappedPcm(200, 5800, 4166, 5_800_000_000, 200_000_000)), active = false, charge = charge)
+        fifo.finishRefill(0, active = false)
+        assertEquals(480L, fifo.discardedFrames)
+        assertTrue(charge.retained)
+        fifo.consumed(5519)
+        assertTrue(charge.retained)
+        fifo.consumed(1)
+        assertFalse(charge.retained)
+        val next = AudioPcmCharge(200)
+        fifo.stageBatch(ShortArray(100), listOf(MappedPcm(0, 100, 125_000, 100_000_000,
+            6_000_000_000)), active = false, charge = next)
+        assertTrue(next.retained)
+        fifo.clear()
+        assertFalse(next.retained)
+    }
+
     private fun ceiling(rate: Int, ms: Int): Long {
         val target = rate.toLong() * ms / 1000
         return target + target / 10 + rate.toLong() * 60 / 1000

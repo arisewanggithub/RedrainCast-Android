@@ -128,6 +128,65 @@ class WindowsConfirmedPositionTest {
         }
     }
 
+    @Test fun sustainedCompressionCannotUseMaximumNativeCadenceEvenWithPerfectSourcePoints() {
+        val nominal = presentation()
+        val compressed = presentation()
+        for (tick in 0..4) {
+           val nativeUs = tick * 80_000L
+           val compressedUs = tick * 82_400L // The Q5 entry rate is +3%.
+           nominal.publish(audio, point(nativeUs))
+           compressed.publish(audio, point(compressedUs, nativeUs))
+           if (tick == 0) continue
+           val nominalPtsUs = nativeUs - 80_000
+           val delayedCompressedPtsUs = compressedUs - 82_400
+           val at = clock(nativeUs)
+           assertTrue(decision(nominal, nominalPtsUs, nativeUs).due)
+           assertNotNull(nominal.admit(video, basePts + nominalPtsUs, AudioLedPresentation.Mode.AUDIO,
+               false, false, at, { true }) { at.readAtNs })
+           assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO,
+               decision(compressed, delayedCompressedPtsUs, nativeUs).mode)
+           assertNull(compressed.admit(video, basePts + delayedCompressedPtsUs, AudioLedPresentation.Mode.AUDIO,
+               false, false, at, { true }) { at.readAtNs })
+        }
+    }
+
+    @Test fun exactSingleSourceCutKeepsAttestedPointButFencesWindowsAndContiguousProof() {
+        val rate = 48_000
+        val timeline = AudioPresentationTimeline(rate, trackPlayedSource = true)
+        val attested = AudioLedPresentation().apply {
+           install(1, video)
+           install(2, audio)
+        }
+        val windows = presentation()
+        fun write(startFrame: Int, frames: Int) {
+           timeline.write(true, 2, frames,
+               originalSourceStartUnits = basePts * rate + startFrame * 1_000_000L) { frames * 2 }
+        }
+        fun observe(frame: Long, stampUs: Long): AudioPresentationTimeline.SourceObservation {
+           val stamp = clock(stampUs).readAtNs
+           val observation = timeline.observeSource(
+               AudioOutputTiming(rate, 5760, 3840, frame, frame, 0, AudioClockSource.TIMESTAMP,
+                   timestampAtNs = stamp, qualifiedTimestampFrames = frame), stamp)
+           val point = checkNotNull(observation.point)
+           attested.publish(audio, point)
+           windows.publish(audio, point)
+           return observation
+        }
+        write(0, 1920)
+        write(1992, 1920) // The 72 frames between the accepted slices have no output.
+        observe(960, 20_000)
+        observe(1920, 40_000)
+        assertTrue(decision(windows, 20_000, 100_000).due)
+        val afterCut = observe(3840, 80_000)
+        assertEquals(basePts + 81_500L, afterCut.point?.ptsUs)
+        assertEquals(AudioPresentationTimeline.Coverage((basePts + 41_500L) * rate,
+           (basePts + 81_500L) * rate) to false, afterCut.coverage)
+        val now = clock(100_000).copy(positionUs = basePts + 101_500)
+        assertEquals(AudioLedPresentation.Decision(AudioLedPresentation.Mode.AUDIO, 0),
+           attested.schedule(basePts + 81_500, now, false, false))
+        assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO, decision(windows, 20_000, 100_000).mode)
+    }
+
     @Test fun invalidationReplacementAndRetirementRequireNewOwnerBrackets() {
         val p = presentation()
         p.publish(audio, point(0))

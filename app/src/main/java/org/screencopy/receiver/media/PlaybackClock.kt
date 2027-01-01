@@ -63,7 +63,11 @@ class PlaybackClock(
     private var audioStarted = false
     @Volatile private var resumingAudio = false
     private var recoveringAudio = false
-    @Volatile private var audioRecoveryFloorUs: Long? = null
+    private var audioRecoveryFloorUs: Long? = null
+    private var audioRecoverySource: AudioSourceClock? = null
+    private var audioRecoveryProofRequired = false
+    private var requireExactAudioRecovery = false
+    private var retiredExactCutoffUs: Long? = null
     private var audioRecoverySerial = 0L
     private var mappingRevision = 0L
     @Volatile internal var diagnosticSession = 0L
@@ -147,7 +151,15 @@ class PlaybackClock(
             if (serial <= audioRecoverySerial) return@mapped
             audioRecoverySerial = serial
         }
-        if (audioOwnsPlayback && !recoveringAudio) audioRecoveryFloorUs = observedAudio?.ptsUs
+        if (!recoveringAudio) {
+            audioRecoverySource = audioSource
+            audioRecoveryProofRequired = requireExactAudioRecovery
+            audioRecoveryFloorUs = when {
+                audioRecoveryProofRequired -> exactAudioRecoveryCutoffLocked()
+                audioOwnsPlayback -> observedAudio?.ptsUs
+                else -> null
+            }
+        }
         mappingRevision++
         recoveringAudio = true
         resumingAudio = true
@@ -159,6 +171,8 @@ class PlaybackClock(
         recoveringAudio = false
         resumingAudio = false
         audioRecoveryFloorUs = null
+        audioRecoverySource = null
+        audioRecoveryProofRequired = false
     }
 
     fun audioStartDelayUs(ptsUs: Long): Long {
@@ -183,11 +197,19 @@ class PlaybackClock(
     }
 
     fun awaitAudioStart(ptsUs: Long, running: () -> Boolean): Boolean =
-        awaitAudioStartObserved(ptsUs, {}, running = running)
+        awaitAudioStartObserved(ptsUs, {}, running = running) == AudioStartResult.READY
+
+    internal enum class AudioStartResult { READY, WAITING, TOO_LATE, STOPPED }
+
+    internal fun checkAudioRecoveryStartDeadline(startedAtNs: Long) {
+        if (nanoTime() - startedAtNs >= 10_000_000_000L)
+            throw PlaybackException("Audio recovery produced no usable source audio within ten seconds", "AUDIO_FAILED")
+    }
 
     internal fun awaitAudioStartObserved(ptsUs: Long, observed: (AudioStartDecision) -> Unit,
                                          waitForFuture: Boolean = true, startedAtNs: Long? = null,
-                                         running: () -> Boolean): Boolean {
+                                         enforceRecoveryDeadline: Boolean = false,
+                                         running: () -> Boolean): AudioStartResult {
         val started = startedAtNs ?: nanoTime()
         var publishedAt: Long? = null
         var publishedReason = -1
@@ -226,7 +248,7 @@ class PlaybackClock(
                     if (audioExpected && !audioStarted && !resumingAudio && basePtsUs < 0)
                         snapshotLocked(2) else null
                 }
-                if (preroll != null) { observed(preroll); return false }
+                if (preroll != null) { observed(preroll); return AudioStartResult.WAITING }
                 observeCallback()
                 var reason = 0
                 val snapshot = mapped(CausalEvidence.Mapping.ANCHOR) {
@@ -239,17 +261,19 @@ class PlaybackClock(
                     snapshotLocked(reason, delay)
                 }
                 snapshot?.let(observed)
-                if (reason == 3) return false
-                if (reason == 4) return true
-                if (nanoTime() - started >= if (resumingAudio) 10_000_000_000L else 3_000_000_000L)
-                    throw PlaybackException(if (resumingAudio) "Audio recovery produced no usable source audio within ten seconds"
-                        else "Audio startup did not complete within three seconds",
-                        if (resumingAudio) "AUDIO_FAILED" else "DECODER_FAILED")
+                if (reason == 4) {
+                    if (enforceRecoveryDeadline) checkAudioRecoveryStartDeadline(started)
+                    return AudioStartResult.READY
+                }
+                if (resumingAudio) checkAudioRecoveryStartDeadline(started)
+                else if (nanoTime() - started >= 3_000_000_000L)
+                    throw PlaybackException("Audio startup did not complete within three seconds", "DECODER_FAILED")
+                if (reason == 3) return AudioStartResult.TOO_LATE
                 sleepMs(2)
-                if (!waitForFuture) return false
+                if (!waitForFuture) return AudioStartResult.WAITING
             }
             synchronized(this) { snapshotLocked(5) }?.let(observed)
-            return false
+            return AudioStartResult.STOPPED
         } catch (error: Exception) {
             synchronized(this) { snapshotLocked(6) }?.let(observed)
             throw error
@@ -274,6 +298,8 @@ class PlaybackClock(
         return AudioSourceClock(ptsUs, sampleRate).also {
             audioSource = it
             playedAudioState = null
+            requireExactAudioRecovery = false
+            retiredExactCutoffUs = null
             observedOutputTiming = null
             observedAppliedOffsetUs = null
             coherentObservation = null
@@ -326,6 +352,18 @@ class PlaybackClock(
         checkNotNull(audioSource).written(sampleUs)
     }
 
+    @Synchronized internal fun submittedStretchedAudio(source: AudioSourceClock) {
+        if (audioSource !== source || requireExactAudioRecovery) return
+        requireExactAudioRecovery = true
+        if (recoveringAudio && audioRecoverySource === source) {
+            audioRecoveryProofRequired = true
+            audioRecoveryFloorUs = exactAudioRecoveryCutoffLocked()
+        }
+    }
+
+    private fun exactAudioRecoveryCutoffLocked(): Long? =
+        if (audioSource == null) retiredExactCutoffUs else playedAudioState?.cutoffUs
+
     internal fun monotonicNs(): Long = nanoTime()
 
     fun detachAudio() {
@@ -347,6 +385,7 @@ class PlaybackClock(
             if (source != null) {
                 basePtsUs = checkNotNull(positionLocked())
                 baseNs = nanoTime()
+                retiredExactCutoffUs = playedAudioState?.cutoffUs.takeIf { requireExactAudioRecovery }
             }
             resumingAudio = audioStarted || recoveringAudio
             audioPositionUs = null
@@ -365,7 +404,18 @@ class PlaybackClock(
         return synchronized(this) { positionLocked() }
     }
 
-    internal fun recoveryTrimPositionUs(): Long? = if (audioOwnsPlayback) audioRecoveryFloorUs else currentUs()
+    internal fun recoveryTrimPositionUs(): Long? {
+        if (!audioOwnsPlayback) observeCallback()
+        return synchronized(this) {
+            when {
+                audioRecoveryProofRequired || audioOwnsPlayback -> audioRecoveryFloorUs
+                requireExactAudioRecovery -> exactAudioRecoveryCutoffLocked()
+                else -> positionLocked()
+            }
+        }
+    }
+
+    @Synchronized internal fun recoveryRequiresExactCoverage(): Boolean = audioRecoveryProofRequired
 
     @Synchronized internal fun currentUsCached(): Long? = positionLocked()
 

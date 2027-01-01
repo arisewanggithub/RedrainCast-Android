@@ -27,7 +27,7 @@ internal interface AudioTimingDiagnostic {
 internal class PlatformAudioOutput private constructor(
     format: AudioFormat, failure: (String, String) -> Unit, platform: AudioOutputPlatform,
     private val prepared: (String) -> Unit
-) : AudioOutput, AudioTimingDiagnostic {
+) : AudioOutput, AudioTimingDiagnostic, PhysicalCatchUpOutput {
     constructor(format: AudioFormat, failure: (String, String) -> Unit) :
         this(format, failure, AndroidAudioOutputPlatform, { android.util.Log.i("ScreenCopyReceiver", it) })
     internal constructor(format: AudioFormat, failure: (String, String) -> Unit, platform: AudioOutputPlatform) :
@@ -54,6 +54,9 @@ internal class PlatformAudioOutput private constructor(
     }
     override val underrunCount: Int get() = device.underrunCount
     override val playbackActive: Boolean get() = device.isPlaying
+    override val catchUpRoute: AudioCatchUpRoute? get() = (device as? PhysicalCatchUpOutput)?.catchUpRoute
+    override val catchUpRouteInvalidated: Boolean
+        get() = (device as? PhysicalCatchUpOutput)?.catchUpRouteInvalidated == true
     override fun play() = device.play()
     override fun pause() = device.pause()
     override fun write(samples: ShortArray, offset: Int, count: Int) = device.write(samples, offset, count)
@@ -99,18 +102,22 @@ private object AndroidAudioOutputPlatform : AudioOutputPlatform {
 }
 
 private class AndroidRateAudioTrack(format: AudioFormat, bytes: Int, failure: (String, String) -> Unit) :
-    RateAudioTrack, AudioTimingDiagnostic {
+    RateAudioTrack, AudioTimingDiagnostic, PhysicalCatchUpOutput {
     override var timingCheckpoint: ((Int) -> Unit)? = null
     private val track: AudioTrack
     private val position: AudioPosition
-    @Volatile private var playing = false
-    @Volatile private var routeId: Int? = null
-    private val routeListener = AudioRouting.OnRoutingChangedListener {
-        val current = track.routedDevice?.id
-        val previous = routeId
-        routeId = current
-        if (playing && previous != null && previous != current)
-            failure("AUDIO_FAILED", "Audio output device changed; reconnect to reset playback timing")
+    private val routes = AudioCatchUpRouteTracker {
+        failure("AUDIO_FAILED", "Audio output device changed; reconnect to reset playback timing")
+    }
+    override val catchUpRoute: AudioCatchUpRoute?
+        get() = observeRoute()
+    override val catchUpRouteInvalidated: Boolean get() = routes.invalidated
+    private val routeListener = AudioRouting.OnRoutingChangedListener { observeRoute() }
+
+    private fun observeRoute(): AudioCatchUpRoute? = routes.observe {
+        val devices = if (android.os.Build.VERSION.SDK_INT >= 36) track.routedDevices
+            else listOfNotNull(track.routedDevice)
+        devices.map { AudioCatchUpDevice(it.id, it.type) }
     }
 
     init {
@@ -146,8 +153,8 @@ private class AndroidRateAudioTrack(format: AudioFormat, bytes: Int, failure: (S
     override val speed: Float get() = track.playbackParams.speed
     override val pitch: Float get() = track.playbackParams.pitch
     override val failOnUnsupported: Boolean get() = track.playbackParams.audioFallbackMode == PlaybackParams.AUDIO_FALLBACK_MODE_FAIL
-    override fun play() { playing = true; track.play() }
-    override fun pause() { playing = false; track.pause() }
+    override fun play() { track.play(); routes.setActive(true) }
+    override fun pause() { routes.setActive(false); track.pause() }
     override fun write(samples: ShortArray, offset: Int, count: Int): Int = synchronized(position) {
         val written = track.write(samples, offset, count, AudioTrack.WRITE_NON_BLOCKING)
         check(written <= count && (written <= 0 || written % channels == 0)) { "AudioTrack returned an invalid sample count" }
@@ -162,7 +169,7 @@ private class AndroidRateAudioTrack(format: AudioFormat, bytes: Int, failure: (S
         position.speed(track.playbackParams.speed)
     }
     override fun close() {
-        playing = false
+        routes.setActive(false)
         try { track.removeOnRoutingChangedListener(routeListener) } finally { track.release() }
     }
 }

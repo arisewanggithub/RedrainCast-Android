@@ -9,14 +9,15 @@ internal class AudioLedPresentation(val estimated: Boolean = false,
     private companion object {
         const val MAX_SKEW_US = 50_000L
         // Two ~40 ms native advances leave one advance of jitter room, below native freshness.
-        const val PRESENTATION_DELAY_NS = 80_000_000L
-        const val MAX_ANCHOR_GAP_NS = PRESENTATION_DELAY_NS
+        const val MAX_ANCHOR_GAP_NS = DeviceFrameBracket.MAX_GAP_NS
+        const val PRESENTATION_DELAY_NS = MAX_ANCHOR_GAP_NS
         const val MAX_HISTORY_NS = PRESENTATION_DELAY_NS + MAX_ANCHOR_GAP_NS
         const val MAX_ANCHORS = 64
     }
+    private data class Anchor(val point: PlayedSourcePoint, val connects: Boolean = false)
     private data class State(val video: Any? = null, val audio: Any? = null,
                              val source: PlayedSourcePoint? = null, val progress: PlayedSourcePoint? = null,
-                             val anchors: List<PlayedSourcePoint> = emptyList(),
+                             val anchors: List<Anchor> = emptyList(),
                              val interpolateAndroid: Boolean = false,
                              val stopped: Boolean = false, val videoClosed: Boolean = false)
     private val state = AtomicReference(State())
@@ -62,8 +63,21 @@ internal class AudioLedPresentation(val estimated: Boolean = false,
         state.updateAndGet {
             val previous = it.progress
             if (it.audio !== audio) it
+            else if (previous != null && source.ptsUs == previous.ptsUs &&
+                source.timestampNs == previous.timestampNs && source.region == previous.region &&
+                (source.deviceFrame == previous.deviceFrame || previous.deviceFrame == null)) {
+                if (previous.deviceFrame == null && source.deviceFrame != null && it.source == previous) {
+                    val mapped = source.copy(bracket = null)
+                    val last = it.anchors.lastOrNull()
+                    it.copy(source = mapped, progress = mapped, anchors = if (last != null && last.point == previous)
+                        it.anchors.dropLast(1) + last.copy(point = mapped) else it.anchors)
+                } else it
+            }
             else if (previous != null &&
-                (source.ptsUs <= previous.ptsUs || source.timestampNs <= previous.timestampNs)) {
+                (source.ptsUs < previous.ptsUs || source.timestampNs <= previous.timestampNs ||
+                    (source.ptsUs == previous.ptsUs && source.deviceFrame == null) ||
+                    (previous.deviceFrame != null && source.deviceFrame != null &&
+                        source.deviceFrame <= previous.deviceFrame))) {
                 if (interpolates(it) && source != previous)
                     it.copy(source = null, anchors = emptyList()) else it
             }
@@ -72,16 +86,26 @@ internal class AudioLedPresentation(val estimated: Boolean = false,
         }
     }
 
-    private fun appendAnchor(anchors: List<PlayedSourcePoint>, source: PlayedSourcePoint): List<PlayedSourcePoint> {
-        val previous = anchors.lastOrNull() ?: return listOf(source)
+    private fun appendAnchor(anchors: List<Anchor>, source: PlayedSourcePoint): List<Anchor> {
+        val previous = anchors.lastOrNull()?.point ?: return listOf(Anchor(source))
         val elapsedNs = source.timestampNs - previous.timestampNs
-        val advanceUs = source.ptsUs - previous.ptsUs
         // A gross rate discontinuity is not a new interpolation slope. Normal SWR drift is far smaller.
-        if (source.region != previous.region || elapsedNs !in 1..MAX_ANCHOR_GAP_NS ||
-            advanceUs !in 1..MAX_ANCHOR_GAP_NS / 1000 ||
-            advanceUs < elapsedNs / 2000 || advanceUs > elapsedNs / 500)
-            return listOf(source)
-        return (anchors.dropWhile { source.timestampNs - it.timestampNs > MAX_HISTORY_NS } + source)
+        if (source.region != previous.region || elapsedNs !in 1..MAX_ANCHOR_GAP_NS)
+            return listOf(Anchor(source))
+        val startsDeviceMapping = previous.deviceFrame == null && source.deviceFrame != null
+        if (!startsDeviceMapping && (source.deviceFrame != null || previous.deviceFrame != null)) {
+            val bracket = source.bracket ?: return listOf(Anchor(source))
+            if (bracket.leftFrame != previous.deviceFrame || bracket.rightFrame != source.deviceFrame ||
+                !bracket.matchesCadence(elapsedNs))
+                return listOf(Anchor(source))
+        } else if (!startsDeviceMapping) {
+            val advanceUs = source.ptsUs - previous.ptsUs
+            if (advanceUs !in 1..MAX_ANCHOR_GAP_NS / 1000 ||
+                advanceUs < elapsedNs / 2000 || advanceUs > elapsedNs / 500)
+                return listOf(Anchor(source))
+        }
+        return (anchors.dropWhile { source.timestampNs - it.point.timestampNs > MAX_HISTORY_NS } +
+            Anchor(source, connects = !startsDeviceMapping))
             .takeLast(MAX_ANCHORS)
     }
 
@@ -99,13 +123,18 @@ internal class AudioLedPresentation(val estimated: Boolean = false,
         val targetNs = now - PRESENTATION_DELAY_NS
         val anchors = current.anchors
         for (index in 1 until anchors.size) {
-            val left = anchors[index - 1]
-            val right = anchors[index]
+            val left = anchors[index - 1].point
+            val right = anchors[index].point
             if (targetNs < left.timestampNs) return null
             if (targetNs > right.timestampNs) continue
+            if (!anchors[index].connects) {
+                if (targetNs < right.timestampNs) return null
+                continue
+            }
             if (now - left.timestampNs !in 0..MAX_HISTORY_NS) return null
             val elapsedNs = targetNs - left.timestampNs
             val spanNs = right.timestampNs - left.timestampNs
+            right.bracket?.let { return it.resolve(elapsedNs, spanNs).coerceAtMost(latest.ptsUs) }
             return (left.ptsUs + elapsedNs * (right.ptsUs - left.ptsUs) / spanNs)
                 .coerceAtMost(latest.ptsUs)
         }
@@ -184,7 +213,23 @@ internal class AudioLedPresentation(val estimated: Boolean = false,
     }
 }
 
-internal data class PlayedSourcePoint(val ptsUs: Long, val timestampNs: Long, val region: Long = 0)
+/** Immutable snapshot of accepted writes between two native DAC anchors; used only for scheduling. */
+internal class DeviceFrameBracket(val leftFrame: Long, val rightFrame: Long, val leftTimestampNs: Long, rate: Int,
+                                  private val positionAt: (Long) -> Long) {
+    companion object {
+        const val MAX_GAP_NS = 80_000_000L
+    }
+    private val deviceDurationNs = (rightFrame - leftFrame) * 1_000_000_000L / rate
+    fun matchesCadence(spanNs: Long) = spanNs in 1..MAX_GAP_NS && deviceDurationNs in spanNs / 2..spanNs * 2
+    fun resolve(elapsedNs: Long, spanNs: Long) =
+        positionAt(leftFrame + elapsedNs * (rightFrame - leftFrame) / spanNs)
+}
+
+internal data class PlayedSourcePoint(val ptsUs: Long, val timestampNs: Long, val region: Long = 0,
+                                     val deviceFrame: Long? = null, val bracket: DeviceFrameBracket? = null) {
+    fun freshForCatchUp(nowNs: Long) = nowNs - timestampNs in 0..AudioPosition.TIMESTAMP_VALID_NS &&
+        bracket?.let { nowNs - it.leftTimestampNs in 0..AudioPosition.TIMESTAMP_VALID_NS } == true
+}
 
 /** The video lane can wait on one AU at a time; freeze its deadline outcome across later clock changes. */
 internal class ManualAudioAdmission(private val nanoTime: () -> Long = System::nanoTime) {

@@ -1,6 +1,7 @@
 package org.screencopy.receiver.ui
 
 import android.app.Activity
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -22,6 +23,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
 import org.robolectric.annotation.GraphicsMode
 import org.screencopy.receiver.media.*
+import java.util.Locale
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30])
@@ -192,6 +194,65 @@ class PlaybackStatisticsOverlayTest {
                 overlay.show(original.copy(input = original.input.copy(audio = null)), width, height)
                 assertEquals("N/A", overlay.findViewWithTag<TextView>("value:arrivalJitterMs").text.toString())
             }
+        } finally { controller.pause().stop().destroy() }
+    }
+
+    @Test fun requestedQ5SpeedRendersInNormalAndCompactPanelsAndClearsWhenMissingOrStale() {
+        fun requesting(snapshot: PlaybackStatisticsSnapshot, basisPoints: Int) = snapshot.copy(
+            input = snapshot.input.copy(audio = checkNotNull(snapshot.input.audio)
+                .copy(requestedQ5ExtraBasisPoints = basisPoints)))
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        try {
+            val english = activity.createConfigurationContext(Configuration(activity.resources.configuration).apply {
+                setLocale(Locale.US)
+            })
+            val density = english.resources.displayMetrics.density
+            for ((widthDp, heightDp) in listOf(800 to 800, 400 to 800, 800 to 360)) {
+                val width = (widthDp * density).toInt()
+                val height = (heightDp * density).toInt()
+                val parent = FrameLayout(activity)
+                val overlay = PlaybackStatisticsOverlay(english)
+                parent.addView(overlay, FrameLayout.LayoutParams(-1, -2))
+                activity.setContentView(parent)
+                val nominal = snapshot().copy(sampledAtMs = 1000)
+                val active = requesting(nominal, 800)
+                val missing = nominal.copy(input = nominal.input.copy(audio = null))
+                for ((source, expected) in listOf(nominal to "1.00×", active to "1.08× · Catching up",
+                    requesting(nominal, 1) to "1.0001× · Catching up",
+                    requesting(nominal, 25) to "1.0025× · Catching up",
+                    requesting(nominal, 50) to "1.01× · Catching up",
+                    active.forDisplay(3501) to "N/A", active to "1.08× · Catching up", missing to "N/A")) {
+                    overlay.show(source, width, height)
+                    parent.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+                    parent.layout(0, 0, width, height)
+                    val section = checkNotNull(overlay.findViewWithTag<ViewGroup>("section:AUDIO"))
+                    val label = checkNotNull(section.findViewWithTag<TextView>("label:requestedQ5Speed"))
+                    val value = checkNotNull(section.findViewWithTag<TextView>("value:requestedQ5Speed"))
+                    assertEquals(if (minOf(widthDp, heightDp) < 600) "Q5 req. speed" else "Requested Q5 speed",
+                        label.text.toString())
+                    assertEquals("Requested Q5 speed", label.contentDescription.toString())
+                    assertEquals(expected, value.text.toString())
+                    assertTrue(overlay.text.contains("Requested Q5 speed: $expected"))
+                    for (cell in listOf(label, value)) {
+                        assertTrue(cell.width > 0 && cell.lineCount > 0)
+                        assertEquals(cell.text.length, cell.layout.getLineEnd(cell.lineCount - 1))
+                        assertTrue(cell.layout.height <= cell.height - cell.compoundPaddingTop - cell.compoundPaddingBottom)
+                        repeat(cell.lineCount) { line ->
+                            assertTrue(cell.layout.getLineRight(line) <=
+                                cell.width - cell.compoundPaddingLeft - cell.compoundPaddingRight + 1)
+                            assertEquals(0, cell.layout.getEllipsisCount(line))
+                        }
+                    }
+                }
+            }
+            val french = activity.createConfigurationContext(Configuration(activity.resources.configuration).apply {
+                setLocale(Locale.FRANCE)
+            })
+            val localized = PlaybackStatisticsOverlay(french)
+            localized.show(requesting(snapshot(), 1), 400, 800)
+            assertTrue(localized.findViewWithTag<TextView>("value:requestedQ5Speed").text.startsWith("1,0001×"))
         } finally { controller.pause().stop().destroy() }
     }
 
