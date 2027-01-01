@@ -5,9 +5,6 @@ import java.util.concurrent.atomic.AtomicReference
 
 internal enum class AudioCatchUpClock { LEGACY, ATTESTED, ESTIMATED, WINDOWS_ESTIMATED }
 
-internal fun AudioCatchUpClock.supportsSpliceCatchUp() =
-    this == AudioCatchUpClock.LEGACY || this == AudioCatchUpClock.ESTIMATED
-
 internal fun AudioFormat.catchUpClock(): AudioCatchUpClock = when {
     windowsEstimatedSourceClock -> AudioCatchUpClock.WINDOWS_ESTIMATED
     estimatedSourceClock -> AudioCatchUpClock.ESTIMATED
@@ -15,7 +12,17 @@ internal fun AudioFormat.catchUpClock(): AudioCatchUpClock = when {
     else -> AudioCatchUpClock.LEGACY
 }
 
-internal data class AudioCatchUpRoute(val deviceType: Int, val generation: Long, val deviceCount: Int = 1)
+internal fun AudioFormat.spliceCatchUpClock(): AudioCatchUpClock? = when (val mode = catchUpClock()) {
+    AudioCatchUpClock.LEGACY -> mode
+    AudioCatchUpClock.ESTIMATED -> mode.takeIf { codec == "pcm" || sourcePcmOriginUs != null }
+    AudioCatchUpClock.ATTESTED, AudioCatchUpClock.WINDOWS_ESTIMATED -> null
+}
+
+internal data class AudioCatchUpRoute(val deviceType: Int, val generation: Long, val deviceCount: Int = 1) {
+    fun isSinglePhysicalSink() = deviceCount == 1 &&
+        deviceType != AudioDeviceInfo.TYPE_UNKNOWN && deviceType != AudioDeviceInfo.TYPE_REMOTE_SUBMIX &&
+        deviceType != AudioDeviceInfo.TYPE_BLE_BROADCAST
+}
 
 internal interface PhysicalCatchUpOutput {
     val catchUpRoute: AudioCatchUpRoute?
@@ -59,36 +66,6 @@ internal class AudioCatchUpRouteTracker(private val onChanged: () -> Unit) {
         return null
     }
 }
-
-internal data class AudioCatchUpRule(
-    val codec: String,
-    val clock: AudioCatchUpClock,
-    val deviceType: Int,
-    val headUncertaintyNs: Long,
-    val releaseEvidenceId: String?
-) {
-    init {
-        require(headUncertaintyNs in 0..100_000_000)
-        require(releaseEvidenceId == null || releaseEvidenceId.isNotBlank())
-    }
-
-    fun matches(format: AudioFormat, route: AudioCatchUpRoute?) =
-        codec == format.codec && clock == format.catchUpClock() && clock.supportsSpliceCatchUp() &&
-            (clock != AudioCatchUpClock.ESTIMATED || codec == "pcm" || format.sourcePcmOriginUs != null) &&
-            route != null && route.deviceCount == 1 && route.deviceType == deviceType
-}
-
-internal val audioCatchUpCandidates = listOf("pcm", "opus").flatMap { codec ->
-    listOf(AudioCatchUpClock.LEGACY, AudioCatchUpClock.ESTIMATED).map { mode ->
-        AudioCatchUpRule(codec, mode, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
-            headUncertaintyNs = 2_000_000, releaseEvidenceId = null)
-    }
-}
-
-internal fun qualifiedAudioCatchUpRules(candidates: List<AudioCatchUpRule>) =
-    candidates.filter { it.releaseEvidenceId != null }
-
-internal val defaultAudioCatchUpRules = qualifiedAudioCatchUpRules(audioCatchUpCandidates)
 
 internal data class AudioCatchUpRefill(
     val atNs: Long,
@@ -193,13 +170,14 @@ internal class AudioCatchUpController(private val sampleRate: Int) {
 internal data class AudioCatchUpPadding(
     val timing: AudioOutputTiming, val acceptedSourceFrames: Int, val silenceEnd: Long
 ) {
-    fun hasReserve(nowNs: Long, uncertaintyNs: Long): Boolean {
-        val at = timing.positionAtNs ?: return false
+    fun hasReserve(nowNs: Long, headMarginFrames: Long): Boolean {
+        val at = timing.headObservationAtNs ?: return false
         val age = nowNs - at
         if (age !in 0..100_000_000 || timing.consumedFrames < silenceEnd || timing.bufferFrames < 2) return false
         val rate = timing.sampleRate
-        val consumed = ((age + uncertaintyNs) * rate + 999_999_999) / 1_000_000_000
-        val reserve = timing.submittedFrames - timing.consumedFrames + acceptedSourceFrames - consumed
-        return reserve * 1000 >= minOf(rate * 10L, timing.bufferFrames * 500L)
+        val consumed = (age * rate + 999_999_999) / 1_000_000_000
+        val minReserve = (minOf(rate * 10L, timing.bufferFrames * 500L) + 999) / 1000
+        val available = timing.submittedFrames - timing.consumedFrames + acceptedSourceFrames - consumed
+        return headMarginFrames <= available - minReserve
     }
 }

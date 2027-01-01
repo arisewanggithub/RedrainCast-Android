@@ -119,6 +119,7 @@ internal class AudioAdaptiveBufferController(private val rate: Int, allowPtsReor
         private const val PROGRESS_NS = 250_000_000L
         private const val ACTIVITY_NS = 250_000_000L
         private const val SOFT_PRESSURE_NS = 40_000_000L
+        private const val NANOS_PER_SECOND = 1_000_000_000L
     }
     private val estimator = AudioPtsArrivalJitterEstimator(allowPtsReordering)
     private var targetMs = MIN_TARGET_MS
@@ -128,6 +129,8 @@ internal class AudioAdaptiveBufferController(private val rate: Int, allowPtsReor
     private var headAtNs: Long? = null
     private var headFrames: Long? = null
     private var advancedAtNs: Long? = null
+    private var headDeficitFrameNs = 0L
+    private var lastHeadBurstFrames = 0L
     private var activityAtNs: Long? = null
     private var softPressureSince: Long? = null
 
@@ -174,9 +177,26 @@ internal class AudioAdaptiveBufferController(private val rate: Int, allowPtsReor
     fun headProgressIsRecent(nowNs: Long): Boolean =
         recent(nowNs, headAtNs, OBSERVATION_NS) && recent(nowNs, advancedAtNs, PROGRESS_NS)
 
+    private fun roundUpHeadFrames(frameNs: Long) =
+        frameNs / NANOS_PER_SECOND + if (frameNs % NANOS_PER_SECOND == 0L) 0 else 1
+
+    private fun remainingHeadDeficit(surplusFramesRoundedUp: Long, expectedFrameNs: Long): Long {
+        if (surplusFramesRoundedUp == 0L) return headDeficitFrameNs
+        // Split the surplus before multiplying so even a large head jump can be compared safely.
+        val wholeFrames = surplusFramesRoundedUp - 1
+        if (wholeFrames > headDeficitFrameNs / NANOS_PER_SECOND) return 0L
+        val partialFrameNs = NANOS_PER_SECOND - expectedFrameNs % NANOS_PER_SECOND
+        return (headDeficitFrameNs - wholeFrames * NANOS_PER_SECOND - partialFrameNs).coerceAtLeast(0L)
+    }
+
+    fun catchUpHeadMarginFrames(): Long? {
+        if (advancedAtNs == null) return null
+        return maxOf(roundUpHeadFrames(headDeficitFrameNs), lastHeadBurstFrames)
+    }
+
     fun observeHead(nowNs: Long, timing: AudioOutputTiming, active: Boolean) {
         expireActivity(nowNs)
-        val at = timing.positionAtNs
+        val at = timing.headObservationAtNs
         val previousAt = headAtNs
         val previousHead = headFrames
         if (!active || timing.virtualDiscard) {
@@ -193,7 +213,21 @@ internal class AudioAdaptiveBufferController(private val rate: Int, allowPtsReor
         if (discontinuity) resetHead()
         else {
             if (!recent(nowNs, advancedAtNs, PROGRESS_NS)) eligibleSince = null
-            if (previousHead != null && timing.consumedFrames > previousHead) advancedAtNs = at
+            if (previousAt != null && previousHead != null) {
+                val expectedFrameNs = (at - previousAt) * rate
+                val advanced = timing.consumedFrames - previousHead
+                val surplus = (advanced - expectedFrameNs / NANOS_PER_SECOND).coerceAtLeast(0L)
+                // Only a flat head adds lag; ordinary oscillator skew during progress does not.
+                headDeficitFrameNs = when {
+                    timing.consumedFrames == timing.submittedFrames -> 0L // A confirmed empty client queue has no hidden consumption.
+                    advanced == 0L -> minOf(headDeficitFrameNs, Long.MAX_VALUE - expectedFrameNs) + expectedFrameNs
+                    else -> remainingHeadDeficit(surplus, expectedFrameNs)
+                }
+                if (advanced > 0) {
+                    lastHeadBurstFrames = surplus
+                    advancedAtNs = at
+                }
+            }
         }
         headAtNs = at
         headFrames = timing.consumedFrames
@@ -252,6 +286,8 @@ internal class AudioAdaptiveBufferController(private val rate: Int, allowPtsReor
         headAtNs = null
         headFrames = null
         advancedAtNs = null
+        headDeficitFrameNs = 0
+        lastHeadBurstFrames = 0
         softPressureSince = null
     }
 
@@ -377,6 +413,7 @@ internal class AudioRegulator(private val rate: Int, private val channels: Int, 
     fun observeHead(nowNs: Long, timing: AudioOutputTiming, active: Boolean) =
         adaptive.observeHead(nowNs, timing, active)
     fun headProgressIsRecent(nowNs: Long) = adaptive.headProgressIsRecent(nowNs)
+    fun catchUpHeadMarginFrames() = adaptive.catchUpHeadMarginFrames()
 
     fun stageBatch(samples: ShortArray, spans: List<MappedPcm>, active: Boolean,
         charge: AudioPcmCharge? = null) {

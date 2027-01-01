@@ -64,6 +64,117 @@ class AudioAdaptiveJitterBufferTest {
         fun mature() { repeat(301) { tick(output = false) } }
     }
 
+    @Test fun liveReserveDistinguishesRegularTwelveMillisecondPollsFromStalledPublication() {
+        for (stalled in listOf(false, true)) {
+            val d = Driver(48_000)
+            fun poll(advanceFrames: Long) {
+                d.now += 12_000_000
+                d.head += advanceFrames
+                d.observation()
+            }
+            fun hasReserve(queuedFrames: Long, acceptedFrames: Int): Boolean {
+                val timing = AudioOutputTiming(d.rate, 960, d.head + queuedFrames, d.head, d.head,
+                    null, AudioClockSource.HEAD_UNAVAILABLE, positionAtNs = d.now)
+                return AudioCatchUpPadding(timing, acceptedFrames, silenceEnd = 0)
+                    .hasReserve(d.now, checkNotNull(d.controller.catchUpHeadMarginFrames()))
+            }
+            d.observation()
+            poll(576)
+            assertTrue(hasReserve(384, 576))
+            poll(if (stalled) 0 else 576)
+            assertEquals(!stalled, if (stalled) hasReserve(960, 0) else hasReserve(384, 576))
+            poll(if (stalled) 1152 else 576)
+            assertEquals(!stalled, hasReserve(384, 576))
+            poll(576)
+            assertTrue(hasReserve(384, 576))
+        }
+    }
+
+    @Test fun nominalProgressCannotEraseHeadDebtAndPartialRepaymentKeepsTheReserveBlocked() {
+        val d = Driver(48_000)
+        fun poll(advanceFrames: Long) {
+            d.now += 20_000_000
+            d.head += advanceFrames
+            d.observation()
+        }
+        fun assertReserve(margin: Long, qualified: Boolean) {
+            assertEquals(margin, d.controller.catchUpHeadMarginFrames())
+            val timing = AudioOutputTiming(d.rate, 1920, d.head + 1200, d.head, d.head,
+                null, AudioClockSource.HEAD_UNAVAILABLE, positionAtNs = d.now)
+            assertEquals(qualified, AudioCatchUpPadding(timing, 0, 0).hasReserve(d.now, margin))
+        }
+        d.observation()
+        poll(960)
+        poll(0)
+        repeat(2) {
+            poll(960)
+            assertReserve(960, qualified = false)
+        }
+        poll(1080)
+        assertReserve(840, qualified = false)
+        poll(959)
+        assertReserve(840, qualified = false)
+        poll(1800)
+        assertReserve(840, qualified = false) // Debt is paid, but the burst still matters.
+        poll(960)
+        assertReserve(0, qualified = true)
+
+        poll(0)
+        assertReserve(960, qualified = false)
+        d.observation(active = false)
+        assertNull(d.controller.catchUpHeadMarginFrames())
+        d.observation()
+        poll(960)
+        assertReserve(0, qualified = true)
+
+        poll(0)
+        d.submitted = d.head
+        d.observation()
+        assertEquals(0L, d.controller.catchUpHeadMarginFrames())
+    }
+
+    @Test fun aSlightlySlowButContinuouslyAdvancingHeadDoesNotAccumulateStallDebt() {
+        val d = Driver(48_000)
+        d.observation()
+        repeat(36_000) { poll ->
+            d.now += 20_000_000
+            d.head += if (poll % 10 == 9) 959L else 960L
+            d.submitted = d.head + 3921
+            d.observation()
+            assertTrue(d.controller.headProgressIsRecent(d.now))
+            assertEquals(0L, d.controller.catchUpHeadMarginFrames())
+        }
+        val timing = AudioOutputTiming(d.rate, 3921, d.submitted, d.head, d.head, null,
+            AudioClockSource.HEAD_UNAVAILABLE, positionAtNs = d.now)
+        assertTrue(AudioCatchUpPadding(timing, 0, 0)
+            .hasReserve(d.now, checkNotNull(d.controller.catchUpHeadMarginFrames())))
+    }
+
+    @Test fun fractionalStallsFullyRepaidEachCycleDoNotAccumulateDebt() {
+        val d = Driver(48_000)
+        fun poll(elapsedNs: Long, advanced: Long) {
+            d.now += elapsedNs
+            d.head += advanced
+            d.submitted = d.head + 3921
+            d.observation()
+        }
+        d.observation()
+        poll(20_000_000, 960)
+        repeat(8_000) {
+            poll(4_990_000, 0)
+            assertEquals(240L, d.controller.catchUpHeadMarginFrames())
+            poll(15_010_000, 960)
+            assertEquals(240L, d.controller.catchUpHeadMarginFrames())
+        }
+        poll(20_000_000, 960)
+        assertEquals(0L, d.controller.catchUpHeadMarginFrames())
+
+        poll(4_995_000, 0) // 239.76 frames of debt.
+        poll(15_010_000, 960) // Repays 239.52 frames, not 240.
+        poll(20_000_000, 960) // Clears the burst allowance, not the 0.24-frame residual.
+        assertEquals(1L, d.controller.catchUpHeadMarginFrames())
+    }
+
     @Test fun exactPressureAndDecreaseBoundariesUseFrameRounding() {
         for (rate in listOf(44_100, 48_000, 96_000)) {
             val d = Driver(rate)
