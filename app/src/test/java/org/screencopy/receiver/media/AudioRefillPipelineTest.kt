@@ -66,8 +66,10 @@ class AudioRefillPipelineTest {
             assertEquals(480, f.retainedInputBytes())
             val storageBytes = AudioBacklogStretcher.retainedBytes(48_000, 2) * 3
             f.reserveInputBytes(1024 * 1024 - storageBytes)
-            f.output.mix(f.output.buffered.toInt())
-            f.advance(20_000_000)
+            val remainingPcm = f.regulation().bufferedFrames
+            assertTrue(remainingPcm in 120..(f.output.buffered - 480).toInt())
+            f.output.mix(remainingPcm)
+            f.advance(remainingPcm * 1_000_000_000L / 48_000)
             f.armCatchUpRateForCurrentRefill()
             f.pump()
             assertEquals(0, f.regulation().bufferedFrames)
@@ -273,20 +275,34 @@ class AudioRefillPipelineTest {
         }
     }
 
-    @Test fun defaultSpeakerPlaybackDoesNotRunUnqualifiedCatchUp() {
+    @Test fun defaultMultipleSinksKeepOrdinaryDriftCompensation() {
         Fixture().use { f ->
-            var routeReads = 0
-            f.output.catchUpRouteQuery = {
-                routeReads++
-                AudioCatchUpRoute(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, 1)
-            }
+            f.output.catchUpRoute = AudioCatchUpRoute(AudioDeviceInfo.TYPE_UNKNOWN, 1, deviceCount = 2)
             f.primeBurst()
             repeat(12) { f.realtimePacket(960) }
             assertTrue(f.regulation().bufferedFrames >= 8640)
             assertTrue(f.player.sourceSubmittedFrames > 0)
             assertTrue(f.resampler.compensations.isNotEmpty())
-            assertEquals(0, routeReads)
-            assertNull(f.player.catchUpRefill)
+            val refill = checkNotNull(f.player.catchUpRefill)
+            assertFalse(refill.eligible)
+            assertEquals(0, refill.extraRate)
+        }
+    }
+
+    @Test fun defaultIndependentOpusOnUsbUsesLiveReserveAndCancelsOnHeadPublicationStall() {
+        Fixture(codec = "opus").use { f ->
+            f.output.catchUpRoute = AudioCatchUpRoute(AudioDeviceInfo.TYPE_USB_HEADSET, 1)
+            f.buildCatchUpBacklog()
+            assertTrue(checkNotNull(f.player.catchUpRefill).qualified)
+            f.advance(75_000_000)
+            f.pump()
+            f.output.mix(3600)
+            f.realtimePacket(960, mix = 0)
+            val blocked = checkNotNull(f.player.catchUpRefill)
+            assertTrue(blocked.eligible)
+            assertFalse(blocked.qualified)
+            assertEquals(0, blocked.extraRate)
+            assertTrue(f.output.speedChanges.all { it == 1f })
         }
     }
 
@@ -408,21 +424,27 @@ class AudioRefillPipelineTest {
             repeat(10) { f.realtimePacket(960) }
             f.resampler.compensations.toList().also { assertTrue(it.isNotEmpty()) }
         }
-        for (route in listOf(null, AudioCatchUpRoute(3, 1), AudioCatchUpRoute(2, 1))) {
-            Fixture(sourceClockQualified = route?.deviceType == 2).use { f ->
-                f.enableCatchUp()
-                f.output.catchUpRoute = route
+        for (windows in listOf(false, true)) {
+            Fixture(sourceClockQualified = !windows, estimatedSourceClock = windows,
+                windowsEstimatedSourceClock = windows).use { f ->
+                f.output.catchUpRouteQuery = { error("Exact-clock path must not query the catch-up route") }
                 f.primeBurst()
                 repeat(10) { f.realtimePacket(960) }
-                assertFalse(checkNotNull(f.player.catchUpRefill).eligible)
-                assertEquals(0, checkNotNull(f.player.catchUpRefill).extraRate)
+                assertNull(f.player.catchUpRefill)
                 assertEquals(baseline, f.resampler.compensations)
             }
         }
     }
 
-    @Test fun injectedAndroidEstimatedPcmDrainsQ5WhileVideoFollowsPresentedSource() {
-        Fixture(maximumWrite = 137, estimatedSourceClock = true).use { f ->
+    @Test fun defaultAndroidEstimatedPcmAndMappedOpusDrainQ5WhileVideoFollowsPresentedSource() {
+        for ((codec, deviceType) in listOf("pcm" to AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+            "opus" to AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)) {
+            verifyEstimatedCatchUp(codec, deviceType)
+        }
+    }
+
+    private fun verifyEstimatedCatchUp(codec: String, deviceType: Int) {
+        Fixture(maximumWrite = 137, estimatedSourceClock = true, codec = codec).use { f ->
             val video = Any()
             val led = AudioLedPresentation(estimated = true, androidEstimated = true).apply {
                 install(1, video)
@@ -431,7 +453,7 @@ class AudioRefillPipelineTest {
             fun schedulingClock() = VideoSchedulingClock(0, f.now(), 0, 1_000_000)
             fun mode() = led.schedule(1_000_000, schedulingClock(), false, false).mode
             f.player.audioLedPresentation = led
-            f.enableCatchUp(AudioCatchUpClock.ESTIMATED, headUncertaintyNs = 2_000_000)
+            f.output.catchUpRoute = AudioCatchUpRoute(deviceType, 1)
             f.output.provideAudibleProof = true
             f.buildCatchUpBacklog()
             val before = checkNotNull(f.player.catchUpRefill)
@@ -1328,7 +1350,8 @@ class AudioRefillPipelineTest {
         recovering: Boolean = false,
         diagnostic: ((String) -> Unit)? = null,
         captureCatchUpRefill: Boolean = true,
-        sourceClockQualified: Boolean = false, estimatedSourceClock: Boolean = false) : AutoCloseable {
+        sourceClockQualified: Boolean = false, estimatedSourceClock: Boolean = false,
+        windowsEstimatedSourceClock: Boolean = false, private val codec: String = "pcm") : AutoCloseable {
         private val time = AtomicLong(1_000_000_000)
         var duringClockRead: (() -> Unit)? = null
         val output = QuantumOutput(maximumWrite, zeroAfter, time::get) { time.addAndGet(it) }
@@ -1345,9 +1368,19 @@ class AudioRefillPipelineTest {
                 audioExpected = true
                 if (recovering) { audioOwnsPlayback = true; beginAudioRecovery() }
             }
-        val player = testAudioPlayer(AudioFormat("pcm", 48000, 2, byteArrayOf(),
-            sourceClockQualified = sourceClockQualified, estimatedSourceClock = estimatedSourceClock), clock,
+        val player = testAudioPlayer(AudioFormat(codec, 48_000, 2, byteArrayOf(),
+            sourceClockQualified = sourceClockQualified, estimatedSourceClock = estimatedSourceClock,
+            windowsEstimatedSourceClock = windowsEstimatedSourceClock,
+            sourcePcmOriginUs = 1_000_000L.takeIf { codec == "opus" && estimatedSourceClock }), clock,
             { code, detail -> fail("$code: $detail") }, { output },
+            opusFactory = { object : OpusPacketDecoder {
+                override fun decode(packet: ByteArray): ShortArray =
+                    ShortArray((packet.size - 2) / 2).also {
+                        ByteBuffer.wrap(packet, 2, packet.size - 2).order(ByteOrder.LITTLE_ENDIAN)
+                            .asShortBuffer().get(it)
+                    }
+                override fun close() {}
+            } },
             resamplerFactory = { _, _ -> object : PcmResampler {
                 override val delayFrames get() = resampler.delayFrames
                 override fun convert(samples: ShortArray, offsetFrames: Int, frames: Int): ShortArray {
@@ -1377,16 +1410,20 @@ class AudioRefillPipelineTest {
         private val startupCatchup = AudioPlayer::class.java.getDeclaredField("startupCatchup")
             .apply { isAccessible = true }
         fun packet(frames: Int, pts: Long = 1_000_000, firstSample: Int = 0) {
-            val bytes = ByteBuffer.allocate(frames * 4).order(ByteOrder.LITTLE_ENDIAN)
+            val opus = codec == "opus"
+            val bytes = ByteBuffer.allocate(frames * 4 + if (opus) 2 else 0).order(ByteOrder.LITTLE_ENDIAN)
+            if (opus) {
+                // The real timing parser sees 20 ms Opus frames; the fake decoder reads the PCM fixture payload.
+                require(frames % 960 == 0)
+                bytes.put(11).put((frames / 960).toByte())
+            }
             repeat(frames * 2) { bytes.putShort((firstSample + it).toShort()) }
             player.offer(AccessUnit(pts, bytes.array()))
         }
         var streamFrames = 0
             private set
-        fun enableCatchUp(mode: AudioCatchUpClock = AudioCatchUpClock.LEGACY, headUncertaintyNs: Long = 0) {
-            output.catchUpRoute = AudioCatchUpRoute(2, 1)
-            player.injectCatchUpRulesForTest(listOf(AudioCatchUpRule("pcm", mode,
-                2, headUncertaintyNs, releaseEvidenceId = null)))
+        fun enableCatchUp() {
+            output.catchUpRoute = AudioCatchUpRoute(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, 1)
         }
         fun realtimePacket(frames: Int, mix: Int = 960, discontinuityUs: Long = 0) {
             if (mix > 0) output.mix(mix)

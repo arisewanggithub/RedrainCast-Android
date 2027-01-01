@@ -269,18 +269,14 @@ and A/V latency under repeatable bursty delivery before claiming improvement.
 
 ## Backlog catch-up (production design)
 
-Ship catch-up in the normal build, enabled by default for playback paths that
-pass the release checks below. Keep a small, version-controlled eligibility
-rule in receiver code. Match the actual decoded codec and selected clock/proof
-mode (distinguishing legacy, attested, and estimated modes, including the
-Windows estimated profile). Require a matching physical route class when
-validation is route-specific; use the active route, not a requested route or
-device ID. Decide eligibility before applying the stretcher or alternate
-drift target. If a required route class is not known yet, leave catch-up off
-until it is known. Unknown or unmatched combinations retain current playback
-and drift behavior. Route changes must not carry eligibility or catch-up
-state forward; preserve the existing route-change failure and reconnect
-behavior.
+Enable catch-up in the normal build wherever the negotiated clock can use the
+splice renderer and the receiver observes a single active physical output.
+Use the active route, not a requested route. A route's device class does not
+select a policy or a fixed head-uncertainty allowance. Decide eligibility
+before applying the stretcher or alternate drift target. Unavailable route
+observations and incompatible clock modes retain ordinary playback and drift.
+Route changes must not carry eligibility or catch-up state forward; preserve
+the existing route-change failure and reconnect behavior.
 Catch-up reduces persistent decoded backlog; it does not change admission,
 adaptive capacity, overflow trimming, or the 30-second downshift rule.
 Keep the **500 ms adaptive target cap** distinct from the **610 ms steady FIFO
@@ -332,12 +328,24 @@ generated-silence write for the current output epoch. Do not accelerate until
 the observed pre-refill head has reached that end; total native padding can
 include silence accepted in a previous refill. After that check, estimate
 remaining source padding as `submitted - consumed` from the pre-refill sample
-plus source frames actually accepted in this refill, less conservative nominal
-consumption since the sample (including route head-update uncertainty). A new
+plus source frames actually accepted in this refill, less rounded-up nominal
+consumption since the start of the native head read and a live head margin.
+The DAC observation still uses its existing timestamp and completion time.
+Budget nominal consumption during intervals when the head did not advance.
+A smaller-than-nominal positive step alone cannot distinguish device clock
+skew from publication lag, so it neither adds debt nor repays existing debt.
+Above-nominal progress repays debt with fractional-frame precision; round
+up only when applying the margin. An explicit observation reset or a
+confirmed empty client queue clears it. Separately retain the
+above-nominal part of the latest positive head step as a burst allowance;
+use the larger of the debt and burst allowance, not their sum. A regular
+sparse poll does not itself count as a burst. Without
+recent head progress or enough reserve after the margin, do not accelerate. A new
 silence write cancels acceleration regardless of the estimate. As a starting
 floor, require the smaller of 10 ms and half the route's native buffer. Reuse
 the estimate with updated elapsed time after an input wait. This is a safety
-margin, not proof of hardware presentation. Add no native timing reads or
+margin based on observed behavior, not a calibrated bound on future head
+updates or proof of hardware presentation. Add no native timing reads or
 diagnostic locks to the playback path.
 
 Cancel on a failed guard, inserted silence, a source discontinuity, or loss of
@@ -462,12 +470,12 @@ transition to the first advancing mapped anchor.
   separately rather than omitting their loss from the comparison. Require
   no increase in underruns or inserted silence, no audible pitch or transient
   regression, and no worse A/V presentation error on eligible routes. Include
-  sustained speech and music. Link each enabled rule entry to its recorded
-  release-validation evidence, including the build, fixtures, and passing
-  device/route coverage. The shipped app evaluates only the checked-in rule;
-  it does not load test reports or maintain a per-device allowlist. Test
-  matching and unmatched codec/mode combinations and, for a route-specific
-  entry, an unknown or nonmatching route.
+  sustained speech and music. Record validation evidence by build, fixture,
+  codec, clock mode, and device/route; include both passing and failing cases.
+  The shipped app does not consult test reports or a per-device allowlist.
+  Exercise ordinary and strict clock modes, valid and invalid source mapping,
+  unicast versus broadcast or multi-sink routes, and regular head polls versus
+  actual publication stalls.
 
 ### Implementation and qualification status
 
@@ -516,7 +524,7 @@ Qualification queries the current active route before conversion, rather
 than trusting a main-looper routing callback cache. Installed SDK 36 stubs
 expose `AudioTrack.getRoutedDevices()` and the SDK API database marks the
 multi-device method as added in 36. On API 36+, require exactly one reported
-sink whose type matches a rule; a first speaker does not qualify a simultaneous second sink.
+known physical sink; a first device does not qualify a simultaneous second sink.
 API 30-35 expose only the single-device query, so simultaneous sinks cannot
 be ruled out with that API. Live polling and routing callbacks share atomic
 route identity/invalidation, preserving the reconnect failure when an
@@ -555,38 +563,39 @@ release qualification evidence.
 
 In a Galaxy-to-OnePlus cast, PCM/ESTIMATED playback on one built-in speaker
 was ineligible despite sustained Q5 pressure. The clock-mode gate rejected
-the path before it could qualify for catch-up. The user reported that the
-updated sync-on speaker path worked; this is not a release qualification or
-a result for other routes or profiles. Keep Sync video to audio on for the
-reproduction. Wire `raw` negotiates 48 kHz stereo s16le and decodes as `pcm`;
+the path before it could qualify for catch-up. The user reported no issue
+with the updated sync-on speaker path. This is qualitative acceptance, not
+paired calibrated release evidence or a result for other routes or profiles.
+Keep Sync video to audio on for the reproduction. Wire `raw` negotiates
+48 kHz stereo s16le and decodes as `pcm`;
 an estimated capability with sync enabled selects Android estimated timing.
 Stream recovery capability alone does not select that clock mode.
 
-Checked-in candidates are listed below. Standard debug and release builds
-use the same default policy: only entries with recorded release evidence
-can be selected. No entry currently has such evidence, so automatic Q5
-catch-up is inactive. Tests exercise provisional paths by injecting rules
-explicitly; test rules do not change the runtime defaults.
+Standard debug and release builds use the same eligibility policy. No release
+evidence ID or device-class list gates normal operation. The matrix describes
+renderer and runtime eligibility, not a claim that every eligible device has
+passed calibrated testing.
 
-| Negotiated clock | Raw PCM, built-in media speaker | Opus, built-in media speaker |
+| Negotiated clock | Raw PCM, single active physical sink | Opus, single active physical sink |
 | --- | --- | --- |
-| Legacy | Candidate | Candidate after stable decoded source continuity |
-| Android estimated | Candidate; fresh qualified native timestamp required | Candidate; additionally requires valid coded PCM origin/mapping |
+| Legacy / independent | Eligible under live guards | Eligible under the same guards and decoded source continuity |
+| Android estimated | Eligible with a fresh qualified native timestamp and source mapping | Also requires valid coded PCM origin, decoded duration and continuity; absent origin negotiates no estimated Opus clock |
 | Attested | Existing playback only; splices do not supply one exact qualified source anchor | Same; attested coded origin and decoded count/continuity remain mandatory |
 | Windows estimated | Existing playback only; splices cannot guarantee a raw-anchor bracket under the Windows-v1 rules | Same; canonical coded origin, 960 decoded frames per AU and deferred-v1 are mandatory |
 
-Candidates are not hardware-validated cells. Earpiece, wired headset/headphones,
-USB, Bluetooth (including LE), HDMI and other external outputs keep ordinary
-playback/SWR in every clock/codec cell; no route-specific head uncertainty bound
-has been established for them. Unknown, virtual/discard, observed multi-sink,
-and changed routes do not qualify. API 30-35 can report only one sink; see the
-route-query limitation above. Startup, recovery preservation, stale source
+Earpiece, wired, USB, Bluetooth (including LE), HDMI and other single physical
+sinks use the same live guards as a built-in speaker. Unknown, virtual/discard,
+remote submix, BLE broadcast, observed multi-sink, and changed routes do not
+qualify. A single BLE broadcast route entry can represent multiple receivers;
+unicast BLE devices use the normal single-sink check.
+API 30-35 can report only one sink; see the route-query limitation above.
+Startup, recovery preservation, stale source
 admission, stale head/timestamp evidence and insufficient padding retain the
 existing fallbacks. Once startup settles, exercise repeatable jitter that
 leaves at least 180 ms in Q5 for 100 ms of qualified refills.
 
-The two excluded speaker profiles are blocked in the splice matcher, not
-only omitted from the default list. Attested pacing consumes the original
+The two exact-clock profiles cannot use the crossfade renderer on any route.
+Attested pacing consumes the original
 source mapping at the actual native timestamp; if that mapping is unavailable
 it retains its independent video anchor without claiming sync. Windows-v1
 requires two mapped raw native anchors, at most 80 ms apart in native **and**
@@ -651,19 +660,12 @@ and continue to fence missing mappings, padding and replacement. A sender or
 receiver without that capability keeps Windows-v1 unchanged. No pacing
 estimate may become a destructive cutoff. Raw retirement retains exact
 DAC/contiguous coverage; V4 Opus COMMIT/bootstrap and positive-PCM COMPLETE
-remain lifecycle events, not played-source proof. No extra catch-up candidate
+remain lifecycle events, not played-source proof. No catch-up renderer
 is enabled for either strict profile.
 
-The padding check uses a provisional 2 ms head uncertainty allowance, not a
-measured route bound. `releaseEvidenceId = null` excludes an unqualified rule
-from the default policy. JVM fixtures are not release evidence. Do not add
-an evidence ID until the paired capture/presentation rig is qualified and fixed-window
-traces plus speech/music against the current release on the actual route pass
-the backlog, source loss, marker latency/coverage, underrun, silence, perceptual
-and A/V gates above. Record the build, route class, measured head-update
-uncertainty bound, and passing evidence, and link it from the rule. Stretched
-support is not qualified presentation evidence; any proposed attested or
-estimated rule additionally needs independently validated stretched source
-mapping and applicable clock/proof and recovery checks. The software fixtures
-exercise the scheduling/coverage/proof separation; they are not a replacement
-for that hardware evidence.
+JVM fixtures exercise scheduling, source coverage, proof separation, and
+guard/fallback behavior. They do not establish device timing, perceptual
+quality, or end-to-end latency. Quantify those with paired capture/presentation
+and fixed-window traces plus speech/music on the actual routes. Stretched
+support remains insufficient for strict presentation proof or destructive
+recovery decisions.

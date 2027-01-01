@@ -10,12 +10,12 @@ class AudioCatchUpTest {
     @Test fun debugSnapshotReportsNegotiatedModeAndTheActualBlockRatherThanInferringFromPressure() {
         val refill = AudioCatchUpRefill(1_000_000_000, 24_000, 24_000, false, false,
             960, 0, null, 0, 0, 0)
-        val line = AudioCatchUpDebugSnapshot("pcm", AudioCatchUpClock.ESTIMATED,
+        val line = AudioCatchUpDebugSnapshot("opus", AudioCatchUpClock.ESTIMATED,
             AudioCatchUpRoute(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, 1), refill,
-            "CLOCK_MODE_UNSUPPORTED", "INELIGIBLE", true).lines().single()
-        assertTrue(line, line.contains("codec=pcm mode=ESTIMATED"))
+            "CODED_SOURCE_MAPPING_UNQUALIFIED", "INELIGIBLE", true).lines().single()
+        assertTrue(line, line.contains("codec=opus mode=ESTIMATED"))
         assertTrue(line, line.contains("route_observed_type=2"))
-        assertTrue(line, line.contains("eligible=false qualified=false guard=CLOCK_MODE_UNSUPPORTED"))
+        assertTrue(line, line.contains("eligible=false qualified=false guard=CODED_SOURCE_MAPPING_UNQUALIFIED"))
         assertTrue(line, line.contains("decision=INELIGIBLE extra_rate=0"))
         assertTrue(line, line.contains("q5_frames=24000 target_frames=24000"))
     }
@@ -39,10 +39,9 @@ class AudioCatchUpTest {
             .observe { listOf(speaker, headset) })
         val external = checkNotNull(AudioCatchUpRouteTracker {}.apply { setActive(true) }
             .observe { listOf(headset) })
-        val pcm = AudioFormat("pcm", 48_000, 2, byteArrayOf())
-        assertFalse(audioCatchUpCandidates.any { it.matches(pcm, multiple) })
+        assertFalse(multiple.isSinglePhysicalSink())
         assertEquals(2, multiple.deviceCount)
-        assertFalse(audioCatchUpCandidates.any { it.matches(pcm, external) })
+        assertTrue(external.isSinglePhysicalSink())
         assertEquals(AudioDeviceInfo.TYPE_WIRED_HEADSET, external.deviceType)
         assertNull(AudioCatchUpRouteTracker {}.apply { setActive(true) }.observe { emptyList() })
         val lost = AudioCatchUpRouteTracker { failures++ }
@@ -147,72 +146,31 @@ class AudioCatchUpTest {
         assertNull(controller.slowdownCap)
     }
 
-    @Test fun onlyActualRouteAndMatchingDecodedCodecAndModeAreEligible() {
-        val media = AudioFormat("pcm", 48_000, 2, byteArrayOf())
-        val rule = AudioCatchUpRule("pcm", AudioCatchUpClock.LEGACY, 2, 2_000_000, releaseEvidenceId = null)
-        assertTrue(rule.matches(media, AudioCatchUpRoute(2, 1)))
-        assertFalse(rule.matches(media, null))
-        assertFalse(rule.matches(media, AudioCatchUpRoute(3, 1)))
-        assertFalse(rule.matches(media.copy(codec = "opus"), AudioCatchUpRoute(2, 1)))
-        for ((format, mode) in listOf(
-            media.copy(sourceClockQualified = true) to AudioCatchUpClock.ATTESTED,
-            media.copy(estimatedSourceClock = true) to AudioCatchUpClock.ESTIMATED,
-            media.copy(estimatedSourceClock = true, windowsEstimatedSourceClock = true) to
-                AudioCatchUpClock.WINDOWS_ESTIMATED)) {
-            assertFalse(rule.matches(format, AudioCatchUpRoute(2, 1)))
-            assertEquals(mode == AudioCatchUpClock.ESTIMATED,
-                rule.copy(clock = mode).matches(format, AudioCatchUpRoute(2, 1)))
-        }
-    }
-
-    @Test fun sharedDefaultOnlyMatchesLegacyPcmOnTheActiveBuiltInSpeaker() {
-        val pcm = AudioFormat("pcm", 48_000, 2, byteArrayOf())
-        val speaker = AudioCatchUpRoute(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, 1)
-        fun eligible(format: AudioFormat, route: AudioCatchUpRoute?) =
-            audioCatchUpCandidates.any { it.matches(format, route) }
-
+    @Test fun spliceModesRequireMappedEstimatedAudioAndNeverSubstituteForExactClocks() {
         for (codec in listOf("pcm", "opus")) {
-            val legacy = pcm.copy(codec = codec)
+            val legacy = AudioFormat(codec, 48_000, 2, byteArrayOf())
             val estimated = legacy.copy(estimatedSourceClock = true,
                 sourcePcmOriginUs = if (codec == "opus") 1_000_000L else null)
-            assertTrue(eligible(legacy, speaker))
-            assertTrue(eligible(estimated, speaker))
-            assertFalse(eligible(legacy.copy(sourceClockQualified = true), speaker))
-            assertFalse(eligible(estimated.copy(windowsEstimatedSourceClock = true), speaker))
-            for (format in listOf(legacy, estimated)) {
-                assertFalse(eligible(format, null))
-                assertFalse(eligible(format, speaker.copy(deviceCount = 2)))
-                for (route in listOf(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, AudioDeviceInfo.TYPE_WIRED_HEADSET,
-                    AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET,
-                    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_HDMI)) {
-                    assertFalse(eligible(format, speaker.copy(deviceType = route)))
-                }
-            }
+            assertEquals(AudioCatchUpClock.LEGACY, legacy.spliceCatchUpClock())
+            assertEquals(AudioCatchUpClock.ESTIMATED, estimated.spliceCatchUpClock())
+            assertNull(estimated.copy(estimatedSourceClock = false, sourceClockQualified = true).spliceCatchUpClock())
+            assertNull(estimated.copy(windowsEstimatedSourceClock = true).spliceCatchUpClock())
         }
-        assertFalse(eligible(pcm.copy(codec = "opus", estimatedSourceClock = true), speaker))
+        assertNull(AudioFormat("opus", 48_000, 2, byteArrayOf(), estimatedSourceClock = true).spliceCatchUpClock())
     }
 
-    @Test fun defaultPolicyKeepsOnlyRulesWithRecordedReleaseEvidence() {
-        val candidate = audioCatchUpCandidates.first()
-        val fixtureQualified = candidate.copy(releaseEvidenceId = "test-evidence")
-        assertEquals(listOf(fixtureQualified),
-            qualifiedAudioCatchUpRules(listOf(candidate, fixtureQualified)))
-        assertTrue(defaultAudioCatchUpRules.isEmpty())
-    }
-
-    @Test fun speakerRuleCannotEnableAnExactClockWithTheCurrentSpliceRenderer() {
-        val speaker = AudioCatchUpRoute(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, 1)
-        for (codec in listOf("pcm", "opus")) {
-            val format = AudioFormat(codec, 48_000, 2, byteArrayOf(),
-                sourcePcmOriginUs = 1_000_000L.takeIf { codec == "opus" }, sourceClockQualified = true)
-            val windows = format.copy(sourceClockQualified = false,
-                estimatedSourceClock = true, windowsEstimatedSourceClock = true)
-            for (candidate in listOf(format, windows)) {
-                val injected = AudioCatchUpRule(codec, candidate.catchUpClock(), speaker.deviceType,
-                    headUncertaintyNs = 2_000_000, releaseEvidenceId = null)
-                assertFalse(injected.matches(candidate, speaker))
-            }
+    @Test fun singlePhysicalSinkDoesNotDependOnDeviceClass() {
+        for (type in listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+            AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET,
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_HDMI)) {
+            val route = AudioCatchUpRoute(type, 1)
+            assertTrue(route.isSinglePhysicalSink())
+            assertFalse(route.copy(deviceCount = 0).isSinglePhysicalSink())
+            assertFalse(route.copy(deviceCount = 2).isSinglePhysicalSink())
         }
+        assertFalse(AudioCatchUpRoute(AudioDeviceInfo.TYPE_UNKNOWN, 1).isSinglePhysicalSink())
+        assertFalse(AudioCatchUpRoute(AudioDeviceInfo.TYPE_REMOTE_SUBMIX, 1).isSinglePhysicalSink())
+        assertFalse(AudioCatchUpRoute(AudioDeviceInfo.TYPE_BLE_BROADCAST, 1).isSinglePhysicalSink())
     }
 
     @Test fun validNativeCadenceCanLandInsideEveryCrossfade() {
@@ -331,8 +289,9 @@ class AudioCatchUpTest {
         assertFalse(AudioCatchUpPadding(timing, 560, 601).hasReserve(at, 0))
         assertFalse(AudioCatchUpPadding(timing, 79, 600).hasReserve(at, 0))
         val padding = AudioCatchUpPadding(timing, 104, 600)
-        assertTrue(padding.hasReserve(at, 500_000))
-        assertFalse(padding.hasReserve(at + 1, 500_000))
+        assertTrue(padding.hasReserve(at, 24))
+        assertFalse(padding.hasReserve(at, 25))
+        assertFalse(padding.hasReserve(at + 1, 24))
         assertFalse(padding.hasReserve(at + 100_000_001, 0))
     }
 

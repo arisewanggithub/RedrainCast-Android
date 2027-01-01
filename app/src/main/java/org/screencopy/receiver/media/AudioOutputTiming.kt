@@ -17,8 +17,10 @@ data class AudioOutputTiming(
     internal val timestampEstimateFrames: Long? = null,
     internal val timestampFramePosition: Long? = null,
     internal val qualifiedTimestampFrames: Long? = null,
-    internal val virtualDiscard: Boolean = false
+    internal val virtualDiscard: Boolean = false,
+    internal val headReadStartedAtNs: Long? = null
 ) {
+    internal val headObservationAtNs get() = headReadStartedAtNs ?: positionAtNs
     val bufferedUs: Long get() = framesToUs((submittedFrames - consumedFrames).coerceAtLeast(0))
     val presentedUs: Long get() = framesToUs(presentedFrames)
     private fun framesToUs(frames: Long) = frames / sampleRate * 1_000_000 + frames % sampleRate * 1_000_000 / sampleRate
@@ -102,6 +104,7 @@ internal class AudioPosition(
         val stamp = timestamp()
         checkpoint(dev.redrain.cast.diagnostics.CausalEvidence.Output.TIMESTAMP_END.ordinal)
         checkpoint(dev.redrain.cast.diagnostics.CausalEvidence.Output.HEAD_BEGIN.ordinal)
+        val headReadStartedAtNs = nanoTime()
         val head = playbackHead().toLong() and 0xffffffffL
         checkpoint(dev.redrain.cast.diagnostics.CausalEvidence.Output.HEAD_END.ordinal)
         val now = nanoTime()
@@ -151,7 +154,8 @@ internal class AudioPosition(
         }
         // On timestamp loss/staleness, keep the learned hardware transit instead of jumping to head.
         presented = maxOf(presented, estimate).coerceAtMost(consumed)
-        return timing().copy(positionAtNs = now, playbackSpeed = speed, timestampAtNs = stamp?.nanoTime,
+        return timing().copy(positionAtNs = now, headReadStartedAtNs = headReadStartedAtNs,
+            playbackSpeed = speed, timestampAtNs = stamp?.nanoTime,
             timestampEstimateFrames = if (source == AudioClockSource.TIMESTAMP) estimate else null,
             timestampFramePosition = stamp?.frames, qualifiedTimestampFrames = qualifiedFrames)
     }

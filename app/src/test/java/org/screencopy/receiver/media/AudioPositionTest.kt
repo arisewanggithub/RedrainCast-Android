@@ -4,6 +4,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AudioPositionTest {
+    @Test fun nativeHeadReadDelayAgesReserveWithoutBackdatingDacObservation() {
+        val trace = Trace(bufferFrames = 960)
+        trace.write(960)
+        trace.head = 360
+        trace.stamp = FrameTimestamp(0, trace.now)
+        val beforeHeadRead = trace.now
+        trace.headReadDelayNs = 12_000_000
+        val timing = trace.position.current()
+        assertEquals(beforeHeadRead, timing.headObservationAtNs)
+        assertEquals(trace.now, timing.positionAtNs)
+        assertEquals(12_000L, timing.timestampAgeUs)
+        assertFalse(AudioCatchUpPadding(timing, acceptedSourceFrames = 360, silenceEnd = 0)
+            .hasReserve(trace.now, headMarginFrames = 0))
+    }
+
     @Test fun clientConsumptionExcludes129msHardwareTransitFromBoundedOccupancy() {
         val trace = Trace()
         trace.write(6240)
@@ -151,11 +166,14 @@ class AudioPositionTest {
         position.current()
     }
 
-    private class Trace {
+    private class Trace(bufferFrames: Int = 6240) {
         var now = 1_000_000_000L
         var head = 0L
         var stamp: FrameTimestamp? = null
-        val position = AudioPosition(48000, 6240, { now }, { stamp }, { head.toInt() })
+        var headReadDelayNs = 0L
+        val position = AudioPosition(48000, bufferFrames, { now }, { stamp }, {
+            head.toInt().also { now += headReadDelayNs }
+        })
         fun write(frames: Int) = position.written(frames)
     }
 }

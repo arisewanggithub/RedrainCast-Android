@@ -93,11 +93,10 @@ class AudioPlayer(
     private var contiguousSourceStartUs: Long? = null
     private var contiguousSourceEndUnits: Long? = null
     private var sourceRegion = 0L
-    private var catchUpRules = defaultAudioCatchUpRules
-    internal fun injectCatchUpRulesForTest(rules: List<AudioCatchUpRule>) {
-        check(firstPtsUs == null)
-        catchUpRules = rules
-    }
+    private val catchUpMode = format.spliceCatchUpClock()
+    private val catchUpConfigured get() = catchUpMode != null && catchUpPhysicalOutput != null
+    private val catchUpPhysicalOutput get() = (output as? PhysicalCatchUpOutput)
+        ?.takeUnless { output is VirtualDiscardAudioOutput }
     private val catchUp = AudioCatchUpController(format.sampleRate)
     private var catchUpRoute: AudioCatchUpRoute? = null
     private var catchUpRouteInvalid = false
@@ -924,16 +923,17 @@ class AudioPlayer(
         }
         val finished = clock.monotonicNs()
         val beforeDiscarded = regulator.discardedFrames
-        val configured = catchUpRules.isNotEmpty()
-        val rule = if (configured) catchUpRule() else null
-        val managesDrift = rule != null || catchUpOwnsRate || deferUnstagedDrift
+        val configured = catchUpConfigured
+        val eligible = configured && catchUpEligible()
+        val managesDrift = eligible || catchUpOwnsRate || deferUnstagedDrift
         val driftDue = managesDrift && (regulator.hasStagedBatch || settledCatchUpBatch || deferUnstagedDrift)
         deferUnstagedDrift = false
         val compensation = regulator.finishRefill(finished, adaptationActive, driftEnabled = !managesDrift)
         if (regulator.discardedFrames != beforeDiscarded) recordRegulatorDiscard(beforeDiscarded)
         releaseCompletedCatchUpCharges()
         compensation?.let(::applyCompensation)
-        if (configured) finishCatchUpRefill(timing, finished, adaptationActive, acceptedSource, insertedSilence, rule, driftDue)
+        if (configured) finishCatchUpRefill(timing, finished, adaptationActive, acceptedSource, insertedSilence,
+            eligible, driftDue)
         // Admission locking must not precede writable output servicing.
         if (startupCatchup &&
             presentation.presentedUs(timing.presentedFrames) >= regulator.targetFrames * 1_000_000L / format.sampleRate)
@@ -974,7 +974,7 @@ class AudioPlayer(
             sourceClock?.let { clock.invalidateAudioDiscardCutoff(it) }
         }
         contiguousSourceEndUnits = Math.addExact(startUnits, slice.frames * 1_000_000L)
-        if (catchUpRules.isNotEmpty() && !catchUpGuard(catchUpRule())) catchUp.cancel()
+        if (catchUpConfigured && !catchUpGuard(catchUpEligible())) catchUp.cancel()
         resampledTimeline.offer(slice.frames, slice.audiblePtsUs, startUnits, sourceRegion)
         val converted = resamplePcm(samples, slice)
         val frames = converted.size / format.channels
@@ -982,14 +982,14 @@ class AudioPlayer(
         val spans = resampledTimeline.output(frames, resampler.delayFrames)
         val audibleFrames = spans.sumOf { it.frames }
         val adaptationActive = !startupCatchup && !preservingRecovery
-        if (catchUpRules.isNotEmpty()) {
+        if (catchUpConfigured) {
             if (spans.any { it.region != sourceRegion }) resetCatchUpSource()
             else if (spans.any { it.originalStartUnits == null }) {
                 catchUp.cancel()
                 catchUpBoundary = true
             }
         }
-        if (stretcher != null && !catchUpGuard(catchUpRule()))
+        if (stretcher != null && !catchUpGuard(catchUpEligible()))
             catchUp.cancel()
         val tail = if (catchUp.extraRate == 0) takeCatchUpTail() else null
         if (stretcher != null) {
@@ -1003,76 +1003,73 @@ class AudioPlayer(
             freshCatchUpOutput = audibleFrames > 0
         } else if (adaptationActive && regulator.started && regulator.canStageBatch) {
             regulator.stageBatch(converted, spans, adaptationActive)
-            if (catchUpRules.isNotEmpty()) freshCatchUpOutput = audibleFrames > 0
+            if (catchUpConfigured) freshCatchUpOutput = audibleFrames > 0
         } else {
             regulator.offerBatch(converted, spans, clock.monotonicNs(), adaptationActive, preservingRecovery)
-            if (adaptationActive && catchUpRules.isNotEmpty()) freshCatchUpOutput = audibleFrames > 0
+            if (adaptationActive && catchUpConfigured) freshCatchUpOutput = audibleFrames > 0
         }
         processedSourceFrames = Math.addExact(processedSourceFrames, slice.frames.toLong())
         finishRecoveryPreservation()
         recordRegulatorDiscard(beforeDiscarded)
         if (!catchUpOwnsRate) {
-            deferUnstagedDrift = !regulator.hasStagedBatch && adaptationActive && catchUpRule() != null
+            deferUnstagedDrift = !regulator.hasStagedBatch && adaptationActive && catchUpConfigured && catchUpEligible()
             regulator.converted(slice.frames, audibleFrames,
                 deferCompensation = regulator.hasStagedBatch || deferUnstagedDrift)
                 ?.let(::applyCompensation)
         }
     }
 
-    private fun catchUpRule(): AudioCatchUpRule? {
-        if (catchUpRules.isEmpty() || catchUpRouteInvalid || output is VirtualDiscardAudioOutput) {
-            if (dev.redrain.cast.BuildConfig.DEBUG) catchUpEligibilityReason = when {
-                catchUpRules.isEmpty() -> "RULES_DISABLED"
-                catchUpRouteInvalid -> "ROUTE_CHANGED"
-                else -> "VIRTUAL_OUTPUT"
-            }
-            return null
+    private fun catchUpEligible(): Boolean {
+        if (catchUpRouteInvalid) {
+            if (dev.redrain.cast.BuildConfig.DEBUG) catchUpEligibilityReason = "ROUTE_CHANGED"
+            return false
         }
-        val physical = output as? PhysicalCatchUpOutput
-        val route = physical?.catchUpRoute
+        val physical = catchUpPhysicalOutput ?: return false
+        val route = physical.catchUpRoute
         if (dev.redrain.cast.BuildConfig.DEBUG) catchUpDebugRoute = route
-        if (physical?.catchUpRouteInvalidated == true ||
+        if (physical.catchUpRouteInvalidated ||
             route != null && catchUpRoute != null && catchUpRoute != route) {
             catchUpRouteInvalid = true
             if (dev.redrain.cast.BuildConfig.DEBUG) catchUpEligibilityReason = "ROUTE_CHANGED"
-            return null
+            return false
         }
         if (route == null) {
             if (dev.redrain.cast.BuildConfig.DEBUG) catchUpEligibilityReason = "NO_ACTIVE_ROUTE"
-            return null
+            return false
         }
         catchUpRoute = route
-        val rule = catchUpRules.firstOrNull { it.matches(format, route) && codedPcmEvidence?.valid != false }
-        if (rule?.clock == AudioCatchUpClock.ESTIMATED) catchUpDeviceScheduling = true
+        val singlePhysicalSink = route.isSinglePhysicalSink()
+        val eligible = singlePhysicalSink && codedPcmEvidence?.valid != false
+        if (eligible && catchUpMode == AudioCatchUpClock.ESTIMATED) catchUpDeviceScheduling = true
         if (dev.redrain.cast.BuildConfig.DEBUG) catchUpEligibilityReason = when {
-            rule != null -> "ELIGIBLE"
+            eligible -> "ELIGIBLE"
             route.deviceCount != 1 -> "MULTIPLE_ACTIVE_ROUTES"
-            catchUpRules.none { it.deviceType == route.deviceType } -> "ROUTE_UNMATCHED"
-            !format.catchUpClock().supportsSpliceCatchUp() ||
-                catchUpRules.none { it.clock == format.catchUpClock() } -> "CLOCK_MODE_UNSUPPORTED"
-            format.codec == "opus" && format.estimatedSourceClock && codedPcmEvidence?.valid != true ->
-                "CODED_SOURCE_MAPPING_UNQUALIFIED"
-            else -> "CODEC_UNMATCHED"
+            !singlePhysicalSink -> "NO_PHYSICAL_ROUTE"
+            else -> "CODED_SOURCE_MAPPING_UNQUALIFIED"
         }
-        return rule
+        return eligible
     }
 
-    private fun catchUpGuard(rule: AudioCatchUpRule?): Boolean {
+    private fun catchUpGuard(eligible: Boolean): Boolean {
+        if (!eligible) {
+            if (dev.redrain.cast.BuildConfig.DEBUG) catchUpGuardReason = catchUpEligibilityReason
+            return false
+        }
         val admittedAt = lastAudioAdmissionNs
         val now = clock.monotonicNs()
         val padding = catchUpPadding
-        val needsSourcePoint = rule?.clock == AudioCatchUpClock.ESTIMATED
+        val needsSourcePoint = catchUpMode == AudioCatchUpClock.ESTIMATED
         val sourcePointFresh = !needsSourcePoint || padding?.timing?.let {
             it.clockSource == AudioClockSource.TIMESTAMP && it.qualifiedTimestampFrames != null &&
                 it.timestampAtNs?.let { stamp -> now - stamp in 0..AudioPosition.TIMESTAMP_VALID_NS } == true
         } == true
         val sourceMapped = !needsSourcePoint || catchUpMappedSource?.freshForCatchUp(now) == true
-        val qualified = rule != null && running.get() && !workerRetirementStarted && !startupCatchup && !preservingRecovery &&
+        val headMargin = regulator.catchUpHeadMarginFrames()
+        val qualified = running.get() && !workerRetirementStarted && !startupCatchup && !preservingRecovery &&
             regulator.headProgressIsRecent(now) &&
             admittedAt?.let { now - it in 0..250_000_000 } == true &&
-            sourcePointFresh && sourceMapped && padding?.hasReserve(now, rule.headUncertaintyNs) == true
+            sourcePointFresh && sourceMapped && headMargin != null && padding?.hasReserve(now, headMargin) == true
         if (dev.redrain.cast.BuildConfig.DEBUG) catchUpGuardReason = when {
-            rule == null -> catchUpEligibilityReason
             !running.get() || workerRetirementStarted -> "RETIRING"
             startupCatchup -> "STARTUP"
             preservingRecovery -> "RECOVERY"
@@ -1081,7 +1078,7 @@ class AudioPlayer(
             now < admittedAt -> "SOURCE_ADMISSION_IN_FUTURE"
             now - admittedAt > 250_000_000 -> "SOURCE_ADMISSION_STALE"
             padding == null -> "PADDING_UNQUALIFIED"
-            padding.timing.positionAtNs?.let { now - it !in 0..100_000_000 } != false ->
+            padding.timing.headObservationAtNs?.let { now - it !in 0..100_000_000 } != false ->
                 "PADDING_CLOCK_STALE"
             !sourcePointFresh -> "SOURCE_TIMESTAMP_UNQUALIFIED"
             !sourceMapped -> "SOURCE_MAPPING_UNQUALIFIED"
@@ -1093,11 +1090,11 @@ class AudioPlayer(
     }
 
     private fun finishCatchUpRefill(timing: AudioOutputTiming, now: Long, normal: Boolean, acceptedSource: Int,
-        insertedSilence: Boolean, rule: AudioCatchUpRule?, driftDue: Boolean) {
+        insertedSilence: Boolean, eligible: Boolean, driftDue: Boolean) {
         catchUpPadding = if (normal && !insertedSilence && !timing.virtualDiscard && timing.playbackSpeed == 1f &&
             timing.clockSource != AudioClockSource.HEAD_INVALID)
             AudioCatchUpPadding(timing, acceptedSource, lastSilenceEnd) else null
-        val qualified = !catchUpBoundary && catchUpGuard(rule)
+        val qualified = !catchUpBoundary && catchUpGuard(eligible)
         val canEnter = !catchUpOwnsRate || stretcher != null
         val freshOutput = freshCatchUpOutput && canEnter && overflowSpans.isEmpty()
         catchUp.observe(now, qualified, regulator.bufferedFrames, regulator.targetFrames,
@@ -1126,7 +1123,7 @@ class AudioPlayer(
             (catchUpDebugAtNs == Long.MIN_VALUE || now - catchUpDebugAtNs >= 1_000_000_000)
         if (catchUpTestCapture || debugDue) {
             val refill = AudioCatchUpRefill(now, regulator.bufferedFrames, regulator.targetFrames,
-                rule != null, qualified, acceptedSource, catchUp.extraRate, catchUp.slowdownCap,
+                eligible, qualified, acceptedSource, catchUp.extraRate, catchUp.slowdownCap,
                 stretcher?.pendingUnits ?: 0, regulator.discardedSourceUnits, transitionDiscardedSourceUnits)
             if (catchUpTestCapture) catchUpRefill = refill
             if (debugDue) {
@@ -1171,7 +1168,7 @@ class AudioPlayer(
     }
 
     private fun resetCatchUpSource() {
-        if (catchUpRules.isEmpty()) return
+        if (!catchUpConfigured) return
         catchUp.cancel()
         catchUpBoundary = true
         transitionDiscardedSourceUnits = Math.addExact(transitionDiscardedSourceUnits, stretcher?.pendingUnits ?: 0)
