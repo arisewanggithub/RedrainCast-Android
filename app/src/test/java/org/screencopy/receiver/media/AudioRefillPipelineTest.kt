@@ -326,9 +326,10 @@ class AudioRefillPipelineTest {
     }
 
     @Test fun catchUpSafetyCancellationPlaysRetainedTailOnceBeforeNewPcm() {
-        for ((retained, next) in listOf(300 to 180, 700 to 5760)) {
-            Fixture().use { f ->
+        for (windows in listOf(false, true)) for ((retained, next) in listOf(300 to 180, 700 to 5760)) {
+            Fixture(estimatedSourceClock = windows, windowsEstimatedSourceClock = windows).use { f ->
                 f.enableCatchUp()
+                f.output.provideAudibleProof = windows
                 f.buildCatchUpBacklog()
                 f.realtimePacket(960) // Emit an accelerated window before leaving a pending tail.
                 val alreadyPending = (checkNotNull(f.player.catchUpRefill).retainedSourceUnits / 1_000_000).toInt()
@@ -365,8 +366,10 @@ class AudioRefillPipelineTest {
     }
 
     @Test fun aSourceBoundaryAtOneMicrosecondDiscardsPendingTailRatherThanReplayingIt() {
-        Fixture().use { f ->
+        for (windows in listOf(false, true))
+        Fixture(estimatedSourceClock = windows, windowsEstimatedSourceClock = windows).use { f ->
             f.enableCatchUp()
+            f.output.provideAudibleProof = windows
             f.buildCatchUpBacklog()
             f.realtimePacket(120)
             val pending = checkNotNull(f.player.catchUpRefill).retainedSourceUnits
@@ -424,15 +427,12 @@ class AudioRefillPipelineTest {
             repeat(10) { f.realtimePacket(960) }
             f.resampler.compensations.toList().also { assertTrue(it.isNotEmpty()) }
         }
-        for (windows in listOf(false, true)) {
-            Fixture(sourceClockQualified = !windows, estimatedSourceClock = windows,
-                windowsEstimatedSourceClock = windows).use { f ->
-                f.output.catchUpRouteQuery = { error("Exact-clock path must not query the catch-up route") }
-                f.primeBurst()
-                repeat(10) { f.realtimePacket(960) }
-                assertNull(f.player.catchUpRefill)
-                assertEquals(baseline, f.resampler.compensations)
-            }
+        Fixture(sourceClockQualified = true).use { f ->
+            f.output.catchUpRouteQuery = { error("Exact-clock path must not query the catch-up route") }
+            f.primeBurst()
+            repeat(10) { f.realtimePacket(960) }
+            assertNull(f.player.catchUpRefill)
+            assertEquals(baseline, f.resampler.compensations)
         }
     }
 
@@ -443,10 +443,134 @@ class AudioRefillPipelineTest {
         }
     }
 
-    private fun verifyEstimatedCatchUp(codec: String, deviceType: Int) {
-        Fixture(maximumWrite = 137, estimatedSourceClock = true, codec = codec).use { f ->
+    @Test fun windowsV2PcmAndMappedOpusDrainQ5AndReanchorWithoutIndependentFallback() {
+        for (codec in listOf("pcm", "opus"))
+            verifyEstimatedCatchUp(codec, AudioDeviceInfo.TYPE_USB_HEADSET, windows = true)
+    }
+
+    @Test fun windowsV2VideoRequiresNativeMappingEvenWhenRouteCannotEnableQ5() {
+        Fixture(estimatedSourceClock = true, windowsEstimatedSourceClock = true).use { f ->
             val video = Any()
-            val led = AudioLedPresentation(estimated = true, androidEstimated = true).apply {
+            val led = AudioLedPresentation(estimated = true, windowsEstimated = true).apply {
+                install(1, video)
+                install(2, f.player)
+            }
+            f.player.audioLedPresentation = led
+            f.output.catchUpRoute = AudioCatchUpRoute(AudioDeviceInfo.TYPE_UNKNOWN, 1, deviceCount = 2)
+            f.output.provideAudibleProof = true
+            f.primeBurst()
+            repeat(12) { f.realtimePacket(960) }
+            fun mode() = led.schedule(1_000_000, VideoSchedulingClock(0, f.now(), 0, 1_000_000),
+                false, false).mode
+            assertEquals(AudioLedPresentation.Mode.AUDIO, mode())
+            assertFalse(checkNotNull(f.player.catchUpRefill).eligible)
+            assertEquals(0, checkNotNull(f.player.catchUpRefill).extraRate)
+            f.output.provideAudibleProof = false
+            f.realtimePacket(960)
+            assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO, mode())
+        }
+    }
+
+    @Test fun outOfBandMappedCadenceFailureRevokesVideoAndQ5BeforeAnotherRefill() {
+        Fixture(estimatedSourceClock = true, windowsEstimatedSourceClock = true).use { f ->
+            val video = Any()
+            val led = AudioLedPresentation(estimated = true, windowsEstimated = true).apply {
+                install(1, video)
+                install(2, f.player)
+            }
+            f.player.audioLedPresentation = led
+            f.output.provideAudibleProof = true
+            f.enableCatchUp()
+            f.buildCatchUpBacklog()
+            repeat(5) { f.realtimePacket(960) }
+            fun schedule() = VideoSchedulingClock(0, f.now(), 0, 1_000_000)
+            assertEquals(AudioLedPresentation.Mode.AUDIO,
+                led.schedule(1_000_000, schedule(), false, false).mode)
+            assertTrue(f.catchUpRate() > 0)
+            f.output.mix(100)
+            f.advance(20_000_000)
+            f.observeUnderruns()
+            assertEquals(0, f.catchUpRate())
+            assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO,
+                led.schedule(1_000_000, schedule(), false, false).mode)
+            assertNull(led.admit(video, 1_000_000, AudioLedPresentation.Mode.AUDIO,
+                false, false, schedule(), { true }, f::now))
+        }
+    }
+
+    @Test fun windowsRawGapCannotReenterQ5FromOldRegionEvenBeyondEntryDwell() {
+        Fixture(estimatedSourceClock = true, windowsEstimatedSourceClock = true).use { f ->
+            f.output.provideAudibleProof = true
+            f.enableCatchUp()
+            f.buildCatchUpBacklog()
+            assertTrue(f.regulation().bufferedFrames > 10 * 960)
+            f.realtimePacket(120)
+            val pending = checkNotNull(f.player.catchUpRefill).retainedSourceUnits
+            assertTrue(pending > 0)
+            f.realtimePacket(960, discontinuityUs = 1)
+            assertEquals(pending, checkNotNull(f.player.catchUpRefill).transitionDiscardedSourceUnits)
+            repeat(8) {
+                f.realtimePacket(960, discontinuityUs = 1)
+                val refill = checkNotNull(f.player.catchUpRefill)
+                assertFalse(refill.qualified)
+                assertEquals(0, refill.extraRate)
+            }
+            var reentered = false
+            repeat(80) {
+                f.realtimePacket(960, discontinuityUs = 1)
+                if (checkNotNull(f.player.catchUpRefill).extraRate > 0) reentered = true
+            }
+            assertTrue("Fresh native pair in the new input region never reanchored Q5", reentered)
+            assertEquals(pending, checkNotNull(f.player.catchUpRefill).transitionDiscardedSourceUnits)
+        }
+    }
+
+    @Test fun duplicateQ5LeftExpiryKeepsFinalVideoAdmissionAndNextNativeBracket() {
+        Fixture(estimatedSourceClock = true, windowsEstimatedSourceClock = true).use { f ->
+            val video = Any()
+            val led = AudioLedPresentation(estimated = true, windowsEstimated = true).apply {
+                install(1, video)
+                install(2, f.player)
+            }
+            f.player.audioLedPresentation = led
+            f.output.provideAudibleProof = true
+            f.enableCatchUp()
+            f.buildCatchUpBacklog()
+            val left = checkNotNull(f.mappedSource())
+            f.realtimePacket(960, mix = 2880)
+            val right = checkNotNull(f.mappedSource())
+            val bracket = checkNotNull(right.bracket)
+            assertEquals(left.deviceFrame, bracket.leftFrame)
+            assertEquals(60_000_000L, right.timestampNs - left.timestampNs)
+            assertTrue(f.catchUpRate() > 0)
+            f.advance(41_000_000)
+            f.output.positionAgeNs = 41_000_000
+            val pts = bracket.resolve(21_000_000, 60_000_000)
+            fun schedule() = VideoSchedulingClock(0, f.now(), 0, 1_000_000)
+            f.observeUnderruns() // Same native sample; only Q5's left anchor is older than 100 ms.
+            assertEquals(0, f.catchUpRate())
+            assertEquals(AudioLedPresentation.Mode.AUDIO, led.schedule(pts, schedule(), false, false).mode)
+            assertEquals(f.now(), led.admit(video, pts, AudioLedPresentation.Mode.AUDIO,
+                false, false, schedule(), { true }, f::now))
+            f.output.positionAgeNs = 0
+            f.output.mix(2880)
+            f.advance(19_000_000)
+            f.pump()
+            val continued = checkNotNull(f.mappedSource())
+            assertEquals(right.deviceFrame, checkNotNull(continued.bracket).leftFrame)
+            assertEquals(60_000_000L, continued.timestampNs - right.timestampNs)
+            assertTrue(checkNotNull(f.player.catchUpRefill).qualified)
+            assertEquals(f.now(), led.admit(video, pts, AudioLedPresentation.Mode.AUDIO,
+                false, false, schedule(), { true }, f::now))
+        }
+    }
+
+    private fun verifyEstimatedCatchUp(codec: String, deviceType: Int, windows: Boolean = false) {
+        Fixture(maximumWrite = 137, estimatedSourceClock = true, windowsEstimatedSourceClock = windows,
+            codec = codec).use { f ->
+            val video = Any()
+            val led = AudioLedPresentation(estimated = true, windowsEstimated = windows,
+                androidEstimated = !windows).apply {
                 install(1, video)
                 install(2, f.player, f.player.supportsAndroidInterpolation)
             }
@@ -473,6 +597,8 @@ class AudioRefillPipelineTest {
             f.output.provideAudibleProof = false
             f.advance(20_000_000)
             f.observeUnderruns()
+            f.pump()
+            assertEquals(0, checkNotNull(f.player.catchUpRefill).extraRate)
             assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO, mode())
             assertNull(led.admit(video, 1_000_000, AudioLedPresentation.Mode.AUDIO, false, false,
                 schedulingClock(), { true }, f::now))
@@ -488,6 +614,22 @@ class AudioRefillPipelineTest {
             assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO, mode())
             repeat(5) { f.realtimePacket(960) }
             assertEquals(AudioLedPresentation.Mode.AUDIO, mode())
+            if (windows) {
+                f.output.positionAgeNs = 100_000_001
+                f.realtimePacket(960)
+                assertFalse(checkNotNull(f.player.catchUpRefill).qualified)
+                assertEquals(0, checkNotNull(f.player.catchUpRefill).extraRate)
+                assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO, mode())
+                f.output.positionAgeNs = 0
+                repeat(10) { f.realtimePacket(960) }
+                assertEquals(AudioLedPresentation.Mode.AUDIO, mode())
+                f.advance(80_000_001)
+                f.realtimePacket(960, mix = 0)
+                assertEquals(0, checkNotNull(f.player.catchUpRefill).extraRate)
+                assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO, mode())
+                repeat(10) { f.realtimePacket(960) }
+                assertEquals(AudioLedPresentation.Mode.AUDIO, mode())
+            }
         }
     }
 
@@ -1351,7 +1493,7 @@ class AudioRefillPipelineTest {
         diagnostic: ((String) -> Unit)? = null,
         captureCatchUpRefill: Boolean = true,
         sourceClockQualified: Boolean = false, estimatedSourceClock: Boolean = false,
-        windowsEstimatedSourceClock: Boolean = false, private val codec: String = "pcm") : AutoCloseable {
+        private val windowsEstimatedSourceClock: Boolean = false, private val codec: String = "pcm") : AutoCloseable {
         private val time = AtomicLong(1_000_000_000)
         var duringClockRead: (() -> Unit)? = null
         val output = QuantumOutput(maximumWrite, zeroAfter, time::get) { time.addAndGet(it) }
@@ -1366,6 +1508,7 @@ class AudioRefillPipelineTest {
         }) { time.addAndGet(it * 1_000_000) }
             .apply {
                 audioExpected = true
+                if (windowsEstimatedSourceClock && codec == "opus") audioOwnsPlayback = true
                 if (recovering) { audioOwnsPlayback = true; beginAudioRecovery() }
             }
         val player = testAudioPlayer(AudioFormat(codec, 48_000, 2, byteArrayOf(),
@@ -1401,6 +1544,12 @@ class AudioRefillPipelineTest {
             } }, onServiceDiagnostic = diagnostic).apply {
                 if (captureCatchUpRefill) enableCatchUpRefillCaptureForTest()
                 if (recovering) onFirstSubmitted = { clock.endAudioRecovery() }
+                if (windowsEstimatedSourceClock && codec == "opus") {
+                    armDeferredCommit(10_000)
+                    check(applyAudioCommit(org.screencopy.receiver.protocol.AudioRecoveryCommit.Commit(
+                        1, "0".repeat(32), 1_000_000,
+                        org.screencopy.receiver.protocol.AudioRecoveryCommit.Bootstrap.INITIAL)))
+                }
             }
         private val step = AudioPlayer::class.java.getDeclaredMethod("step").apply { isAccessible = true }
         private val pump = AudioPlayer::class.java.getDeclaredMethod("pumpOutput", Boolean::class.javaPrimitiveType)
@@ -1418,7 +1567,11 @@ class AudioRefillPipelineTest {
                 bytes.put(11).put((frames / 960).toByte())
             }
             repeat(frames * 2) { bytes.putShort((firstSample + it).toShort()) }
-            player.offer(AccessUnit(pts, bytes.array()))
+            val packet = AccessUnit(pts, bytes.array())
+            if (windowsEstimatedSourceClock && opus) {
+                assertTrue("Fixture encoded queue exceeded its service high-water", player.queuedPackets() <= 4)
+                assertNull("Paced fixture hit production admission pressure", player.tryOffer(packet))
+            } else player.offer(packet)
         }
         var streamFrames = 0
             private set
@@ -1428,15 +1581,50 @@ class AudioRefillPipelineTest {
         fun realtimePacket(frames: Int, mix: Int = 960, discontinuityUs: Long = 0) {
             if (mix > 0) output.mix(mix)
             advance(mix * 1_000_000_000L / 48_000)
+            if (windowsEstimatedSourceClock && codec == "opus") {
+                require(frames % 960 == 0)
+                repeat(frames / 960) {
+                    packet(960, 1_000_000 + streamFrames * 1_000_000L / 48_000 + discontinuityUs, streamFrames * 2)
+                    streamFrames += 960
+                    step()
+                }
+                return
+            }
             packet(frames, 1_000_000 + streamFrames * 1_000_000L / 48_000 + discontinuityUs, streamFrames * 2)
             streamFrames += frames
             step()
         }
         fun primeBurst() {
+            if (windowsEstimatedSourceClock && codec == "opus") {
+                repeat(16) { windowsOpusTick(1) }
+                assertFalse("Paced startup did not settle", startupCatchup.getBoolean(player))
+                assertFalse("INITIAL COMMIT preservation did not settle", player.preservingRecovery)
+                assertEquals(0, player.queuedPackets())
+                repeat(48) {
+                    if (regulation().bufferedFrames >= 12_000) {
+                        assertEquals("Backlog must be decoded PCM, not encoded AUs", 0, player.queuedPackets())
+                        assertTrue("Native output lost its Q5 reserve", output.buffered >= 960)
+                        return
+                    }
+                    windowsOpusTick(2)
+                    assertTrue("Paced burst exceeded decoded high-water", regulation().bufferedFrames <= 14_000)
+                }
+                fail("Paced Windows Opus burst did not build measured Q5 backlog")
+            }
             realtimePacket(2880, mix = 0)
             realtimePacket(960, mix = 2880)
             realtimePacket(3840)
             repeat(6) { realtimePacket(5760) }
+        }
+        private fun windowsOpusTick(aus: Int) {
+            output.mix(minOf(960, output.buffered.toInt()))
+            advance(20_000_000)
+            repeat(aus) {
+                packet(960, 1_000_000 + streamFrames * 1_000_000L / 48_000, streamFrames * 2)
+                streamFrames += 960
+                step()
+                assertTrue("Paced worker did not service encoded dependencies", player.queuedPackets() <= 4)
+            }
         }
         fun buildCatchUpBacklog() {
             primeBurst()
@@ -1533,6 +1721,10 @@ class AudioRefillPipelineTest {
             assertTrue(regulation().bufferedFrames > 120)
         }
         fun now() = time.get()
+        fun catchUpRate(): Int = (AudioPlayer::class.java.getDeclaredField("catchUp")
+            .apply { isAccessible = true }.get(player) as AudioCatchUpController).extraRate
+        fun mappedSource(): PlayedSourcePoint? = AudioPlayer::class.java.getDeclaredField("catchUpMappedSource")
+            .apply { isAccessible = true }.get(player) as PlayedSourcePoint?
         fun advance(ns: Long) { time.addAndGet(ns) }
         override fun close() = player.close()
     }

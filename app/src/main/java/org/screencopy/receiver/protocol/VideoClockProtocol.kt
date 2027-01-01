@@ -15,7 +15,8 @@ object VideoClockProtocol {
     private const val ANDROID_ESTIMATED = "android-projection-estimated-pcm"
     private const val ESTIMATED_AUDIO_LED_VERSION = 2
     private const val WINDOWS_ESTIMATED_CAPABILITY = "windowsEstimatedAudioLedPresentationVersion"
-    private const val WINDOWS_ESTIMATED = "windows-wgc-process-loopback-estimated-pcm-v1"
+    private const val WINDOWS_ESTIMATED_VERSION = 2
+    private const val WINDOWS_ESTIMATED = "windows-wgc-process-loopback-estimated-pcm-v2"
     const val WINDOWS_AV1_SDR = "videoClock.windows.av1.sdr.v1"
     const val WINDOWS_HEVC_HDR10 = "videoClock.windows.hevc.hdr10.v1"
 
@@ -37,9 +38,9 @@ object VideoClockProtocol {
     fun offerAudioLed(root: JSONObject) { root.put(AUDIO_LED_CAPABILITY, VERSION) }
     fun offerCompressedAudioLed(root: JSONObject) { root.put(COMPRESSED_AUDIO_LED_CAPABILITY, VERSION) }
     fun offerEstimatedAudioLed(root: JSONObject) { root.put(ESTIMATED_AUDIO_LED_CAPABILITY, ESTIMATED_AUDIO_LED_VERSION) }
-    internal fun offerWindowsEstimatedAudioLed(root: JSONObject) { root.put(WINDOWS_ESTIMATED_CAPABILITY, VERSION) }
+    internal fun offerWindowsEstimatedAudioLed(root: JSONObject) { root.put(WINDOWS_ESTIMATED_CAPABILITY, WINDOWS_ESTIMATED_VERSION) }
     internal fun windowsEstimatedAudioLedSupported(root: JSONObject): Boolean =
-        supported(root, WINDOWS_ESTIMATED_CAPABILITY)
+        supported(root, WINDOWS_ESTIMATED_CAPABILITY, WINDOWS_ESTIMATED_VERSION)
     internal fun windowsEstimatedAudioLedSelected(root: JSONObject): Boolean =
         root.optJSONObject(SELECTION)?.opt("sourceTiming") == WINDOWS_ESTIMATED
 
@@ -121,7 +122,7 @@ object VideoClockProtocol {
         protocolRequire(negotiated, "Video clock was not negotiated", "UNSUPPORTED_CONFIG")
         if (windowsEstimatedAudioLedSelected(root)) {
             protocolRequire(windowsEstimatedAudioLedNegotiated,
-                "Windows estimated audio-led presentation v1 was not negotiated", "UNSUPPORTED_CONFIG")
+                "Windows estimated audio-led presentation v2 was not negotiated", "UNSUPPORTED_CONFIG")
             protocolRequire(mode == "audio-led" && audioSource == "output" && audioOptions == "" &&
                 audioCodec in setOf("raw", "opus") && keys == setOf("version", "mode", "sourceTiming"),
                 "Unsupported Windows estimated audio-led presentation settings", "UNSUPPORTED_CONFIG")

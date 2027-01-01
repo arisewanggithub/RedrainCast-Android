@@ -352,7 +352,7 @@ internal class AudioRegulator(private val rate: Int, private val channels: Int, 
     private val statisticsEpoch: () -> Long = { 0L }) {
     private data class Entry(val samples: ShortArray, val slice: TrimmedAudio, val sourceUnits: Long,
         val originalStartUnits: Long?, val stretched: StretchedSource?, val charge: AudioPcmCharge?,
-        var used: Int = 0) {
+        val region: Long? = 0, var used: Int = 0) {
         fun accountedThrough(frames: Int) =
             stretched?.accountedThrough(frames, slice.frames) ?: (frames * sourceUnits / slice.frames)
         fun positionThrough(frames: Int): Long = stretched?.position?.let {
@@ -429,7 +429,7 @@ internal class AudioRegulator(private val rate: Int, private val channels: Int, 
         for (span in spans) {
             offer(samples, TrimmedAudio(span.offsetFrames, span.frames, span.ptsUs), span.sourceUnits,
                 observe = false, stage = true, originalStartUnits = span.originalStartUnits,
-                stretched = span.stretched, charge = charge)
+                stretched = span.stretched, charge = charge, region = span.region)
         }
     }
 
@@ -453,7 +453,8 @@ internal class AudioRegulator(private val rate: Int, private val channels: Int, 
         updateTarget()
         for (span in spans) {
             offer(samples, TrimmedAudio(span.offsetFrames, span.frames, span.ptsUs), span.sourceUnits,
-                observe = false, preserve = preserve, originalStartUnits = span.originalStartUnits, stretched = span.stretched)
+                observe = false, preserve = preserve, originalStartUnits = span.originalStartUnits,
+                stretched = span.stretched, region = span.region)
         }
     }
 
@@ -464,7 +465,8 @@ internal class AudioRegulator(private val rate: Int, private val channels: Int, 
     fun offer(samples: ShortArray, slice: TrimmedAudio,
         sourceUnits: Long = slice.frames * 1_000_000L, observe: Boolean = true, preserve: Boolean = false,
         originalStartUnits: Long? = Math.multiplyExact(slice.audiblePtsUs, rate.toLong()),
-        stage: Boolean = false, stretched: StretchedSource? = null, charge: AudioPcmCharge? = null) {
+        stage: Boolean = false, stretched: StretchedSource? = null, charge: AudioPcmCharge? = null,
+        region: Long? = 0) {
         require(slice.skipFrames >= 0 && slice.frames > 0 &&
             (slice.skipFrames.toLong() + slice.frames) * channels <= samples.size)
         require(sourceUnits >= 0)
@@ -472,7 +474,7 @@ internal class AudioRegulator(private val rate: Int, private val channels: Int, 
             "Preserved audio exceeded its bounded converted-frame window"
         }
         charge?.retain()
-        queue.addLast(Entry(samples, slice, sourceUnits, originalStartUnits, stretched, charge))
+        queue.addLast(Entry(samples, slice, sourceUnits, originalStartUnits, stretched, charge, region))
         bufferedFrames += slice.frames
         pcmBufferPeak.record(statisticsEpoch(), bufferedFrames)
         val excess = if (preserve || stage) 0 else (bufferedFrames - limit()).coerceAtLeast(0)
@@ -504,6 +506,7 @@ internal class AudioRegulator(private val rate: Int, private val channels: Int, 
         val first = queue.first()
         return first.stretched?.let { StretchedWrite(it, first.used, first.slice.frames) }
     }
+    fun sourceRegion(): Long? = queue.first().region
     fun startAfterPreroll() { started = true }
     fun take(maxFrames: Int): AudioChunk? = peek(maxFrames)?.also { discard(it.frames) }
     fun consumed(frames: Int) {
@@ -615,7 +618,8 @@ internal class AudioPresentationTimeline(private val rate: Int, trackPlayedSourc
     private var sourceWritten = 0L
     private var sourcePresented = 0L
     private data class OriginalSpan(val start: Long, val end: Long, val sourceStart: Long, val sourceUnits: Long,
-                                    val region: Long = 0, val mixed: Boolean = false, val stretch: StretchedWrite? = null) {
+                                    val region: Long = 0, val mixed: Boolean = false, val stretch: StretchedWrite? = null,
+                                    val inputRegion: Long? = 0) {
         val mapped get() = stretch != null || sourceUnits > 0
         fun schedulingUnits(frame: Long): Long {
             val through = frame - start
@@ -654,7 +658,22 @@ internal class AudioPresentationTimeline(private val rate: Int, trackPlayedSourc
     @Synchronized fun retainDeviceBracket(timing: AudioOutputTiming, nowNs: Long): Boolean {
         val frame = qualifiedDeviceFrame(timing, nowNs)
         val span = frame?.let { playedSourceSpans?.firstOrNull { span -> span.end >= frame } }
-        if (span != null && frame > span.start && span.mapped) return true
+        val previous = lastDevicePoint
+        if (span != null && frame > span.start && span.mapped && span.inputRegion != null && previous != null &&
+            previous.region == span.region && previous.inputRegion == span.inputRegion) {
+            val stamp = checkNotNull(timing.timestampAtNs)
+            val left = previous.deviceFrame
+            if (left == frame && previous.timestampNs == stamp) {
+                return true
+            } else if (left != null && frame > left &&
+                nowNs - previous.timestampNs in 0..AudioPosition.TIMESTAMP_VALID_NS) {
+                val between = playedSourceSpans?.filter { it.start < frame && it.end > left }.orEmpty()
+                if (between.firstOrNull()?.start?.let { it <= left } == true &&
+                    between.last().end >= frame &&
+                    between.all { it.mapped && it.region == span.region && it.inputRegion == span.inputRegion } &&
+                    DeviceFrameBracket.matchesCadence(frame - left, rate, stamp - previous.timestampNs)) return true
+            }
+        }
         lastDevicePoint = null
         return false
     }
@@ -686,9 +705,11 @@ internal class AudioPresentationTimeline(private val rate: Int, trackPlayedSourc
             return SourceObservation(coverage, null, unmapped = true)
         }
         val ptsUs = span.schedulingUnits(frame) / rate
-        val bracket = if (previous != null && previousFrame != null && previous.region == span.region &&
+        val bracket = if (previous != null && previousFrame != null && span.inputRegion != null &&
+            previous.region == span.region &&
             between.firstOrNull()?.start?.let { it <= previousFrame } == true &&
-            between.last().end >= frame && between.all { it.mapped && it.region == span.region }) {
+            previous.inputRegion == span.inputRegion && between.last().end >= frame &&
+            between.all { it.mapped && it.region == span.region && it.inputRegion == span.inputRegion }) {
             val leftPtsUs = previous.ptsUs
             val sampleRate = rate
             DeviceFrameBracket(previousFrame, frame, previous.timestampNs, sampleRate) { target ->
@@ -699,7 +720,8 @@ internal class AudioPresentationTimeline(private val rate: Int, trackPlayedSourc
                 }
             }.takeIf { it.matchesCadence(stamp - previous.timestampNs) }
         } else null
-        val point = PlayedSourcePoint(ptsUs, stamp, span.region, frame.takeIf { mapDeviceFrames }, bracket)
+        val point = PlayedSourcePoint(ptsUs, stamp, span.region, frame.takeIf { mapDeviceFrames }, bracket,
+            span.inputRegion)
         lastDevicePoint = point.takeIf { mapDeviceFrames }
         return SourceObservation(coverage, point)
     }
@@ -772,7 +794,8 @@ internal class AudioPresentationTimeline(private val rate: Int, trackPlayedSourc
     }
     @Synchronized fun write(source: Boolean, channels: Int, frames: Int,
         sourceUnits: (Int) -> Long = { it * 1_000_000L },
-        originalSourceStartUnits: Long? = null, stretched: StretchedWrite? = null, operation: () -> Int): Int {
+        originalSourceStartUnits: Long? = null, stretched: StretchedWrite? = null,
+        inputRegion: Long? = 0, operation: () -> Int): Int {
         val samples = operation()
         check(samples >= 0) { "AudioTrack write failed ($samples)" }
         check(samples <= frames * channels && samples % channels == 0) { "AudioTrack returned an invalid sample count" }
@@ -802,7 +825,7 @@ internal class AudioPresentationTimeline(private val rate: Int, trackPlayedSourc
                 if (it.size >= rate / 4 + 2) it.removeFirst()
                 it.addLast(OriginalSpan(deviceWritten, deviceWritten + accepted,
                     originalSourceStartUnits ?: 0, if (originalSourceStartUnits != null) units else 0,
-                    playedSourceRegion, stretch = stretched))
+                    playedSourceRegion, stretch = stretched, inputRegion = inputRegion))
             }
             submittedUnits(accepted, units)
         }

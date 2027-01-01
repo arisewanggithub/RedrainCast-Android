@@ -2,7 +2,7 @@ package org.screencopy.receiver.protocol
 
 import org.screencopy.receiver.media.AudioFormat
 
-/** Reconstructs an encoder ordinal only from an exact, supported Windows-v1 wire PTS. */
+/** Reconstructs an encoder ordinal only from an exact, supported Windows-v2 wire PTS. */
 internal class WindowsCodedAudioTiming(format: AudioFormat) {
     private val origin = checkNotNull(format.sourcePcmOriginUs)
     private val rate = format.sampleRate.toLong()

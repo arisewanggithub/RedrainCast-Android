@@ -101,7 +101,7 @@ class AudioPlayer(
     private var catchUpRoute: AudioCatchUpRoute? = null
     private var catchUpRouteInvalid = false
     private var catchUpPadding: AudioCatchUpPadding? = null
-    private var catchUpDeviceScheduling = false
+    private var catchUpDeviceScheduling = format.windowsEstimatedSourceClock
     private var catchUpMappedSource: PlayedSourcePoint? = null
     private var submittedStretchedAudio = false
     private var lastSilenceEnd = 0L
@@ -254,16 +254,20 @@ class AudioPlayer(
 
     private fun readOutputTiming(checkCatchUpEvidence: Boolean = false): AudioOutputTiming {
         val timing = diagnosticCall(DiagnosticPoint.TIMING) { output.timing() }
-        if (checkCatchUpEvidence && catchUpDeviceScheduling &&
-            !presentation.retainDeviceBracket(timing, clock.monotonicNs())) revokeCatchUpSource()
+        if (checkCatchUpEvidence && catchUpDeviceScheduling) {
+            val now = clock.monotonicNs()
+            if (!presentation.retainDeviceBracket(timing, now)) revokeCatchUpSource()
+            else if (catchUpMappedSource?.freshForCatchUp(now) != true)
+                revokeCatchUpSource(invalidateVideo = false)
+        }
         return timing
     }
 
-    private fun revokeCatchUpSource() {
+    private fun revokeCatchUpSource(invalidateVideo: Boolean = true) {
         catchUpMappedSource = null
         catchUpPadding = null
         catchUp.cancel()
-        audioLedPresentation?.invalidate(this)
+        if (invalidateVideo) audioLedPresentation?.invalidate(this)
     }
     internal fun resetAudioStartEvidence() {
         startEvidenceGate.reset()
@@ -560,7 +564,7 @@ class AudioPlayer(
         audioLedPresentation?.invalidate(this)
         if (format.estimatedSourceClock && !format.windowsEstimatedSourceClock) return
         // An unmatched buffer cannot establish where real PCM starts or prove recovery.
-        val profile = if (format.windowsEstimatedSourceClock) "Windows-v1" else "attested"
+        val profile = if (format.windowsEstimatedSourceClock) "Windows-v2" else "attested"
         throw PlaybackException("${format.codec.uppercase()} decoder output does not match $profile PCM timing", "AUDIO_FAILED")
     }
 
@@ -875,7 +879,7 @@ class AudioPlayer(
             val written = presentation.write(chunk != null, format.channels, frames,
                 sourceUnits = { regulator.sourceUnits(it) },
                 originalSourceStartUnits = if (chunk != null) regulator.originalSourceStartUnits() else null,
-                stretched = stretched) {
+                stretched = stretched, inputRegion = if (chunk != null) regulator.sourceRegion() else sourceRegion) {
                 run {
                     diagnosticCall(DiagnosticPoint.WRITE, chunk?.ptsUs ?: -1,
                         requestedSamples = frames.toLong() * format.channels) {
@@ -1040,7 +1044,9 @@ class AudioPlayer(
         catchUpRoute = route
         val singlePhysicalSink = route.isSinglePhysicalSink()
         val eligible = singlePhysicalSink && codedPcmEvidence?.valid != false
-        if (eligible && catchUpMode == AudioCatchUpClock.ESTIMATED) catchUpDeviceScheduling = true
+        if (eligible && (catchUpMode == AudioCatchUpClock.ESTIMATED ||
+            catchUpMode == AudioCatchUpClock.WINDOWS_ESTIMATED))
+            catchUpDeviceScheduling = true
         if (dev.redrain.cast.BuildConfig.DEBUG) catchUpEligibilityReason = when {
             eligible -> "ELIGIBLE"
             route.deviceCount != 1 -> "MULTIPLE_ACTIVE_ROUTES"
@@ -1058,12 +1064,15 @@ class AudioPlayer(
         val admittedAt = lastAudioAdmissionNs
         val now = clock.monotonicNs()
         val padding = catchUpPadding
-        val needsSourcePoint = catchUpMode == AudioCatchUpClock.ESTIMATED
+        val needsSourcePoint = catchUpMode == AudioCatchUpClock.ESTIMATED ||
+            catchUpMode == AudioCatchUpClock.WINDOWS_ESTIMATED
         val sourcePointFresh = !needsSourcePoint || padding?.timing?.let {
             it.clockSource == AudioClockSource.TIMESTAMP && it.qualifiedTimestampFrames != null &&
                 it.timestampAtNs?.let { stamp -> now - stamp in 0..AudioPosition.TIMESTAMP_VALID_NS } == true
         } == true
-        val sourceMapped = !needsSourcePoint || catchUpMappedSource?.freshForCatchUp(now) == true
+        val sourceMapped = !needsSourcePoint || catchUpMappedSource?.let {
+            it.inputRegion == sourceRegion && it.freshForCatchUp(now)
+        } == true
         val headMargin = regulator.catchUpHeadMarginFrames()
         val qualified = running.get() && !workerRetirementStarted && !startupCatchup && !preservingRecovery &&
             regulator.headProgressIsRecent(now) &&

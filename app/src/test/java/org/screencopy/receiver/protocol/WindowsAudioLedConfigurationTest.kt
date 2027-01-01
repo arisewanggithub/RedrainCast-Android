@@ -14,7 +14,7 @@ class WindowsAudioLedConfigurationTest {
         val request = Settings().apply { video = true; audio = true; audioCodec = "raw" }.request()
         request.getJSONObject("audio").put("source", "output")
         request.put("videoClock", JSONObject().put("version", 1).put("mode", "audio-led")
-            .put("sourceTiming", "windows-wgc-process-loopback-estimated-pcm-v1"))
+            .put("sourceTiming", "windows-wgc-process-loopback-estimated-pcm-v2"))
         ReceiverOptionProtocol.apply(request, ReceiverOptions(videoQueueLimitMs = 250, audioQueueLimitMs = 250), true, true)
         fun parse(ids: Set<String> = emptySet(), caps: ReceiveCapabilities = ReceiveCapabilities(true, true)) =
             Request.parse(request, ReceiverOptionProtocol.IMPLEMENTED, hdrNegotiated = true,
@@ -67,20 +67,21 @@ class WindowsAudioLedConfigurationTest {
         val capability = "windowsEstimatedAudioLedPresentationVersion"
         fun supported(value: Any) =
             VideoClockProtocol.windowsEstimatedAudioLedSupported(JSONObject().put(capability, value))
-        assertTrue(supported(1))
-        assertFalse(supported(2))
-        listOf("1", 1.0, true, 0).forEach {
+        assertTrue(supported(2))
+        assertFalse(supported(1))
+        assertFalse(supported(3))
+        listOf("2", 2.0, true, 0).forEach {
             assertThrows(ProtocolException::class.java) { supported(it) }
         }
         assertFalse(VideoClockProtocol.windowsEstimatedAudioLedSupported(
-            JSONObject().put("WindowsEstimatedAudioLedPresentationVersion", 1)
+            JSONObject().put("WindowsEstimatedAudioLedPresentationVersion", 2)
                 .also(VideoClockProtocol::offerEstimatedAudioLed)))
 
         val request = Settings().apply { video = true; audio = true; audioCodec = "opus" }.request()
         val audio = request.getJSONObject("audio").put("enabled", true).put("source", "output")
             .put("encoder", "libopus").put("codecOptions", "")
         val clock = JSONObject().put("version", 1).put("mode", "audio-led")
-            .put("sourceTiming", "windows-wgc-process-loopback-estimated-pcm-v1")
+            .put("sourceTiming", "windows-wgc-process-loopback-estimated-pcm-v2")
         request.put("videoClock", clock)
         fun parse(windows: Boolean = true, base: Boolean = true): Request {
             ReceiverOptionProtocol.apply(request, ReceiverOptions(videoQueueLimitMs = 250, audioQueueLimitMs = 250),
@@ -91,6 +92,9 @@ class WindowsAudioLedConfigurationTest {
         }
         assertTrue(parse().windowsEstimatedAudioLed)
         assertTrue(parse().estimatedAudioLed)
+        clock.put("sourceTiming", "windows-wgc-process-loopback-estimated-pcm-v1")
+        assertEquals("UNSUPPORTED_CONFIG", assertThrows(ProtocolException::class.java) { parse() }.code)
+        clock.put("sourceTiming", "windows-wgc-process-loopback-estimated-pcm-v2")
         val video = request.getJSONObject("video").put("codecOptions", "custom")
         assertEquals("UNSUPPORTED_CONFIG", assertThrows(ProtocolException::class.java) { parse() }.code)
         video.put("codecOptions", "")
@@ -103,7 +107,7 @@ class WindowsAudioLedConfigurationTest {
         audio.put("codecOptions", "").put("enabled", false)
         assertThrows(ProtocolException::class.java) { parse() }
         audio.put("enabled", true)
-        clock.put("sourceTiming", "Windows-wgc-process-loopback-estimated-pcm-v1")
+        clock.put("sourceTiming", "Windows-wgc-process-loopback-estimated-pcm-v2")
         assertThrows(ProtocolException::class.java) { parse() }
         clock.put("sourceTiming", "android-projection-estimated-pcm")
         video.put("codecOptions", "custom")
@@ -134,6 +138,20 @@ class WindowsAudioLedConfigurationTest {
         }
         config.remove("estimatedSourcePcmOriginUs")
         assertFalse(Configuration.audio(config, expected.copy(windowsEstimatedAudioLed = false)).estimatedSourceClock)
+    }
+
+    @Test fun windowsV2FixtureKeepsExactCodedOrdinalAndRecoveryWirePts() {
+        val timing = WindowsCodedAudioTiming(Configuration.audio(opus(312), windows("opus")))
+        // Local Windows windows-sender-timing-v2.json: capture QPC 50000079 -> origin 5000007.
+        val ordinals = listOf(0L, 960, 1920, 2880, 96000, 96960, 97920, 98880)
+        val wirePts = listOf(4993507L, 5013507, 5033507, 5053507, 6993507, 7013507, 7033507, 7053507)
+        for ((ordinal, pts) in ordinals.zip(wirePts)) {
+            assertEquals(ordinal - 312, timing.sourceFrame(pts))
+            assertNull(timing.sourceFrame(pts + 1))
+            assertNull(timing.sourceFrame(pts - 1))
+        }
+        assertTrue(timing.supportsInitialMapping())
+        assertEquals(-312L, timing.sourceFrameForAuZero)
     }
 
     @Test fun opusPreservesHeaderGainAndAcceptsOnlyMatchingBoundedPadding() {

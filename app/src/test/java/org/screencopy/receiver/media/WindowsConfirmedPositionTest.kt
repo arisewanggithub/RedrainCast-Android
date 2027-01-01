@@ -128,14 +128,16 @@ class WindowsConfirmedPositionTest {
         }
     }
 
-    @Test fun sustainedCompressionCannotUseMaximumNativeCadenceEvenWithPerfectSourcePoints() {
+    @Test fun windowsV2CompressionRetiresOnlyTheSeparateSourceAdvanceCap() {
         val nominal = presentation()
         val compressed = presentation()
+        val android = presentation(android = true)
         for (tick in 0..4) {
            val nativeUs = tick * 80_000L
            val compressedUs = tick * 82_400L // The Q5 entry rate is +3%.
            nominal.publish(audio, point(nativeUs))
            compressed.publish(audio, point(compressedUs, nativeUs))
+           android.publish(audio, point(compressedUs, nativeUs))
            if (tick == 0) continue
            val nominalPtsUs = nativeUs - 80_000
            val delayedCompressedPtsUs = compressedUs - 82_400
@@ -143,10 +145,11 @@ class WindowsConfirmedPositionTest {
            assertTrue(decision(nominal, nominalPtsUs, nativeUs).due)
            assertNotNull(nominal.admit(video, basePts + nominalPtsUs, AudioLedPresentation.Mode.AUDIO,
                false, false, at, { true }) { at.readAtNs })
-           assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO,
-               decision(compressed, delayedCompressedPtsUs, nativeUs).mode)
-           assertNull(compressed.admit(video, basePts + delayedCompressedPtsUs, AudioLedPresentation.Mode.AUDIO,
+           assertTrue(decision(compressed, delayedCompressedPtsUs, nativeUs).due)
+           assertNotNull(compressed.admit(video, basePts + delayedCompressedPtsUs, AudioLedPresentation.Mode.AUDIO,
                false, false, at, { true }) { at.readAtNs })
+           assertEquals(AudioLedPresentation.Mode.WAIT_AUDIO,
+               decision(android, delayedCompressedPtsUs, nativeUs).mode)
         }
     }
 

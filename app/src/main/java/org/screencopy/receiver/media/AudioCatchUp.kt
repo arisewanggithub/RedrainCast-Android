@@ -14,8 +14,9 @@ internal fun AudioFormat.catchUpClock(): AudioCatchUpClock = when {
 
 internal fun AudioFormat.spliceCatchUpClock(): AudioCatchUpClock? = when (val mode = catchUpClock()) {
     AudioCatchUpClock.LEGACY -> mode
-    AudioCatchUpClock.ESTIMATED -> mode.takeIf { codec == "pcm" || sourcePcmOriginUs != null }
-    AudioCatchUpClock.ATTESTED, AudioCatchUpClock.WINDOWS_ESTIMATED -> null
+    AudioCatchUpClock.ESTIMATED, AudioCatchUpClock.WINDOWS_ESTIMATED ->
+        mode.takeIf { codec == "pcm" || sourcePcmOriginUs != null }
+    AudioCatchUpClock.ATTESTED -> null
 }
 
 internal data class AudioCatchUpRoute(val deviceType: Int, val generation: Long, val deviceCount: Int = 1) {
