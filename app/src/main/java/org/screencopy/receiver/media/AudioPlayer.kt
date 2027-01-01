@@ -92,11 +92,49 @@ class AudioPlayer(
     private var resampledTimeline = ResampledAudioTimeline(format.sampleRate)
     private var contiguousSourceStartUs: Long? = null
     private var contiguousSourceEndUnits: Long? = null
+    private var sourceRegion = 0L
+    private var catchUpRules = defaultAudioCatchUpRules
+    internal fun injectCatchUpRulesForTest(rules: List<AudioCatchUpRule>) {
+        check(firstPtsUs == null)
+        catchUpRules = rules
+    }
+    private val catchUp = AudioCatchUpController(format.sampleRate)
+    private var catchUpRoute: AudioCatchUpRoute? = null
+    private var catchUpRouteInvalid = false
+    private var catchUpPadding: AudioCatchUpPadding? = null
+    private var catchUpDeviceScheduling = false
+    private var catchUpMappedSource: PlayedSourcePoint? = null
+    private var submittedStretchedAudio = false
+    private var lastSilenceEnd = 0L
+    private var stretcher: AudioBacklogStretcher? = null
+    private var catchUpStorageBytes = 0
+    private var catchUpOverflow: ShortArray? = null
+    private var overflowCharge: AudioPcmCharge? = null
+    private val catchUpQ5Charges = ArrayDeque<AudioPcmCharge>()
+    private var overflowSpans = emptyList<MappedPcm>()
+    private var catchUpOwnsRate = false
+    private var freshCatchUpOutput = false
+    private var catchUpBoundary = false
+    private var catchUpDebugAtNs = Long.MIN_VALUE
+    private var catchUpDebugRoute: AudioCatchUpRoute? = null
+    private var catchUpEligibilityReason = "UNKNOWN"
+    private var catchUpGuardReason = "UNKNOWN"
+    private var deferUnstagedDrift = false
+    @Volatile internal var transitionDiscardedSourceUnits = 0L
+        private set
+    @Volatile internal var catchUpRefill: AudioCatchUpRefill? = null
+        private set
+    private var catchUpTestCapture = false
+    internal fun enableCatchUpRefillCaptureForTest() {
+        check(firstPtsUs == null)
+        catchUpTestCapture = true
+    }
     @Volatile private var discardCoverage: AudioPresentationTimeline.Coverage? = null
     private var pending: DecodedAudio? = null
     private val recoveryAudio = ArrayDeque<DecodedAudio>()
     private var decodeReservation = 0
     private var recoveryStartAtNs: Long? = null
+    private var reportedLateRecoveryPcm = false
     private val codedPcmEvidence = format.sourcePcmOriginUs?.let { CodedPcmEvidence(format, it) }
     internal val supportsAndroidInterpolation: Boolean
         get() = format.estimatedSourceClock && !format.windowsEstimatedSourceClock &&
@@ -105,6 +143,7 @@ class AudioPlayer(
     private var codecWarmup = StartupTrim(0, format.sampleRate)
     @Volatile private var totalFrames = 0L
     @Volatile private var sourceWrittenUnits = 0L
+    internal val sourceSubmittedUnits: Long get() = sourceWrittenUnits
     internal val sourceSubmittedFrames: Long get() = sourceWrittenUnits / 1_000_000
     internal val retainedSourceFrames: Int get() = resampledTimeline.retainedFrames
     @Volatile internal var processedSourceFrames = 0L
@@ -214,7 +253,19 @@ class AudioPlayer(
             count
         }
 
-    private fun readOutputTiming(): AudioOutputTiming = diagnosticCall(DiagnosticPoint.TIMING) { output.timing() }
+    private fun readOutputTiming(checkCatchUpEvidence: Boolean = false): AudioOutputTiming {
+        val timing = diagnosticCall(DiagnosticPoint.TIMING) { output.timing() }
+        if (checkCatchUpEvidence && catchUpDeviceScheduling &&
+            !presentation.retainDeviceBracket(timing, clock.monotonicNs())) revokeCatchUpSource()
+        return timing
+    }
+
+    private fun revokeCatchUpSource() {
+        catchUpMappedSource = null
+        catchUpPadding = null
+        catchUp.cancel()
+        audioLedPresentation?.invalidate(this)
+    }
     internal fun resetAudioStartEvidence() {
         startEvidenceGate.reset()
         causalStartGate.reset()
@@ -419,10 +470,14 @@ class AudioPlayer(
         }
         stage = "STARTUP_CHECK"
         clock.checkStartup()
+        if (firstPtsUs == null && rejectsLateRecoveryPcm())
+            recoveryStartAtNs?.let(clock::checkAudioRecoveryStartDeadline)
         if (pending != null || firstPtsUs == null && recoveryAudio.isNotEmpty()) {
             flushPending()
         }
         measured("refill") { pumpOutput(allowSilence = false) }
+        if (overflowSpans.isNotEmpty()) stageCatchUpOverflow()
+        else if (catchUp.extraRate == 0 && stretcher != null) takeCatchUpTail()?.let(::stageCatchUpBatch)
         if (firstPtsUs != null && recoveryAudio.isNotEmpty() &&
             regulator.bufferedFrames < regulator.targetFrames) {
             val decoded = recoveryAudio.removeFirst()
@@ -608,6 +663,10 @@ class AudioPlayer(
         causalStartGate.reset()
     }
 
+    private fun rejectsLateRecoveryPcm() = recoveryCutoffUs != null && !requiresAudioCommit() &&
+        format.codec == "pcm" && format.catchUpClock() == AudioCatchUpClock.LEGACY &&
+        clock.recoveryRequiresExactCoverage()
+
     private fun flushPending() {
         if (pending == null && firstPtsUs == null && recoveryAudio.isNotEmpty())
             pending = recoveryAudio.removeFirst()
@@ -636,7 +695,7 @@ class AudioPlayer(
             } ?: return
             val recovering = recoveryCutoffUs != null
             if (recovering && recoveryStartAtNs == null) recoveryStartAtNs = clock.monotonicNs()
-            if (!run {
+            val startResult = run {
                 diagnosticCall(DiagnosticPoint.AUDIO_START_WAIT, slice.audiblePtsUs) { operation ->
                     clock.awaitAudioStartObserved(slice.audiblePtsUs, { decision ->
                         run {
@@ -683,11 +742,32 @@ class AudioPlayer(
                                     atNs = clock.monotonicNs())
                             }
                         }
-                    }, waitForFuture = !recovering, startedAtNs = recoveryStartAtNs) { running.get() }
+                    }, waitForFuture = !recovering, startedAtNs = recoveryStartAtNs,
+                        enforceRecoveryDeadline = rejectsLateRecoveryPcm()) { running.get() }
                 }
-            }) {
-                if (recovering && clock.audioStartDelayUs(slice.audiblePtsUs) > 0) return
-                continue
+            }
+            when (startResult) {
+                PlaybackClock.AudioStartResult.STOPPED -> return
+                PlaybackClock.AudioStartResult.WAITING -> if (recovering) return else continue
+                PlaybackClock.AudioStartResult.TOO_LATE -> {
+                    if (rejectsLateRecoveryPcm()) {
+                        // RAW PCM is independently decodable and bounded to 120 ms, so an entire
+                        // packet rejected by the 250 ms startup gate can leave the admission queue.
+                        eventHistory?.record(clock.monotonicNs(), "recovery_late_pcm_rejected",
+                            decoded.rawPtsUs, slice.frames.toLong())
+                        if (!reportedLateRecoveryPcm) {
+                            reportedLateRecoveryPcm = true
+                            if ((output as? PlatformAudioOutput)?.nativeAndroid == true)
+                                android.util.Log.w("ScreenCopyReceiver",
+                                    "event=AUDIO_RECOVERY_LATE_PCM_REJECT pts_us=${decoded.rawPtsUs} frames=${slice.frames}")
+                        }
+                        clearPending()
+                        return
+                    }
+                    if (recovering) return
+                    continue
+                }
+                PlaybackClock.AudioStartResult.READY -> Unit
             }
             run {
                 clearPending()
@@ -760,24 +840,43 @@ class AudioPlayer(
                 source?.ptsUs, timing.presentedUs / 1000.0, source?.observedAtNs,
                 diagnostic.limitFrames * 1000.0 / rate,
                 if (diagnostic.arrivalJitterAvailable) diagnostic.arrivalJitterUs / 1000.0 else null,
-                diagnostic.adaptiveEnabled)
+                diagnostic.adaptiveEnabled, requestedQ5ExtraBasisPoints = catchUp.extraRate)
             audioObservation = AudioObservation(now, statisticsEpoch, statistics)
         }
         if (timing.consumedFrames > lastConsumedFrames) lastOutputProgressNs = now
         lastConsumedFrames = timing.consumedFrames
         var available = (timing.bufferFrames - (timing.submittedFrames - timing.consumedFrames)).toInt()
+        var acceptedSource = 0
+        var insertedSilence = false
+        var settledCatchUpBatch = false
         val pendingOutput = regulator.peek(outputBlockFrames) != null ||
             allowSilence && timing.submittedFrames - timing.consumedFrames < outputBlockFrames
         // Service the writable native capacity, not just one chunk of a larger mixer quantum.
         while (available > 0 && running.get()) {
             val chunk = regulator.peek(outputBlockFrames)
             val needsSilence = allowSilence && chunk == null && timing.bufferFrames - available < outputBlockFrames
+            if (chunk == null && (overflowSpans.isNotEmpty() ||
+                    needsSilence && (stretcher?.pendingUnits ?: 0) > 0)) {
+                // Settle the exhausted batch before transferring another real-PCM owner to Q5.
+                if (regulator.hasStagedBatch) {
+                    regulator.finishRefill(clock.monotonicNs(), adaptationActive, driftEnabled = false)
+                    settledCatchUpBatch = true
+                }
+                if (overflowSpans.isNotEmpty()) stageCatchUpOverflow()
+                else {
+                    catchUp.cancel()
+                    takeCatchUpTail()?.let(::stageCatchUpBatch)
+                }
+                continue
+            }
             if (chunk == null && !needsSilence) break
             val frames = minOf(available, chunk?.frames ?: outputBlockFrames)
+            val stretched = if (chunk != null) regulator.stretchedWrite() else null
             stage = "OUTPUT_WRITE"
             val written = presentation.write(chunk != null, format.channels, frames,
                 sourceUnits = { regulator.sourceUnits(it) },
-                originalSourceStartUnits = if (chunk != null) regulator.originalSourceStartUnits() else null) {
+                originalSourceStartUnits = if (chunk != null) regulator.originalSourceStartUnits() else null,
+                stretched = stretched) {
                 run {
                     diagnosticCall(DiagnosticPoint.WRITE, chunk?.ptsUs ?: -1,
                         requestedSamples = frames.toLong() * format.channels) {
@@ -792,13 +891,22 @@ class AudioPlayer(
             val accepted = written / format.channels
             serviceDiagnostic.wrote(accepted, chunk != null)
             if (chunk != null) {
+                if (stretched != null && !submittedStretchedAudio) {
+                    clock.submittedStretchedAudio(checkNotNull(sourceClock))
+                    submittedStretchedAudio = true
+                }
+                acceptedSource += accepted
                 sourcePacket(chunk.ptsUs)
                 sourceWrittenUnits = Math.addExact(sourceWrittenUnits, regulator.sourceUnits(accepted))
                 regulator.consumed(accepted)
                 finishRecoveryPreservation()
                 totalFrames += accepted
                 clock.audioWritten(sourceWrittenUnits / format.sampleRate)
-            } else regulator.insertedSilence(accepted, clock.monotonicNs())
+            } else {
+                insertedSilence = true
+                lastSilenceEnd = deviceFrames + accepted
+                regulator.insertedSilence(accepted, clock.monotonicNs())
+            }
             if (chunk == null) eventHistory?.record(clock.monotonicNs(), "silence", accepted.toLong(),
                 regulator.bufferedFrames.toLong())
             deviceFrames += accepted
@@ -816,9 +924,16 @@ class AudioPlayer(
         }
         val finished = clock.monotonicNs()
         val beforeDiscarded = regulator.discardedFrames
-        val compensation = regulator.finishRefill(finished, adaptationActive)
+        val configured = catchUpRules.isNotEmpty()
+        val rule = if (configured) catchUpRule() else null
+        val managesDrift = rule != null || catchUpOwnsRate || deferUnstagedDrift
+        val driftDue = managesDrift && (regulator.hasStagedBatch || settledCatchUpBatch || deferUnstagedDrift)
+        deferUnstagedDrift = false
+        val compensation = regulator.finishRefill(finished, adaptationActive, driftEnabled = !managesDrift)
         if (regulator.discardedFrames != beforeDiscarded) recordRegulatorDiscard(beforeDiscarded)
+        releaseCompletedCatchUpCharges()
         compensation?.let(::applyCompensation)
+        if (configured) finishCatchUpRefill(timing, finished, adaptationActive, acceptedSource, insertedSilence, rule, driftDue)
         // Admission locking must not precede writable output servicing.
         if (startupCatchup &&
             presentation.presentedUs(timing.presentedFrames) >= regulator.targetFrames * 1_000_000L / format.sampleRate)
@@ -851,37 +966,291 @@ class AudioPlayer(
         // A point in a gapped/overlapping FIFO is not proof that every earlier PTS was played.
         val startUnits = originalSourceUnits(rawPtsUs, slice.skipFrames)
         if (contiguousSourceEndUnits?.let { abs(it - startUnits) >= format.sampleRate } == true) {
+            sourceRegion++
+            resetCatchUpSource()
             if (format.estimatedSourceClock) audioLedPresentation?.invalidate(this)
             presentation.disableDiscardMapping()
             discardCoverage = null
             sourceClock?.let { clock.invalidateAudioDiscardCutoff(it) }
         }
         contiguousSourceEndUnits = Math.addExact(startUnits, slice.frames * 1_000_000L)
-        resampledTimeline.offer(slice.frames, slice.audiblePtsUs, startUnits)
+        if (catchUpRules.isNotEmpty() && !catchUpGuard(catchUpRule())) catchUp.cancel()
+        resampledTimeline.offer(slice.frames, slice.audiblePtsUs, startUnits, sourceRegion)
         val converted = resamplePcm(samples, slice)
         val frames = converted.size / format.channels
         val beforeDiscarded = regulator.discardedFrames
         val spans = resampledTimeline.output(frames, resampler.delayFrames)
         val audibleFrames = spans.sumOf { it.frames }
         val adaptationActive = !startupCatchup && !preservingRecovery
-        if (adaptationActive && regulator.started && regulator.canStageBatch)
+        if (catchUpRules.isNotEmpty()) {
+            if (spans.any { it.region != sourceRegion }) resetCatchUpSource()
+            else if (spans.any { it.originalStartUnits == null }) {
+                catchUp.cancel()
+                catchUpBoundary = true
+            }
+        }
+        if (stretcher != null && !catchUpGuard(catchUpRule()))
+            catchUp.cancel()
+        val tail = if (catchUp.extraRate == 0) takeCatchUpTail() else null
+        if (stretcher != null) {
+            val batch = checkNotNull(stretcher).convert(AudioPcmBatch(converted, spans), catchUp.extraRate)
+            stageCatchUpBatch(batch)
+            freshCatchUpOutput = batch.spans.isNotEmpty()
+        } else if (tail != null) {
+            val offset = tail.samples.size / format.channels
+            stageCatchUpBatch(AudioPcmBatch(tail.samples + converted, tail.spans +
+                spans.map { it.copy(offsetFrames = it.offsetFrames + offset) }))
+            freshCatchUpOutput = audibleFrames > 0
+        } else if (adaptationActive && regulator.started && regulator.canStageBatch) {
             regulator.stageBatch(converted, spans, adaptationActive)
-        else regulator.offerBatch(converted, spans, clock.monotonicNs(), adaptationActive, preservingRecovery)
+            if (catchUpRules.isNotEmpty()) freshCatchUpOutput = audibleFrames > 0
+        } else {
+            regulator.offerBatch(converted, spans, clock.monotonicNs(), adaptationActive, preservingRecovery)
+            if (adaptationActive && catchUpRules.isNotEmpty()) freshCatchUpOutput = audibleFrames > 0
+        }
         processedSourceFrames = Math.addExact(processedSourceFrames, slice.frames.toLong())
         finishRecoveryPreservation()
         recordRegulatorDiscard(beforeDiscarded)
-        regulator.converted(slice.frames, audibleFrames, deferCompensation = regulator.hasStagedBatch)
-            ?.let(::applyCompensation)
+        if (!catchUpOwnsRate) {
+            deferUnstagedDrift = !regulator.hasStagedBatch && adaptationActive && catchUpRule() != null
+            regulator.converted(slice.frames, audibleFrames,
+                deferCompensation = regulator.hasStagedBatch || deferUnstagedDrift)
+                ?.let(::applyCompensation)
+        }
     }
 
-    private fun applyCompensation(compensation: AudioCompensation) {
+    private fun catchUpRule(): AudioCatchUpRule? {
+        if (catchUpRules.isEmpty() || catchUpRouteInvalid || output is VirtualDiscardAudioOutput) {
+            if (dev.redrain.cast.BuildConfig.DEBUG) catchUpEligibilityReason = when {
+                catchUpRules.isEmpty() -> "RULES_DISABLED"
+                catchUpRouteInvalid -> "ROUTE_CHANGED"
+                else -> "VIRTUAL_OUTPUT"
+            }
+            return null
+        }
+        val physical = output as? PhysicalCatchUpOutput
+        val route = physical?.catchUpRoute
+        if (dev.redrain.cast.BuildConfig.DEBUG) catchUpDebugRoute = route
+        if (physical?.catchUpRouteInvalidated == true ||
+            route != null && catchUpRoute != null && catchUpRoute != route) {
+            catchUpRouteInvalid = true
+            if (dev.redrain.cast.BuildConfig.DEBUG) catchUpEligibilityReason = "ROUTE_CHANGED"
+            return null
+        }
+        if (route == null) {
+            if (dev.redrain.cast.BuildConfig.DEBUG) catchUpEligibilityReason = "NO_ACTIVE_ROUTE"
+            return null
+        }
+        catchUpRoute = route
+        val rule = catchUpRules.firstOrNull { it.matches(format, route) && codedPcmEvidence?.valid != false }
+        if (rule?.clock == AudioCatchUpClock.ESTIMATED) catchUpDeviceScheduling = true
+        if (dev.redrain.cast.BuildConfig.DEBUG) catchUpEligibilityReason = when {
+            rule != null -> "ELIGIBLE"
+            route.deviceCount != 1 -> "MULTIPLE_ACTIVE_ROUTES"
+            catchUpRules.none { it.deviceType == route.deviceType } -> "ROUTE_UNMATCHED"
+            !format.catchUpClock().supportsSpliceCatchUp() ||
+                catchUpRules.none { it.clock == format.catchUpClock() } -> "CLOCK_MODE_UNSUPPORTED"
+            format.codec == "opus" && format.estimatedSourceClock && codedPcmEvidence?.valid != true ->
+                "CODED_SOURCE_MAPPING_UNQUALIFIED"
+            else -> "CODEC_UNMATCHED"
+        }
+        return rule
+    }
+
+    private fun catchUpGuard(rule: AudioCatchUpRule?): Boolean {
+        val admittedAt = lastAudioAdmissionNs
+        val now = clock.monotonicNs()
+        val padding = catchUpPadding
+        val needsSourcePoint = rule?.clock == AudioCatchUpClock.ESTIMATED
+        val sourcePointFresh = !needsSourcePoint || padding?.timing?.let {
+            it.clockSource == AudioClockSource.TIMESTAMP && it.qualifiedTimestampFrames != null &&
+                it.timestampAtNs?.let { stamp -> now - stamp in 0..AudioPosition.TIMESTAMP_VALID_NS } == true
+        } == true
+        val sourceMapped = !needsSourcePoint || catchUpMappedSource?.freshForCatchUp(now) == true
+        val qualified = rule != null && running.get() && !workerRetirementStarted && !startupCatchup && !preservingRecovery &&
+            regulator.headProgressIsRecent(now) &&
+            admittedAt?.let { now - it in 0..250_000_000 } == true &&
+            sourcePointFresh && sourceMapped && padding?.hasReserve(now, rule.headUncertaintyNs) == true
+        if (dev.redrain.cast.BuildConfig.DEBUG) catchUpGuardReason = when {
+            rule == null -> catchUpEligibilityReason
+            !running.get() || workerRetirementStarted -> "RETIRING"
+            startupCatchup -> "STARTUP"
+            preservingRecovery -> "RECOVERY"
+            !regulator.headProgressIsRecent(now) -> "HEAD_PROGRESS_STALE"
+            admittedAt == null -> "NO_SOURCE_ADMISSION"
+            now < admittedAt -> "SOURCE_ADMISSION_IN_FUTURE"
+            now - admittedAt > 250_000_000 -> "SOURCE_ADMISSION_STALE"
+            padding == null -> "PADDING_UNQUALIFIED"
+            padding.timing.positionAtNs?.let { now - it !in 0..100_000_000 } != false ->
+                "PADDING_CLOCK_STALE"
+            !sourcePointFresh -> "SOURCE_TIMESTAMP_UNQUALIFIED"
+            !sourceMapped -> "SOURCE_MAPPING_UNQUALIFIED"
+            padding.timing.consumedFrames < lastSilenceEnd -> "GENERATED_SILENCE_PENDING"
+            !qualified -> "NATIVE_RESERVE_LOW"
+            else -> "PASS"
+        }
+        return qualified
+    }
+
+    private fun finishCatchUpRefill(timing: AudioOutputTiming, now: Long, normal: Boolean, acceptedSource: Int,
+        insertedSilence: Boolean, rule: AudioCatchUpRule?, driftDue: Boolean) {
+        catchUpPadding = if (normal && !insertedSilence && !timing.virtualDiscard && timing.playbackSpeed == 1f &&
+            timing.clockSource != AudioClockSource.HEAD_INVALID)
+            AudioCatchUpPadding(timing, acceptedSource, lastSilenceEnd) else null
+        val qualified = !catchUpBoundary && catchUpGuard(rule)
+        val canEnter = !catchUpOwnsRate || stretcher != null
+        val freshOutput = freshCatchUpOutput && canEnter && overflowSpans.isEmpty()
+        catchUp.observe(now, qualified, regulator.bufferedFrames, regulator.targetFrames,
+            freshOutput)
+        if (dev.redrain.cast.BuildConfig.DEBUG && catchUpBoundary) catchUpGuardReason = "SOURCE_BOUNDARY"
+        freshCatchUpOutput = false
+        catchUpBoundary = false
+
+        if (catchUp.extraRate != 0 && !catchUpOwnsRate) {
+            if (beginCatchUp()) {
+                regulator.rebaseDrift()
+                applyCompensation(AudioCompensation(0, 0), observeTiming = false)
+            } else {
+                catchUp.cancel()
+                if (dev.redrain.cast.BuildConfig.DEBUG) catchUpGuardReason = "STORAGE_RESERVATION_REJECTED"
+            }
+        } else if (catchUpOwnsRate && stretcher == null && overflowSpans.isEmpty()) {
+            releaseCatchUpStorage()
+            regulator.rebaseDrift()
+            catchUp.nominalSettled()
+        }
+        if (driftDue && !catchUpOwnsRate)
+            regulator.compensationIfDue(catchUp.slowdownCap)?.let(::applyCompensation)
+
+        val debugDue = dev.redrain.cast.BuildConfig.DEBUG && onServiceDiagnostic != null &&
+            (catchUpDebugAtNs == Long.MIN_VALUE || now - catchUpDebugAtNs >= 1_000_000_000)
+        if (catchUpTestCapture || debugDue) {
+            val refill = AudioCatchUpRefill(now, regulator.bufferedFrames, regulator.targetFrames,
+                rule != null, qualified, acceptedSource, catchUp.extraRate, catchUp.slowdownCap,
+                stretcher?.pendingUnits ?: 0, regulator.discardedSourceUnits, transitionDiscardedSourceUnits)
+            if (catchUpTestCapture) catchUpRefill = refill
+            if (debugDue) {
+                catchUpDebugAtNs = now
+                val decision = when {
+                    !refill.eligible -> "INELIGIBLE"
+                    !qualified -> "GUARD_BLOCKED"
+                    catchUpGuardReason == "STORAGE_RESERVATION_REJECTED" -> "ENTRY_STORAGE_BLOCKED"
+                    catchUp.extraRate > 0 -> "ACCELERATING"
+                    catchUpOwnsRate -> "SETTLING_REAL_PCM"
+                    catchUp.slowdownCap != null -> "EXIT_CAPPED"
+                    regulator.bufferedFrames * 1000L < format.sampleRate * 180L -> "BELOW_ENTRY"
+                    !freshOutput -> "WAIT_FRESH_OUTPUT"
+                    else -> "ENTRY_DWELL"
+                }
+                val snapshot = AudioCatchUpDebugSnapshot(format.codec, format.catchUpClock(), catchUpDebugRoute,
+                    refill, catchUpGuardReason, decision, freshOutput)
+                AudioDiagnosticReports.dispatcher.publish(snapshot, checkNotNull(onServiceDiagnostic))
+            }
+        }
+    }
+
+    private fun beginCatchUp(): Boolean {
+        val bytes = AudioBacklogStretcher.retainedBytes(format.sampleRate, format.channels)
+        // Q5 suffix copies carry separate charges until their last FIFO reference is released.
+        val overflowBytes = bytes * 2
+        val total = bytes + overflowBytes
+        if (!reserveInputBytes(total)) return false
+        catchUpStorageBytes = total
+        stretcher = AudioBacklogStretcher(format.sampleRate, format.channels)
+        catchUpOverflow = ShortArray(overflowBytes / Short.SIZE_BYTES)
+        catchUpOwnsRate = true
+        return true
+    }
+
+    private fun releaseCatchUpStorage() {
+        check(stretcher == null && overflowSpans.isEmpty())
+        catchUpOverflow = null
+        if (catchUpStorageBytes > 0) releaseInputReservation(catchUpStorageBytes)
+        catchUpStorageBytes = 0
+        catchUpOwnsRate = false
+    }
+
+    private fun resetCatchUpSource() {
+        if (catchUpRules.isEmpty()) return
+        catchUp.cancel()
+        catchUpBoundary = true
+        transitionDiscardedSourceUnits = Math.addExact(transitionDiscardedSourceUnits, stretcher?.pendingUnits ?: 0)
+        stretcher = null
+    }
+
+    private fun takeCatchUpTail(): AudioPcmBatch? {
+        val tail = stretcher?.drain()
+        stretcher = null
+        return tail?.takeIf { it.spans.isNotEmpty() }
+    }
+
+    private fun stageCatchUpBatch(batch: AudioPcmBatch) {
+        val bound = maxConvertedPcmFrames(format.sampleRate)
+        val split = batch.spans.indexOfFirst { it.offsetFrames + it.frames > bound }
+        if (split < 0) {
+            regulator.stageBatch(batch.samples, batch.spans, active = true)
+            return
+        }
+        check(overflowSpans.isEmpty())
+        val span = batch.spans[split]
+        val scratch = checkNotNull(catchUpOverflow)
+        val start = if (span.stretched == null) bound else span.offsetFrames
+        val end = batch.spans.last().let { it.offsetFrames + it.frames }
+        check(overflowCharge == null)
+        val suffixBytes = (end - start) * format.channels * Short.SIZE_BYTES
+        if (!reserveInputBytes(suffixBytes))
+            throw PlaybackException("Audio catch-up suffix exceeded its retained input budget", "CONGESTION")
+        overflowCharge = AudioPcmCharge(suffixBytes)
+        batch.samples.copyInto(scratch, 0, start * format.channels, end * format.channels)
+        val before = batch.spans.take(split).toMutableList()
+        val after = batch.spans.drop(split).toMutableList()
+        if (start > span.offsetFrames) {
+            val first = start - span.offsetFrames
+            val units = first * span.sourceUnits / span.frames
+            before.add(span.copy(frames = first, sourceUnits = units))
+            after[0] = span.copy(offsetFrames = start, frames = span.frames - first,
+                ptsUs = span.ptsUs + units / format.sampleRate, sourceUnits = span.sourceUnits - units,
+                originalStartUnits = span.originalStartUnits?.plus(units))
+        }
+        overflowSpans = after.map { it.copy(offsetFrames = it.offsetFrames - start) }
+        regulator.stageBatch(batch.samples.copyOf(start * format.channels), before, active = true)
+    }
+
+    private fun stageCatchUpOverflow() {
+        val end = overflowSpans.last().let { it.offsetFrames + it.frames }
+        val charge = checkNotNull(overflowCharge)
+        val samples = checkNotNull(catchUpOverflow).copyOf(end * format.channels)
+        regulator.stageBatch(samples, overflowSpans, active = true, charge = charge)
+        catchUpQ5Charges.addLast(charge)
+        overflowCharge = null
+        overflowSpans = emptyList()
+    }
+
+    private fun releaseCompletedCatchUpCharges() {
+        if (catchUpQ5Charges.isEmpty()) return
+        var bytes = 0
+        val charges = catchUpQ5Charges.iterator()
+        while (charges.hasNext()) {
+            val charge = charges.next()
+            if (!charge.retained) {
+                bytes += charge.bytes
+                charges.remove()
+            }
+        }
+        if (bytes > 0) releaseInputReservation(bytes)
+    }
+
+    private fun applyCompensation(compensation: AudioCompensation) = applyCompensation(compensation, true)
+
+    private fun applyCompensation(compensation: AudioCompensation, observeTiming: Boolean) {
         stage = "PCM_COMPENSATION"
         run {
             diagnosticCall(DiagnosticPoint.COMPENSATE) {
                 resampler.compensate(compensation.samples, compensation.distance)
             }
         }
-        val observed = readOutputTiming()
+        if (!observeTiming) return
+        val observed = readOutputTiming(checkCatchUpEvidence = true)
         if (output !is VirtualDiscardAudioOutput) {
             reportDiagnostic(observed, onOutputTiming)
             reportDiagnostic(regulator.diagnostic(), onRegulation)
@@ -933,7 +1302,7 @@ class AudioPlayer(
         lastUnderrunObservationNs = now
         val count = observedUnderrunCount()
         if (count.toLong() > cachedUnderruns) regulator.observeUnderrun(now)
-        val timing = readOutputTiming()
+        val timing = readOutputTiming(checkCatchUpEvidence = true)
         val queued = queuedPackets()
         TelemetryRegistry.evidence("receiver", diagnosticSession, 2, diagnosticGeneration,
             IncidentEvidence.Stage.AUDIO_STATE, regulator.bufferedFrames.toLong(), count.toLong(),
@@ -966,18 +1335,25 @@ class AudioPlayer(
         try {
             sourceClock?.let { source ->
                 try {
-                        observePresentation(diagnosticCall(DiagnosticPoint.TIMING) { output.timing() }, clock.monotonicNs())
+                    observePresentation(readOutputTiming(), clock.monotonicNs())
                 } finally {
                     clock.detachObservedAudio(source)
                 }
             }
         } finally {
             try { opus?.close() } finally {
+                resetCatchUpSource()
+                overflowSpans = emptyList()
+                catchUpOverflow = null
                 pending = null
                 recoveryAudio.clear()
-                clearInputRetention()
                 reportService(final = true)
                 regulator.clear()
+                overflowCharge = null
+                catchUpQ5Charges.clear()
+                catchUpStorageBytes = 0
+                catchUpOwnsRate = false
+                clearInputRetention()
                 presentation.clear()
                 try { resampler.close() } finally { output.close() }
             }
@@ -989,22 +1365,30 @@ class AudioPlayer(
         var playbackStateObserved = false
         val led = audioLedPresentation
         val disablePlayedSource = timing.virtualDiscard || codedPcmEvidence?.valid == false
-        if (led != null) {
+        val deviceScheduling = catchUpDeviceScheduling
+        catchUpMappedSource = null
+        if (led != null || deviceScheduling) {
             if (!running.get() || disablePlayedSource ||
                 timing.clockSource == AudioClockSource.HEAD_INVALID) {
-                led.invalidate(this)
+                led?.invalidate(this)
             } else {
                 playbackActive = output.playbackActive
                 playbackStateObserved = true
-                if (playbackActive != true) led.invalidate(this)
+                if (playbackActive != true) led?.invalidate(this)
             }
         }
-        val coverage = if (led != null && playbackActive == true) {
-            val observation = presentation.observeSource(timing, observedAtNs)
-            if (observation.unmapped) led.invalidate(this)
-            else observation.point?.let { led.publish(this, it) }
+        val coverage = if ((led != null || deviceScheduling) && playbackActive == true) {
+            val observation = presentation.observeSource(timing, observedAtNs, mapDeviceFrames = deviceScheduling)
+            val point = observation.point
+            if (deviceScheduling) catchUpMappedSource = point?.takeIf { it.freshForCatchUp(observedAtNs) }
+            if (deviceScheduling && point == null) revokeCatchUpSource()
+            else if (observation.unmapped) led?.invalidate(this)
+            else if (point != null) led?.publish(this, point)
             observation.coverage
-        } else presentation.discardCoverage(timing, disablePlayedSource)
+        } else {
+            if (deviceScheduling) revokeCatchUpSource()
+            presentation.discardCoverage(timing, disablePlayedSource, resetDeviceBracket = deviceScheduling)
+        }
         discardCoverage = coverage?.first
         if (!audibleSourceReported && running.get()) {
             if (!playbackStateObserved) {

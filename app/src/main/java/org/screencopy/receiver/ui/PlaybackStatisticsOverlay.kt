@@ -21,6 +21,7 @@ import org.screencopy.receiver.media.PlaybackStatisticsText
 import org.screencopy.receiver.media.StatisticsField
 import org.screencopy.receiver.media.PlaybackDisplayMeasurements
 import org.screencopy.receiver.media.VideoPresentationOutput
+import java.util.Locale
 
 /** Display-only grid; every pointer remains owned by the underlying player. */
 class PlaybackStatisticsOverlay @JvmOverloads constructor(
@@ -138,6 +139,7 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
             "audioBitrate" -> "Bitrate"
             "pcmBufferTarget" -> "PCM/target"
             "devicePadding" -> "Padding"
+            "requestedQ5Speed" -> context.getString(R.string.rc_stats_requested_q5_speed_compact)
             "arrivalJitterMs" -> "Jitter"
             "insertedSilence" -> "Silence ms"
             "discardedPcm" -> "Discard ms"
@@ -553,6 +555,15 @@ class PlaybackStatisticsOverlay @JvmOverloads constructor(
                     })
                 else -> field
             }
+        }, audio = model.audio.map { field ->
+            if (field.id != "requestedQ5Speed") field else field.copy(
+                label = context.getString(R.string.rc_stats_requested_q5_speed),
+                value = snapshot.input.audio?.let {
+                    PlaybackStatisticsText.requestedQ5Speed(it.requestedQ5ExtraBasisPoints,
+                        resources.configuration.locales[0] ?: Locale.ROOT) { speed ->
+                        context.getString(R.string.rc_stats_q5_catching_up, speed)
+                    }
+                } ?: unknown)
         })
     }
 

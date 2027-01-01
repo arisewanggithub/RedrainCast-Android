@@ -16,7 +16,7 @@ data class AudioStatistics(val bufferedMs: Double, val targetMs: Double, val pad
     val silenceMs: Double, val discardedMs: Double, val playedSourcePtsUs: Long?, val devicePlayedMs: Double,
     val playedSourceObservedAtNs: Long? = null, val jitterBufferLimitMs: Double? = null,
     val arrivalJitterMs: Double? = null, val adaptiveJitterEnabled: Boolean = false,
-    val bufferedPeakMs: Double = bufferedMs)
+    val bufferedPeakMs: Double = bufferedMs, val requestedQ5ExtraBasisPoints: Int = 0)
 
 data class AudioRecoveryStatistics(val origin: String, val cause: String)
 
@@ -259,6 +259,13 @@ object PlaybackStatisticsText {
         null -> "N/A"
     }
 
+    internal fun requestedQ5Speed(extraBasisPoints: Int, locale: Locale = Locale.ROOT,
+        catchingUp: (String) -> String): String {
+        val format = if (extraBasisPoints in 1..49) "%.4f×" else "%.2f×"
+        val speed = String.format(locale, format, 1.0 + extraBasisPoints / 10_000.0)
+        return if (extraBasisPoints > 0) catchingUp(speed) else speed
+    }
+
     private fun number(value: Double?, suffix: String = "") =
         value?.let { String.format(Locale.ROOT, "%.1f%s", it, suffix) } ?: "N/A"
     private fun age(value: Long?) = value?.let { "$it ms" } ?: "N/A"
@@ -352,6 +359,9 @@ object PlaybackStatisticsText {
                     } ?: "N/A"),
                 field("insertedSilence", "Inserted silence", change(audio?.silenceMs, snapshot.recentSilenceMs)),
                 field("discardedPcm", "Discarded PCM", change(audio?.discardedMs, snapshot.recentDiscardedMs)),
+                field("requestedQ5Speed", "Requested Q5 speed", audio?.let {
+                    requestedQ5Speed(it.requestedQ5ExtraBasisPoints) { speed -> "$speed · Catching up" }
+                } ?: "N/A"),
                 field("audioEpoch", "Audio instance", s.audioEpoch.takeIf { it > 0 }?.toString() ?: "N/A"),
                 field("devicePlayed", "Device played", number(audio?.devicePlayedMs?.div(1000.0), " s"))),
             listOf(connection("video", "Video", s.videoQueue, s.videoLastPacketAgeMs),

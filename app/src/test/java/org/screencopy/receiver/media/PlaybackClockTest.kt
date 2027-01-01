@@ -46,6 +46,32 @@ class PlaybackClockTest {
         assertNotNull(resumed)
     }
 
+    @Test fun proofOnlyRecoveryRechecksDeadlineAtReadyAdmission() {
+        val startedAt = 1_000_000_000L
+        val deadline = startedAt + 10_000_000_000L
+        for (crossesDeadline in listOf(false, true)) {
+            val now = AtomicLong(startedAt)
+            val clock = PlaybackClock(now::get) {}
+            val retiring = clock.anchorObservedAudio(1_000_000, 48_000)
+            clock.submittedStretchedAudio(retiring)
+            clock.beginAudioRecovery()
+            clock.detachObservedAudio(retiring)
+            val readyAt = deadline - 1
+            now.set(readyAt)
+            val packetPts = checkNotNull(clock.currentUs())
+            val admission = {
+                clock.awaitAudioStartObserved(packetPts, observed = { decision ->
+                    if (crossesDeadline && decision.delayUs == 0L) now.set(deadline)
+                }, waitForFuture = false, startedAtNs = startedAt,
+                    enforceRecoveryDeadline = clock.recoveryRequiresExactCoverage()) { true }
+            }
+            if (crossesDeadline) {
+                val failure = assertThrows(PlaybackException::class.java) { admission() }
+                assertTrue(checkNotNull(failure.message).contains("no usable source audio"))
+            } else assertEquals(PlaybackClock.AudioStartResult.READY, admission())
+        }
+    }
+
     @Test fun audioStartDelayRemainsBoundedByItsPresentationTimeline() {
         val now = AtomicLong(1_000_000_000)
         val clock = PlaybackClock(now::get) {}
