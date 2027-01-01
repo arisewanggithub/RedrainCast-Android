@@ -154,9 +154,12 @@ class AudioCatchUpTest {
             assertEquals(AudioCatchUpClock.LEGACY, legacy.spliceCatchUpClock())
             assertEquals(AudioCatchUpClock.ESTIMATED, estimated.spliceCatchUpClock())
             assertNull(estimated.copy(estimatedSourceClock = false, sourceClockQualified = true).spliceCatchUpClock())
-            assertNull(estimated.copy(windowsEstimatedSourceClock = true).spliceCatchUpClock())
+            assertEquals(AudioCatchUpClock.WINDOWS_ESTIMATED,
+                estimated.copy(windowsEstimatedSourceClock = true).spliceCatchUpClock())
         }
         assertNull(AudioFormat("opus", 48_000, 2, byteArrayOf(), estimatedSourceClock = true).spliceCatchUpClock())
+        assertNull(AudioFormat("opus", 48_000, 2, byteArrayOf(), estimatedSourceClock = true,
+            windowsEstimatedSourceClock = true).spliceCatchUpClock())
     }
 
     @Test fun singlePhysicalSinkDoesNotDependOnDeviceClass() {
@@ -227,7 +230,11 @@ class AudioCatchUpTest {
         assertEquals(source(312) / rate, timeline.presentedSourceProof(timing(288, 288), stamp))
     }
 
-    @Test fun androidVideoAdmissionResolvesDeviceFramesOnBothSidesOfASpliceJump() {
+    @Test fun estimatedVideoAdmissionResolvesDeviceFramesOnBothSidesOfASpliceJump() {
+        for (windows in listOf(false, true)) verifySpliceAdmission(windows)
+    }
+
+    private fun verifySpliceAdmission(windows: Boolean) {
         val rate = 48_000
         val origin = 1_000_000L
         val at = 1_000_000_000L
@@ -239,7 +246,7 @@ class AudioCatchUpTest {
             startsSplice = true)
         val audio = Any()
         val video = Any()
-        val led = AudioLedPresentation(estimated = true, androidEstimated = true).apply {
+        val led = AudioLedPresentation(estimated = true, windowsEstimated = windows, androidEstimated = !windows).apply {
             install(1, video)
             install(2, audio)
         }
@@ -334,6 +341,43 @@ class AudioCatchUpTest {
         val duplicate = point(2928, right, at + 100_000_001)
         assertSame(observed, duplicate)
         assertFalse(duplicate.freshForCatchUp(at + 100_000_001))
+    }
+
+    @Test fun outOfBandTimingRejectsCadenceAndRegionButDoesNotRenewDuplicateProof() {
+        val rate = 48_000
+        val at = 1_000_000_000L
+        for (transition in 0..2) {
+            val timeline = AudioPresentationTimeline(rate, trackPlayedSource = true)
+            timeline.write(true, 2, 4000, originalSourceStartUnits = 1_000_000L * rate) { 8000 }
+            timeline.write(true, 2, 4000,
+                originalSourceStartUnits = 1_000_000L * rate + 4_000_000_000L + if (transition == 2) rate else 0,
+                inputRegion = if (transition == 1) 1 else 0) { 8000 }
+            fun timing(frame: Long, ms: Long) = AudioOutputTiming(rate, 8000, 8000,
+                frame, frame, 0, AudioClockSource.TIMESTAMP, timestampAtNs = at + ms * 1_000_000,
+                qualifiedTimestampFrames = frame)
+            timeline.observeSource(timing(48, 0), at, mapDeviceFrames = true)
+            timeline.observeSource(timing(1968, 40), at + 40_000_000, mapDeviceFrames = true)
+            val right = timing(3888, 80)
+            assertNotNull(timeline.observeSource(right, at + 80_000_000, mapDeviceFrames = true).point?.bracket)
+            assertTrue(timeline.retainDeviceBracket(right, at + 100_000_000))
+            assertFalse(timeline.retainDeviceBracket(if (transition > 0) timing(4848, 100) else timing(3988, 100),
+                at + 100_000_000))
+            assertNull(timeline.observeSource(timing(4848, 100), at + 100_000_000,
+                mapDeviceFrames = true).point?.bracket)
+        }
+        val timeline = AudioPresentationTimeline(rate, trackPlayedSource = true)
+        timeline.write(true, 2, 8000, originalSourceStartUnits = 1_000_000L * rate) { 16000 }
+        fun timing(frame: Long, ms: Long) = AudioOutputTiming(rate, 8000, 8000,
+            frame, frame, 0, AudioClockSource.TIMESTAMP, timestampAtNs = at + ms * 1_000_000,
+            qualifiedTimestampFrames = frame)
+        timeline.observeSource(timing(48, 0), at, mapDeviceFrames = true)
+        val right = timing(2928, 60)
+        timeline.observeSource(right, at + 60_000_000, mapDeviceFrames = true)
+        assertTrue(timeline.retainDeviceBracket(right, at + 100_000_000))
+        assertTrue(timeline.retainDeviceBracket(right, at + 100_000_001))
+        val continued = timeline.observeSource(timing(5808, 120), at + 120_000_000,
+            mapDeviceFrames = true).point
+        assertEquals(2928L, checkNotNull(continued?.bracket).leftFrame)
     }
 
     @Test fun sameNativeSampleCanAcquireMappingWithoutDiscardingVideoHistory() {

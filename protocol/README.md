@@ -181,14 +181,15 @@ on `ScreenCopyReceiver`: `VIDEO_PRESENTATION_SELECTED` reports selection,
 report `basis=AUDIO` on actual video admission or `basis=WAIT_AUDIO` when ordinary video is held.
 Neither the panel nor these logs measure physical display/speaker alignment.
 
-#### Windows estimated audio-led sync v1 (Android receiver)
+#### Windows estimated audio-led sync v2 (Android receiver)
 
 With the existing V4 recovery revision 2, audio COMMIT revision 2 and video
 clock revision 1, the Android receiver acknowledges the exact integer offer
-`windowsEstimatedAudioLedPresentationVersion:1`. This is separate from the
+`windowsEstimatedAudioLedPresentationVersion:2`. Version-1 offers do not qualify;
+version-1 selections are rejected without downgrade. This is separate from the
 Android estimated capability. An eligible Windows WGC and WASAPI
 Process_Loopback sender explicitly selects `videoClock` version 1,
-`mode:"audio-led"`, `sourceTiming:"windows-wgc-process-loopback-estimated-pcm-v1"`,
+`mode:"audio-led"`, `sourceTiming:"windows-wgc-process-loopback-estimated-pcm-v2"`,
 with both tracks, empty `video.codecOptions` and `audio.source:"output"` on the ordinary TCP transport.
 Unsupported selection is rejected, not retried as independent playback.
 
@@ -200,7 +201,7 @@ intersection and in SESSION_ACCEPT, without requiring telemetry or diagnostics:
 inferred from `video.codec` and the existing exact `videoColor` object, not a new
 clock selection member. The receiver acknowledges only the selected combination
 at session acceptance. H.264 and HEVC SDR (including sender-tone-mapped SDR)
-retain their base Windows-v1 behavior and require neither additional ID.
+retain their base Windows-v2 behavior and require neither additional ID.
 
 AV1 advertisement requires an installed Main8 video decoder. CONFIG is checked
 for one bounded low-overhead sequence header, 8-bit SDR color and compatible
@@ -252,13 +253,15 @@ while the original aggregate still allows a retry.
 Ordinary video requires a fresh native played-audio observation from the current
 lane at final admission. In this Windows-selected opt-in profile, the receiver
 interpolates the source position at **80 ms behind local monotonic time**, only
-between two accepted raw native-timestamp/mapped-source anchors in the same
+between two accepted native device-frame/mapped-source anchors in the same
 continuous source region. Two approximately 40 ms native authority advances
 provide one advance of jitter room; the delay is an internal presentation bound,
 not a sender setting, native authority, or a claim of physical synchronization.
-Each bracket is at most 80 ms in native time and source time; gross rate changes
-outside 1/2..2 source-time/native-time reset history instead of becoming a new
-slope. Native freshness remains 100 ms. History is capped at 160 ms and 64 raw
+Each bracket is at most 80 ms in native time; native device cadence outside
+1/2..2 resets history instead of becoming a new slope. There is no separate
+80 ms source-advance cap for Windows-v2. Within accepted PCM, scheduling resolves
+the oldest audible contribution through stretch crossfades and forward continuity,
+not an endpoint-only source slope. Native freshness remains 100 ms. History is capped at 160 ms and 64 raw
 anchors; losing a required bracket to either bound pauses video, never falls
 back to the raw ceiling. Repeated anchors do not renew freshness. Interpolation
 never continues past the latest confirmed anchor or submits above its PTS.
@@ -268,6 +271,21 @@ the gap. Region continuity uses the existing input-mapping tolerance of strictly
 less than one microsecond for integer-microsecond wire PTS quantization; mapped
 source positions themselves are not normalized or advanced by that tolerance.
 A new continuous bracket is required before ordinary video resumes.
+
+Windows-v2 uses Android's existing Q5 runtime catch-up policy only with usable
+mapped native timing and Android's own physical-route/reserve guards, not the
+Windows WASAPI policy. Lost proof holds ordinary video and cancels Q5 until
+reanchored; there is no independent video fallback. Continuous cancellation
+settles pending real PCM nominally, while discontinuities account for discarded
+unrepresented source. Mixed stretch support does not establish startup/recovery
+proof or extend destructive source-recovery cutoff coverage.
+Out-of-band native timing reads revoke stale, non-cadenced or discontinuous
+brackets immediately, before another refill. Duplicate samples never renew
+the original bracket's freshness. Expiry of Q5's left-anchor freshness alone
+cancels Q5 without erasing still-valid video history or the latest native anchor.
+After an input source gap, Q5 requires a fresh
+native pair wholly mapped to the new input region; still-playing old-region PCM
+cannot satisfy its entry dwell.
 
 The existing worker rechecks this local policy at actual release; no future
 Surface submission bypasses it, and no new polling loop, timer or scheduler is

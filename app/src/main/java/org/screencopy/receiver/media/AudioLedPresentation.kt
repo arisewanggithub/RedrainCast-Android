@@ -65,6 +65,7 @@ internal class AudioLedPresentation(val estimated: Boolean = false,
             if (it.audio !== audio) it
             else if (previous != null && source.ptsUs == previous.ptsUs &&
                 source.timestampNs == previous.timestampNs && source.region == previous.region &&
+                source.inputRegion == previous.inputRegion &&
                 (source.deviceFrame == previous.deviceFrame || previous.deviceFrame == null)) {
                 if (previous.deviceFrame == null && source.deviceFrame != null && it.source == previous) {
                     val mapped = source.copy(bracket = null)
@@ -90,7 +91,8 @@ internal class AudioLedPresentation(val estimated: Boolean = false,
         val previous = anchors.lastOrNull()?.point ?: return listOf(Anchor(source))
         val elapsedNs = source.timestampNs - previous.timestampNs
         // A gross rate discontinuity is not a new interpolation slope. Normal SWR drift is far smaller.
-        if (source.region != previous.region || elapsedNs !in 1..MAX_ANCHOR_GAP_NS)
+        if (source.region != previous.region || source.inputRegion != previous.inputRegion ||
+            elapsedNs !in 1..MAX_ANCHOR_GAP_NS)
             return listOf(Anchor(source))
         val startsDeviceMapping = previous.deviceFrame == null && source.deviceFrame != null
         if (!startsDeviceMapping && (source.deviceFrame != null || previous.deviceFrame != null)) {
@@ -100,7 +102,7 @@ internal class AudioLedPresentation(val estimated: Boolean = false,
                 return listOf(Anchor(source))
         } else if (!startsDeviceMapping) {
             val advanceUs = source.ptsUs - previous.ptsUs
-            if (advanceUs !in 1..MAX_ANCHOR_GAP_NS / 1000 ||
+            if (advanceUs <= 0 || (!windowsEstimated && advanceUs > MAX_ANCHOR_GAP_NS / 1000) ||
                 advanceUs < elapsedNs / 2000 || advanceUs > elapsedNs / 500)
                 return listOf(Anchor(source))
         }
@@ -202,14 +204,11 @@ internal class AudioLedPresentation(val estimated: Boolean = false,
                                  nanoTime: () -> Long): Boolean {
         val admitted = current.copy()
         if (!state.compareAndSet(current, admitted)) return false
-        if (current.interpolateAndroid && mode == Mode.AUDIO) {
+        if (interpolates(current) && mode == Mode.AUDIO) {
             val position = confirmedPosition(current, nanoTime()) ?: return false
             return ptsUs <= position && ownerCurrent() && state.get() === admitted
         }
-        // In Windows AUDIO mode, two samples on the same monotonic clock bracket the CAS.
-        // If the second is stale, conservatively decline even if time crossed the cutoff just after the CAS.
-        return !windowsEstimated || mode != Mode.AUDIO ||
-            (if (estimated) confirmedPosition(current, nanoTime()) != null else freshSource(current, nanoTime()) != null)
+        return true
     }
 }
 
@@ -218,15 +217,20 @@ internal class DeviceFrameBracket(val leftFrame: Long, val rightFrame: Long, val
                                   private val positionAt: (Long) -> Long) {
     companion object {
         const val MAX_GAP_NS = 80_000_000L
+        fun matchesCadence(frameAdvance: Long, rate: Int, spanNs: Long): Boolean {
+            val durationNs = frameAdvance * 1_000_000_000L / rate
+            return spanNs in 1..MAX_GAP_NS && durationNs in spanNs / 2..spanNs * 2
+        }
     }
-    private val deviceDurationNs = (rightFrame - leftFrame) * 1_000_000_000L / rate
-    fun matchesCadence(spanNs: Long) = spanNs in 1..MAX_GAP_NS && deviceDurationNs in spanNs / 2..spanNs * 2
+    private val sampleRate = rate
+    fun matchesCadence(spanNs: Long) = matchesCadence(rightFrame - leftFrame, sampleRate, spanNs)
     fun resolve(elapsedNs: Long, spanNs: Long) =
         positionAt(leftFrame + elapsedNs * (rightFrame - leftFrame) / spanNs)
 }
 
 internal data class PlayedSourcePoint(val ptsUs: Long, val timestampNs: Long, val region: Long = 0,
-                                     val deviceFrame: Long? = null, val bracket: DeviceFrameBracket? = null) {
+                                     val deviceFrame: Long? = null, val bracket: DeviceFrameBracket? = null,
+                                     val inputRegion: Long? = 0) {
     fun freshForCatchUp(nowNs: Long) = nowNs - timestampNs in 0..AudioPosition.TIMESTAMP_VALID_NS &&
         bracket?.let { nowNs - it.leftTimestampNs in 0..AudioPosition.TIMESTAMP_VALID_NS } == true
 }

@@ -2054,7 +2054,7 @@ class ReceiverServer private constructor(
                 actualVideo = if (settings.videoEnabled) "" else "Video: N/A (disabled)"
                 requestSummary = settings.summary
                 if (settings.windowsEstimatedAudioLed)
-                    onDiscoveryDiagnostic("event=VIDEO_PRESENTATION_SELECTED session=$session profile=windows-estimated-v1 codec=${settings.audioCodec}")
+                    onDiscoveryDiagnostic("event=VIDEO_PRESENTATION_SELECTED session=$session profile=windows-estimated-v2 codec=${settings.audioCodec}")
                 else if (settings.estimatedAudioLed)
                     onDiscoveryDiagnostic("event=VIDEO_PRESENTATION_SELECTED session=$session profile=estimated codec=${settings.audioCodec}")
                 else if (estimatedAudioLedNegotiated && settings.videoEnabled && !settings.audioLedPresentation)

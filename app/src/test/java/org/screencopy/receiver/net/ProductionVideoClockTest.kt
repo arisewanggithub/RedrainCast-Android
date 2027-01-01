@@ -40,13 +40,14 @@ class ProductionVideoClockTest {
         BuildConfig.HYBRID_AUDIO_EXPERIMENT
 
     @Test(timeout = 30_000) fun windowsCodecFeaturesNegotiateWithoutDiagnosticsAndRecheckOutputAtRequest() {
-        assumeFalse("Windows v1 is not offered by experimental audio routes", experimentalAudio)
+        assumeFalse("Windows v2 is not offered by experimental audio routes", experimentalAudio)
         val av1 = VideoClockProtocol.WINDOWS_AV1_SDR
         val hdr = VideoClockProtocol.WINDOWS_HEVC_HDR10
         data class Case(val codec: String, val color: Boolean = false, val av1Decoder: Boolean = true,
             val nativeHdr: Boolean = true, val surface: Boolean = true, val hdrOffer: Boolean = true,
             val windowsOffer: Boolean = true, val offered: Set<String> = setOf(av1, hdr),
-            val loseOutput: Boolean = false, val accept: Boolean = true)
+            val loseOutput: Boolean = false, val accept: Boolean = true,
+            val timingOffer: Int = 2, val timingSelection: Int = 2)
         for (case in listOf(
             Case("av1"), Case("h265", color = true), Case("h264"), Case("h265"),
             Case("av1", offered = emptySet(), accept = false),
@@ -55,7 +56,9 @@ class ProductionVideoClockTest {
             Case("h265", color = true, surface = false, accept = false),
             Case("h265", color = true, hdrOffer = false, accept = false),
             Case("h265", color = true, loseOutput = true, accept = false),
-            Case("av1", windowsOffer = false, accept = false)
+            Case("av1", windowsOffer = false, accept = false),
+            Case("h264", timingOffer = 1, accept = false),
+            Case("h264", timingSelection = 1, accept = false)
         )) {
             val live = java.util.concurrent.atomic.AtomicBoolean(true)
             ReceiverServer.forProtocolTests("Receiver", discoveryEnabled = false,
@@ -69,15 +72,16 @@ class ProductionVideoClockTest {
                         "streamRecovery":true,"streamRecoveryVersion":2,"videoClockVersion":1,
                         "audioRecoveryCommitRevision":2,
                         "receiverOptions":{"version":1,"supported":["videoQueueLimitMs","audioQueueLimitMs"]}}""")
-                    if (case.windowsOffer) offer.put("windowsEstimatedAudioLedPresentationVersion", 1)
+                    if (case.windowsOffer) offer.put("windowsEstimatedAudioLedPresentationVersion", case.timingOffer)
                     if (case.hdrOffer) offer.put("hdrVideoVersion", 1)
                     OptionalFeatureProtocol.apply(offer, case.offered)
                     WireV4.write(control.outputStream, Message.json(Type.HELLO, offer))
                     val hello = WireV4.read(control.inputStream)
                     assertEquals(Type.HELLO, hello.type)
                     val expected = buildSet {
-                        if (case.windowsOffer && case.av1Decoder && av1 in case.offered) add(av1)
-                        if (case.windowsOffer && case.hdrOffer && case.nativeHdr && case.surface && hdr in case.offered) add(hdr)
+                        if (case.windowsOffer && case.timingOffer == 2 && case.av1Decoder && av1 in case.offered) add(av1)
+                        if (case.windowsOffer && case.timingOffer == 2 && case.hdrOffer &&
+                            case.nativeHdr && case.surface && hdr in case.offered) add(hdr)
                     }
                     assertEquals(case.toString(), expected, OptionalFeatureProtocol.supported(hello.json()))
                     assertFalse(hello.json().has("liveDiagnostics"))
@@ -87,7 +91,7 @@ class ProductionVideoClockTest {
                             "displayId":0,"orientation":"0","crop":null,"codecOptions":""},
                         "audio":{"enabled":true,"codec":"raw","encoder":"","bitrate":192000,"source":"output","codecOptions":""},
                         "receiverOptions":{"version":1,"videoQueueLimitMs":250,"audioQueueLimitMs":250},
-                        "videoClock":{"version":1,"mode":"audio-led","sourceTiming":"windows-wgc-process-loopback-estimated-pcm-v1"}
+                        "videoClock":{"version":1,"mode":"audio-led","sourceTiming":"windows-wgc-process-loopback-estimated-pcm-v${case.timingSelection}"}
                     }""")
                     if (case.color) request.put("videoColor", HdrVideoColor().json())
                     WireV4.write(control.outputStream, Message.json(Type.SESSION_REQUEST, request, 19))
@@ -137,17 +141,17 @@ class ProductionVideoClockTest {
             assertEquals(Type.HELLO, reply.type)
             assertEquals(VideoClockProtocol.VERSION, reply.json().getInt("videoClockVersion"))
             assertFalse(reply.json().has(capability))
-            val windows = exchange { it.put(capability, 1) }.json()
+            val windows = exchange { it.put(capability, 2) }.json()
             if (experimentalAudio) assertFalse(windows.has(capability))
-            else assertEquals(1, windows.getInt(capability))
-            assertFalse(exchange { it.put(capability, 2) }.json().has(capability))
+            else assertEquals(2, windows.getInt(capability))
+            assertFalse(exchange { it.put(capability, 1) }.json().has(capability))
             for (missing in listOf("versions", "audioRecoveryCommitRevision", "streamRecovery",
                 "streamRecoveryVersion", "videoClockVersion")) {
-                val rejected = exchange { it.put(capability, 1).remove(missing) }
+                val rejected = exchange { it.put(capability, 2).remove(missing) }
                 assertEquals(Type.ERROR, rejected.type)
                 assertFalse(rejected.json().has(capability))
             }
-            val malformed = exchange { it.put(capability, "1") }
+            val malformed = exchange { it.put(capability, "2") }
             assertEquals(if (experimentalAudio) Type.HELLO else Type.ERROR, malformed.type)
             assertFalse(malformed.json().has(capability))
         }
@@ -171,7 +175,7 @@ class ProductionVideoClockTest {
 
     private fun exerciseWindowsCodedAudio(missingOrigin: Boolean, attemptTimeout: Boolean = false,
                                           readyExpiry: Boolean = false) {
-        assumeFalse("Windows v1 is not offered by experimental audio routes", experimentalAudio)
+        assumeFalse("Windows v2 is not offered by experimental audio routes", experimentalAudio)
         val constructions = AtomicInteger()
         val reader = AtomicReference<Thread>()
         val writer = AtomicReference<Thread>()
@@ -211,17 +215,17 @@ class ProductionVideoClockTest {
             socket().use { control ->
                 val offer = JSONObject("""{"role":"sender","name":"Windows fixture","versions":[4],
                     "streamRecovery":true,"streamRecoveryVersion":2,"videoClockVersion":1,
-                    "audioRecoveryCommitRevision":2,"windowsEstimatedAudioLedPresentationVersion":1,
+                    "audioRecoveryCommitRevision":2,"windowsEstimatedAudioLedPresentationVersion":2,
                     "receiverOptions":{"version":1,"supported":["videoQueueLimitMs","audioQueueLimitMs"]}}""")
                 WireV4.write(control.outputStream, Message.json(Type.HELLO, offer))
                 val hello = WireV4.read(control.inputStream)
-                assertEquals(1, hello.json().getInt("windowsEstimatedAudioLedPresentationVersion"))
+                assertEquals(2, hello.json().getInt("windowsEstimatedAudioLedPresentationVersion"))
                 val request = JSONObject("""{
                     "video":{"codec":"h264","encoder":"","bitrate":8000000,"maxSize":1920,"maxFps":60,
                         "displayId":0,"orientation":"0","crop":null,"codecOptions":""},
                     "audio":{"enabled":true,"codec":"opus","encoder":"","bitrate":192000,"source":"output","codecOptions":""},
                     "receiverOptions":{"version":1,"videoQueueLimitMs":250,"audioQueueLimitMs":250},
-                    "videoClock":{"version":1,"mode":"audio-led","sourceTiming":"windows-wgc-process-loopback-estimated-pcm-v1"}
+                    "videoClock":{"version":1,"mode":"audio-led","sourceTiming":"windows-wgc-process-loopback-estimated-pcm-v2"}
                 }""")
                 WireV4.write(control.outputStream, Message.json(Type.SESSION_REQUEST, request, 19))
                 val accept = WireV4.read(control.inputStream)
